@@ -1,0 +1,48 @@
+REVIEW PROTOCOL: cross-function representation mismatch in SACTOR idiomatic outputs
+(read-only analysis; never modify /nas/interface_equivalence, /tmp/sactor, /tmp/sactor-datasets, /tmp/crust-sactor; no LLM API calls; do not run SACTOR)
+
+Definition. Two idiomatic Rust functions P (producer) and Q (consumer) are connected by data flow
+(P's return value / out-param / post-state of a shared struct is later consumed by Q, either
+through a direct Rust call or because C clients/tests pass it from P to Q). A *representation
+mismatch* exists if P encodes a C-level fact (NULL / sentinel -1,0 / terminator / length field
+meaning bytes-vs-elements or storage-vs-fill / ordering / ownership) with one Rust convention and
+Q decodes it with a different one, so that the Rust composition Q(P(x)) gives a different
+observable result than C's Q(P(x)) for some input the C API allows.
+Calibration instance (confirmed by the lead): libogg GPT-5 framing.c: C ogg_stream_clear memsets
+-> body_data==NULL; C ogg_stream_check returns -1 iff body_data==NULL; C ogg_stream_eos returns 1
+when check fails. Rust clear sets body_data=&mut [], Rust check ignores body_data -> Rust
+eos-after-clear returns 0, C returns 1.
+
+Inputs. /tmp/sactor_measure/edges_<tu>.txt lists functions (C name -> Rust name, signature, file),
+struct convention fields (from the unidiomatic #[repr(C)] struct), and candidate edges produced by
+/tmp/sactor_measure/enumerate_edges.py: direct (caller->callee), testflow (C test assigns P's result
+then passes it to Q), field (P writes field f of struct S, Q reads f) — these are regex
+over-approximations; many are spurious. Original C: CRUST: /tmp/crust-sactor/datasets/CRUST_bench/CBench/<proj>/lib.c
+(+ src/, tests/); libogg: /tmp/sactor-datasets/ogg/ogg/src/{framing,bitwise}.c, include/ogg/ogg.h,
+tests /tmp/sactor-datasets/ogg/test_{framing,bitwise}.c. Per-struct/per-function harness specs
+(how the C<->Rust converter maps each field, e.g. "len_from") are in result/translated_code_idiomatic/specs/
+(CRUST only) and the harnesses in result/test_harness/. Unidiomatic code in translated_code_unidiomatic/.
+
+Procedure for each examined edge:
+ 1. Determine the C fact that flows (read the C producer + consumer).
+ 2. Read the Rust producer's encoding and the Rust consumer's decoding (cite file:line; use `grep -n`).
+ 3. Classify: consistent | mismatch-suspected | mismatch-confirmed | not-applicable (pure scalar /
+    no convention involved / data flow not real). "Spurious" candidate edges (regex noise, no real
+    flow) count as not-applicable with note "spurious".
+    Note: a bug inside a single function (wrong w.r.t. C even in isolation) is NOT a cross-function
+    mismatch; record it separately as "intra-function divergence" if you notice it.
+ 4. For suspected mismatches, try to confirm by execution: write a small C driver calling the C
+    producer->consumer sequence (compile the project's C source with gcc) and a small Rust crate
+    (cargo new under /tmp/sactor_measure/diff_<proj>_<edge>/) containing copies of the idiomatic struct(s)
+    + functions and a main calling the same sequence on the same inputs. Run both, record exact
+    commands and outputs. Only call it "confirmed" if outputs diverge. If the Rust does not compile
+    standalone, make minimal non-semantic fixes (imports, missing derive) and say so.
+ 5. Keep the Rust tool usage offline (cargo build --offline is fine if no deps; avoid crates).
+
+Output: write /tmp/sactor_measure/review_<group>.tsv with columns
+  tu  edge_kind  producer  consumer  struct.field_or_value  C_fact  rust_producer_encoding(file:line)  rust_consumer_decoding(file:line)  class  convention_kind  evidence
+convention_kind in {null/sentinel, terminator, length/count, ordering, ownership, index/offset, other, none}.
+Then return a concise report: counts per class per TU, how edges were sampled (all vs subset, and
+the rule), each suspected/confirmed mismatch with file:line + C vs Rust outputs, list of
+intra-function divergences noticed, and paths of all scripts/tests created. Distinguish "verified in
+code" vs "confirmed by execution" vs inference.
