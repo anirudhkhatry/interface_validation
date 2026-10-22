@@ -1,4 +1,4 @@
-"""Milestone D: counterfactual source tests, transport to executable Rust tests, native C oracles."""
+"""Counterfactual source tests, transport to executable Rust tests, native C oracles."""
 from functools import lru_cache
 
 import pytest

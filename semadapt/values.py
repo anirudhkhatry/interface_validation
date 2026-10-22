@@ -1,6 +1,6 @@
 """Symbolic value domain shared by the C interpreter, the Rust interpreter and the adapter.
 
-Memory is modelled extensionally (plan section 10): a C pointer is (region, offset,
+Memory is modelled extensionally: a C pointer is (region, offset,
 null-flag), and a region is a z3 array plus a symbolic allocated size. Rust sequences
 are logical views (array, base offset, length) — no concrete addresses anywhere.
 """

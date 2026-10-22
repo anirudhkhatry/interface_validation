@@ -1,4 +1,4 @@
-"""The four motivating examples of plan section 4, with hand-specified adapters (Milestone A)."""
+"""Four motivating C->Rust examples (status+out-param, buffer+len+cap, fn ptr+context, flag+payload) with hand-specified adapters."""
 from __future__ import annotations
 
 from pathlib import Path

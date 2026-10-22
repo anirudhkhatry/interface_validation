@@ -1,4 +1,4 @@
-"""Counterfactual source-test generation (plan section 11, Milestone D).
+"""Counterfactual source-test generation: tests from small mutations of a contract.
 
 Given an intended adapter M, build nearby counterfactual adapters M~ by small mutations
 (e.g. `Slice(a, n)` -> `Slice(a, n - 1)`). When the mutation is a source-domain

@@ -1,6 +1,6 @@
 """Rust front end: a parser and symbolic interpreter for a safe-Rust subset.
 
-This is the "simplified extracted semantic IR" route of plan section 7: instead of
+This is a simplified semantic IR for Rust: instead of
 lowering to MIR we interpret the source of the migrated function directly, with
 Rust's debug semantics (arithmetic overflow, out-of-bounds indexing, `unwrap` on
 `None` and explicit `panic!` all end the path with a 'panic' outcome).

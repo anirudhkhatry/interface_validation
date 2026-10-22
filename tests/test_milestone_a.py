@@ -1,4 +1,4 @@
-"""Milestone A: the DSL represents all four examples; Pre/Post and frame conditions work;
+"""DSL: the DSL represents all four examples; Pre/Post and frame conditions work;
 the type checker rejects invalid compositions."""
 from pathlib import Path
 

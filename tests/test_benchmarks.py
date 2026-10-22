@@ -1,4 +1,4 @@
-"""Milestone E benchmark data: ground truths verify, seeded bugs are exposed, sources compile."""
+"""Benchmark data: ground truths verify, seeded bugs are exposed, sources compile."""
 import shutil
 import subprocess
 

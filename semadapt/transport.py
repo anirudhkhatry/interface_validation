@@ -1,4 +1,4 @@
-"""Correct-by-construction test transport (plan section 11, Milestone D).
+"""Correct-by-construction test transport through a contract.
 
 A source test t_C (a z3 model over the C inputs) is transported through the *intended*
 adapter M: the Rust inputs are alpha(t_C) and the Rust oracle is gamma(t_C, F_C(t_C)),

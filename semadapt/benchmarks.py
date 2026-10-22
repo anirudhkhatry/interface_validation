@@ -1,4 +1,4 @@
-"""Milestone E benchmark: Tier-1 C->Rust migration pairs with ground-truth adapters.
+"""Benchmark: C->Rust migration pairs (common C idioms) with ground-truth adapters.
 
 Every pair lives in `<base>/<name>/{source.c, target.rs, bugs/*.rs}`; the four plan
 examples (in `examples/`) are exposed through the same API so evaluation can iterate
@@ -21,7 +21,7 @@ BENCHMARKS = ["sum", "find_last", "get_or", "to_digit", "min_max", "sum_range", 
               "count_less", "pop_back", "clamp_lower", "contains"]
 ALL = EXAMPLES + BENCHMARKS
 
-# Tier-1 family labels (plan section 9)
+# idiom family labels
 PTR_LEN = "pointer+length -> slice"
 STATUS_OUT = "status + out-param -> Option/Result/tuple"
 FLAG = "flag + payload -> Option"

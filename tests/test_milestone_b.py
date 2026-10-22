@@ -1,4 +1,4 @@
-"""Milestone B: static role inference and skeleton generation."""
+"""Static role inference and skeleton generation."""
 import pytest
 
 from semadapt import dsl

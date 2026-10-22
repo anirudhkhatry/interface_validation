@@ -1,4 +1,4 @@
-"""Static semantic-role analysis (plan section 6, Milestone B).
+"""Static semantic-role analysis of C and Rust parameters.
 
 Roles are inferred from the *source* function alone (syntax, annotations, and C-only
 symbolic summaries) and from the *target signature* — never from comparing C and Rust

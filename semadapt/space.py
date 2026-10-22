@@ -1,4 +1,4 @@
-"""Adapter skeletons and the typed candidate space (plan section 7, steps 3-4).
+"""Adapter skeletons and the typed candidate space of mappings.
 
 Role pairings produce *skeletons*: adapter components with holes, e.g.
 
