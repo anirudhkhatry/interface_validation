@@ -29,14 +29,15 @@ import z3
 from pycparser import c_ast
 
 from . import deadline, dsl
-from .cfront import CInputs, CInterp, CUnsupported, UBSignal, describe_c_input, make_c_inputs
+from .cfront import (CInputs, CInterp, CUnsupported, UBSignal, describe_c_input, field_region, field_type,
+                     leaf_paths, make_c_inputs)
 from .engine import Outcome, explore
 from .project import Edge, Project
 from .semantics import TermEval
 from .state import CounterexampleState, MigrationState
 from .syntax import SyntaxError_, parse_struct_decls
-from .types import CInt, CPtr, RUnit
-from .values import IntV, SeqV, StructV, UnitV, concretize, u64, val_eq
+from .types import CInt, CPtr, RRef, RUnit
+from .values import IntV, PtrV, SeqV, StructV, UnitV, concretize, u64, val_eq
 
 
 @dataclass
@@ -284,7 +285,54 @@ def check_a(cx: Context) -> list[Finding]:
         out.append(_memo(cx, "A2", name, [name], lambda name=name: _a_semantic(cx, name)))
     for e in cx.project.edges:
         out.append(_timed("A", e.key(), [e.producer, e.consumer], lambda e=e: _edge_requirement(cx, e)))
+    for e in cx.project.arg_edges:
+        f = _arg_mutability(cx, e)
+        if f is not None:
+            out.append(f)
     return out
+
+
+def _rust_param_of(cx, fname: str, cparam: str):
+    """(Rust parameter, its type) whose alpha reads C parameter `cparam` of `fname`, or None."""
+    m = cx.contracts.get(fname)
+    if m is None or fname not in cx.sigs:
+        return None
+    types = dict(cx.sigs[fname].params)
+    for rp, t in m.alpha.items():
+        if cparam in dsl.free_vars(t):
+            return rp, types.get(rp)
+    return None
+
+
+def _is_mut_ref(t) -> bool:
+    return isinstance(t, RRef) and t.mut
+
+
+def _arg_mutability(cx: Context, e) -> Finding | None:
+    """A caller passing its own pointer parameter to a callee whose Rust interface takes that
+    memory as `&mut`, while the caller's interface holds it only as `&T` or by value: safe Rust
+    cannot hand over the caller's data mutably, so the caller must pass a copy, and the
+    callee's write never reaches the caller's data. Like an edge that needs an adapter, this is
+    a failure only under `direct_composition`; otherwise check D (cut over the callee's memory
+    effect) decides whether losing that write is observable. Structural: no solver."""
+    caller, callee = _rust_param_of(cx, e.caller, e.cparam), _rust_param_of(cx, e.callee, e.param)
+    if caller is None or callee is None:
+        return None
+    (crp, ct), (grp, gt) = caller, callee
+    if not (_is_mut_ref(gt) and not _is_mut_ref(ct)):
+        return Finding("A", e.key(), True, f"{e.caller} can pass `{e.cparam}` to {e.callee} directly",
+                       exhaustive=True)
+    ob = f"{e.caller} can pass `{e.cparam}` to {e.callee} directly"
+    detail = (f"{e.caller} passes its parameter `{e.cparam}` to {e.callee}, whose interface takes it as "
+              f"`{gt}`, but {e.caller}'s interface gives it only `{ct}`: the Rust {e.caller} must pass a copy, "
+              f"so {e.callee}'s write does not reach {e.caller}'s data")
+    cex = {"caller": f"{e.caller}({crp}: {ct})", "callee": f"{e.callee}({grp}: {gt})",
+           "C call": f"{e.callee}({e.cparam}) in {e.caller}, line {e.line}"}
+    if cx.project.direct_composition:
+        return Finding("A", e.key(), False, ob, detail + "; direct composition is required", cex,
+                       [e.caller, e.callee], exhaustive=True)
+    return Finding("A", e.key(), True, ob, detail + " (requires a copy; check D decides whether that is observable)",
+                   cex, exhaustive=True)
 
 
 def _a_semantic(cx: Context, name: str) -> Finding:
@@ -520,20 +568,29 @@ def _c_one(cx: Context, e: Edge, ob: str) -> Finding:
 
 
 class _CutInterp(CInterp):
-    """Interpreter for an entry point that can replace one call site's result."""
+    """Interpreter for an entry point that can replace one call site's result.
 
-    def __init__(self, *a, cut=None, replacement=None, **k):
+    effects=False: the call's return value is replaced by the callee's result on `replacement`.
+    effects=True (callees with pointer parameters): the callee instead runs on the caller's
+    pointers, but with fresh memory behind them and `replacement` scalars; every cell it writes
+    keeps the value it wrote, every other cell keeps the caller's actual value. That is
+    another transition the callee could make, so its memory effect is cut, not just its result."""
+
+    def __init__(self, *a, cut=None, replacement=None, effects=False, **k):
         super().__init__(*a, **k)
         self.cut = cut              # (callee, occurrence index) or None
         self.replacement = replacement
+        self.effects = effects
         self.seen = {}
-        self.captured = None        # (args, result) at the cut
+        self.captured = None        # (args, result) at the cut; with effects: (args, result, pre, post)
 
     def call(self, name, args):
         if self.cut is not None and self.depth == 1 and name == self.cut[0]:
             i = self.seen.get(name, 0)
             self.seen[name] = i + 1
             if i == self.cut[1]:
+                if self.effects:
+                    return self._call_effects(name, args)
                 if self.replacement is not None:
                     alt_args = self.replacement
                     v = super().call(name, alt_args)
@@ -544,16 +601,64 @@ class _CutInterp(CInterp):
                 return v
         return super().call(name, args)
 
+    def _call_effects(self, name, args):
+        if self.replacement is None:
+            pre = dict(self.mem)
+            v = super().call(name, args)
+            self.captured = (args, v, pre, dict(self.mem))
+            return v
+        call_args = [a if isinstance(a, PtrV) else r for a, r in zip(args, self.replacement)]
+        bases = {a.region for a in args if isinstance(a, PtrV) and a.region is not None}
+        keys = [k for k in self.mem if any(k == b or k.startswith(b + ".") for b in bases)]
+        actual = dict(self.mem)
+        alt_pre = {k: z3.Array(f"cut!{k}!pre", self.mem[k].domain(), self.mem[k].range()) for k in keys}
+        self.mem.update(alt_pre)
+        # shadow arrays "was this cell written?": kept in self.mem so state merging merges them too
+        for k in keys:
+            self.mem[_WR + k] = z3.K(self.mem[k].domain(), z3.BoolVal(False))
+        pre = dict(alt_pre)
+        pre.update({k: v for k, v in actual.items() if k not in alt_pre})
+        v = super().call(name, call_args)
+        post = {k: x for k, x in self.mem.items() if not k.startswith(_WR)}
+        i = z3.BitVec("cut!i", 64)
+        for k in keys:   # splice: cells the alternative run wrote, the caller's values elsewhere
+            wr = self.mem.pop(_WR + k)
+            self.mem[k] = z3.Lambda([i], z3.If(wr[i], post[k][i], actual[k][i]))
+        self.captured = (call_args, v, pre, post)
+        return v
 
-def _run_entry(cx, side: Side, cut=None, replacement=None):
+    def _mark(self, key, off):
+        wk = _WR + key
+        if wk in self.mem:
+            self.mem[wk] = z3.Store(self.mem[wk], off, z3.BoolVal(True))
+
+    def store(self, p, v):
+        r = super().store(p, v)
+        if isinstance(p.elem, CInt):
+            self._mark(p.region, p.off)
+        return r
+
+    def store_path(self, p, path, v):
+        r = super().store_path(p, path, v)
+        for leaf, _ in leaf_paths(field_type(p.elem, path)):
+            self._mark(field_region(p.region, path + leaf), p.off)
+        return r
+
+
+_WR = "\x00written:"
+
+
+def _run_entry(cx, side: Side, cut=None, replacement=None, effects=False):
     def run(ctx):
-        it = _CutInterp(cx.prog, ctx, side.inputs.mem, side.inputs.regions, cut=cut, replacement=replacement)
+        it = _CutInterp(cx.prog, ctx, side.inputs.mem, side.inputs.regions, cut=cut, replacement=replacement,
+                        effects=effects)
         try:
             v = it.call(side.fn.name, [side.inputs.args[n] for n, _ in side.fn.params])
             out = Outcome("ret", v, post=it.mem)
         except UBSignal as e:
             out = Outcome("ub", post=it.mem, msg=str(e))
         out.captured = it.captured
+        out.regions = it.regions
         return out
     return run
 
@@ -619,10 +724,12 @@ def check_d(cx: Context) -> list[Finding]:
         # (internal) every callee's beta must keep what the rest of the entry point observes
         for callee, k in _call_sites(cx, ep):
             mf = cx.contracts.get(callee)
-            if mf is None or any(isinstance(t, CPtr) for _, t in cx.prog[callee].params):
+            if mf is None:
                 continue
+            check = _cut_check_effects if any(isinstance(t, CPtr) for _, t in cx.prog[callee].params) else _cut_check
             out.append(_memo(cx, "D", f"{callee}@{ep}#{k}", [callee, ep],
-                             lambda callee=callee, k=k, mf=mf, ep=ep, obs=obs, m=m: _cut_check(cx, ep, obs, callee, k, mf, m)))
+                             lambda callee=callee, k=k, mf=mf, ep=ep, obs=obs, m=m, check=check:
+                             check(cx, ep, obs, callee, k, mf, m)))
     return out
 
 
@@ -693,6 +800,53 @@ def _cut_check(cx, ep, obs, callee, k, mf, m_ep) -> Finding:
                        f"observations with v1": _show(o1, mdl), f"observations with v2": _show(o2, mdl)}
                 return Finding("D", f"{callee}@{ep}", False, ob,
                                f"beta_{callee} erases information that {ep} later makes observable", cex, [callee])
+    return Finding("D", f"{callee}@{ep}", True, ob, exhaustive=cx.exhaustive(ep, callee))
+
+
+def _beta_transition(cx, fname, m, args, ret, pre, post, regions):
+    """(beta values, callee precondition) of `fname` for one captured transition."""
+    fn = cx.prog[fname]
+    inputs = CInputs(fn, {n: a for (n, _), a in zip(fn.params, args)}, pre, regions, [], "cut.")
+    ev = TermEval(inputs, cx.N, pre_mem=pre, post_mem=post, ret=ret)
+    vals = [ev.ev(m.gamma_ret, None)] + [ev.ev(t, None) for t in m.gamma_post.values()]
+    return vals, z3.And([ev.pred(p, "pre") for p in m.domain] or [z3.BoolVal(True)])
+
+
+def _cut_check_effects(cx, ep, obs, callee, k, mf, m_ep) -> Finding:
+    """D-cut for a callee with pointer parameters: replace the call's whole transition (return
+    value and memory effect) by another one the callee could make. If the callee's beta (its
+    result and `&mut` post-states) cannot tell the two apart but the entry point's observations
+    can, the callee's interface drops an effect the caller later observes (e.g. a write through
+    a parameter the Rust interface takes as `&T`)."""
+    side = Side(cx, ep, "")
+    D = side.domain(m_ep)
+    alt = Side(cx, callee, "alt.")
+    alt_args = [alt.inputs.args.get(n) for n, _ in alt.fn.params]
+    runs1 = [p for p in side.paths(D, _run_entry(cx, side, cut=(callee, k), effects=True)) if p.outcome.kind == "ret"]
+    runs2 = [p for p in side.paths(D, _run_entry(cx, side, cut=(callee, k), replacement=alt_args, effects=True))
+             if p.outcome.kind == "ret"]
+    ob = (f"beta_{callee} at call #{k + 1} in {ep} keeps its effects: equal target transitions => "
+          f"equal observations of {ep}")
+    for p1 in runs1:
+        if p1.outcome.captured is None:
+            continue
+        b1, d1 = _beta_transition(cx, callee, mf, *p1.outcome.captured, p1.outcome.regions)
+        o1 = _observations(cx, side, p1.outcome, obs)
+        for p2 in runs2:
+            if p2.outcome.captured is None:
+                continue
+            b2, d2 = _beta_transition(cx, callee, mf, *p2.outcome.captured, p2.outcome.regions)
+            o2 = _observations(cx, side, p2.outcome, obs)
+            mdl = _solve(D, p1.cond, p2.cond, d1, d2, _eqs(b1, b2, cx.N),
+                         z3.Not(_obs_eq(cx, side, p1.outcome, side, p2.outcome, obs)))
+            if mdl is not None:
+                cex = {f"{ep} inputs": side.describe(mdl),
+                       f"beta_{callee} (equal)": _show(b1, mdl),
+                       f"observations with {callee}'s actual effect": _show(o1, mdl),
+                       f"observations with another effect of {callee}": _show(o2, mdl)}
+                return Finding("D", f"{callee}@{ep}", False, ob,
+                               f"beta_{callee} drops an effect of {callee} (its result or a write through a "
+                               f"pointer) that {ep} later makes observable", cex, [callee])
     return Finding("D", f"{callee}@{ep}", True, ob, exhaustive=cx.exhaustive(ep, callee))
 
 

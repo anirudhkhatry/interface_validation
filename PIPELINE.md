@@ -55,10 +55,11 @@ A project directory with C sources and `migration.json` (`project.py`):
 - `direct_composition`: if true, producer and consumer representations must agree with no adapter.
 - `N`: the bound on array regions and loop unrolling used by every check.
 
-`project.py` parses the C (pycparser) and builds the **call graph**, the **entry points**
-and the **data-flow edges**. An edge `f → g.p` exists when the result of a call to `f`
-is passed, directly or through a local assigned once from that call, as argument `p`
-of a call to `g`.
+`project.py` parses the C (pycparser) and builds the **call graph**, the **entry points**,
+the **data-flow edges** and the **argument edges**. A data-flow edge `f → g.p` exists when
+the result of a call to `f` is passed, directly or through a local assigned once from
+that call, as argument `p` of a call to `g`. An argument edge `f.p → g.q` exists when `f`
+passes its own pointer parameter `p` unchanged as `g`'s parameter `q`.
 
 ## 1. State
 
@@ -108,10 +109,10 @@ All are queries over one or two symbolic copies of the C program (`cfront.py` in
 
 | check | question | counterexample |
 |---|---|---|
-| **A** | Do the contracts parse and type-check against their signatures? Do α/β read only memory that `D` makes valid, and do the obligations (e.g. frame conditions) hold on every defined C execution? At each edge `f → g.p`, do the representations agree (identity), or is an adapter required (a failure if `direct_composition`)? | a type error, a violated obligation, or an edge plus a source value |
+| **A** | Do the contracts parse and type-check against their signatures? Do α/β read only memory that `D` makes valid, and do the obligations (e.g. frame conditions) hold on every defined C execution? At each edge `f → g.p`, do the representations agree (identity), or is an adapter required (a failure if `direct_composition`)? When a caller passes its own pointer parameter to a callee whose Rust interface needs `&mut` but the caller holds it only as `&T` or by value, a copy is required (a failure if `direct_composition`) | a type error, a violated obligation, or an edge plus a source value |
 | **B** realizability | `α(x₁) = α(x₂) ⇒ β(x₁, f(x₁)) = β(x₂, f(x₂))` | two C inputs with the same Rust input but different required Rust outputs |
 | **C** adapter existence (edges needing an adapter) | `β_f(v₁) = β_f(v₂) ⇒ α_g(v₁) = α_g(v₂)` | two producer values the consumer must tell apart |
-| **D** observational adequacy | *entry:* `β_E(x₁) = β_E(x₂) ⇒ Obs_E(x₁) = Obs_E(x₂)`; *cut:* for each call to `f` inside an entry point `E`, replace its result `v₁` with another result `v₂` of `f`: `β_f(v₁) = β_f(v₂) ⇒ Obs_E` unchanged | two values the mapping merges that the program's observations distinguish |
+| **D** observational adequacy | *entry:* `β_E(x₁) = β_E(x₂) ⇒ Obs_E(x₁) = Obs_E(x₂)`; *cut:* for each call to `f` inside an entry point `E`, replace its transition (result and, for pointer parameters, the cells it writes) with another one `f` could make: `β_f` equal ⇒ `Obs_E` unchanged | two values the mapping merges that the program's observations distinguish |
 
 Passing is `validated` (bounded). It is `certified` only when exploration was exhaustive:
 loop-free code, no array-valued inputs, no path cut by the bound. Within a run, results are memoised
@@ -163,9 +164,9 @@ When everything passes, the crate is written to `PROJECT_DIR/.migration/lib.rs`.
 - **No adapters are generated or inserted.** Check C decides whether an adapter can
   exist on an edge, but `assemble` only concatenates functions, so a project works end to
   end only when every edge composes directly.
-- **Data-flow edges are syntactic.** Only call results passed to calls are found; flows
-  through out-parameters, struct fields stored and read later, client code, or the heap
-  (e.g. a hash table) are not.
+- **Data-flow edges are syntactic.** Call results passed to calls and pointer parameters
+  forwarded to callees are found; flows through out-parameters, struct fields stored and
+  read later, client code, or the heap (e.g. a hash table) are not.
 - **No fan-in coherence** across all producers of a type, and **no call-sequence checks**
   for long-lived object state (see `evidence/global_examples/`).
 - **No deterministic proposer.** The first proposal always comes from the LLM.
