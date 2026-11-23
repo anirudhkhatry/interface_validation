@@ -43,7 +43,7 @@ from .core import c_bounds, c_convert, default_rust, group_members, rust_struct_
 from .lower import (AddrOf, Assign, Call, Cast, Free, If, Lit, Load, Null, Opaque, Prim, PtrArith,
                     Return, Store, Str, Var, While, dead_constant_stores)
 from . import refine_logic as RL
-from .refine_logic import NULL, PTR, RDesc, RefineError
+from .refine_logic import NULL, PADD, PBASE, POFF, PTR, RDesc, RefineError, padd_facts
 
 LIMITATIONS = [
     "Path facts: a VC knows the enclosing if/while conditions, the preconditions (\"requires\"), and "
@@ -217,8 +217,14 @@ class Spec:
                 r = self._rel(f"field {f} of struct {key}", text, "field")
                 if r is not None:
                     self.field_rel[(tag, f)] = r
-            if entry.get("invariant"):
-                r = self._rel(f"invariant of struct {key}", entry["invariant"], "invariant")
+            # the struct invariant, and invariants written in a field's entry (they are about the
+            # object's fields as well: `"idxptr": {.., "invariant": "idxptr - idxpool >= 0"}`)
+            invs = [entry["invariant"]] if entry.get("invariant") else []
+            invs += [v["invariant"] for v in (entry.get("fields") or {}).values()
+                     if isinstance(v, dict) and isinstance(v.get("invariant"), str) and v["invariant"].strip()]
+            if invs:
+                text = invs[0] if len(invs) == 1 else " && ".join(f"({x})" for x in invs)
+                r = self._rel(f"invariant of struct {key}", text, "invariant")
                 if r is not None:
                     self.struct_inv[tag] = r
         # functions
@@ -408,6 +414,13 @@ class _Env(RL.Env):
         t = self.fc.path_term(node, self.inst.cbind)
         return self.enc.t(t), csort(self.fc.ctype(t))
 
+    def c_addr(self, node):
+        """`&place` in a relation: the place's address, encoded as the C code's `&place` is."""
+        t = self.fc.path_term(node, self.inst.cbind)
+        if t[0] == "deref":
+            return self.enc.t(t[1])
+        return self.enc.t(("addr", t))
+
     def rust_name(self, name):
         if name == self.inst.own_name and self.inst.rust is not None:
             return self.rv, self.inst.desc
@@ -525,7 +538,7 @@ class Enc:
             elif p[0] == "deref":
                 return self.t(p[1])
             else:
-                a = z3.Function(f"&[]@{self.k}", PTR, z3.IntSort(), PTR)(self.t(p[1]), self.int(p[2]))
+                a = self.padd(self.t(p[1]), self.int(p[2]))     # &a[i]: a + i, the same in every state
             self.side.append(a != NULL)
             return a
         if k == "op":
@@ -535,7 +548,7 @@ class Enc:
             x = self.int(term[1])
             return c_convert(x, frm, term[2]) if isinstance(frm, CInt) else x
         if k == "ptradd":
-            return z3.Function(f"ptradd@{self.k}", PTR, z3.IntSort(), PTR)(self.t(term[1]), self.int(term[2]))
+            return self.padd(self.t(term[1]), self.int(term[2]))
         if k == "ctx":
             v = z3.Const(f"ctx.{term[1]}@{self.k}", PTR)
             self.side.append(v != NULL)
@@ -544,6 +557,12 @@ class Enc:
             ct = fc.ctype(term)
             return self._bound(self._sym(f"{k}.{term[1]}", self._sort(ct)), ct)
         raise Unsup(f"term {term}")
+
+    def padd(self, b, k):
+        """b + k elements (`&b[k]`, `p + k`): one function for every state, with its offset facts."""
+        r = PADD(b, k)
+        self.side += padd_facts(r, b, k)
+        return r
 
     def int(self, term):
         e = self.t(term)
@@ -582,11 +601,18 @@ class Enc:
                 x, y = c_convert(x, ta, common), c_convert(y, tb, common)
             if x.sort() != y.sort():
                 raise Unsup(f"comparison of a pointer with an integer: {text_of(term)}")
+            if x.sort() == PTR:
+                # two pointers in one allocation at one offset are the same pointer (true of all pointers)
+                self.side.append(z3.Implies(z3.And(PBASE(x) == PBASE(y), POFF(x) == POFF(y)), x == y))
             if op in ("==", "!="):
                 return (x == y) if op == "==" else (x != y)
             if x.sort() == PTR:
-                return z3.Function(f"ptr{op}", PTR, PTR, z3.BoolSort())(x, y)
+                x, y = POFF(x), POFF(y)                # C orders pointers into one array by offset
             return {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y}[op]
+        if op == "-" and b is not None:
+            x, y = self.t(a), self.t(b)
+            if x.sort() == PTR and y.sort() == PTR:
+                return POFF(x) - POFF(y)               # pointer difference: elements between them
         x, y = self.int(a), self.int(b)
         ta, tb = self.fc.ctype(a), self.fc.ctype(b)
         if isinstance(ct, CInt) and op not in ("<<", ">>"):
@@ -1027,6 +1053,66 @@ class FnCheck:
                     lambda enc: enc.rfield(tag, fname, d)(enc.t(b)), rnames, term, fname,
                     rel.owner if rel else f"field {fname} of struct {tag} (identity)")
 
+    def index_base(self, p):
+        """The C array B a pointer p is declared an index into: p (a field or a variable) has the
+        relation `p' == p - B` or `p == B + p'` (either way round, either operand order of `+`), so
+        its Rust value is p's offset in B. -> B's C term (bound as the relation binds its names), or None."""
+        if p[0] == "field":
+            rel = self.spec.field_rel.get((p[3], p[2]))
+            name = p[2]
+            st = self.spec.struct(p[3]) if rel is not None else None
+            cbind = {g: ("field", p[1], g, p[3]) for g, _ in st.fields} if st is not None else {}
+        elif p[0] == "var":
+            rel = self.spec.slot_rel.get((self.f, p[1]))
+            name, cbind = p[1], (self.var_bind() if rel is not None else {})
+        else:
+            return None
+        if rel is None:
+            return None
+        n = rel.ast
+        if not (isinstance(n, RL.Bin) and n.op == "=="):
+            return None
+
+        def me(x, primed):
+            return isinstance(x, RL.Name) and x.primed == primed and x.id == name
+
+        b = None
+        for lhs, rhs in ((n.a, n.b), (n.b, n.a)):
+            if me(lhs, True) and isinstance(rhs, RL.Bin) and rhs.op == "-" and me(rhs.a, False):
+                b = rhs.b                                   # p' == p - B
+            elif me(lhs, False) and isinstance(rhs, RL.Bin) and rhs.op == "+":
+                if me(rhs.b, True):
+                    b = rhs.a                               # p == B + p'
+                elif me(rhs.a, True):
+                    b = rhs.b                               # p == p' + B
+            if b is not None:
+                break
+        if b is None or RL.is_rust(b):
+            return None
+        try:
+            return self.path_term(b, cbind)
+        except (RefineError, Unsup):
+            return None
+
+    def index_elem_inst(self, t):
+        """`*(p + k)` with p declared an index into the C array B (`p' == p - B`) and B's Rust value a
+        sequence: element p' + k of it, identity under the element type (the read of `B[p' + k]`)."""
+        q, offs = t[1], []
+        while q[0] == "ptradd":
+            offs.append(q[2])
+            q = q[1]
+        b = self.index_base(q)
+        if b is None:
+            return None
+        ob, pi, ct = self.owner(b), self.owner(q), self.ctype(t)
+        if ob is None or pi is None or not ob[1] or ob[0] is None or ob[0].desc.kind != "seq" \
+                or ob[0].desc.inner is None or not isinstance(ct, CInt):
+            return None
+        seq, idx = ob[0], pi[0]
+        return Inst(("ielem", t), "elem", None, seq.desc.inner, {},
+                    lambda enc: RL.elem(enc.rw)(seq.rust(enc), idx.rust(enc) + sum((enc.int(o) for o in offs), z3.IntVal(0))),
+                    {}, t, "", f"elements of {text_of(b)} at index {text_of(q)}' (identity)")
+
     def _owner(self, t):
         k = t[0]
         f = self.f
@@ -1042,6 +1128,10 @@ class FnCheck:
             return (i, True) if i is not None else None
         if k in ("deref", "index"):
             el = self.view_elem_inst(t)
+            if el is not None:
+                return el, True
+        if k == "deref":
+            el = self.index_elem_inst(t)
             if el is not None:
                 return el, True
         if k == "deref" and t[1][0] == "var":
@@ -1487,7 +1577,8 @@ class Checker:
                           f"the relation of {r.owner} is not total: a C state that the C types"
                           f"{' and ' + inv.rel.label + ' (' + inv.rel.owner + ')' if inv is not None else ''} allow has "
                           f"no Rust value of type {inst.desc.text}"
-                          f"{' (a Vec has len <= cap)' if inst.desc.kind == 'seq' and inst.desc.growable else ''}",
+                          f"{' (a Vec has len <= cap)' if inst.desc.kind == 'seq' and inst.desc.growable else ''}"
+                          f"{_ptr_index_hint(r)}",
                           {"C": self.render(m, [(enc, terms)])})
         elif res == z3.unknown:
             self.stat("VC1", "unknown")
@@ -1990,7 +2081,8 @@ class Checker:
                        f"{dst.desc.text or dst.desc.kind} under {self._lab(dst)}")
             else:
                 msg = (f"after {what}, {dst_text} = {text_of(src) if src else '(the arguments)'} has no "
-                       f"Rust value under {self._lab(dst)}{self._why_local(fc, seen1, conds)}")
+                       f"Rust value under {self._lab(dst)}{self._why_local(fc, seen1, conds)}"
+                       f"{_ptr_index_hint(dst.rel) if dst.rel is not None else ''}")
             self.conflict(vc, fc.f, s.line, s.text, rels, msg, {"C": cs})
             return
         if res is None:
@@ -2268,6 +2360,21 @@ def view_len_of(key: str, v) -> tuple | None:
     return x.base.id, x.hi.id
 
 
+def _ptr_index_hint(r) -> str:
+    """For a relation relating a pointer to its offset in another array (`p' == p - B`, `p == B + p'`):
+    why it can fail to be total, and what states it."""
+    try:
+        pointerish = any(isinstance(n, RL.Bin) and n.op in ("-", "+") and isinstance(n.a, RL.Name)
+                         and isinstance(n.b, RL.Name) and n.a.primed != n.b.primed or
+                         isinstance(n, RL.Bin) and n.op == "-" and isinstance(n.a, RL.Name) and isinstance(n.b, RL.Name)
+                         and not n.a.primed and not n.b.primed for n in RL.nodes(r.ast))
+    except Exception:
+        return ""
+    return ("; an offset of one pointer in another array exists only while it points into that array: "
+            "state it as an invariant with the C's bounds (\"invariant\": \"p - B >= 0 && p - B <= n\")") \
+        if pointerish else ""
+
+
 def type_layer_doc(doc: dict) -> tuple:
     """(doc for the type layer, notes): slot entries whose relation is in the refinement syntax keep
     only their `type` (today's core.relation_formula cannot parse it and raises; struct field entries
@@ -2284,8 +2391,10 @@ def type_layer_doc(doc: dict) -> tuple:
                 ast = RL.parse(v["relation"])
             except RefineError:
                 return v
-            # indexing and slice views (`a[k]`, `v' == a[0..n]`) exist only in the refinement logic
-            if any(isinstance(n, (RL.App, RL.Path, RL.View, RL.Index)) for n in RL.nodes(ast)) or "<=>" in v["relation"] \
+            # indexing, slice views (`a[k]`, `v' == a[0..n]`), address-of and casts (`&a[i]`,
+            # `(unsigned char) c`) exist only in the refinement logic
+            if any(isinstance(n, (RL.App, RL.Path, RL.View, RL.Index)) or isinstance(n, RL.Un)
+                   and (n.op == "&" or n.op.startswith("(")) for n in RL.nodes(ast)) or "<=>" in v["relation"] \
                     or "=>" in v["relation"]:
                 notes.append(f"{where}: relation left to the refinement layer")
                 return v["type"]
@@ -2314,7 +2423,22 @@ def type_layer_doc(doc: dict) -> tuple:
     for key, st in (out.get("structs") or {}).items():
         fields = st.get("fields") if isinstance(st, dict) else None
         for k, v in list((fields or {}).items()):
-            fields[k] = strip(v, f"struct {key}.{k}")
+            v = strip(v, f"struct {key}.{k}")
+            # (a tuple with named components, `(x: i32, y: i32)`, is the type layer's own relation form:
+            # it needs its relation there and keeps it)
+            if isinstance(v, dict) and isinstance(v.get("relation"), str) and isinstance(v.get("type"), str) \
+                    and not v["type"].strip().startswith("("):
+                # a field relation that names other fields of the struct (`idxptr' == idxptr - idxpool`):
+                # in the refinement layer every field of the object is in scope, as in "relations"
+                try:
+                    others = {n.id for n in RL.nodes(RL.parse(v["relation"]))
+                              if isinstance(n, RL.Name) and not n.primed and n.id != k}
+                except RefineError:
+                    others = set()
+                if others:
+                    notes.append(f"struct {key}.{k}: relation names other fields; left to the refinement layer")
+                    v = v["type"]
+            fields[k] = v
     return out, notes
 
 

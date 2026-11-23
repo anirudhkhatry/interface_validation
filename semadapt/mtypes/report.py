@@ -345,14 +345,22 @@ for identity, give just the type, e.g. "&mut Blake2bParam" for a `blake2b_param 
              | none(x') | is_some(x') | is_ok(x') | is_err(x')
              | x' == a[lo..hi]                 the Rust sequence x' is the C memory a[lo], ..., a[hi-1]
   term     ::= C value | Rust value | term (+ - * / %) term | -term | (cond ? term : term)
+             | (C integer type) term           C's conversion: "(unsigned char) ch", "(uint32_t) x"
+             | p - q                           pointers into one array: the elements between them
   C value  ::= a C variable of this function | p->f | s.f | a[k] | NULL | integer | enum constant / macro
+             | &a[k] | p + k                   a pointer to element k
   Rust value ::= x' (the Rust value of slot x; ret' or result' for the result)
              | some(x') | ok(x') | err(x') | len(x') | cap(x') | x'.f | Enum::Variant
   sugar:   x' == None,  x' == Some(e),  x' == Ok(e),  x' == Err(e),
            x' == (c ? None : Some(e))  (constructors only on the right of x' ==)
 
-Not in the syntax: C casts ((uint8_t *) p), address-of (&x), function calls (sizeof, bytes(..)),
-`*p` on the Rust side, pointer differences. Examples:
+A pointer into an array represented in Rust by an index: "top' == top - pool" (top' is a usize: the
+offset of top in pool; `*(top - 1)` is then the element top' - 1 of pool's Rust sequence). `top - pool`
+is defined only while top points into pool, so the struct also states that as an invariant, with the
+bounds the C keeps: "invariant": "top - pool >= 0 && top - pool <= cap".
+
+Not in the syntax: function calls (sizeof, bytes(..)), `*p` on the Rust side, casts to non-integer
+types other than pointers. Examples:
   "flag' == (flag != 0)"
   "ret' == (ret == -1 ? None : Some(ret))"
   "(none(p') <=> p == NULL)"

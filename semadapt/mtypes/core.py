@@ -435,8 +435,8 @@ def relation_formula(text: str, env: dict):
     except SyntaxError as e:
         # Python's own hints ("Perhaps you forgot a comma?") are about Python, not the relation syntax
         msg = re.sub(r"\.\s*Perhaps you forgot a comma\?", "", e.msg or "invalid syntax")
-        raise MTypeError(f"cannot parse relation `{text}`: {msg} (C casts, `&`, `*p'`, function calls, "
-                         f"quantifiers and prose are not in the relation syntax)")
+        raise MTypeError(f"cannot parse relation `{text}`: {msg} (function and method calls, `*p'`, "
+                         f"Rust-side indexing, quantifiers and prose are not in the relation syntax)")
 
     def unmangle(s: str) -> str:
         s = s[2:]

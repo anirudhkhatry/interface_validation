@@ -1219,6 +1219,68 @@ def test_pointer_subtraction_keeps_its_sign():
     assert sub == {"back": [True], "prev": [True], "minus": [True], "next": [False], "pop": [True]}
 
 
+STACK_C = """struct stack { int *pool; int *top; int cap; };
+int height(struct stack *st) { return st->top - st->pool; }
+int empty(struct stack *st) { return st->top == st->pool; }
+int pop(struct stack *st) { if (st->top != st->pool) return *--st->top; return -1; }
+int at(struct stack *st, int k) { return st->pool[k]; }
+"""
+
+
+def _stack_doc(top="top' == top - pool", inv="top - pool >= 0 && top - pool <= cap"):
+    return {"structs": {"stack": {"rust": "Stack", "fields": {"pool": "Vec<i32>", "top": "usize", "cap": "usize"},
+                                  "relations": {"pool": "pool' == pool[0..cap]", "top": top}, "invariant": inv}},
+            "functions": {"height": {"params": {"st": "&Stack"}, "ret": "isize"},
+                          "empty": {"params": {"st": "&Stack"}, "ret": "i32"},
+                          "pop": {"params": {"st": "&mut Stack"}, "ret": "i32"},
+                          "at": {"params": {"st": "&Stack", "k": "usize"}, "ret": "i32"}}}
+
+
+def test_pointer_into_an_array_as_an_index():
+    """chtrie's stack top: a pointer into `pool` represented by its offset (`top' == top - pool`).
+    `top - pool`, `top == pool` and `*--top` (element top' - 1 of pool') are then determined."""
+    _, js, res, _, _ = check_proposal(lower_source(STACK_C), _stack_doc())
+    assert res.status == "accepted", (js.get("cores"), [c.message for c in res.refine.conflicts])
+
+
+@pytest.mark.parametrize("c, doc, why", [
+    # pop without the emptiness check: top - 1 may be before pool, no usize
+    (STACK_C.replace("if (st->top != st->pool) return *--st->top; return -1;", "return *--st->top;"),
+     _stack_doc(), "has no Rust value"),
+    # a relation that does not declare an index: *--top is not an element of pool'
+    (STACK_C, _stack_doc(top="top' == top - pool + 1"), "not determined"),
+    # an invariant that allows top before pool: the usize relation is not total
+    (STACK_C, _stack_doc(inv="top - pool <= cap"), "not total"),
+])
+def test_pointer_index_relations_still_reject(c, doc, why):
+    _, _, res, _, _ = check_proposal(lower_source(c), doc)
+    assert res.status == "rejected" and any(why in x.message for x in res.refine.conflicts)
+
+
+def test_pointer_index_relation_spellings_and_field_invariant():
+    """`top == pool + top'` means `top' == top - pool`; both, and a relation or invariant written in
+    the field's own entry (naming other fields), are read as the struct's."""
+    for rel in ("top' == top - pool", "top == pool + top'", "top == top' + pool"):
+        doc = _stack_doc(top=rel)
+        assert check_proposal(lower_source(STACK_C), doc)[2].status == "accepted", rel
+    doc = _stack_doc()
+    st = doc["structs"]["stack"]
+    st["fields"]["top"] = {"type": "usize", "relation": st["relations"].pop("top"), "invariant": st.pop("invariant")}
+    assert check_proposal(lower_source(STACK_C), doc)[2].status == "accepted"
+    # the field's invariant is read: a too weak one (top may lie before pool) makes the offset not total
+    st["fields"]["top"]["invariant"] = "top - pool <= cap"
+    _, _, res, _, _ = check_proposal(lower_source(STACK_C), doc)
+    assert res.status == "rejected" and any("not total" in c.message for c in res.refine.conflicts)
+
+
+def test_relation_syntax_casts_address_of_and_pointer_difference():
+    from semadapt.mtypes.refine_logic import parse, show
+    assert show(parse("ch' == (unsigned char)ch")) == "(ch' == (unsigned char)ch)"
+    assert show(parse("p' == &a[i]")) == "(p' == &(a[i]))"
+    assert show(parse("top' == top - pool")) == "(top' == (top - pool))"
+    assert show(parse("(x)")) == "x"                     # a parenthesised name is not a cast
+
+
 def test_array_argument_for_one_element_is_its_first_element():
     """C passes an array where the callee takes one element: the pointer to its first element."""
     src = ("struct node { int k; };\nstruct tree { struct node *nodes; int n; };\n"

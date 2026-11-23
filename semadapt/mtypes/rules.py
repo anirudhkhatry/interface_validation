@@ -1270,6 +1270,17 @@ class _FunctionRules:
                 if dst is not None:
                     self.add(Constraint("", True, "Call" if self.pr.positional[s.f] else "Call'", lhs=out, rhs=dst,
                                         what=f"the result of {s.f}", **base))
+            elif isinstance(s, Prim) and s.op == "-" and _is_ptr(s.y, self.lf) and _is_ptr(s.z, self.lf):
+                # pointer difference: the number of elements between two pointers into one array, a C
+                # ptrdiff_t (in Rust the difference of two indices, or `offset_from`)
+                d = Derived(self.f, s.x, s.text)
+                self.g.derived[d] = ceil(RComp("isize"), s.ctype, s.x)
+                self.note(f"`{s.text}`: a pointer difference (the elements between them)", **base)
+                if s.x in self.lf.temps and self.define_temp(s.x, d):
+                    continue
+                dst = self.ref(Var(s.x))
+                if dst is not None:
+                    self.add(Constraint("", True, "Copy", lhs=d, rhs=dst, what=f"the difference {s.x}", **base))
             elif isinstance(s, Prim) and (_is_ptr(s.y, self.lf) or _is_ptr(s.z, self.lf)):
                 # pointer comparison: `p == NULL` needs p to be nullable in Rust
                 other = s.z if isinstance(s.y, Null) else s.y if isinstance(s.z, Null) else None
@@ -1382,7 +1393,15 @@ class _FunctionRules:
                     ctype = _place_ctype(s, self.lf)
                 target, notes, err, through = self.nav(br, s.step, s.field, s.ctag, ctype, self.nm(s.base),
                                                        s.index)
-                if err is not None:
+                bt = self.mt(br)
+                if err is not None and root_of(br) in self.pr.refined and s.step in ("[]", "*") \
+                        and bt is not None and len(bt.tgt) == 1 and bt.tgt[0][1].scalar and _is_int(bt.tgt[0][1]):
+                    # a C pointer the proposal represents by an integer index with a relation
+                    # (`top' == top - pool`): the relation check decides which element `*top` is
+                    self.note(f"`{s.text}`: {self.nm(s.base)} is an index (a relation); the relation check "
+                              f"follows it", **base)
+                    err = None
+                elif err is not None:
                     self.add(Constraint("", True, "Use", lhs=root_of(br), const=False, why=err, **base))
                 for n_ in notes:
                     if n_.violation:

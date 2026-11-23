@@ -287,10 +287,36 @@ class _Parser:
         return e
 
     def un(self):
-        if self.is_op("!", "-", "*"):
+        if self.is_op("!", "-", "*", "&"):
             op = self.take()[1]
             return Un(op, self.un())
+        if self.is_op("("):
+            ty = self.cast_type()
+            if ty is not None:
+                return Un(f"({ty})", self.un())
         return self.postfix()
+
+    def cast_type(self):
+        """At `(`: the C type of a cast `(unsigned char) x`, `(struct node *) p` (consumed), or None
+        (a parenthesised expression). Only C type words count, and an expression must follow."""
+        j, words = 1, []
+        while self.peek(j)[0] == "id" or self.peek(j) == ("op", "*"):
+            t = self.peek(j)
+            words.append(t[1] if t[0] == "id" else "*")
+            if t[0] == "id" and t[2]:
+                return None                     # a primed name: a Rust value, not a type
+            j += 1
+        if self.peek(j) != ("op", ")") or not words:
+            return None
+        ids = [w for w in words if w != "*"]
+        ok = bool(ids) and all(w in _TYPE_WORDS or w.endswith("_t") for w in ids if w != "struct") \
+            if "struct" not in ids else ids[0] in ("struct", "const") and len(ids) >= 2
+        nxt = self.peek(j + 1)
+        starts = nxt[0] in ("id", "num") or nxt in (("op", "("), ("op", "-"), ("op", "!"), ("op", "*"), ("op", "&"))
+        if not (ok and starts):
+            return None
+        self.i += j + 1
+        return " ".join(w for w in words if w != "*") + (" " + "*" * words.count("*") if "*" in words else "")
 
     def postfix(self):
         e = self.primary()
@@ -479,6 +505,32 @@ def mentions_cap(n) -> bool:
 
 PTR = z3.DeclareSort("Ptr")
 NULL = z3.Const("NULL", PTR)
+# a C pointer into an array: its allocation and its offset in elements there. `&a[i]` and `p + k` are
+# PADD(a, i) / PADD(p, k), one function for every C state (an address is computed from its base and
+# offset, it is not a fact of the state; the memory's contents are); refine.py adds, for each PADD
+# term, that it lies in its base's allocation at the base's offset plus k, and is the base for k = 0.
+# Pointer difference `p - q` (pointers into one array) is POFF(p) - POFF(q).
+PADD = z3.Function("padd", PTR, z3.IntSort(), PTR)
+POFF = z3.Function("poff", PTR, z3.IntSort())
+PBASE = z3.Function("pbase", PTR, PTR)
+
+
+def padd_facts(r, b, k) -> list:
+    """What r = PADD(b, k) means: the same allocation, k elements further, and b itself for k = 0."""
+    return [PBASE(r) == PBASE(b), POFF(r) == POFF(b) + k, z3.Implies(k == 0, r == b)]
+
+
+# C integer types a relation may cast to: (bits, signed)
+_CAST_INT = {"char": (8, True), "signed char": (8, True), "unsigned char": (8, False), "int8_t": (8, True),
+             "uint8_t": (8, False), "short": (16, True), "unsigned short": (16, False), "int16_t": (16, True),
+             "uint16_t": (16, False), "int": (32, True), "signed": (32, True), "unsigned": (32, False),
+             "unsigned int": (32, False), "int32_t": (32, True), "uint32_t": (32, False), "long": (64, True),
+             "long long": (64, True), "unsigned long": (64, False), "unsigned long long": (64, False),
+             "int64_t": (64, True), "uint64_t": (64, False), "size_t": (64, False), "ssize_t": (64, True),
+             "ptrdiff_t": (64, True), "intptr_t": (64, True), "uintptr_t": (64, False), "bool": (1, False),
+             "_Bool": (1, False)}
+_TYPE_WORDS = {"unsigned", "signed", "char", "short", "int", "long", "float", "double", "_Bool", "bool",
+               "void", "const", "struct"}
 # a slice / Vec / string: its length, capacity and (not modelled) contents; a datatype, so that a
 # value with any length and capacity exists (an uninterpreted sort would let z3 pick a universe
 # without one, and "some Rust value exists" would fail spuriously). `origin` / `off`: where its
@@ -768,6 +820,12 @@ class Env:
     def enum_variant(self, enum: str, variant: str):   # Enum::V -> (z3 term, RDesc)
         raise NotImplementedError
 
+    def c_addr(self, node):            # &place -> z3 Ptr term
+        raise RefineError("& (address of a C place) is not supported here")
+
+    def ptr_diff(self, p, q):          # p - q in elements -> z3 Int term
+        return POFF(p) - POFF(q)
+
 
 def _norm(e, k):
     """Kinds: "bool" | "int" | "ptr" | RDesc (non-scalar Rust values)."""
@@ -798,7 +856,18 @@ def _as_int(e, k, text):
 
 
 def encode(node, env: Env):
-    """ψ (or a sub-term) as z3: (term, kind)."""
+    """ψ (or a sub-term) as z3: (term, kind). A pointer difference `p - q` is defined only for two
+    pointers into one array, so a relation using one also says that (conjoined to the formula: a
+    relation holds of a state only if its differences are defined there). A pointer with an offset
+    (`B + k`) is kept as (B, k): comparing it with a pointer is an equation on allocation and offset
+    (`p == B + k`: same allocation, offset(p) = offset(B) + k), so no fact about a PADD term whose
+    offset is a Rust value being solved for is needed."""
+    defined: list = []
+    offsets: dict = {}                                  # id of a PADD term built here -> (base, k)
+
+    def based(x):
+        return offsets.get(x.get_id(), (x, z3.IntVal(0)))
+
     def go(n):
         if isinstance(n, Num):
             return z3.IntVal(n.value), "int"
@@ -838,6 +907,12 @@ def encode(node, env: Env):
             return z3.And(LEN(x) == hi - lo, ORIGIN(x) == b, OFF(x) == lo), "bool"
         if isinstance(n, Slice):
             raise RefineError(f"`{show(n)}` may only appear as `v' == a[lo..hi]`")
+        if isinstance(n, Un) and n.op == "&":
+            if is_rust(n.a):
+                raise RefineError(f"`{show(n)}`: & takes the address of a C place (a[i], p->f, x)")
+            return env.c_addr(n.a), "ptr"
+        if isinstance(n, Un) and n.op.startswith("("):
+            return cast(n)
         if isinstance(n, Un):
             e, k = go(n.a)
             if n.op == "!":
@@ -907,6 +982,35 @@ def encode(node, env: Env):
             return discr(d, x), "int"
         raise RefineError(f"unknown function {fn}")
 
+    def offset_ptr(p, k):
+        """`p + k` in a relation: (base of p, its offset + k), as a PADD term the comparisons read back."""
+        bp, op_ = based(p)
+        r = PADD(bp, op_ + k)
+        offsets[r.get_id()] = (bp, op_ + k)
+        return r
+
+    def cast(n):
+        """`(T) e`: to a C integer type, C's conversion (wrap to T's range; to bool, `!= 0`); to a
+        pointer type, the same pointer (only the C type changes)."""
+        ty = n.op[1:-1].strip()
+        e, k = go(n.a)
+        if ty.endswith("*"):
+            if k != "ptr":
+                raise RefineError(f"`{show(n)}`: a pointer cast of a value that is not a C pointer")
+            return e, "ptr"
+        ty = " ".join(w for w in ty.split() if w != "const")
+        if ty not in _CAST_INT:
+            raise RefineError(f"`{show(n)}`: a cast to {ty} (only C integer and pointer types)")
+        bits, signed = _CAST_INT[ty]
+        x = _as_int(e, k, show(n.a)) if k != "ptr" else None
+        if x is None:
+            raise RefineError(f"`{show(n)}`: an integer cast of a pointer")
+        if bits == 1:
+            return z3.If(x != 0, 1, 0), "int"
+        m = 2 ** bits
+        v = x % m                                       # z3's % is the Euclidean remainder: 0 <= v < m
+        return (z3.If(v >= m // 2, v - m, v) if signed else v), "int"
+
     def binop(n):
         op = n.op
         if op in ("&&", "||", "=>", "<=>"):
@@ -915,6 +1019,18 @@ def encode(node, env: Env):
             return {"&&": z3.And, "||": z3.Or, "=>": z3.Implies}.get(op, lambda x, y: x == y)(a, b), "bool"
         a, ka = go(n.a)
         b, kb = go(n.b)
+        if op == "-" and ka == "ptr" and kb == "ptr":
+            defined.append(PBASE(a) == PBASE(b))       # only for two pointers into one array
+            return env.ptr_diff(a, b), "int"            # elements between them
+        if op in ("+", "-") and ka == "ptr" and kb in ("int", "bool"):
+            k = _as_int(b, kb, show(n.b))
+            return offset_ptr(a, k if op == "+" else -k), "ptr"
+        if op == "+" and kb == "ptr" and ka in ("int", "bool"):
+            return offset_ptr(b, _as_int(a, ka, show(n.a))), "ptr"
+        if op in ("==", "!=") and ka == "ptr" and kb == "ptr" and (a.get_id() in offsets or b.get_id() in offsets):
+            (ba, oa), (bb, ob) = based(a), based(b)
+            eq = z3.And(PBASE(ba) == PBASE(bb), POFF(ba) + oa == POFF(bb) + ob)
+            return (eq if op == "==" else z3.Not(eq)), "bool"
         if op in ("+", "-", "*", "/", "%"):
             a, b = _as_int(a, ka, show(n.a)), _as_int(b, kb, show(n.b))
             return {"+": a + b, "-": a - b, "*": a * b, "/": a / b, "%": a % b}[op], "int"
@@ -936,6 +1052,8 @@ def encode(node, env: Env):
         return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op], "bool"
 
     e, k = go(node)
+    if defined and k == "bool":
+        e = z3.And(e, *defined)
     return e, k
 
 

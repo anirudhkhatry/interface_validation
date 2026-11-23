@@ -311,6 +311,7 @@ def render(body: list, indent: str = "  ") -> str:
 _BINOPS = {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "<", "<=", ">", ">=", "==", "!=",
            "&&", "||"}
 _COMPARE = {"<", "<=", ">", ">=", "==", "!=", "&&", "||"}
+_PTRDIFF = CInt(64, True)          # ptrdiff_t, the type of a pointer difference
 _FOLD = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b,
          "/": lambda a, b: int(a / b), "%": lambda a, b: a - int(a / b) * b,
          "<<": lambda a, b: a << b, ">>": lambda a, b: a >> b,
@@ -420,6 +421,10 @@ class _Lowerer:
                     return into(lambda x: Prim(x, e.op, y, z, C_INT, line=line, text=text), C_INT)
                 if e.op in ("+", "-") and isinstance(ty, CPtr) and isinstance(tz, CInt) and isinstance(y, Var):
                     return into(lambda x: PtrArith(x, y, z, e.op == "-", line=line, text=text), ty)
+                if e.op == "-" and isinstance(ty, CPtr) and isinstance(tz, CPtr) and isinstance(y, Var) \
+                        and isinstance(z, Var):
+                    # pointer difference: the number of elements between two pointers into one array
+                    return into(lambda x: Prim(x, "-", y, z, _PTRDIFF, line=line, text=text), _PTRDIFF)
                 return self._none(dest, out, e, "pointer operation")
             if (isinstance(ty, CFloat) or isinstance(tz, CFloat)) and isinstance(ty, (CInt, CFloat)) \
                     and isinstance(tz, (CInt, CFloat)) and e.op in ("+", "-", "*", "/") + tuple(_COMPARE):

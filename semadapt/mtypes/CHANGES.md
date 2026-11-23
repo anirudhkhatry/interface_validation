@@ -1,5 +1,80 @@
 # mtypes checker: changes
 
+## Branch `mtypes-generics-relations`, part 2: pointers into arrays (worsp, chtrie)
+
+A general change to how the refinement layer models C pointers and to the relation language; no
+project-specific case. Exactly what is added:
+
+### F. Pointer model (`refine_logic.py`: `PADD`, `POFF`, `PBASE`, `padd_facts`; `refine.py`: `Enc.padd`)
+
+* Before: `&a[i]` and `p + k` were uninterpreted functions *per copy of the C state* (`&[]@k`,
+  `ptradd@k`), so two states with the same base and index could disagree on the address, and "which
+  element" was never determined (VC3 "need Some(p1) and Some(p2)").
+* Now both are one function `PADD(base, k)` shared by all states (an address is computed from its base
+  and offset; the memory's contents stay per state), with facts per term: same allocation as the base
+  (`PBASE`), offset `POFF(base) + k`, and the base itself for k = 0.
+* Pointer `<`, `<=`, ... compare offsets (C orders pointers into one array); each pointer comparison
+  adds the true fact "same allocation and same offset ⇒ same pointer".
+* `p - q` on two pointers (C code) is `POFF(p) - POFF(q)`; `p - n` keeps its sign (part 1, E).
+
+### G. Pointer difference in C code (`lower.py`, `rules.py`)
+
+* `p - q` with two pointers was an opaque "pointer operation"; it is now `Prim(x, "-", p, q)` of C type
+  ptrdiff_t, typed `isize` by the type layer (a note: "a pointer difference"), so its flows are checked.
+  Its operands become relevant locals where they reach a checked flow.
+
+### H. Relation language (`refine_logic.py`: parser, `encode`; `report.py`: RELATION_GRAMMAR)
+
+* `p - q` for two C pointers: the elements between them; a relation using one also states that both
+  point into one array (conjoined to the relation, not assumed as a background fact).
+* `p + k`, `&a[k]` (address of a C place, encoded as the C code's `&place`) as pointer terms; a pointer
+  equality with an offset (`p == B + k`) is an equation on allocation and offset.
+* C casts `(T) e`: to an integer type, C's conversion (wrap; `(bool)`: `!= 0`); to a pointer type, the
+  same pointer. Recognised only when the parenthesised words are C type words and an expression
+  follows (`(x)` stays a parenthesised name).
+* The prompts' grammar describes these, and pointer indices with the invariant they need; the
+  type-layer parse error no longer claims casts and `&` are unsupported.
+
+### I. Reading through an index pointer (`refine.py`: `index_base`, `index_elem_inst`)
+
+* A pointer declared an index into a C array B — relation `p' == p - B`, `p - B == p'`, `p == B + p'`
+  or `p == p' + B`, on a field or a slot — read as `*(p + k)` is element `p' + k` of B's Rust sequence
+  (identity under the element type), when B's Rust value is a sequence: the same rule as `B[i]`, keyed
+  on the declared relation.
+
+### J. Where relations are checked (`refine.py`: `type_layer_doc`, spec; `rules.py`)
+
+* A field relation that names other fields of its struct (`"idxptr": {"relation": "idxptr' == idxptr -
+  idxpool"}`) goes to the refinement layer, where every field of the object is in scope (as in the
+  struct's `"relations"`); so do relations using `&` or casts.
+* An `"invariant"` written in a field's entry is conjoined to the struct invariant (it was ignored).
+* The type layer leaves `*p` / `p[i]` of a slot that has a relation and an integer Rust type (a
+  pointer represented by an index) to the relation check; any other error on such a slot stays (an
+  earlier version also skipped field access through any related slot, which hid a real conflict in
+  dict; caught by the regression and narrowed).
+* A conflict on a pointer-offset relation (not total, or a store with no Rust value) says that the
+  offset needs an invariant keeping the pointer in the array.
+
+### Effect
+
+| | before (part 1) | after |
+|---|---|---|
+| worsp after 2 repair rounds (`--history`) | rejected | **accepted** |
+| chtrie after repair rounds | invalid | **accepted** (`idxptr: usize`, `idxptr' == idxptr - idxpool`, invariant `idxptr - idxpool >= 0 && idxptr - idxpool <= maxn`; 11 VCs, 0 failed) |
+| best proposal per project, 100 projects | 96 | **98** |
+
+worsp's acceptance comes from F: with the view `memory_pool' == memory_pool[0..50]` the pool's base is
+fixed by the Rust value, so `&context->memory_pool[i]` is one address in both compared states (the
+old per-state address symbols made that undecidable); a pool without such a relation is still
+rejected (`tests`: the stack/pool checks).
+
+Regression over all 694 saved proposals: see the regression note in the commit message.
+
+Tests (`tests/test_mtypes.py`): `test_pointer_into_an_array_as_an_index`,
+`test_pointer_index_relations_still_reject` (pop without the emptiness check; a relation that is not an
+index; an invariant allowing top before pool), `test_pointer_index_relation_spellings_and_field_invariant`,
+`test_relation_syntax_casts_address_of_and_pointer_difference`.
+
 ## Branch `mtypes-generics-relations` (2026-11-23): generics, array decay, pointer subtraction
 
 Exactly what this branch adds, file by file:
