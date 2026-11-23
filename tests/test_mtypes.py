@@ -1131,3 +1131,103 @@ def test_fieldwise_identity_relation_is_the_struct_mapping():
     doc["functions"]["code_of"]["params"]["node"]["relation"] = "node'.code == node->code + 1"
     _, _, res, pr, _ = check_proposal(lower_source(src), doc)
     assert not any("fields correspond" in w for w in pr.warnings)
+
+
+SORT_C = """#include <stddef.h>
+typedef int (*cmp_fn)(const void *, const void *);
+void sort(void *base, size_t length, size_t width, cmp_fn cmp) {
+  for (size_t i = 0; i < length; i++)
+    for (size_t j = i + 1; j < length; j++) {
+      void *left = base + (i * width);
+      void *right = base + (j * width);
+      if (cmp(left, right) > 0) { }
+    }
+}
+int cmp_u32(const void *a, const void *b) { return 0; }
+int cmp_i64(const void *a, const void *b) { return 0; }
+int use_u32(unsigned *xs, size_t n) { sort(xs, n, sizeof(unsigned), cmp_u32); return 0; }
+"""
+
+
+def _sort_doc(**over):
+    doc = {"functions": {
+        "sort": {"generics": ["T"], "params": {"base": "&mut [T]", "length": {"len_of": "base"},
+                                               "width": {"size_of": "T"}, "cmp": "fn(&T, &T) -> i32"},
+                 "ret": "()", "locals": {"i": "usize", "j": "usize", "left": "&mut T", "right": "&mut T"}},
+        "cmp_u32": {"params": {"a": "&u32", "b": "&u32"}, "ret": "i32"},
+        "cmp_i64": {"params": {"a": "&i64", "b": "&i64"}, "ret": "i32"},
+        "use_u32": {"params": {"xs": "&mut [u32]", "n": {"len_of": "xs"}}, "ret": "i32"}}}
+    for f, e in over.items():
+        doc["functions"][f].update(e)
+    return doc
+
+
+def test_generic_function_is_instantiated_per_call():
+    """`sort<T>` over a `void *` buffer: the call binds T = u32 from `xs`, so the comparator must be
+    a fn(&u32, &u32); `base + i * width` with width = size_of::<T>() is element i (`left: &mut T`)."""
+    _, js, res, pr, _ = check_proposal(lower_source(SORT_C), _sort_doc())
+    assert res.status == "accepted", js.get("cores")
+    assert any("sort<T = u32>" in s.why for s in res.soft)
+    assert "fn sort<T>(base: &mut [T], cmp: fn(&T, &T) -> i32)" in js["signatures"]
+    # the comparator over i64 does not fit T = u32
+    src = SORT_C.replace("sort(xs, n, sizeof(unsigned), cmp_u32)", "sort(xs, n, sizeof(unsigned), cmp_i64)")
+    _, js, res, _, _ = check_proposal(lower_source(src), _sort_doc())
+    assert res.status == "rejected" and "parameter cmp of sort<T = u32>" in js["cores"][0]["messages"][0]
+    # without "generics", T is one named type: every call conflicts with it
+    doc = _sort_doc(sort={"generics": []})
+    doc["functions"]["sort"]["params"]["width"] = "usize"
+    assert check_proposal(lower_source(SORT_C), doc)[2].status == "rejected"
+
+
+def test_size_of_argument_must_be_the_element_size():
+    src = SORT_C.replace("sizeof(unsigned)", "8")
+    _, js, res, _, _ = check_proposal(lower_source(src), _sort_doc())
+    assert res.status == "rejected"
+    assert "argument 3 is 8, the size of the elements, but T = u32 here, whose size is 4" in js["cores"][0]["messages"][0]
+
+
+def test_generic_struct_fields_are_instantiated():
+    src = ("struct queue { void *data; int len; };\n"
+           "void *first(struct queue *q) { return q->data; }\n"
+           "unsigned *first_u(struct queue *q) { return first(q); }\n")
+    doc = {"structs": {"queue": {"rust": "Queue<T>", "fields": {"data": "Vec<T>", "len": "usize"}}},
+           "functions": {"first": {"generics": ["T"], "params": {"q": "&Queue<T>"}, "ret": "&Vec<T>"},
+                         "first_u": {"params": {"q": "&Queue<u32>"}, "ret": "&Vec<u32>"}}}
+    _, js, res, pr, _ = check_proposal(lower_source(src), doc)
+    assert res.status == "accepted" and pr.struct_generics == {"queue": ("T",)}
+    doc["functions"]["first_u"]["ret"] = "&Vec<i32>"
+    assert check_proposal(lower_source(src), doc)[2].status == "rejected"
+
+
+def test_generics_list_accepts_rust_spelling():
+    """The LLM writes Rust generics: a bound (`T: Copy`) is dropped, a lifetime (`'a`) is skipped."""
+    doc = _sort_doc(sort={"generics": ["'a", "T: Copy"]})
+    _, _, res, pr, _ = check_proposal(lower_source(SORT_C), doc)
+    assert res.status == "accepted" and pr.generics["sort"] == ("T",)
+    doc = _sort_doc(sort={"generics": ["T", "2x"]})
+    assert check_proposal(lower_source(SORT_C), doc)[2].status == "invalid"
+
+
+def test_pointer_subtraction_keeps_its_sign():
+    """`p - n`, `p--`, `p -= n` and `*--q->top` were lowered as additions."""
+    from semadapt.mtypes.lower import PtrArith
+    src = ("int *back(int *p, unsigned n) { return p - n; }\nint *prev(int *p) { p--; return p; }\n"
+           "int *minus(int *p, unsigned n) { p -= n; return p; }\nint *next(int *p) { p++; return p; }\n"
+           "struct s { int *top; };\nint pop(struct s *st) { return *--st->top; }\n")
+    fs = lower_source(src)
+    sub = {f: [s.sub for s in fs[f].walk() if isinstance(s, PtrArith)] for f in fs}
+    assert sub == {"back": [True], "prev": [True], "minus": [True], "next": [False], "pop": [True]}
+
+
+def test_array_argument_for_one_element_is_its_first_element():
+    """C passes an array where the callee takes one element: the pointer to its first element."""
+    src = ("struct node { int k; };\nstruct tree { struct node *nodes; int n; };\n"
+           "int key(const struct node *src) { return src->k; }\n"
+           "int root(struct tree *t) { return key(t->nodes); }\n")
+    doc = {"structs": {"node": {"rust": "Node", "fields": {"k": "i32"}},
+                       "tree": {"rust": "Tree", "fields": {"nodes": "Vec<Node>", "n": "usize"}}},
+           "functions": {"key": {"params": {"src": "&Node"}, "ret": "i32"},
+                         "root": {"params": {"t": "&Tree"}, "ret": "i32"}}}
+    _, js, res, _, _ = check_proposal(lower_source(src), doc)
+    assert res.status == "accepted", js.get("cores")
+    assert any("is its first element" in s.why for s in res.soft)

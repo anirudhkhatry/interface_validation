@@ -1,5 +1,87 @@
 # mtypes checker: changes
 
+## Branch `mtypes-generics-relations` (2026-11-23): generics, array decay, pointer subtraction
+
+Exactly what this branch adds, file by file:
+
+### A. Generic functions (`generics.py` new; `rules.py`; `report.py`)
+
+* **Proposal syntax.** A function entry may list type parameters, written as in Rust:
+  `"generics": ["T"]`, `["T: Copy"]` (the trait bound is dropped: traits are not modelled),
+  `["'a", "T"]` (a lifetime is skipped: lifetimes are read from the types). An entry that is neither
+  is an error; a parameter named like a migrated struct is an error. Stored in `Proposal.generics`.
+  (The LLM had already started writing `"generics"` in eval/mtypes_llm_v4; it was ignored until now.)
+* **Inside the function** T is an opaque named type: T values move, nothing else fits them.
+* **At each call** (`_FunctionRules.instantiate`) every type variable is bound by unifying the
+  callee's parameter types with the arguments' types (`generics.unify`: `&mut [T]` with `&mut [u32]`,
+  `fn(&T, &T) -> i32` with a comparator's fn type, `Queue<T>` with `Queue<u32>`, `&[T]` with
+  `&Vec<u8>`), and a variable only the result mentions by the destination's type. The call is checked
+  against the instantiated parameters and result: Derived references owned by the callee
+  (`Γ(base of sort at use:13)`), so a core still blames the callee's signature. A note records the
+  instance (`sort<T = u32>`); an unbound variable stays opaque.
+* **Signatures** print the type parameters: `fn sort<T>(base: &mut [T], cmp: fn(&T, &T) -> i32)`.
+* **Prompt**: the propose prompt explains `"generics"` and `{"size_of": "T"}`.
+
+### B. Generic structs (`rules.py`: `parse_proposal`, `nav`)
+
+* A struct's type parameters are listed (`"generics": ["T"]` in the struct entry) or are the
+  arguments of its Rust name that are bare upper-case identifiers and not a known type
+  (`"rust": "Queue<'a, T>"`; in `Pair<CbmtNode>` CbmtNode is a struct, not a parameter):
+  `Proposal.struct_generics`, `generics.declared`.
+* A field read through an instance (`q->data` with `q: &Queue<u32>`) has the field's type with the
+  parameters bound to the instance's arguments (`generics.instance_binding`): a Derived reference
+  owned by the struct. Through the generic struct itself (`Queue<T>` inside a generic function) the
+  field keeps its own type.
+
+### C. Element size of a type parameter (`rules.py`)
+
+* `{"size_of": "T"}` for a C parameter (beside a `void *`: `size_t width`) or a struct field (a
+  generic queue's `width`): it has no Rust parameter or field (Rust knows `size_of::<T>()`); inside C
+  it is a usize. T must be a type parameter of the function. `Proposal.size_of`, `field_size_of`;
+  signatures leave it out like `len_of`.
+* `base + i * w` (or `w * i`), w such a size (a parameter, or a temporary loaded from such a field),
+  is element i of base (`_FunctionRules.element_index`): an `ElemAddr`, resolved where it is used
+  like `&a[i]` (`left: &mut T` is the element, `&mut [T]` the sub-slice).
+* At a call the argument for a size_of parameter must be the size of the type T is bound to there
+  (`check_size`): a constant that differs from a scalar's size is a hard conflict ("argument 3 is 8,
+  the size of the elements, but T = u32 here, whose size is 4"); a struct's size is not computed (a
+  note says it is taken to be size_of::<T>()); a caller forwarding its own element size is fine.
+
+### D. An array passed for one element (`rules.py`, `_FunctionRules.first_element`)
+
+* A sequence argument (`tree->nodes: &mut [CbmtNode]`) for a parameter that takes one element of
+  that type (`src: &CbmtNode`) is the pointer to its first element, `&a[0]`, as in C (with a note).
+  Applies to direct calls, generic or not.
+
+### E. Pointer subtraction kept its sign (`lower.py`, `refine.py`) — a soundness fix
+
+* `p - n`, `p--`, `--p`, `p -= n` (and on a field: `*--st->top`) were lowered as additions: the
+  operator was not recorded. `PtrArith` now has `sub`; the lowered text prints `p - n`; the
+  refinement layer encodes the offset negated in a signed 64-bit type. No verdict of the 100 v4
+  proposals changes.
+
+### Effect
+
+| | before (product-programs) | this branch |
+|---|---|---|
+| merkle-tree-c, its v4 proposal (which used `"generics"`) | 45 cores | 3 cores |
+| merkle-tree-c after 2 repair rounds (gpt-6.1-sol, `--history`) | rejected | **accepted** |
+| best proposal per project, 100 projects | 95 accepted | **96 accepted** |
+| v4 finals, other 99 projects | — | no verdict change |
+
+The accepted merkle-tree-c proposal: `CbmtQueue<'a, T>`, `CbmtBuffer<'a, T>` with
+`data: &'a mut [T]`, `cbmt_simple_bubble_sort<T>(base: &mut [T], cmp: fn(&T, &T) -> i32)` with
+`width: {"size_of": "T"}`; every call is instantiated (`cbmt_queue_init<T = u32>`, …).
+
+Not addressed: dict (its allocator's `free` takes four different types: in Rust that is `Drop`,
+not a generic function pointer); worsp and chtrie (pointer-into-array relations: needs a pointer
+model with offsets in the refinement layer, see the design note); mvptree (a C bug).
+
+Tests (`tests/test_mtypes.py`): `test_generic_function_is_instantiated_per_call`,
+`test_size_of_argument_must_be_the_element_size`, `test_generic_struct_fields_are_instantiated`,
+`test_generics_list_accepts_rust_spelling`, `test_array_argument_for_one_element_is_its_first_element`,
+`test_pointer_subtraction_keeps_its_sign`.
+
 ## 2026-11-20 … 2026-11-23: unchecked flows, C operand typing, speed, repair history
 
 Measured on the final proposals of `eval/mtypes_llm_v4` (100 projects) unless stated otherwise.

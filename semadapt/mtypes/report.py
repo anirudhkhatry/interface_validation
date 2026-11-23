@@ -199,8 +199,8 @@ def rust_signature(f: str, lf: LFunction, pr: Proposal) -> str:
         ps = []
         shown = set()
         for n in pr.param_order[f]:
-            if n in pr.absorbed.get(f, {}):
-                continue                 # the length of a slice parameter: no Rust parameter
+            if n in pr.absorbed.get(f, {}) or n in pr.size_of.get(f, {}):
+                continue                 # the length of a slice parameter, or size_of::<T>(): no Rust parameter
             if n in pr.groups.get(f, {}):
                 gname, gtype = pr.groups[f][n]
                 if gname not in shown:
@@ -219,7 +219,9 @@ def rust_signature(f: str, lf: LFunction, pr: Proposal) -> str:
         ret = f" -> {_rust_type(out)}"
     # the named lifetimes the types use are parameters of the fn (`fn f<'a>(x: &'a T) -> &'a U`)
     lts = sorted(set(re.findall(r"'([A-Za-z_]\w*)\b(?!')", params + ret)) - {"static", "_"})
-    gen = f"<{', '.join(chr(39) + l for l in lts)}>" if lts else ""
+    # and so are its type parameters ("generics": ["T"]: `fn f<'a, T>(..)`)
+    tps = list(pr.generics.get(f, ()))
+    gen = f"<{', '.join([chr(39) + l for l in lts] + tps)}>" if lts or tps else ""
     return f"fn {_ident(f)}{gen}({params}){ret}"
 
 
@@ -288,6 +290,11 @@ Rust parameters cannot be matched one per C parameter in any of these ways uses 
 of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
 and types its relevant C parameters under "locals". Map each C struct once:
   "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
 Answer with one JSON object:
   {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
                                           "locals": {"x": "T"}}}}"""

@@ -214,13 +214,14 @@ class AddrOf(Stmt):
 
 @dataclass
 class PtrArith(Stmt):
-    """x := base + offset on a pointer (a sub-slice)."""
+    """x := base + offset on a pointer (a sub-slice); `sub`: base - offset (`p - n`, `p--`, `p -= n`)."""
     x: str
     base: Var
     offset: object
+    sub: bool = False
 
     def __str__(self):
-        return f"{self.x} := {self.base} + {self.offset}"
+        return f"{self.x} := {self.base} {'-' if self.sub else '+'} {self.offset}"
 
 
 @dataclass
@@ -418,7 +419,7 @@ class _Lowerer:
                         y = Null()
                     return into(lambda x: Prim(x, e.op, y, z, C_INT, line=line, text=text), C_INT)
                 if e.op in ("+", "-") and isinstance(ty, CPtr) and isinstance(tz, CInt) and isinstance(y, Var):
-                    return into(lambda x: PtrArith(x, y, z, line=line, text=text), ty)
+                    return into(lambda x: PtrArith(x, y, z, e.op == "-", line=line, text=text), ty)
                 return self._none(dest, out, e, "pointer operation")
             if (isinstance(ty, CFloat) or isinstance(tz, CFloat)) and isinstance(ty, (CInt, CFloat)) \
                     and isinstance(tz, (CInt, CFloat)) and e.op in ("+", "-", "*", "/") + tuple(_COMPARE):
@@ -454,7 +455,7 @@ class _Lowerer:
                         out.append(Prim(res, op, Var(tmp), Lit(1, C_INT), promote(pl["ctype"]), line=line, text=text))
                         v = self.convert(Var(res), pl["ctype"], out, line, text)
                     else:
-                        out.append(PtrArith(res, Var(tmp), Lit(1, C_INT), line=line, text=text))
+                        out.append(PtrArith(res, Var(tmp), Lit(1, C_INT), op == "-", line=line, text=text))
                         v = Var(res)
                     out.append(Store(v=v, line=line, text=text, **_store_args(pl)))
                     return self._atom_to(Var(tmp), dest, out, line, text) if dest else Var(tmp)
@@ -463,7 +464,7 @@ class _Lowerer:
                     return self._none(dest, out, e, "increment of memory")
                 t = self.ctypes.get(x.name)
                 if isinstance(t, CPtr):
-                    out.append(PtrArith(x.name, x, Lit(1, C_INT), line=line, text=text))
+                    out.append(PtrArith(x.name, x, Lit(1, C_INT), op == "-", line=line, text=text))
                 else:
                     out.append(Prim(x.name, op, x, Lit(1, C_INT), t, line=line, text=text))
                 return self._atom_to(x, dest, out, line, text) if dest else x
@@ -823,7 +824,7 @@ class _Lowerer:
         op = e.op[:-1]
         z = self.expr(e.rvalue, out)
         if isinstance(self.ctypes.get(x), CPtr) and op in ("+", "-") and isinstance(self.cty(z), CInt):
-            out.append(PtrArith(x, Var(x), z, line=line, text=text))      # p += n
+            out.append(PtrArith(x, Var(x), z, op == "-", line=line, text=text))      # p += n, p -= n
             return None
         if z is None or not isinstance(self.cty(z), CInt) or not isinstance(self.ctypes.get(x), CInt):
             self._opaque(out, e, "compound assignment the types cannot see", x)

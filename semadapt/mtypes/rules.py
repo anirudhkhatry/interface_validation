@@ -30,6 +30,8 @@ from .core import (_RINTS, TK, MigType, MTypeError, RComp, T, c_bits, ceil, defa
                    make, mutable, nominals, nullable, parse_rtype, pointer_bits, rint_bits, rust_struct_name,
                    same_struct, value_set, value_set_within)
 from . import lifetimes
+from .generics import declared as generic_params
+from .generics import instance_binding, malformed, mentions, substitute, type_params, unify
 from .lower import (AddrOf, Assign, Call, Cast, Free, FunRef, ICall, If, LFunction, Lit, Load, Null, Opaque,
                     Prim, PtrArith, Return, Store, Str, StructLit, Var, While, dead_constant_stores,
                     relevant_vars)
@@ -201,6 +203,10 @@ class Proposal:
     field_len: dict = field(default_factory=dict)     # (struct, field) -> the sequence field it is the length of
     struct_lts: dict = field(default_factory=dict)    # C struct tag -> lifetimes its Rust mapping declares
     absorbed: dict = field(default_factory=dict)      # func -> {C param: slice param it is the length of}
+    generics: dict = field(default_factory=dict)      # func -> its type parameters ("generics": ["T"])
+    struct_generics: dict = field(default_factory=dict)  # C struct tag -> type parameters of its mapping
+    size_of: dict = field(default_factory=dict)       # func -> {C param: type parameter it is the size of}
+    field_size_of: dict = field(default_factory=dict) # (struct, field) -> type parameter it is the size of
 
     def sigma_in(self, f: str, i: int) -> Slot | None:
         if not self.positional.get(f):
@@ -258,12 +264,25 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 # no Rust field of its own; inside C it is a usize
                 pr.field_len[(st.name, fname)] = v["len_of"]
                 v = "usize"
+            elif isinstance(v, dict) and "size_of" in v:
+                # the element size of the struct's type parameter (a generic queue's `width`)
+                pr.field_size_of[(st.name, fname)] = str(v["size_of"])
+                v = "usize"
             try:
                 pr.types[Slot(st.name, SK.FIELD, fname)] = _entry(((fname, ft),), v)
             except MTypeError as e:
                 pr.errors.append(f"structs: {key}.{fname}: {e}")
             if entry.get("pinned"):
                 pr.fixed.add(Slot(st.name, SK.FIELD, fname))
+    # a struct's type parameters: listed ("generics": ["T"]), or the arguments of its Rust name that
+    # are not a known type (`CbmtQueue<'a, T>`)
+    known = {rust_struct_name(r).split("<")[0].strip() for r in pr.struct_rust.values()}
+    for key, entry in doc.get("structs", {}).items():
+        st = structs.get(key)
+        if isinstance(st, CStruct):
+            tps = type_params(entry.get("generics")) or generic_params(pr.struct_rust[st.name], known)
+            if tps:
+                pr.struct_generics[st.name] = tps
     for f, entry in doc.get("functions", {}).items():
         if f not in funcs:
             pr.errors.append(f"{f}: not a lowered function of the program")
@@ -271,6 +290,16 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
         lf = funcs[f]
         pr.param_order[f] = [n for n, _ in lf.params]
         ptypes = dict(lf.params)
+        if entry.get("generics"):
+            tps = type_params(entry["generics"])
+            bad = malformed(entry["generics"])
+            if bad:
+                pr.errors.append(f"{f}: generics {bad}: a type parameter is an identifier starting upper case "
+                                 f"(T, Elem, `T: Copy`), a lifetime is 'a")
+            clash = [n for n in tps if n in {rust_struct_name(r).split("<")[0] for r in pr.struct_rust.values()}]
+            if clash:
+                pr.errors.append(f"{f}: generics {clash}: the name of a migrated struct, not a type parameter")
+            pr.generics[f] = tuple(n for n in tps if n not in clash)
 
         def put(slot, src, v):
             try:
@@ -304,6 +333,15 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                         pr.errors.append(f"{f}: {n} is the length of {v['len_of']!r}, which is not a slice parameter of {f}")
                         continue
                     pr.absorbed.setdefault(f, {})[n] = v["len_of"]
+                    v = "usize"
+                elif isinstance(v, dict) and "size_of" in v:
+                    # the element size of a type parameter (C's `size_t width` beside a `void *`): Rust
+                    # knows `size_of::<T>()`, so it has no parameter of its own; inside C it is a usize
+                    if v["size_of"] not in pr.generics.get(f, ()):
+                        pr.errors.append(f"{f}: {n} is the size of {v['size_of']!r}, which is not a type "
+                                         f"parameter of {f} (declare it in \"generics\")")
+                        continue
+                    pr.size_of.setdefault(f, {})[n] = v["size_of"]
                     v = "usize"
                 put(Slot(f, SK.PARAM, n), ((n, t),), v)
             for n in params:
@@ -453,6 +491,14 @@ def _borrow_source(f, y, r, via, sig, pr, struct_lts, nm) -> tuple:
         return (f"`return {nm(y)}` returns a borrow of {src} as {out_t.tgt_text}, but {src} ({types[src]}) "
                 f"does not live for 'static"), src_slot
     return None, None
+
+
+def _rust_size(text: str) -> int | None:
+    """size_of::<T>() in bytes for a scalar Rust type (None for others: their size is not checked)."""
+    text = text.strip()
+    if text in _RINTS or text in ("usize", "isize"):
+        return rint_bits(text) // 8
+    return {"bool": 1, "char": 4, "f32": 4, "f64": 8}.get(text)
 
 
 def _fun_value(name: str, f: str, pr, funcs, g):
@@ -737,6 +783,8 @@ class _FunctionRules:
         # temporaries left untyped by an operator Rust does not have (`i64 + u8`): why, and the operand
         # types it depends on; a hard flow out of one is a hard conflict (rule Op), not a skipped check
         self.ill: dict = {}
+        self.sized: dict = {}               # temporaries loaded from a size_of field -> its type parameter
+        self.binding: dict = {}             # the type-variable binding of the last generic call
 
     def run(self):
         self.walk(self.lf.body)
@@ -843,7 +891,23 @@ class _FunctionRules:
         if want is not None and not same_struct(want, cur.name):
             return None, notes, f"{name} is {t.tgt_text}, but struct {ctag} is migrated as {want}", None
         slot = Slot(ctag, SK.FIELD, fld)
-        return (slot if slot in self.pr.types else None), notes, None, through or cur
+        if slot not in self.pr.types:
+            return None, notes, None, through or cur
+        tps = self.pr.struct_generics.get(ctag)
+        ft = self.pr.types[slot]
+        if tps and want is not None and ft.identity and len(ft.tgt) == 1 and mentions(ft.tgt_text, tps):
+            # a field of a generic struct read through an instance (`CbmtQueue<u32>`): its type with the
+            # struct's parameters bound to the instance's arguments, owned by the struct
+            binding = instance_binding(want, cur.name, tps)
+            if binding:
+                d = Derived(ctag, f"field {fld} of {cur.name}", f"field {fld} of {cur.name}")
+                if d not in self.g.derived:
+                    try:
+                        self.g.derived[d] = make(ft.src, substitute(ft.tgt_text, binding))
+                    except MTypeError:
+                        return slot, notes, None, through or cur
+                return d, notes, None, through or cur
+        return slot, notes, None, through or cur
 
     def note(self, msg, **base):
         self.add(Constraint("", False, "Note", why=msg, **base))
@@ -888,6 +952,100 @@ class _FunctionRules:
             return Lit(r.value, r.ctype)
         t = self.mt(self.ref(a))
         return t.floor() if t is not None else None
+
+    def element_size(self, a) -> str | None:
+        """The type parameter whose size `a` is: a `{"size_of": "T"}` parameter, or a temporary
+        loaded from a `{"size_of": "T"}` struct field (a generic queue's `width`)."""
+        if not isinstance(a, Var):
+            return None
+        return self.pr.size_of.get(self.f, {}).get(a.name) or self.sized.get(a.name)
+
+    def element_index(self, off):
+        """The index i of an offset `i * width` (or `width * i`) with width an element size, else None."""
+        d = self.defs.get(off.name) if isinstance(off, Var) else None
+        if d is None or d.op != "*" or d.z is None:
+            return None
+        if self.element_size(d.z):
+            return d.y
+        if self.element_size(d.y):
+            return d.z
+        return None
+
+    def first_element(self, r, a, p, callee: str, i: int, **base):
+        """An array passed where the parameter takes one element (`cbmt_node_copy(&node, tree->nodes)`
+        with `src: &CbmtNode`): C passes the pointer to its first element, so the argument is
+        `&a[0]` (the element, as for `&a[0]`). Anything else is left as it is."""
+        at, pt = self.mt(r), self.mt(p)
+        if at is None or pt is None or not (at.structural and pt.structural):
+            return r
+        seq = at.tree
+        while seq.kind in (TK.REF, TK.OPT) and seq.inner is not None and seq.kind == TK.REF:
+            seq = seq.inner
+        one = pt.tree
+        if not (seq.kind in (TK.SLICE, TK.VEC, TK.ARRAY) and one.kind == TK.REF and one.inner is not None
+                and one.inner.kind not in (TK.SLICE, TK.VEC, TK.ARRAY, TK.STR) and str(one.inner) == str(seq.inner)):
+            return r
+        target, _, err, _ = self.nav(r, "[]", "", "", None, self.nm(a), Lit(0, C_INT))
+        if err is not None or target is None:
+            return r
+        self.note(f"argument {i + 1} of {callee} ({self.nm(a)}) is its first element: `&{self.nm(a)}[0]`", **base)
+        return _addr(target, self.mt(target), self.nm(a))
+
+    def check_size(self, a, tv: str, i: int, s, **base):
+        """The argument for a `{"size_of": "T"}` parameter of a generic call: C passes `sizeof(X)`, Rust
+        passes nothing, so the constant must be the size of the type T is bound to here; a caller's
+        own element size (generic code forwarding it) is that caller's type parameter."""
+        bound = self.binding.get(tv)
+        if self.element_size(a):
+            return
+        size = _rust_size(bound) if bound is not None else None
+        if isinstance(a, Lit) and size is not None and a.value != size:
+            self.add(Constraint("", True, "Use", lhs=self.pr.sigma_in(s.f, i), const=False, why=(
+                f"argument {i + 1} is {a.value}, the size of the elements, but {tv} = {bound} here, "
+                f"whose size is {size}"), **base))
+        elif not (isinstance(a, Lit) and size is not None):
+            self.note(f"`{s.text}`: argument {i + 1} ({self.nm(a)}) is taken to be size_of::<{bound or tv}>()", **base)
+
+    def instantiate(self, s, rs: list, **base) -> dict:
+        """A call of a generic function (`"generics": ["T"]`): {callee slot: this call's instance}.
+        Every type variable is bound by unifying the callee's parameter types with the arguments'
+        types (`&mut [T]` with `&mut [u32]`: T = u32), and one that only the result mentions by the
+        destination's type; the instances are Derived references owned by the callee (so a core
+        still blames its signature). A variable nothing binds stays an opaque type."""
+        vs = self.pr.generics.get(s.f)
+        self.binding = {}
+        if not vs:
+            return {}
+        params = [self.pr.sigma_in(s.f, i) if i < len(self.pr.param_order[s.f]) else None
+                  for i in range(len(s.args))]
+        binding: dict = {}
+        for p, r in zip(params, rs):
+            pt, at = self.pr.types.get(p) if p is not None else None, self.mt(r) if r is not None else None
+            if pt is not None and at is not None and pt.identity and len(pt.tgt) == 1 and len(at.tgt) == 1:
+                unify(pt.tgt_text, at.tgt_text, vs, binding)
+        out = self.pr.tau_out(s.f)
+        dst = self.ref(Var(s.x)) if s.x is not None and s.x not in self.lf.temps else None
+        ot, dt = self.pr.types.get(out) if out is not None else None, self.mt(dst) if dst is not None else None
+        if ot is not None and dt is not None and ot.identity and len(dt.tgt) == 1:
+            unify(ot.tgt_text, dt.tgt_text, vs, binding)
+        self.binding = binding
+        inst = {}
+        args = ", ".join(f"{v} = {binding[v]}" for v in vs if v in binding)
+        for slot in [p for p in params if p is not None] + ([out] if out is not None else []):
+            t = self.pr.types.get(slot)
+            if t is None or not t.identity or len(t.tgt) != 1 or not mentions(t.tgt_text, vs):
+                continue
+            text = substitute(t.tgt_text, binding)
+            what = f"{slot.name or 'result'} of {s.f} at {self.f}:{s.line}"
+            d = Derived(s.f, what, f"{'parameter ' + slot.name if slot.name else 'the result'} of {s.f}<{args}>")
+            try:
+                self.g.derived[d] = make(t.src, text)
+            except MTypeError:
+                continue
+            inst[slot] = d
+        if binding:
+            self.note(f"`{s.text}`: {s.f}<{', '.join(f'{v} = {binding[v]}' for v in vs if v in binding)}>", **base)
+        return inst
 
     def ill_flow(self, a, what, **base):
         """`a` is a temporary without a type because an operator on its way is not Rust (`self.ill`):
@@ -1067,12 +1225,20 @@ class _FunctionRules:
                     if s.x in self.lf.temps:
                         self.define_temp(s.x, None)
                     continue
+                inst = {}
                 if self.pr.positional[s.f]:
+                    rs = [self.flow(a, **base) for a in s.args]
+                    inst = self.instantiate(s, rs, **base)
                     for i, a in enumerate(s.args):
                         p = self.pr.sigma_in(s.f, i) if i < len(self.pr.param_order[s.f]) else None
-                        r = self.flow(a, **base)
+                        r = rs[i]
                         if p is None:
                             continue
+                        tv = self.pr.size_of.get(s.f, {}).get(p.name)
+                        if tv is not None:
+                            self.check_size(a, tv, i, s, **base)   # size_of::<T>(): no Rust argument
+                            continue
+                        p = inst.get(p, p)
                         slice_of = self.pr.absorbed.get(s.f, {}).get(p.name)
                         if slice_of is not None:
                             k = self.pr.param_order[s.f].index(slice_of)
@@ -1082,6 +1248,8 @@ class _FunctionRules:
                         if r is None and isinstance(a, Var) and a.name in self.ill:
                             self.ill_flow(a, f"argument {i + 1} of {s.f}", **base)
                             continue
+                        if r is not None:
+                            r = self.first_element(r, a, p, s.f, i, **base)
                         if r is None:
                             if not (isinstance(a, Var) and a.name in self.conv_temps):   # `a as T`: by construction
                                 self.g.unchecked.append(Unchecked(self.f, s.line, s.text,
@@ -1095,6 +1263,7 @@ class _FunctionRules:
                 out = self.pr.tau_out(s.f)
                 if s.x is None or out is None:
                     continue
+                out = inst.get(out, out)
                 if s.x in self.lf.temps and self.define_temp(s.x, out):
                     continue
                 dst = self.ref(Var(s.x))
@@ -1202,6 +1371,8 @@ class _FunctionRules:
                     continue
                 self.add(Constraint("", False, rule, tyop=tyinfo, result=lifted, rhs=self.target_of(s.x), **base))
             elif isinstance(s, (Load, Store)):
+                if isinstance(s, Load) and not s.addr and (s.ctag, s.field) in self.pr.field_size_of:
+                    self.sized[s.x] = self.pr.field_size_of[(s.ctag, s.field)]
                 br = self.ref(s.base)
                 ctype = self.lf.ctypes.get(s.x) if isinstance(s, Load) and not s.addr else None
                 if ctype is None and isinstance(s, Load) and s.addr:
@@ -1313,6 +1484,23 @@ class _FunctionRules:
                                                   "(a C layout trick): the result is not checked"))
                 if s.x in self.lf.temps:
                     self.define_temp(s.x, None)
+            elif isinstance(s, PtrArith) and self.element_index(s.offset) is not None:
+                # `base + i * width` with width = size_of::<T>(): element i of base (generic code over a
+                # `void *` buffer: `&mut base[i]`), decided like `&a[i]` where it is used
+                idx = self.element_index(s.offset)
+                br = self.flow(s.base, **base)
+                target, notes, err, _ = self.nav(br, "[]", "", "", CVoid(), self.nm(s.base), idx)
+                if err is not None:
+                    self.add(Constraint("", True, "Use", lhs=root_of(br), const=False, why=err, **base))
+                elem = _addr(target, self.mt(target), s.x) if target is not None else None
+                r = ElemAddr(elem, br, idx.value if isinstance(idx, Lit) else None) if br is not None else None
+                self.note(f"`{s.text}`: element {self.nm(idx)} of {self.nm(s.base)} (the offset is "
+                          f"{self.nm(idx)} times the element size)", **base)
+                if s.x in self.lf.temps and self.define_temp(s.x, r):
+                    continue
+                dst = self.ref(Var(s.x))
+                if dst is not None and r is not None:
+                    self.add(Constraint("", True, "Copy", lhs=r, rhs=dst, what=f"the pointer {s.x}", **base))
             elif isinstance(s, PtrArith):
                 r = self.flow(s.base, **base)
                 if s.x in self.lf.temps and self.define_temp(s.x, r):

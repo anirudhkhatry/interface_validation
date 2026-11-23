@@ -758,6 +758,9 @@ class FnCheck:
             return ("addr", ("var", s.y.name))
         if isinstance(s, PtrArith):
             b, o = self.atom(s.base), self.atom(s.offset)
+            if b is not None and o is not None and s.sub:
+                # `p - n`: the offset negated, in a signed type (an unsigned n must not wrap to a huge offset)
+                o = ("op", "-", ("int", 0), o, CInt(64, True))
             return None if b is None or o is None else ("ptradd", b, o)
         if isinstance(s, Call):
             cid = f"{s.f}@{s.line}#{id(s)}"
