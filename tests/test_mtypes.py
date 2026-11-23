@@ -1273,6 +1273,28 @@ def test_pointer_index_relation_spellings_and_field_invariant():
     assert res.status == "rejected" and any("not total" in c.message for c in res.refine.conflicts)
 
 
+def test_constant_tables_are_read_as_their_element_type():
+    """blake2b's `m[blake2b_sigma[r][2 * i]]`: a read of a read-only 2-D (or 1-D) table is a value of
+    its element type (u8), not an opaque statement; the C front end records the N-D table with its
+    dimensions and leaves `tables` and `mutable_globals` as they were."""
+    from semadapt.cfront import parse_c
+    from semadapt.mtypes.lower import Opaque, TableRead
+    src = ("#include <stdint.h>\n"
+           "static const uint8_t sigma[2][3] = {{1, 2, 3}, {4, 5}};\n"
+           "static const uint8_t iv[4] = {7, 8, 9, 10};\n"
+           "uint64_t pick(const uint64_t *m, int r, int k) { return m[sigma[r][k]] + iv[k]; }\n")
+    prog = parse_c(src, lenient=True)
+    t = prog.nd_tables["sigma"]
+    assert t.dims == (2, 3) and t.values == [1, 2, 3, 4, 5, 0]
+    assert "sigma" not in prog.tables and "sigma" in prog.mutable_globals and "iv" in prog.tables
+    fs = lower_source(src)
+    stmts = list(fs["pick"].walk())
+    assert not [s for s in stmts if isinstance(s, Opaque)]
+    assert sorted((s.table, s.lo, s.hi) for s in stmts if isinstance(s, TableRead)) == [("iv", 7, 10), ("sigma", 0, 5)]
+    doc = {"functions": {"pick": {"params": {"m": "&[u64]", "r": "usize", "k": "usize"}, "ret": "u64"}}}
+    assert check_proposal(fs, doc)[2].status == "accepted"
+
+
 def test_float_compound_assignment_is_lowered():
     """`f[i].y -= m * 9.81`, `c[0] += a[k] * b[k]` and `s += a[i]` on doubles were opaque (only integer
     compound assignments were lowered); a shift of a float stays outside (C has none)."""

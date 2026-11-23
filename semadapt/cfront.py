@@ -535,10 +535,12 @@ class CFunction:
 
 @dataclass
 class CTable:
-    """A file-scope read-only array (`static const T t[] = {...}`)."""
+    """A file-scope read-only array (`static const T t[] = {...}`); `dims` for an N-dimensional one
+    (`static const uint8_t sigma[12][16]`: dims (12, 16), values flattened row by row)."""
     name: str
     elem: CInt
     values: list
+    dims: tuple = ()
 
 
 @dataclass
@@ -576,6 +578,12 @@ class CProgram:
         """File-scope read-only arrays: name -> CTable."""
         return self.tenv.get("#tables", {})
 
+    @property
+    def nd_tables(self) -> dict:
+        """File-scope read-only N-dimensional integer arrays: name -> CTable (with dims). Not in
+        `tables` (whose users take one dimension) and still listed among `mutable_globals`."""
+        return self.tenv.get("#ndtables", {})
+
 
 def _c_string(text: str) -> list:
     """Bytes of a C string literal (with its terminating NUL)."""
@@ -584,11 +592,60 @@ def _c_string(text: str) -> list:
     return list(data) + [0]
 
 
+def _nd_table(ext: c_ast.Decl, tenv: dict):
+    """`static const T t[n1][n2]... = {{..}, ..}` with T an integer type: a CTable with dims (n1, n2,
+    ...) and its values flattened row by row (missing initialisers are 0). Anything else (not const,
+    not integers, a dimension or value that is not a constant) is left out."""
+    dims, d = [], ext.type
+    while isinstance(d, c_ast.ArrayDecl):
+        if d.dim is None:
+            return
+        try:
+            dims.append(const_eval(d.dim, tenv))
+        except Exception:
+            return
+        d = d.type
+    if not isinstance(d, c_ast.TypeDecl) or "const" not in (d.quals or []) or not isinstance(ext.init, c_ast.InitList):
+        return
+    try:
+        elem = ctype_of(d, tenv)
+    except Exception:
+        return
+    if not isinstance(elem, CInt):
+        return
+
+    def flat(init, level):
+        n = dims[level]
+        size = 1
+        for k in dims[level + 1:]:
+            size *= k
+        items = init.exprs if isinstance(init, c_ast.InitList) else [init]
+        out = []
+        for it in items[:n]:
+            if level + 1 < len(dims):
+                out += flat(it, level + 1) if isinstance(it, c_ast.InitList) else [const_eval(it, tenv)] + [0] * (size - 1)
+            else:
+                out.append(const_eval(it, tenv))
+        return out + [0] * (n * size - len(out))
+
+    try:
+        vals = flat(ext.init, 0)
+    except Exception:
+        return
+    tenv.setdefault("#ndtables", {})[ext.name] = CTable(ext.name, elem, [_wrap(v, elem) for v in vals], tuple(dims))
+
+
 def _global_decl(ext: c_ast.Decl, tenv: dict, mutable: dict):
     """File-scope variable: const scalars and const arrays are modelled, the rest recorded."""
     if "extern" in (ext.storage or []):
         return
     t = ext.type
+    if isinstance(t, c_ast.ArrayDecl) and isinstance(t.type, c_ast.ArrayDecl):
+        # an N-dimensional array: a read-only one of integers is recorded with its dimensions under
+        # "#ndtables" (CProgram.nd_tables); as before it is otherwise a global the models do not see
+        _nd_table(ext, tenv)
+        mutable[ext.name] = ext.coord.line if ext.coord else 0
+        return
     if isinstance(t, c_ast.ArrayDecl):
         elem_decl = t.type
         const = "const" in getattr(elem_decl, "quals", [])

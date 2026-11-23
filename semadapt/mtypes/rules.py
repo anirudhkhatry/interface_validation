@@ -33,7 +33,7 @@ from . import lifetimes
 from .generics import declared as generic_params
 from .generics import instance_binding, malformed, mentions, substitute, type_params, unify
 from .lower import (AddrOf, Assign, Call, Cast, Free, FunRef, ICall, If, LFunction, Lit, Load, Null, Opaque,
-                    Prim, PtrArith, Return, Store, Str, StructLit, Var, While, dead_constant_stores,
+                    Prim, PtrArith, Return, Store, Str, StructLit, TableRead, Var, While, dead_constant_stores,
                     relevant_vars)
 
 
@@ -1529,6 +1529,19 @@ class _FunctionRules:
                 dst = self.ref(Var(s.x))
                 if dst is not None and r is not None and dst != r:
                     self.add(Constraint("", True, "Copy", lhs=r, rhs=dst, what=f"the pointer {s.x}", **base))
+            elif isinstance(s, TableRead):
+                # an element of a read-only table: a value of the element's C type, in Rust that
+                # type's default (`uint8_t` -> u8), as for the result of a cast
+                ct = self.lf.ctypes.get(s.x)
+                if isinstance(ct, CInt):
+                    d = Derived(self.f, s.x, s.text)
+                    self.g.derived[d] = ceil(RComp(default_rust(ct)), ct, s.x)
+                    self.ranges[s.x] = (s.lo, s.hi)
+                    if s.x in self.lf.temps and self.define_temp(s.x, d):
+                        continue
+                    dst = self.ref(Var(s.x))
+                    if dst is not None:
+                        self.add(Constraint("", True, "Copy", lhs=d, rhs=dst, what=f"the table element {s.x}", **base))
             elif isinstance(s, Opaque):
                 self.g.opaque.append((self.f, s))
                 if s.x is not None and s.x in self.lf.temps:

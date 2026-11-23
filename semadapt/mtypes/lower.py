@@ -213,6 +213,19 @@ class AddrOf(Stmt):
 
 
 @dataclass
+class TableRead(Stmt):
+    """x := an element of the read-only file-scope table `table` (`sigma[r][k]`): a value of its element
+    type, between the table's least and greatest value; the indices are not followed."""
+    x: str
+    table: str
+    lo: int
+    hi: int
+
+    def __str__(self):
+        return f"{self.x} := an element of {self.table} ({self.lo}..{self.hi})"
+
+
+@dataclass
 class PtrArith(Stmt):
     """x := base + offset on a pointer (a sub-slice); `sub`: base - offset (`p - n`, `p--`, `p -= n`)."""
     x: str
@@ -594,6 +607,12 @@ class _Lowerer:
             for sub in e.exprs:
                 last = self.expr(sub, out)
             return self._atom_to(last, dest, out, line, text) if last is not None else None
+        if isinstance(e, c_ast.ArrayRef):
+            tab = self.table_read(e, out)
+            if tab is not None:
+                table, elem = tab
+                lo, hi = min(table.values, default=0), max(table.values, default=0)
+                return into(lambda x: TableRead(x, table.name, lo, hi, line=line, text=text), elem)
         if isinstance(e, (c_ast.ArrayRef, c_ast.StructRef)):
             pl = self.place(e, out)
             if pl is not None:
@@ -612,6 +631,24 @@ class _Lowerer:
         what = {"ArrayRef": "array access", "StructRef": "field access"}.get(type(e).__name__,
                                                                             type(e).__name__)
         return self._none(dest, out, e, what)
+
+    def table_read(self, e, out: list):
+        """`t[i]` / `t[i][j]` with t a read-only file-scope table of integers indexed in every
+        dimension (not shadowed by a local): (CTable, element C type); the indices are lowered for
+        what they compute. Else None."""
+        idx, n = [], e
+        while isinstance(n, c_ast.ArrayRef):
+            idx.insert(0, n.subscript)
+            n = n.name
+        if not isinstance(n, c_ast.ID) or self.lookup(n.name) is not None:
+            return None
+        nd = getattr(self.prog, "nd_tables", {}) or {}
+        table = nd.get(n.name) or self.prog.tables.get(n.name)
+        if table is None or len(idx) != max(1, len(table.dims)):
+            return None
+        for i in idx:
+            self.expr(i, out)
+        return table, table.elem
 
     def place(self, e, out: list):
         """A memory place `a[i]`, `*p`, `p->f`, `s.f` whose base is a variable (nested places go

@@ -41,7 +41,7 @@ from ..cfront import arith_conv
 from ..types import C_INT, CInt, CPtr, CStruct, CVoid
 from .core import c_bounds, c_convert, default_rust, group_members, rust_struct_name
 from .lower import (AddrOf, Assign, Call, Cast, Free, If, Lit, Load, Null, Opaque, Prim, PtrArith,
-                    Return, Store, Str, Var, While, dead_constant_stores)
+                    Return, Store, Str, TableRead, Var, While, dead_constant_stores)
 from . import refine_logic as RL
 from .refine_logic import NULL, PADD, PBASE, POFF, PTR, RDesc, RefineError, padd_facts
 
@@ -792,7 +792,8 @@ class FnCheck:
             cid = f"{s.f}@{s.line}#{id(s)}"
             self.calls[cid] = s
             return ("call", cid)
-        if isinstance(s, Opaque):
+        if isinstance(s, (Opaque, TableRead)):
+            # a table element is some value of its element type, like an opaque value of that type
             return ("opaque", f"{s.x}@{s.line}")
         return None
 
@@ -1830,7 +1831,7 @@ class Checker:
         vars_ = {t[1] for t in terms if t[0] == "var"}
         mem = any(t[0] in ("field", "deref", "index") for t in terms)
         x = getattr(s, "x", None)
-        if isinstance(s, (Assign, Load, Prim, Cast, AddrOf, PtrArith, Call, Opaque)) and x is not None \
+        if isinstance(s, (Assign, Load, Prim, Cast, AddrOf, PtrArith, Call, Opaque, TableRead)) and x is not None \
                 and x in vars_:
             return True
         if isinstance(s, Store):

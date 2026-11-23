@@ -1,5 +1,28 @@
 # mtypes checker: changes
 
+## Branch `mtypes-generics-relations`, part 5: read-only constant tables (`cfront.py`, `lower.py`, `rules.py`, `refine.py`)
+
+* `cfront`: a file-scope `static const T t[n1][n2]... = {..}` of integers (N ≥ 2 dimensions) is
+  recorded as a `CTable` with `dims` and its values flattened row by row (missing initialisers 0) in
+  the new `CProgram.nd_tables`. `tables` (1-D, used by the interpreter and the CBMC harness) and
+  `mutable_globals` are unchanged: the N-D table is still listed there, so the other pipeline is
+  unaffected. (Before, the `const` of an N-D table was looked for on the outer declarator, where it is
+  not, and the table was only a mutable global.)
+* `lower`: a read `t[i]` / `t[i][j]` of a read-only table (1-D `tables` or N-D `nd_tables`) indexed in
+  every dimension, not shadowed by a local, is a new statement `TableRead(x, table, lo, hi)`: a value of
+  the element type between the table's least and greatest value (the indices are lowered for what
+  they compute). Before, the read and the statement holding it were opaque.
+* type layer: the value is the element type's default Rust type (`uint8_t` → u8), with its value range;
+  a copy into a named local is checked. Refinement layer: an unknown value of the element type (the
+  encoding of an opaque value of that type).
+* Opaque statements over the 100 projects: 2154 → **1373 (3.0%)**; among relevant statements 5.0% →
+  3.1%; projects with none 38 → 40. merkle-tree-c's unrolled blake2b (782 opaque statements reading
+  `blake2b_sigma`) is now fully lowered and its accepted proposal stays accepted (check ≤ 9 s).
+* Regression over 718 saved proposals: 2 change (gorilla-paper-encode: a local `n` that now reaches a
+  checked flow is untyped in old proposals); one repair round typed it: 99 of 100 accepted.
+* Tests: `test_constant_tables_are_read_as_their_element_type`; the cfront-dependent suites of the
+  other pipeline pass (607 tests).
+
 ## Branch `mtypes-generics-relations`, part 4: float compound assignments (`lower.py`)
 
 * `a[i] op= e`, `p->f op= e` and `x op= e` were lowered (load, operate, store) only for integers; on a
