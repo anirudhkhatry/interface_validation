@@ -1273,6 +1273,19 @@ def test_pointer_index_relation_spellings_and_field_invariant():
     assert res.status == "rejected" and any("not total" in c.message for c in res.refine.conflicts)
 
 
+def test_float_compound_assignment_is_lowered():
+    """`f[i].y -= m * 9.81`, `c[0] += a[k] * b[k]` and `s += a[i]` on doubles were opaque (only integer
+    compound assignments were lowered); a shift of a float stays outside (C has none)."""
+    from semadapt.mtypes.lower import Opaque, Prim
+    src = ("struct vec { double x; double y; };\n"
+           "void gravity(struct vec *f, double m, int n) { for (int i = 0; i < n; i++) f[i].y -= m * 9.81; }\n"
+           "void mac(double *c, double *a, double *b, int n) { for (int k = 0; k < n; k++) c[0] += a[k] * b[k]; }\n"
+           "double acc(double *a, int n) { double s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }\n")
+    fs = lower_source(src)
+    assert not [s for f in fs.values() for s in f.walk() if isinstance(s, Opaque)]
+    assert any(isinstance(s, Prim) and s.op == "-" for s in fs["gravity"].walk())
+
+
 def test_unsized_coercion_to_dyn_any_only():
     """dict's allocator: `free(void *)` as `fn(Box<dyn Any>)` takes a `Box<Dict>` (an unsized coercion,
     valid Rust); other traits are not checked, and only behind a pointer."""

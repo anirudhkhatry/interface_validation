@@ -796,10 +796,11 @@ class _Lowerer:
             pl = self.place(e.lvalue, out)
             if pl is not None:
                 v = self.expr(e.rvalue, out)
-                if e.op != "=" and v is not None and isinstance(pl["ctype"], CInt) and isinstance(self.cty(v), CInt):
+                if e.op != "=" and v is not None and _compound_type(pl["ctype"], self.cty(v), e.op[:-1]) is not None:
+                    # `a[i] op= v`, `p->f op= v`: load, operate, store (integers and floats alike)
                     cur = self.temp(pl["ctype"])
                     out.append(Load(cur, line=line, text=text, **_load_args(pl)))
-                    t = promote(pl["ctype"]) if e.op in ("<<=", ">>=") else arith_conv(pl["ctype"], self.cty(v))
+                    t = _compound_type(pl["ctype"], self.cty(v), e.op[:-1])
                     res = self.temp(t)
                     out.append(Prim(res, e.op[:-1], Var(cur), v, t, line=line, text=text))
                     v = Var(res)
@@ -831,11 +832,10 @@ class _Lowerer:
         if isinstance(self.ctypes.get(x), CPtr) and op in ("+", "-") and isinstance(self.cty(z), CInt):
             out.append(PtrArith(x, Var(x), z, op == "-", line=line, text=text))      # p += n, p -= n
             return None
-        if z is None or not isinstance(self.cty(z), CInt) or not isinstance(self.ctypes.get(x), CInt):
+        if z is None or _compound_type(self.ctypes.get(x), self.cty(z), op) is None:
             self._opaque(out, e, "compound assignment the types cannot see", x)
             return None
-        tx = self.ctypes[x]
-        t = promote(tx) if op in ("<<", ">>") else arith_conv(tx, self.cty(z))
+        t = _compound_type(self.ctypes[x], self.cty(z), op)
         n = len(out)
         tmp = self.temp(t)
         out.append(Prim(tmp, op, Var(x), z, t, line=line, text=text))
@@ -952,6 +952,16 @@ def struct_key(st: CStruct) -> str:
     """How a C struct is named in proposals: its tag (for an anonymous `typedef struct {...} T`,
     the frontend uses the typedef name as the tag)."""
     return st.name
+
+
+def _compound_type(tx, tz, op: str):
+    """The C type `x op= z` computes in (C's usual arithmetic conversions; a shift in x's promoted
+    type), or None where the types cannot follow it (a pointer, a struct, a shift of a float)."""
+    if isinstance(tx, CInt) and isinstance(tz, CInt):
+        return promote(tx) if op in ("<<", ">>") else arith_conv(tx, tz)
+    if isinstance(tx, (CInt, CFloat)) and isinstance(tz, (CInt, CFloat)) and op in ("+", "-", "*", "/"):
+        return max((t for t in (tx, tz) if isinstance(t, CFloat)), key=lambda t: t.bits)
+    return None
 
 
 def _load_args(pl: dict) -> dict:

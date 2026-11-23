@@ -1,5 +1,20 @@
 # mtypes checker: changes
 
+## Branch `mtypes-generics-relations`, part 4: float compound assignments (`lower.py`)
+
+* `a[i] op= e`, `p->f op= e` and `x op= e` were lowered (load, operate, store) only for integers; on a
+  float (`f[i].y -= m * 9.81`, `c[0] += a[k] * b[k]`, `s += a[i]`) they were opaque. `_compound_type`
+  gives the type C computes in (usual arithmetic conversions: the wider float; a shift stays
+  integer-only), so float compound assignments are lowered and checked like integer ones.
+* Opaque statements over the 100 projects: 2167 → 2154. The bulk of the "stored value" opaque
+  statements has other causes, left as they are: merkle-tree-c's 782 read the global 2-D constant table
+  `blake2b_sigma` (globals are not modelled; `CProgram.tables` holds 1-D tables only), and
+  matrix_multiplication's 261 read AVX vectors (`__m256 m_c`).
+* More locals become relevant (they now flow into checked stores), so 17 saved proposals of satc,
+  avalanche and matrix_multiplication became invalid ("no type for relevant variable"); one to three
+  repair rounds (gpt-6.1-sol, `--history`) typed them and all three are accepted again: 99 of 100.
+* Test: `test_float_compound_assignment_is_lowered`.
+
 ## Branch `mtypes-generics-relations`, part 3: unsized coercion to `dyn Any` (dict)
 
 * `core._compat`: behind a pointer (`Box`, `&`, `&mut`, `Rc`), a sized type is accepted where
