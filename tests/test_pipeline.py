@@ -5,6 +5,7 @@ implementations (`>` instead of `>=`; `+` where C wraps). The checks must reject
 mapping before any Rust exists, record widening must repair it, and the mechanically
 migrated tests must expose both implementation bugs.
 """
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -52,7 +53,9 @@ def test_people_migration_end_to_end(tmp_path):
     assert "name: i32" in state.types
     assert implementation_loop(project, state, client, tmp_path, log=log.append) == "passing"
     assert any("eligible: 1/" in l and "fail" in l for l in log)
-    assert any("greet: 2/" in l and "fail" in l for l in log)
+    # the `+` bug fails the 2 wrap-around tests (and the witnesses of the rejected age-only proposal,
+    # migrated tests since M8a, when their names are negative)
+    assert any(re.search(r"greet: ([2-9])/\d+ migrated tests fail", l) for l in log)
     assert "wrapping_add" in assemble(project, state).source
     # one batch per round: round 0 asked for all four functions at once
     assert [a for a in asked if a.startswith("impl") and a.endswith("-r0")] == [

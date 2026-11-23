@@ -3,6 +3,7 @@
     python3 -m semadapt migrate PROJECT_DIR [--reset] [--max-rounds K]
     python3 -m semadapt status  PROJECT_DIR
     python3 -m semadapt check   PROJECT_DIR          # re-run checks A–D on the current contracts
+            [--backend z3|cbmc]                      # C semantics: cfront + z3 (default) or CBMC
 
 State lives in PROJECT_DIR/.migration/state.json, LLM prompts/responses in
 PROJECT_DIR/.migration/llm/ (see docs/llm.md for providers; without llm.toml the offline
@@ -35,8 +36,10 @@ def _client(cache_dir: Path, config: str | None):
     return make_client(cfg), cfg
 
 
-def migrate(root: Path, reset=False, max_rounds=5, config=None, log=print) -> str:
+def migrate(root: Path, reset=False, max_rounds=5, config=None, log=print, backend=None) -> str:
     project = load_project(root)
+    if backend:
+        project.backend = backend
     mig, state_path, cache = _paths(root)
     if reset and mig.exists():
         state_path.unlink(missing_ok=True)
@@ -76,21 +79,36 @@ def main():
     ap.add_argument("--config", help="LLM config file (default: llm.toml / SEMADAPT_LLM_CONFIG)")
     ap.add_argument("--check-timeout", type=float, default=None,
                     help="seconds per check obligation: each ends as counterexample, valid, or timeout (default 30)")
+    ap.add_argument("--assumptions", action="store_true",
+                    help="check: also report which requires clauses each function needs (re-runs its checks)")
+    ap.add_argument("--backend", choices=["z3", "cbmc"], default=None,
+                    help="C semantics for the checks (default: migration.json `backend`, else z3)")
     a = ap.parse_args()
     if a.check_timeout is not None:
         from . import checks
         checks.CHECK_TIMEOUT_S = a.check_timeout
     root = Path(a.project)
     if a.command == "migrate":
-        migrate(root, a.reset, a.max_rounds, a.config)
+        migrate(root, a.reset, a.max_rounds, a.config, backend=a.backend)
     else:
         _, state_path, _ = _paths(root)
         state = MigrationState.load(state_path)
         if a.command == "check":
-            for f in run_checks(load_project(root), state):
+            project = load_project(root)
+            if a.backend:
+                project.backend = a.backend
+            for f in run_checks(project, state):
                 print(f)
+            if a.assumptions:
+                from .checks import assumption_report
+                for name in state.functions:
+                    assumption_report(project, state, name)
             state.save(state_path)
         print(state.table())
+        from .checks import format_assumptions
+        for fs in state.functions.values():
+            if fs.assumptions:
+                print(f"assumptions of {fs.name}:\n" + format_assumptions(fs.assumptions))
         for line in state.log[-15:]:
             print(line)
 

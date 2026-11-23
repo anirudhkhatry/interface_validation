@@ -11,6 +11,20 @@ compound literals); memory reached through a struct pointer parameter is field-s
 one region per leaf field, named `"<param>.<field>[.<subfield>]"`, all sharing the
 parameter's allocated size.
 
+Pointers inside structs (plan M5): a pointer field of a struct *value* is a `PtrV` field; for an
+input (`Bytes b`) it points to a region of its own named by the field path (`b.data`). A pointer
+field in struct *memory* (`Poly *p` with `int64_t *coeffs`) has cells `p.coeffs` holding its
+offset (and `p.coeffs!null` its NULL flag) and, for an input, points to the block `p->coeffs`;
+only the first struct of a region has its pointer fields modelled, and an input's field may not
+be pointed to another block. Heap: `malloc(n)` / `calloc(k, s)` return a fresh block `heap#<k>`
+of n bytes (allocation succeeds: a reported assumption), typed at its first conversion to `T *`;
+malloc'd contents are unspecified, calloc'd ones zero; `free` marks the block freed (later
+accesses, double free and freeing non-heap memory are undefined behaviour).
+
+Stateful callbacks (`CFunction.stateful_callbacks`): each `void *` parameter gets a one-cell
+region holding the context's abstract state c; a call f(x, ctx) returns G(x, c) and sets the
+state to H(x, c), G and H uninterpreted (assumption: the callback writes only its context).
+
 Real-code support (CRUST-bench): GNU/C11 noise is neutralised by the preprocessor
 (`__attribute__`, `inline`, `__extension__`, `restrict`, `_Static_assert`, `#pragma`); the
 prelude defines the <stdint.h>/<limits.h> names; scalar typedefs, enums (constants are
@@ -38,12 +52,13 @@ import tempfile
 from dataclasses import dataclass, field
 
 import z3
-from pycparser import c_ast, c_parser
+from pycparser import c_ast, c_generator, c_parser
 
 from . import dsl
 from .engine import BoundExceeded, Outcome, PathCtx
 from .ranges import no_overflow
-from .types import (C_INT, CFunPtr, CInt, CPtr, CStruct, CVoid, TAny, Type, leaf_paths)
+from .types import (C_INT, CFloat, CFunPtr, CInt, COpaque, CPtr, CRecStruct, CStruct, CUnion, CVoid, TAny,
+                    Type, leaf_paths)
 from .values import (BV64, BoolV, FunV, IntV, OpaqueV, PtrV, StructV, UnitV, concretize, convert_int,
                      get_path, set_path, u64)
 
@@ -127,6 +142,63 @@ extern FILE *stdin, *stdout, *stderr;
 #define EXIT_FAILURE 1
 """
 
+# `parse_c(..., lenient=True)` (the migration-type checker, semadapt/mtypes): extra system names.
+# `true`/`false` become enum constants instead of macros, so a project's own
+# `typedef enum {false, true} bool;` still parses. Constants are enum constants (not macros) so a
+# project that defines the same name itself (`enum { LOG_INFO, ... }`) still parses and wins.
+# Types the checker cannot model are typedefs of `struct __semadapt_opaque_<name>`, which
+# `ctype_of` turns into `COpaque(<name>)`.
+_OPAQUE_TAG = "__semadapt_opaque_"
+_LENIENT_OPAQUE = ("__uint128_t", "__int128_t", "jmp_buf", "sigjmp_buf", "__m64", "__m128", "__m128i",
+                   "__m128d", "__m256", "__m256i", "__m256d", "__m512", "__m512i", "__m512d", "fpos_t",
+                   "mbstate_t", "pthread_t", "pthread_mutex_t", "pthread_cond_t", "pthread_attr_t",
+                   "sig_atomic_t", "wchar_t", "wint_t", "locale_t", "regex_t", "regmatch_t")
+_LENIENT_CONSTS = {
+    "EOF": -1, "SEEK_SET": 0, "SEEK_CUR": 1, "SEEK_END": 2, "BUFSIZ": 8192, "FILENAME_MAX": 4096,
+    "RAND_MAX": 2147483647, "CLOCKS_PER_SEC": 1000000,
+    "_IOFBF": 0, "_IOLBF": 1, "_IONBF": 2,
+    "EPERM": 1, "ENOENT": 2, "EINTR": 4, "EIO": 5, "EBADF": 9, "EAGAIN": 11, "ENOMEM": 12,
+    "EACCES": 13, "EEXIST": 17, "EINVAL": 22, "ENOSPC": 28, "EDOM": 33, "ERANGE": 34, "EOVERFLOW": 75,
+    "SIGINT": 2, "SIGILL": 4, "SIGABRT": 6, "SIGFPE": 8, "SIGKILL": 9, "SIGSEGV": 11, "SIGTERM": 15,
+    "PROT_NONE": 0, "PROT_READ": 1, "PROT_WRITE": 2, "PROT_EXEC": 4,
+    "MAP_SHARED": 1, "MAP_PRIVATE": 2, "MAP_FIXED": 16, "MAP_ANONYMOUS": 32, "MAP_ANON": 32,
+    "MAP_32BIT": 64, "MAP_NORESERVE": 16384, "MAP_POPULATE": 32768,
+    "O_RDONLY": 0, "O_WRONLY": 1, "O_RDWR": 2, "O_CREAT": 64, "O_EXCL": 128, "O_TRUNC": 512,
+    "O_APPEND": 1024, "O_NONBLOCK": 2048,
+    "STDIN_FILENO": 0, "STDOUT_FILENO": 1, "STDERR_FILENO": 2, "_SC_PAGESIZE": 30, "_SC_PAGE_SIZE": 30,
+    "LOG_EMERG": 0, "LOG_ALERT": 1, "LOG_CRIT": 2, "LOG_ERR": 3, "LOG_WARNING": 4, "LOG_NOTICE": 5,
+    "LOG_INFO": 6, "LOG_DEBUG": 7,
+    "FLT_RADIX": 2, "FLT_MANT_DIG": 24, "DBL_MANT_DIG": 53, "FLT_DIG": 6, "DBL_DIG": 15,
+    "FLT_MAX_EXP": 128, "DBL_MAX_EXP": 1024, "FLT_MIN_EXP": -125, "DBL_MIN_EXP": -1021,
+    "MS_ASYNC": 1, "MS_INVALIDATE": 2, "MS_SYNC": 4,
+    # OpenSSL (c-blind-rsa-signatures)
+    "ERR_LIB_NONE": 1, "ERR_LIB_RSA": 4, "RSA_3": 3, "RSA_F4": 65537, "RSA_NO_PADDING": 3,
+    "RSA_PKCS1_PADDING": 1, "RSA_PKCS1_OAEP_PADDING": 4, "RSA_R_DATA_TOO_LARGE_FOR_MODULUS": 132,
+    "RSA_R_DIGEST_TOO_BIG_FOR_RSA_KEY": 112, "RSA_R_MODULUS_TOO_LARGE": 105, "EVP_PKEY_RSA": 6,
+    "EVP_MAX_MD_SIZE": 64, "SHA256_DIGEST_LENGTH": 32, "SHA384_DIGEST_LENGTH": 48,
+    "SHA512_DIGEST_LENGTH": 64,
+}
+_LENIENT_MACROS = {     # values that are not `int` constants
+    "MAP_FAILED": "((void *)-1)", "HUGE_VAL": "(__builtin_huge_val())", "INFINITY": "(__builtin_inff())",
+    "NAN": "(__builtin_nanf(\"\"))", "M_PI": "3.14159265358979323846", "M_E": "2.7182818284590452354",
+    "M_SQRT2": "1.41421356237309504880", "M_LN2": "0.69314718055994530942",
+    "DBL_MAX": "1.79769313486231570815e+308", "DBL_MIN": "2.22507385850720138309e-308",
+    "DBL_EPSILON": "2.22044604925031308085e-16", "FLT_MAX": "3.40282346638528859812e+38F",
+    "FLT_MIN": "1.17549435082228750797e-38F", "FLT_EPSILON": "1.19209289550781250000e-7F",
+    "va_arg(ap, T)": "(*(T *)(ap))", "va_start(ap, last)": "((void)0)", "va_end(ap)": "((void)0)",
+    "va_copy(d, s)": "((void)((d) = (s)))", "offsetof(T, m)": "((size_t)&((T *)0)->m)",
+}
+LENIENT_PRELUDE = (
+    PRELUDE.replace("#define true 1\n#define false 0\n", "enum { false = 0, true = 1 };\n")
+    + "".join(f"typedef struct {_OPAQUE_TAG}{n} {n};\n" for n in _LENIENT_OPAQUE)
+    + "typedef long double max_align_t;\n"
+    + "extern int errno;\nextern char **environ;\n"
+    + "enum {\n" + "".join(f"  {k} = {v},\n" for k, v in _LENIENT_CONSTS.items()) + "};\n"
+    + "".join(f"#define {k} {v}\n" for k, v in _LENIENT_MACROS.items()))
+
+_FLOAT_NAMES = {("float",): 32, ("double",): 64, ("long", "double"): 80, ("_Float128",): 128,
+                ("__float128",): 128}
+
 # GNU / C11 extensions neutralised by the preprocessor (gcc -E -D...)
 _PP_DEFINES = ["-D__attribute__(x)=", "-D__attribute(x)=", "-D__inline=", "-D__inline__=", "-Dinline=",
                "-D__extension__=", "-D__restrict=", "-D__restrict__=", "-Drestrict=", "-D_Noreturn=",
@@ -137,15 +209,17 @@ _PP_DEFINES = ["-D__attribute__(x)=", "-D__attribute(x)=", "-D__inline=", "-D__i
 _TYPE_NAMES = {
     ("int",): CInt(32, True), ("signed",): CInt(32, True), ("signed", "int"): CInt(32, True),
     ("unsigned",): CInt(32, False), ("unsigned", "int"): CInt(32, False),
-    ("long",): CInt(64, True), ("long", "int"): CInt(64, True), ("long", "long"): CInt(64, True),
-    ("unsigned", "long"): CInt(64, False), ("unsigned", "long", "long"): CInt(64, False),
-    ("size_t",): CInt(64, False), ("uint64_t",): CInt(64, False),
-    ("ptrdiff_t",): CInt(64, True), ("ssize_t",): CInt(64, True), ("int64_t",): CInt(64, True),
+    ("long",): CInt(64, True, model="long"), ("long", "int"): CInt(64, True, model="long"),
+    ("long", "long"): CInt(64, True),
+    ("unsigned", "long"): CInt(64, False, model="long"), ("unsigned", "long", "long"): CInt(64, False),
+    ("size_t",): CInt(64, False, model="long"), ("uint64_t",): CInt(64, False),
+    ("ptrdiff_t",): CInt(64, True, model="long"), ("ssize_t",): CInt(64, True, model="long"),
+    ("int64_t",): CInt(64, True),
     ("int32_t",): CInt(32, True), ("uint32_t",): CInt(32, False),
     ("char",): CInt(8, True), ("signed", "char"): CInt(8, True),
     ("unsigned", "char"): CInt(8, False), ("uint8_t",): CInt(8, False),
     ("short",): CInt(16, True), ("unsigned", "short"): CInt(16, False),
-    ("_Bool",): CInt(8, False), ("bool",): CInt(8, False),
+    ("_Bool",): CInt(8, False, True), ("bool",): CInt(8, False, True),
     ("void",): CVoid(),
 }
 
@@ -162,6 +236,30 @@ def _where(node) -> str:
 
 
 _SCALAR_WORDS = {"signed", "unsigned", "char", "short", "int", "long", "_Bool"}
+
+
+def _lenient(tenv: dict | None) -> bool:
+    """`parse_c(..., lenient=True)` marks its type environment (and so every `ctype_of` call on it)."""
+    return bool(tenv) and bool(tenv.get("#lenient"))
+
+
+def _is_variadic(fdecl: c_ast.FuncDecl) -> bool:
+    return any(isinstance(p, c_ast.EllipsisParam) for p in (fdecl.args.params if fdecl.args else []))
+
+
+def _params_of(fdecl: c_ast.FuncDecl, tenv: dict) -> list:
+    """[(name, Type)] of a function declarator (`f(void)` has none). Lenient: a variadic function's
+    fixed parameters (`...` dropped; see `CFunction.variadic`)."""
+    params = []
+    for p in (fdecl.args.params if fdecl.args else []):
+        if isinstance(p, c_ast.EllipsisParam):
+            if _lenient(tenv):
+                continue
+            raise CUnsupported("variadic function")
+        if isinstance(p, c_ast.Typename) and isinstance(ctype_of(p, tenv), CVoid):
+            continue
+        params.append((p.name, ctype_of(p.type, tenv)))
+    return params
 
 
 def _scalar_type(names) -> Type | None:
@@ -181,7 +279,7 @@ def _scalar_type(names) -> Type | None:
     if core == ["short"]:
         return CInt(16, signed)
     if all(w == "long" for w in core) and len(core) <= 2:
-        return CInt(64, signed)
+        return CInt(64, signed, model="long" if len(core) == 1 else "")
     return None
 
 
@@ -195,6 +293,15 @@ def register_enum(node: c_ast.Enum, tenv: dict):
         return
     nxt = 0
     for e in node.values.enumerators:
+        if _lenient(tenv):     # a constant that does not fold (`1 / (sizeof(T) == 64)`) is left out
+            try:
+                v = const_eval(e.value, tenv) if e.value is not None else nxt
+            except Exception:
+                v = None
+            if v is not None:
+                _enum_consts(tenv)[e.name] = v
+            nxt = None if v is None else v + 1
+            continue
         v = const_eval(e.value, tenv) if e.value is not None else nxt
         _enum_consts(tenv)[e.name] = v
         nxt = v + 1
@@ -208,6 +315,10 @@ def sizeof_type(t: Type) -> int:
         return 8
     if isinstance(t, CStruct):
         return sum(sizeof_type(ft) for _, ft in t.fields)
+    if isinstance(t, CFloat):            # (lenient parses only)
+        return {32: 4, 64: 8, 80: 16, 128: 16}[t.bits]
+    if isinstance(t, CUnion) and t.fields:
+        return max(sizeof_type(ft) for _, ft in t.fields)
     raise CUnsupported(f"sizeof({t})")
 
 
@@ -221,6 +332,8 @@ def const_eval(n, tenv: dict) -> int:
     if isinstance(n, c_ast.Constant):
         if n.type == "string":
             raise CUnsupported(f"string literal in a constant expression{_where(n)}")
+        if _lenient(tenv) and n.type in ("float", "double", "long double"):
+            raise CUnsupported(f"floating constant in an integer constant expression{_where(n)}")
         return _parse_int_const(n.value)[0]
     if isinstance(n, c_ast.ID):
         if n.name in tenv.get("#enums", {}):
@@ -258,6 +371,23 @@ def const_eval(n, tenv: dict) -> int:
 def define_struct(node: c_ast.Struct, tenv: dict, alias: str | None = None) -> CStruct:
     """Register a struct definition in `tenv` (keys `"struct <tag>"`)."""
     name = node.name or alias or f"anon{id(node)}"
+    if _lenient(tenv) and node.name:
+        # register the tag first, so `struct name *next` (and a pointer to it typed before this
+        # definition, see `_forward_struct`) is a pointer to this very struct
+        key = f"struct {name}"
+        before = tenv.get(key)
+        st = tenv.setdefault("#fwd", {}).pop(name, None) or CRecStruct(name)
+        tenv[key] = st
+        try:
+            st._complete(tuple((d.name, ctype_of(d.type, tenv)) for d in node.decls))
+        except Exception:
+            for k in [k for k, v in tenv.items() if v is st]:    # (incl. typedefs resolved to it)
+                del tenv[k]
+            if before is not None:
+                tenv[key] = before
+            tenv["#fwd"][name] = st
+            raise
+        return st
     # (a field `struct name *next` still sees the tag as undefined -> an opaque pointer)
     fields = tuple((d.name, ctype_of(d.type, tenv)) for d in node.decls)
     st = CStruct(name, fields, None if node.name else alias)
@@ -265,13 +395,62 @@ def define_struct(node: c_ast.Struct, tenv: dict, alias: str | None = None) -> C
     return st
 
 
+def define_union(node: c_ast.Union, tenv: dict, alias: str | None = None) -> CUnion:
+    """Register a union definition in `tenv` (keys `"union <tag>"`; lenient parses only)."""
+    name = node.name or alias or f"__anon{id(node)}"
+    fields = tuple((d.name, ctype_of(d.type, tenv)) for d in node.decls)
+    u = CUnion(name, fields, None if node.name else alias)
+    tenv[f"union {name}"] = u
+    return u
+
+
+def _forward_struct(tag, tenv: dict) -> Type | None:
+    """Lenient: the struct a pointer to a not-yet-defined tag points to, if the program defines that
+    tag later (`define_struct` completes this same object); None: the tag is never defined."""
+    if not tag or tag not in tenv.get("#tags", ()):
+        return None
+    fwd = tenv.setdefault("#fwd", {})
+    if tag not in fwd:
+        fwd[tag] = CRecStruct(tag)
+    return fwd[tag]
+
+
+def _lenient_aggregate(inner, tenv: dict) -> Type | None:
+    """Lenient `ctype_of` of a struct/union specifier: unions (defined, or an incomplete
+    `CUnion(tag, ())`) and the prelude's opaque types (`COpaque`); None: the strict rules apply."""
+    if isinstance(inner, c_ast.Union):
+        if inner.decls is not None:
+            return define_union(inner, tenv)
+        return tenv.get(f"union {inner.name}") or CUnion(inner.name, ())
+    if isinstance(inner, c_ast.Struct) and inner.decls is None and (inner.name or "").startswith(_OPAQUE_TAG) \
+            and f"struct {inner.name}" not in tenv:
+        return COpaque(inner.name[len(_OPAQUE_TAG):])
+    return None
+
+
 def ctype_of(node, tenv: dict | None = None) -> Type:
-    """C type of a pycparser declarator. `tenv` holds struct tags (`"struct x"`) and typedefs."""
+    """C type of a pycparser declarator. `tenv` holds struct tags (`"struct x"`) and typedefs.
+    In a lenient type environment (`parse_c(..., lenient=True)`) `float`/`double` are `CFloat`s,
+    unions `CUnion`s and the prelude's compiler/library types (`__m128i`, `jmp_buf`) `COpaque`s."""
     tenv = {} if tenv is None else tenv
+    lenient = _lenient(tenv)
     if isinstance(node, c_ast.Typename):
         return ctype_of(node.type, tenv)
+    if lenient and isinstance(node, (c_ast.Struct, c_ast.Union)):   # anonymous struct/union member
+        t = _lenient_aggregate(node, tenv)
+        if t is not None:
+            return t
+        if node.decls is not None:
+            return define_struct(node, tenv)
+        if f"struct {node.name}" not in tenv:
+            raise CUnsupported(f"incomplete or unknown struct {node.name}")
+        return tenv[f"struct {node.name}"]
     if isinstance(node, c_ast.TypeDecl):
         inner = node.type
+        if lenient:
+            t = _lenient_aggregate(inner, tenv)
+            if t is not None:
+                return t
         if isinstance(inner, c_ast.Struct):
             if inner.decls is not None:
                 return define_struct(inner, tenv)
@@ -287,6 +466,10 @@ def ctype_of(node, tenv: dict | None = None) -> Type:
         key = tuple(inner.names)
         if key in _TYPE_NAMES:
             return _TYPE_NAMES[key]
+        if lenient:
+            words = tuple(w for w in key if w not in ("const", "volatile"))
+            if words in _FLOAT_NAMES:
+                return CFloat(_FLOAT_NAMES[words])
         if len(key) == 1 and key[0] in tenv:
             return tenv[key[0]]
         if len(key) == 1 and key[0] in tenv.get("#lazy", {}):
@@ -304,6 +487,13 @@ def ctype_of(node, tenv: dict | None = None) -> Type:
             params = tuple(p for p in params if not isinstance(p, CVoid))
             return CFunPtr(ctype_of(inner.type, tenv), params)
         const = "const" in getattr(inner, "quals", [])
+        if lenient and isinstance(inner, c_ast.TypeDecl) and isinstance(inner.type, (c_ast.Struct, c_ast.Union)):
+            t = _lenient_aggregate(inner.type, tenv)
+            if t is None and isinstance(inner.type, c_ast.Struct) and inner.type.decls is None \
+                    and f"struct {inner.type.name}" not in tenv:
+                t = _forward_struct(inner.type.name, tenv)
+            if t is not None:
+                return CPtr(t, const)
         if isinstance(inner, c_ast.TypeDecl) and isinstance(inner.type, c_ast.Struct) \
                 and inner.type.decls is None and f"struct {inner.type.name}" not in tenv:
             return CPtr(CVoid(), const)   # pointer to an incomplete / not-yet-defined struct: opaque
@@ -313,6 +503,12 @@ def ctype_of(node, tenv: dict | None = None) -> Type:
             try:
                 return CPtr(ctype_of(inner, tenv), const)
             except CUnsupported:
+                if lenient:     # `typedef struct b B;` with `struct b` defined later
+                    lazy = tenv["#lazy"][inner.type.names[0]]
+                    if isinstance(lazy, c_ast.TypeDecl) and isinstance(lazy.type, c_ast.Struct):
+                        t = _forward_struct(lazy.type.name, tenv)
+                        if t is not None:
+                            return CPtr(t, const)
                 return CPtr(CVoid(), const)   # pointer to an opaque typedef'd struct
         return CPtr(ctype_of(inner, tenv), const)
     if isinstance(node, c_ast.ArrayDecl):
@@ -328,6 +524,9 @@ class CFunction:
     body: c_ast.Compound
     requires: list = field(default_factory=list)   # [dsl.Pred]
     line: int = 0
+    stateful_callbacks: bool = False   # model `void *` contexts as callback state (make_c_inputs)
+    static: bool = False               # declared `static` (not visible outside its file)
+    variadic: bool = False             # ends in `...` (lenient parses only; `params` = the fixed ones)
 
     @property
     def sig(self) -> dsl.CSig:
@@ -350,6 +549,8 @@ class CProgram:
     tenv: dict = field(default_factory=dict)      # "struct tag" / typedef name -> Type
     unsupported: dict = field(default_factory=dict)      # function name -> reason it was skipped
     mutable_globals: dict = field(default_factory=dict)  # name -> line (not modelled)
+    prototypes: dict = field(default_factory=dict)  # name -> CFunction (body None): declarations
+                                                    # in the source (headers included), not the prelude
 
     def __getitem__(self, name) -> CFunction:
         return self.functions[name]
@@ -362,6 +563,13 @@ class CProgram:
     def consts(self) -> dict:
         """File-scope scalar constants: name -> (value, CInt)."""
         return self.tenv.get("#consts", {})
+
+    @property
+    def derived_consts(self) -> dict:
+        """File-scope scalar constants whose initializer names other identifiers: name -> the
+        initializer as C text, in source order (CBMC 6.7 runs static initializers in name order, so
+        `high = max - low` reads `max` and `low` before they are set; the harness re-runs these)."""
+        return self.tenv.get("#derived", {})
 
     @property
     def tables(self) -> dict:
@@ -413,17 +621,25 @@ def _global_decl(ext: c_ast.Decl, tenv: dict, mutable: dict):
             register_enum(t.type, tenv)
         if isinstance(t.type, c_ast.Struct) and t.type.decls is not None:
             define_struct(t.type, tenv)
+        if _lenient(tenv) and isinstance(t.type, c_ast.Union) and t.type.decls is not None:
+            define_union(t.type, tenv)
         if ext.name is None:
             return
         if "const" in (t.quals or []) and ext.init is not None:
             ty = ctype_of(t, tenv)
             if isinstance(ty, CInt):
                 tenv.setdefault("#consts", {})[ext.name] = (_wrap(const_eval(ext.init, tenv), ty), ty)
+                if _mentions_id(ext.init):    # for the CBMC harness (CProgram.derived_consts)
+                    tenv.setdefault("#derived", {})[ext.name] = c_generator.CGenerator().visit(ext.init)
                 return
         mutable[ext.name] = ext.coord.line if ext.coord else 0
         return
     if isinstance(t, c_ast.PtrDecl) and ext.name is not None:
         mutable[ext.name] = ext.coord.line if ext.coord else 0
+
+
+def _mentions_id(node) -> bool:
+    return isinstance(node, c_ast.ID) or any(_mentions_id(c) for _, c in node.children())
 
 
 def _mentions_incomplete_struct(node, tenv: dict) -> bool:
@@ -433,7 +649,13 @@ def _mentions_incomplete_struct(node, tenv: dict) -> bool:
     return any(_mentions_incomplete_struct(c, tenv) for _, c in node.children())
 
 
-def parse_c(source: str) -> CProgram:
+def parse_c(source: str, lenient: bool = False) -> CProgram:
+    """Parse C source into a `CProgram`. `lenient=True` (for the migration-type checker, which
+    only needs every function to exist with a sensible type) additionally accepts `float`/`double`
+    (`CFloat`), unions (`CUnion`), variadic functions (fixed parameters, `CFunction.variadic`) and
+    the extra system names of `LENIENT_PRELUDE`; an enum constant or file-scope initializer that
+    does not fold is left out instead of aborting the parse. The default is unchanged (the
+    verification pipeline depends on it)."""
     annotations = []  # (line, kind, text)
     for i, line in enumerate(source.splitlines(), start=1):
         m = re.match(r"\s*//@\s*(requires)\s+(.*?);?\s*$", line)
@@ -443,7 +665,7 @@ def parse_c(source: str) -> CProgram:
     cleaned = "\n".join("" if re.match(r"\s*#\s*(include|pragma)", l) else l for l in source.splitlines())
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "prelude.h"), "w") as f:
-            f.write(PRELUDE)
+            f.write(LENIENT_PRELUDE if lenient else PRELUDE)
         with open(os.path.join(d, "src.c"), "w") as f:
             f.write(cleaned)
         r = subprocess.run(["gcc", "-E", *_PP_DEFINES, "-include", "prelude.h", "src.c"], cwd=d,
@@ -455,35 +677,61 @@ def parse_c(source: str) -> CProgram:
         ast = c_parser.CParser().parse(pre, filename="src.c")
     except Exception as e:  # pycparser ParseError
         raise CUnsupported(f"C parse error: {e}")
-    functions, tenv, unsupported, mutable, lines = {}, {}, {}, {}, []
+    functions, tenv, unsupported, mutable, lines, prototypes = {}, {}, {}, {}, [], {}
     global_decls = {}
+    if lenient:
+        tenv["#lenient"] = True
+        tenv["#tags"] = _defined_struct_tags(ast)
+    # lenient: any error while folding a declaration skips that declaration, not the whole parse
+    errors = Exception if lenient else CUnsupported
     for ext in ast.ext:
         if isinstance(ext, c_ast.Typedef):
             t = ext.type
             try:
                 if isinstance(t, c_ast.TypeDecl) and isinstance(t.type, c_ast.Struct) and t.type.decls is not None:
                     tenv[ext.name] = define_struct(t.type, tenv, alias=ext.name)
+                elif lenient and isinstance(t, c_ast.TypeDecl) and isinstance(t.type, c_ast.Union) \
+                        and t.type.decls is not None:
+                    tenv[ext.name] = define_union(t.type, tenv, alias=ext.name)
                 elif _mentions_incomplete_struct(t, tenv):
                     tenv.setdefault("#lazy", {})[ext.name] = t   # resolved at first use
                 else:
                     tenv[ext.name] = ctype_of(t, tenv)
-            except CUnsupported:
+            except errors:
                 tenv.setdefault("#lazy", {})[ext.name] = t
             continue
         if isinstance(ext, c_ast.Decl) and isinstance(ext.type, c_ast.Struct):
             if ext.type.decls is not None:
                 try:
                     define_struct(ext.type, tenv)
-                except CUnsupported:
+                except errors:
                     pass   # functions using it are reported individually
+            continue
+        if lenient and isinstance(ext, c_ast.Decl) and isinstance(ext.type, c_ast.Union):
+            if ext.type.decls is not None:
+                try:
+                    define_union(ext.type, tenv)
+                except errors:
+                    pass
             continue
         if isinstance(ext, c_ast.Decl) and isinstance(ext.type, c_ast.Enum):
             register_enum(ext.type, tenv)
             continue
+        if isinstance(ext, c_ast.Decl) and isinstance(ext.type, c_ast.FuncDecl):
+            coord = getattr(ext, "coord", None)
+            if ext.name and coord is not None and str(coord.file).endswith("src.c"):
+                try:
+                    prototypes[ext.name] = CFunction(ext.name, _params_of(ext.type, tenv),
+                                                     ctype_of(ext.type.type, tenv), None, line=coord.line,
+                                                     static="static" in (ext.storage or []),
+                                                     variadic=lenient and _is_variadic(ext.type))
+                except errors:
+                    pass
+            continue
         if isinstance(ext, c_ast.Decl) and not isinstance(ext.type, c_ast.FuncDecl):
             try:
                 _global_decl(ext, tenv, mutable)
-            except CUnsupported as e:
+            except errors as e:
                 mutable[ext.name] = f"{e}"
             if ext.name in mutable:
                 global_decls[ext.name] = ext
@@ -494,16 +742,11 @@ def parse_c(source: str) -> CProgram:
         fdecl = decl.type
         lines.append((ext.coord.line, decl.name))
         try:
-            params = []
-            for p in (fdecl.args.params if fdecl.args else []):
-                if isinstance(p, c_ast.EllipsisParam):
-                    raise CUnsupported("variadic function")
-                if isinstance(p, c_ast.Typename) and isinstance(ctype_of(p, tenv), CVoid):
-                    continue
-                params.append((p.name, ctype_of(p.type, tenv)))
-            functions[decl.name] = CFunction(decl.name, params, ctype_of(fdecl.type, tenv), ext.body,
-                                             line=ext.coord.line)
-        except CUnsupported as e:
+            functions[decl.name] = CFunction(decl.name, _params_of(fdecl, tenv), ctype_of(fdecl.type, tenv),
+                                             ext.body, line=ext.coord.line,
+                                             static="static" in (decl.storage or []),
+                                             variadic=lenient and _is_variadic(fdecl))
+        except errors as e:
             unsupported[decl.name] = str(e) if "(line" in str(e) else f"{e}{_where(ext)}"
     # attach annotations to the next function definition below them
     lines.sort()
@@ -517,19 +760,35 @@ def parse_c(source: str) -> CProgram:
     for name, ext in global_decls.items():
         if name in written or ext.init is None:
             continue
-        quals = ext.type.type.quals if isinstance(ext.type, c_ast.ArrayDecl) else ext.type.quals
+        quals = ext.type.type if isinstance(ext.type, c_ast.ArrayDecl) else ext.type
+        if lenient and not hasattr(quals, "quals"):     # a multi-dimensional array
+            continue
+        quals = quals.quals
         try:
             quals.append("const")
             probe = {}
             _global_decl(ext, tenv, probe)
             if name not in probe:
                 mutable.pop(name, None)
-        except CUnsupported:
+        except errors:
             pass
         finally:
             quals.remove("const")
     structs = {k[len("struct "):]: v for k, v in tenv.items() if k.startswith("struct ")}
-    return CProgram(functions, source, structs, tenv, unsupported, mutable)
+    return CProgram(functions, source, structs, tenv, unsupported, mutable, prototypes)
+
+
+def _defined_struct_tags(ast) -> set:
+    """Tags of every struct the file defines (with a body), anywhere."""
+    tags = set()
+
+    class V(c_ast.NodeVisitor):
+        def visit_Struct(self, n):
+            if n.name and n.decls is not None:
+                tags.add(n.name)
+            self.generic_visit(n)
+    V().visit(ast)
+    return tags
 
 
 def _possibly_written_globals(bodies, names: set) -> set:
@@ -624,12 +883,33 @@ def _to_term(n) -> dsl.Term:
     raise CUnsupported(f"annotation term {type(n).__name__}")
 
 
+_C_ESC = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, "\\": 92, "'": 39, '"': 34, "?": 63}
+
+
+def _char_const(body: str) -> int:
+    """Value of a C character constant (type int): every simple, octal and hex escape; a byte
+    >= 0x80 is a negative int, as gcc computes it on x86 (char is signed)."""
+    if not body.startswith("\\"):
+        if len(body) != 1 or ord(body) > 127:
+            raise CUnsupported(f"character constant '{body}'")
+        return ord(body)
+    e = body[1:]
+    if e in _C_ESC:
+        return _C_ESC[e]
+    if re.fullmatch(r"[0-7]{1,3}", e):
+        v = int(e, 8)
+    elif re.fullmatch(r"x[0-9a-fA-F]+", e):
+        v = int(e[1:], 16)
+    else:
+        raise CUnsupported(f"character constant '{body}'")
+    v &= 0xFF
+    return v - 256 if v >= 128 else v
+
+
 def _parse_int_const(text: str) -> tuple[int, CInt]:
     t = text.lower()
     if t.startswith("'"):
-        body = text[1:-1]
-        esc = {"\\n": 10, "\\t": 9, "\\0": 0, "\\\\": 92, "\\'": 39}
-        return (esc[body] if body in esc else ord(body)), C_INT
+        return _char_const(text[1:-1]), C_INT
     suffix = re.search(r"[ul]+$", t)
     s = suffix.group(0) if suffix else ""
     digits = t[: len(t) - len(s)]
@@ -675,6 +955,30 @@ def field_region(base: str, path: tuple) -> str:
     return base + "".join(f".{f}" for f in path)
 
 
+NULLS = "!null"   # suffix of the NULL-flag array (BV64 -> Bool) of a pointer field's region
+
+
+def pointee_region(region: str, path: tuple) -> str:
+    """Name of the block an input's pointer field points to: `p->coeffs` for field `coeffs` of
+    the struct at `p` (the field's own cells, holding the pointer, are region `p.coeffs`)."""
+    return f"{region}->{'.'.join(path)}"
+
+
+def _plain_pointer(t) -> bool:
+    """`T *` with T an integer or a struct of integers (what a pointer field may point to)."""
+    return isinstance(t, CPtr) and isinstance(t.elem, (CInt, CStruct)) and not has_pointer_fields(t.elem)
+
+
+def input_pointers(inputs) -> list:
+    """[(name, PtrV)] for every pointer of an input: parameters, pointer fields of struct
+    values (`b.data`), and the blocks pointer fields in struct memory point to (`p->coeffs`)."""
+    out = [x for a, v in inputs.args.items() for x in pointer_values(a, v)]
+    for r, info in inputs.regions.items():
+        if "->" in r and isinstance(info.elem, CInt) and r in inputs.mem and info.param == r:
+            out.append((r, PtrV(r, u64(0), z3.BoolVal(False), info.elem)))
+    return out
+
+
 def region_size(regions: dict, name: str):
     """Allocated size of region `name`; a struct region is known through its field regions."""
     r = regions.get(name)
@@ -692,17 +996,76 @@ def field_type(t: Type, path: tuple) -> Type:
     return t
 
 
-def sym_struct(t: CStruct, prefix: str) -> StructV:
-    """A struct value with one fresh symbol per leaf field, named `prefix.field...`."""
+def sym_struct(t: CStruct, prefix: str, alloc: "PointerInputs | None" = None, key: str | None = None) -> StructV:
+    """A struct value with one fresh symbol per leaf field, named `prefix.field...`.
+
+    A pointer field `T *f` (T an integer or a struct of integers) points to a region of its
+    own, named by the field path `key.f` (`b.data` for `Bytes b`), created through `alloc`
+    like a pointer parameter's region; without `alloc` pointer fields are unsupported."""
+    key = prefix if key is None else key
     fields = {}
     for n, ft in t.fields:
         if isinstance(ft, CStruct):
-            fields[n] = sym_struct(ft, f"{prefix}.{n}")
+            fields[n] = sym_struct(ft, f"{prefix}.{n}", alloc, f"{key}.{n}")
         elif isinstance(ft, CInt):
             fields[n] = IntV(z3.BitVec(f"{prefix}.{n}", ft.bits), ft.bits, ft.signed)
+        elif alloc is not None and isinstance(ft, CPtr) and isinstance(ft.elem, (CInt, CStruct)):
+            fields[n] = alloc.pointer(f"{key}.{n}", ft, f"{prefix}.{n}")
         else:
             raise CUnsupported(f"struct field of type {ft}")
     return StructV(t.name, fields)
+
+
+def has_pointer_fields(t: Type) -> bool:
+    """Does a (nested) struct type contain a pointer field?"""
+    return isinstance(t, CStruct) and any(isinstance(lt, (CPtr, CFunPtr)) for _, lt in leaf_paths(t))
+
+
+def pointer_values(name: str, v) -> list:
+    """[(path name, PtrV)] for a pointer value or the pointer fields of a struct value
+    (`b.data` for `Bytes b`)."""
+    if isinstance(v, PtrV):
+        return [(name, v)]
+    if isinstance(v, StructV):
+        return [x for f, fv in v.fields.items() for x in pointer_values(f"{name}.{f}", fv)]
+    return []
+
+
+@dataclass
+class PointerInputs:
+    """Creates the region behind a pointer input: a fresh array per region (one per leaf field
+    for a struct element type), a symbolic allocated size `<sym>!size` (<= N when N is given)
+    and a symbolic NULL flag. `key` names the region (the parameter, or a field path)."""
+    mem: dict
+    regions: dict
+    bounds: list
+    N: int | None
+    tag: str = ""
+
+    def pointer(self, key: str, t: CPtr, sym: str) -> PtrV:
+        size = z3.BitVec(f"{sym}!size", 64)
+        if isinstance(t.elem, CInt):
+            self.regions[key] = RegionInfo(size, t.elem, key)
+            self.mem[key] = z3.Array(f"{sym}!mem", BV64, z3.BitVecSort(t.elem.bits))
+        else:
+            for path, leaf in leaf_paths(t.elem):
+                fk = field_region(key, path)
+                if _plain_pointer(leaf):
+                    # a pointer stored in the struct: its cells hold offsets (64-bit, element 0
+                    # pointing to the start of a block of its own, `key->path`) and NULL flags
+                    self.regions[fk] = RegionInfo(size, CInt(64, False), key)
+                    self.mem[fk] = z3.K(BV64, u64(0))
+                    self.mem[fk + NULLS] = z3.Array(f"{self.tag}{fk}!null", BV64, z3.BoolSort())
+                    target = pointee_region(key, path)
+                    self.pointer(target, leaf, f"{self.tag}{target}")
+                    continue
+                if not isinstance(leaf, CInt):
+                    raise CUnsupported(f"struct field of type {leaf}")
+                self.regions[fk] = RegionInfo(size, leaf, key)
+                self.mem[fk] = z3.Array(f"{self.tag}{fk}!mem", BV64, z3.BitVecSort(leaf.bits))
+        if self.N is not None:
+            self.bounds.append(z3.ULE(size, self.N))
+        return PtrV(key, u64(0), z3.Bool(f"{sym}!null"), t.elem, t.const)
 
 
 def zero_c(t: Type):
@@ -726,36 +1089,38 @@ class CInputs:
     tag: str = ""
 
 
+def to_ctype(v: IntV, t: CInt) -> IntV:
+    """C's conversion of an integer value to type t: modulo 2^bits, or to 0/1 for _Bool."""
+    if t.boolean:
+        return IntV(z3.If(v.term != 0, z3.BitVecVal(1, t.bits), z3.BitVecVal(0, t.bits)), t.bits, False)
+    return convert_int(v, t.bits, t.signed)
+
+
 def make_c_inputs(fn: CFunction, N: int, tag: str = "") -> CInputs:
     args, mem, regions, bounds = {}, {}, {}, []
+    alloc = PointerInputs(mem, regions, bounds, N, tag)
     for name, t in fn.params:
         sym = f"{tag}{name}"
         if isinstance(t, CInt):
             args[name] = IntV(z3.BitVec(sym, t.bits), t.bits, t.signed)
+        elif isinstance(t, CPtr) and isinstance(t.elem, CVoid) and fn.stateful_callbacks:
+            # the context's abstract state: one cell behind the token, written only by callbacks
+            regions[name] = RegionInfo(u64(1), CInt(64, False), name)
+            mem[name] = z3.Array(f"{sym}!state", BV64, BV64)
+            args[name] = OpaqueV(z3.BitVec(sym, 64), name)
         elif isinstance(t, CPtr) and isinstance(t.elem, CVoid):
             args[name] = OpaqueV(z3.BitVec(sym, 64))
-        elif isinstance(t, CPtr) and isinstance(t.elem, CInt):
-            size = z3.BitVec(f"{sym}!size", 64)
-            regions[name] = RegionInfo(size, t.elem, name)
-            mem[name] = z3.Array(f"{sym}!mem", BV64, z3.BitVecSort(t.elem.bits))
-            args[name] = PtrV(name, u64(0), z3.Bool(f"{sym}!null"), t.elem, t.const)
-            bounds.append(z3.ULE(size, N))
+        elif isinstance(t, CPtr) and isinstance(t.elem, (CInt, CStruct)):
+            args[name] = alloc.pointer(name, t, sym)
         elif isinstance(t, CStruct):
-            args[name] = sym_struct(t, sym)
-        elif isinstance(t, CPtr) and isinstance(t.elem, CStruct):
-            size = z3.BitVec(f"{sym}!size", 64)
-            for path, leaf in leaf_paths(t.elem):
-                if not isinstance(leaf, CInt):
-                    raise CUnsupported(f"struct field of type {leaf}")
-                key = field_region(name, path)
-                regions[key] = RegionInfo(size, leaf, name)
-                mem[key] = z3.Array(f"{tag}{key}!mem", BV64, z3.BitVecSort(leaf.bits))
-            args[name] = PtrV(name, u64(0), z3.Bool(f"{sym}!null"), t.elem, t.const)
-            bounds.append(z3.ULE(size, N))
+            args[name] = sym_struct(t, sym, alloc, name)
         elif isinstance(t, CFunPtr):
             sorts = [z3.BitVecSort(64) if isinstance(p, CPtr) else z3.BitVecSort(p.bits) for p in t.params]
             decl = z3.Function(f"{sym}!fn", *sorts, z3.BitVecSort(t.ret.bits))
-            args[name] = FunV(decl, name)
+            nxt = None
+            if fn.stateful_callbacks and any(isinstance(p, CPtr) and isinstance(p.elem, CVoid) for p in t.params):
+                nxt = z3.Function(f"{sym}!next", *sorts, BV64)
+            args[name] = FunV(decl, name, nxt)
         else:
             raise CUnsupported(f"parameter type {t}")
     return CInputs(fn, args, mem, regions, bounds, tag)
@@ -766,6 +1131,19 @@ def make_c_inputs(fn: CFunction, N: int, tag: str = "") -> CInputs:
 
 class UBSignal(Exception):
     pass
+
+
+@dataclass
+class HeapBlock:
+    """A block from malloc / calloc: its size in bytes, element type once typed, contents."""
+    nbytes: object
+    zero: bool
+    depth: int                      # number of merge guards at the allocation
+    elem: Type | None = None
+    init: dict = field(default_factory=dict)   # region -> initial contents
+
+
+_FREED = "@freed:"      # mem key of a block's "freed" flag (a z3 Bool, not an array)
 
 
 class _Return(Exception):
@@ -804,7 +1182,9 @@ def merge_c(cond, a, b):
     if isinstance(a, PtrV) and isinstance(b, PtrV) and a.region == b.region:
         return PtrV(a.region, z3.If(cond, a.off, b.off), z3.If(cond, a.null, b.null), a.elem, a.const)
     if isinstance(a, OpaqueV) and isinstance(b, OpaqueV):
-        return OpaqueV(z3.If(cond, a.term, b.term))
+        if a.region != b.region:
+            raise _NoMerge()
+        return OpaqueV(z3.If(cond, a.term, b.term), a.region)
     if isinstance(a, FunV) and isinstance(b, FunV) and a.decl == b.decl:
         return a
     if isinstance(a, UnitV) and isinstance(b, UnitV):
@@ -863,6 +1243,10 @@ class CInterp:
         self.readonly: set = set()
         self.arrays: dict = {}  # region -> (elem type, length) for named arrays (sizeof)
         self.local_seq = 0
+        self.heap: dict = {}    # region -> HeapBlock, for blocks from malloc / calloc
+        self.targets: dict = {}  # pointer field region -> block it points to (default: pointee_region)
+        self.target_alias: dict = {}  # pointee_region name of such a field -> the block (run_c)
+        self.depths: dict = {}   # local / heap struct region -> number of merge guards at its creation
         self.globals: dict = {}
         for name, (v, t) in prog.consts.items():
             self.globals[name] = [IntV(z3.BitVecVal(v, t.bits), t.bits, t.signed), t]
@@ -954,6 +1338,9 @@ class CInterp:
             self.ub(f"NULL {what}")
         if self.ctx.branch(p.null):
             self.ub(f"NULL {what}")
+        freed = self.mem.get(_FREED + self.block(p.region))
+        if freed is not None and self.ctx.branch(freed):
+            self.ub(f"{what} of {self.block(p.region)} after free")
         if not self.ctx.branch(z3.ULT(p.off, region_size(self.regions, p.region))):
             self.ub(f"out-of-bounds {what} of {p.region}")
 
@@ -973,14 +1360,57 @@ class CInterp:
         if p.region in self.readonly:
             self.ub(f"write to read-only object {p.region}")
         self.trace.append(("write", p.region, p.off))
-        v = convert_int(v, p.elem.bits, p.elem.signed)
+        v = to_ctype(v, p.elem)
         self.mem[p.region] = z3.Store(self.mem[p.region], p.off, v.term)
 
     def _read_struct(self, region, t, path, off):
         ft = field_type(t, path)
         if isinstance(ft, CStruct):
             return StructV(ft.name, {n: self._read_struct(region, t, path + (n,), off) for n, _ in ft.fields})
+        if isinstance(ft, CPtr):
+            return self._read_pointer(region, path, ft, off)
         return IntV(z3.Select(self.mem[field_region(region, path)], off), ft.bits, ft.signed)
+
+    def _pointer_cell(self, region, path, off):
+        """(cells key, target block) of pointer field `path` of the struct at (region, off).
+        Only the first struct of a region has pointer fields modelled (one block per field)."""
+        key = field_region(region, path)
+        if key + NULLS not in self.mem:
+            raise CUnsupported(f"pointer field {key} is not modelled")
+        if not self.ctx.branch(off == 0):
+            raise CUnsupported(f"pointer field of a struct other than the first of {region}")
+        return key, self.targets.get(key, pointee_region(region, path))
+
+    def _read_pointer(self, region, path, ft, off):
+        key, target = self._pointer_cell(region, path, off)
+        if target not in self.regions and target not in self.heap and \
+                not any(info.param == target for info in self.regions.values()):
+            raise CUnsupported(f"pointer field {key} read before it is set")
+        return PtrV(target, z3.Select(self.mem[key], off), z3.Select(self.mem[key + NULLS], off), ft.elem, ft.const)
+
+    def field_targets(self, region: str) -> set:
+        """Blocks the pointer fields of the struct(s) in `region` point to (one level)."""
+        out = set()
+        for k in self.mem:
+            if k.endswith(NULLS) and k.startswith(region + "."):
+                key = k[:-len(NULLS)]
+                out.add(self.targets.get(key, pointee_region(region, tuple(key[len(region) + 1:].split(".")))))
+        return out
+
+    def _write_pointer(self, region, path, off, x: PtrV):
+        """Store pointer `x` in field `path` of the struct at (region, off). Pointing an input's
+        field to another block is unsupported (contracts read input fields by name, `p->f`)."""
+        key, target = self._pointer_cell(region, path, off)
+        if x.region is not None and x.region != target:
+            if not region.startswith(("@", "heap#")):
+                raise CUnsupported(f"assignment of a pointer to another block into input field {key}")
+            if self.ctx.guards and self.depths.get(region) != len(self.ctx.guards):
+                raise CUnsupported(f"pointer field {key} retargeted inside a merged branch")
+            self.targets[key] = x.region
+            self.target_alias[pointee_region(region, path)] = x.region
+        null = z3.BoolVal(True) if x.region is None else x.null
+        self.mem[key] = z3.Store(self.mem[key], off, x.off)
+        self.mem[key + NULLS] = z3.Store(self.mem[key + NULLS], off, null)
 
     def load_path(self, p: PtrV, path: tuple):
         """Read field `path` (or the whole struct, path=()) of the struct at `p`."""
@@ -994,7 +1424,10 @@ class CInterp:
         sub = field_type(p.elem, path)
         for leaf, lt in leaf_paths(sub):
             key = field_region(p.region, path + leaf)
-            x = convert_int(get_path(v, leaf), lt.bits, lt.signed)
+            if isinstance(lt, CPtr):
+                self._write_pointer(p.region, path + leaf, p.off, self.coerce(get_path(v, leaf), lt))
+                continue
+            x = to_ctype(get_path(v, leaf), lt)
             self.mem[key] = z3.Store(self.mem[key], p.off, x.term)
 
     # ----------------------------------------------------------- calls
@@ -1028,7 +1461,7 @@ class CInterp:
             raise CUnsupported(f"cannot convert {v} to {t}")
         if isinstance(t, CInt):
             if isinstance(v, IntV):
-                return convert_int(v, t.bits, t.signed)
+                return to_ctype(v, t)
             raise CUnsupported(f"cannot convert {v} to {t}")
         if isinstance(t, CPtr):
             if isinstance(v, PtrV):
@@ -1038,6 +1471,8 @@ class CInterp:
                         and v.elem.bits != t.elem.bits:
                     raise CUnsupported(f"pointer cast reinterprets a {v.elem} region as {t.elem} "
                                        "(type punning across element sizes is not modelled)")
+                if isinstance(v.elem, CVoid) and v.region in self.heap:
+                    return self.type_block(v, t)
                 return PtrV(v.region, v.off, v.null, t.elem if not isinstance(v.elem, CVoid) or v.region is None else v.elem, t.const)
             if isinstance(v, OpaqueV):
                 return v
@@ -1327,12 +1762,18 @@ class CInterp:
         if not isinstance(cell[0], _InMem):
             t = cell[1]
             leaves = [((), t)] if isinstance(t, CInt) else (leaf_paths(t) if isinstance(t, CStruct) else None)
-            if leaves is None or any(not isinstance(lt, CInt) for _, lt in leaves):
+            if leaves is None or any(not isinstance(lt, CInt) and not _plain_pointer(lt) for _, lt in leaves):
                 raise CUnsupported(f"address of a variable of type {t}")
             self.local_seq += 1
             region = f"@&{name}#{self.local_seq}"
+            self.depths[region] = len(self.ctx.guards)
             for leaf, lt in leaves:
                 key = field_region(region, leaf)
+                if isinstance(lt, CPtr):    # cells of a pointer field: offsets and NULL flags
+                    self.regions[key] = RegionInfo(u64(1), CInt(64, False), region)
+                    self.mem[key] = z3.K(BV64, u64(0))
+                    self.mem[key + NULLS] = z3.K(BV64, z3.BoolVal(True))
+                    continue
                 self.regions[key] = RegionInfo(u64(1), lt, region)
                 self.mem[key] = z3.K(BV64, z3.BitVecVal(0, lt.bits))
             ptr = PtrV(region, u64(0), z3.BoolVal(False), t, False)
@@ -1416,6 +1857,8 @@ class CInterp:
                 a = self.coerce(a, pt)
                 conv.append(a.term if isinstance(a, (IntV, OpaqueV)) else self._ptr_token(a))
             self.calls.append((name, args))
+            if f.next is not None:
+                return self.stateful_call(f, ft, args, conv)
             return IntV(f.decl(*conv), ft.ret.bits, ft.ret.signed)
         if name == "abs":
             v = self.coerce(args[0], C_INT)
@@ -1430,7 +1873,78 @@ class CInterp:
         raise CUnsupported(f"call to unknown function {name}{_where(e)}")
 
     # ------------------------------------------------------- builtins
-    _LIB = {"labs", "llabs", "memcpy", "memmove", "memset", "memcmp"}
+    _LIB = {"labs", "llabs", "memcpy", "memmove", "memset", "memcmp", "malloc", "calloc", "free"}
+
+    # ----------------------------------------------------------- heap
+    def allocate(self, nbytes, zero: bool) -> PtrV:
+        """`malloc(n)` / `calloc(k, s)`: a fresh block of `nbytes` bytes. Allocation succeeds (a
+        stated modelling assumption, `checks.model_assumptions`), so the pointer is never NULL.
+        The block is untyped (`void *`) until its first conversion to `T *` (`type_block`)."""
+        self.local_seq += 1
+        region = f"heap#{self.local_seq}"
+        self.heap[region] = HeapBlock(nbytes, zero, len(self.ctx.guards))
+        self.depths[region] = len(self.ctx.guards)
+        return PtrV(region, u64(0), z3.BoolVal(False), CVoid(), False)
+
+    def type_block(self, v: PtrV, t: CPtr) -> PtrV:
+        """First conversion of a heap block to `T *`: the block becomes nbytes / sizeof(T)
+        elements of T (one region per leaf field for a struct T); malloc'd contents are
+        unspecified (fresh symbols), calloc'd ones zero. A later conversion to another T is
+        type punning (unsupported)."""
+        h = self.heap[v.region]
+        if h.elem is None:
+            leaves = [((), t.elem)] if isinstance(t.elem, CInt) else (
+                leaf_paths(t.elem) if isinstance(t.elem, CStruct) else None)
+            if leaves is None or any(not isinstance(lt, CInt) and not _plain_pointer(lt) for _, lt in leaves):
+                raise CUnsupported(f"heap block used as {t} (only integers, structs of integers and pointers to them)")
+            if len(self.ctx.guards) > h.depth:
+                raise CUnsupported("a heap block first typed inside a merged branch")
+            esize = sizeof_type(t.elem)
+            size = h.nbytes if esize == 1 else z3.UDiv(h.nbytes, esize)
+            h.elem = t.elem
+            for path, lt in leaves:
+                key = field_region(v.region, path)
+                if isinstance(lt, CPtr):    # pointer field: calloc'd ones are NULL, malloc'd ones unset
+                    lt = CInt(64, False)
+                    h.init[key + NULLS] = z3.K(BV64, z3.BoolVal(True)) if h.zero else \
+                        z3.FreshConst(z3.ArraySort(BV64, z3.BoolSort()), f"undef!{key}{NULLS}")
+                self.regions[key] = RegionInfo(size, lt, v.region)
+                sort = z3.BitVecSort(lt.bits)
+                h.init[key] = z3.K(BV64, z3.BitVecVal(0, lt.bits)) if h.zero else \
+                    z3.FreshConst(z3.ArraySort(BV64, sort), f"undef!{key}")
+        elif h.elem != t.elem:
+            raise CUnsupported(f"heap block {v.region} used both as {h.elem} and as {t.elem} (type punning)")
+        for key, init in h.init.items():
+            self.mem.setdefault(key, init)
+        return PtrV(v.region, v.off, v.null, t.elem, t.const)
+
+    def block(self, region: str) -> str:
+        """The allocation a (field) region belongs to (`heap#3.x` -> `heap#3`)."""
+        info = self.regions.get(region)
+        return info.param if info is not None else region
+
+    def release(self, p, e):
+        """`free(p)`: NULL is a no-op; otherwise p must be the start of a live block, and every
+        later access to the block is undefined behaviour."""
+        if not isinstance(p, PtrV):
+            raise CUnsupported(f"free of a non-pointer{_where(e)}")
+        if p.region is None or (isinstance(p.null, z3.BoolRef) and z3.is_true(z3.simplify(p.null))):
+            return UnitV()
+        if self.ctx.branch(p.null):
+            return UnitV()
+        block = self.block(p.region)
+        if p.region in self.arrays or p.region.startswith("@"):
+            self.ub(f"free of {block}, which was not allocated by malloc")
+        if not self.ctx.branch(p.off == 0):
+            self.ub(f"free of a pointer into the middle of {block}")
+        flag = _FREED + block
+        if flag in self.mem:
+            if self.ctx.branch(self.mem[flag]):
+                self.ub(f"double free of {block}")
+        elif self.ctx.guards:
+            raise CUnsupported(f"free inside a merged branch{_where(e)}")
+        self.mem[flag] = z3.BoolVal(True)
+        return UnitV()
 
     @staticmethod
     def _uint(v: IntV, bits: int) -> object:
@@ -1472,6 +1986,15 @@ class CInterp:
             return IntV(z3.If(v.term < 0, -v.term, v.term), 64, True)
         if base in ("memcpy", "memmove", "memset", "memcmp"):
             return self.mem_op(base, args, e)
+        if base == "malloc":
+            return self.allocate(convert_int(args[0], 64, False).term, zero=False)
+        if base == "calloc":
+            k, sz = (convert_int(a, 64, False).term for a in args)
+            if not self.ctx.branch(z3.BVMulNoOverflow(k, sz, False)):
+                self.ub("calloc size overflows size_t (the allocation fails)")
+            return self.allocate(k * sz, zero=True)
+        if base == "free":
+            return self.release(args[0], e)
         raise CUnsupported(f"builtin {name}{_where(e)}")
 
     def _elements(self, p: PtrV, n: IntV, what: str, e):
@@ -1493,6 +2016,9 @@ class CInterp:
         if not self.ctx.branch(z3.Or(count == 0, z3.And(z3.ULE(p.off, size), z3.ULE(count, size - p.off)))):
             self.ub(f"out-of-bounds {what} of {p.region}")
 
+    def wrote_range(self, region: str, off, count):
+        """Hook: cells [off, off + count) of `region` were written by memcpy / memmove / memset."""
+
     def mem_op(self, base: str, args: list, e):
         i = z3.BitVec(f"memidx!{self.local_seq}", 64)
         if base in ("memcpy", "memmove"):
@@ -1511,6 +2037,7 @@ class CInterp:
             self.mem[dst.region] = z3.Lambda([i], z3.If(z3.And(z3.UGE(i, dst.off), z3.ULT(i, dst.off + count)),
                                                        z3.Select(srcm, src.off + (i - dst.off)), z3.Select(old, i)))
             self.trace.append(("write", dst.region, dst.off))
+            self.wrote_range(dst.region, dst.off, count)
             return dst
         if base == "memset":
             dst, v, n = args
@@ -1531,6 +2058,7 @@ class CInterp:
             self.mem[dst.region] = z3.Lambda([i], z3.If(z3.And(z3.UGE(i, dst.off), z3.ULT(i, dst.off + count)),
                                                        fill, z3.Select(old, i)))
             self.trace.append(("write", dst.region, dst.off))
+            self.wrote_range(dst.region, dst.off, count)
             return dst
         a, b, n = args
         for q in (a, b):
@@ -1549,6 +2077,20 @@ class CInterp:
             done = z3.Or(done, x != y)
             k += 1
         return IntV(res, 32, True)
+
+    def stateful_call(self, f: FunV, ft: CFunPtr, args: list, conv: list):
+        """f(x, ctx) for a stateful callback: with c the state behind ctx, the result is G(x, c)
+        and the state becomes H(x, c) (G = f.decl, H = f.next, uninterpreted). Domain
+        assumption: the callback writes only its context (not the caller's other memory)."""
+        k = [i for i, pt in enumerate(ft.params) if isinstance(pt, CPtr) and isinstance(pt.elem, CVoid)]
+        ctx = args[k[0]] if len(k) == 1 else None
+        if not isinstance(ctx, OpaqueV) or ctx.region is None or ctx.region not in self.mem:
+            raise CUnsupported("stateful callback called without its own context")
+        loc = PtrV(ctx.region, u64(0), z3.BoolVal(False), CInt(64, False))
+        conv = list(conv)
+        conv[k[0]] = z3.Select(self.mem[ctx.region], u64(0))
+        self.store(loc, IntV(f.next(*conv), 64, False))
+        return IntV(f.decl(*conv), ft.ret.bits, ft.ret.signed)
 
     def _ptr_token(self, p):
         raise CUnsupported("passing data pointers to callbacks")
@@ -1713,9 +2255,19 @@ class CInterp:
         if not isinstance(a, IntV) or not isinstance(b, IntV):
             raise CUnsupported(f"binary {op} on {a}, {b}")
         if op in ("<<", ">>"):
-            ta = promote(CInt(a.bits, a.signed))
+            # C11 6.5.7: the amount must be in [0, width of the promoted left operand); for a signed
+            # E1 << E2, E1 must be non-negative and E1 * 2^E2 representable
+            ta, tb = promote(CInt(a.bits, a.signed)), promote(CInt(b.bits, b.signed))
+            bb = convert_int(b, tb.bits, tb.signed).term
+            w = z3.BitVecVal(ta.bits, tb.bits)
+            if not self.ctx.branch(z3.And(bb >= 0, bb < w) if tb.signed else z3.ULT(bb, w)):
+                self.ub(f"shift amount out of range in {op}")
             a = convert_int(a, ta.bits, ta.signed)
             b = convert_int(b, ta.bits, False)
+            if op == "<<" and ta.signed:
+                x = a.term
+                if not self.ctx.branch(z3.And(x >= 0, z3.LShR(x, z3.BitVecVal(ta.bits - 1, ta.bits) - b.term) == 0)):
+                    self.ub("signed overflow in <<")
             r = a.term << b.term if op == "<<" else (a.term >> b.term if ta.signed else z3.LShR(a.term, b.term))
             return IntV(r, ta.bits, ta.signed)
         t = arith_conv(CInt(a.bits, a.signed), CInt(b.bits, b.signed))
@@ -1795,6 +2347,8 @@ def describe_c_input(inputs: CInputs, name: str, model, post: dict | None = None
     t = dict(inputs.fn.params)[name]
     v = inputs.args[name]
     mem = post if post is not None else inputs.mem
+    if has_pointer_fields(t):
+        return _describe_fields(inputs, v, mem, model)
     if isinstance(t, (CInt, CStruct)):
         return concretize(v, model)
     if isinstance(t, CPtr) and isinstance(t.elem, (CInt, CStruct)):
@@ -1810,6 +2364,17 @@ def describe_c_input(inputs: CInputs, name: str, model, post: dict | None = None
                 for n, ft in st.fields:
                     if isinstance(ft, CStruct):
                         d[n] = build(ft, path + (n,))
+                    elif isinstance(ft, CPtr):   # a pointer field: the block it points to
+                        key = field_region(name, path + (n,))
+                        target = pointee_region(name, path + (n,))
+                        if i or z3.is_true(model.eval(z3.Select(mem[key + NULLS], 0), model_completion=True)):
+                            d[n] = "NULL" if not i else "?"
+                        elif isinstance(ft.elem, CInt) and target in inputs.regions:
+                            k = model.eval(inputs.regions[target].size, model_completion=True).as_long()
+                            d[n] = [concretize(IntV(z3.Select(mem[target], j), ft.elem.bits, ft.elem.signed), model)
+                                    for j in range(min(k, 64))]
+                        else:
+                            d[n] = "<block>"
                     else:
                         d[n] = concretize(IntV(z3.Select(mem[field_region(name, path + (n,))], i),
                                                ft.bits, ft.signed), model)
@@ -1817,11 +2382,27 @@ def describe_c_input(inputs: CInputs, name: str, model, post: dict | None = None
             out.append(build(t.elem, ()))
         return out
     if isinstance(t, CPtr) and isinstance(t.elem, CVoid):
-        return f"ctx#{model.eval(v.term, model_completion=True).as_long()}"
+        tok = f"ctx#{model.eval(v.term, model_completion=True).as_long()}"
+        if v.region is not None and v.region in mem:
+            return {"ctx": tok, "state": model.eval(z3.Select(mem[v.region], u64(0)), model_completion=True).as_long()}
+        return tok
     if isinstance(t, CFunPtr):
         interp = model[v.decl] if v.decl in model.decls() else None
         return str(interp) if interp is not None else "<any>"
     return repr(v)
+
+
+def _describe_fields(inputs: CInputs, v, mem: dict, model):
+    """A struct value whose pointer fields are shown as the integer arrays they point to."""
+    if isinstance(v, StructV):
+        return {"__struct__": v.name, **{f: _describe_fields(inputs, x, mem, model) for f, x in v.fields.items()}}
+    if isinstance(v, PtrV) and isinstance(v.elem, CInt) and v.region in inputs.regions:
+        if z3.is_true(model.eval(v.null, model_completion=True)):
+            return "NULL"
+        size = model.eval(inputs.regions[v.region].size, model_completion=True).as_long()
+        return [concretize(IntV(z3.Select(mem[v.region], i), v.elem.bits, v.elem.signed), model)
+                for i in range(min(size, 64))]
+    return concretize(v, model)
 
 
 def run_c(prog: CProgram, inputs: CInputs, ctx: PathCtx) -> Outcome:
@@ -1833,4 +2414,27 @@ def run_c(prog: CProgram, inputs: CInputs, ctx: PathCtx) -> Outcome:
         out = Outcome("ub", post=interp.mem, msg=str(e))
     out.trace = interp.trace
     out.calls = interp.calls
+    out.regions = interp.regions
+    _alias_targets(interp, out)
     return out
+
+
+def _alias_targets(interp, out):
+    """Contract terms read a pointer field of a struct the C built (`Return.bytes` of a fresh
+    `string_t`) through its default block name `heap#1->bytes`; the C pointed the field to another
+    block (`calloc`: `heap#2`). Name that block's post-state memory and regions also by the
+    default name (W2-diff: the KeyError on c-string's `new_string`)."""
+    if out.post is None:
+        return
+    regions = dict(out.regions)
+    for alias, target in interp.target_alias.items():
+        if target is None:
+            continue
+        for k in list(out.post):
+            if k == target or k.startswith((target + ".", target + "->", target + NULLS)):
+                out.post.setdefault(alias + k[len(target):], out.post[k])
+        for k, info in list(regions.items()):
+            if k == target or k.startswith((target + ".", target + "->")):
+                param = alias + info.param[len(target):] if info.param and info.param.startswith(target) else info.param
+                regions.setdefault(alias + k[len(target):], RegionInfo(info.size, info.elem, param))
+    out.regions = regions

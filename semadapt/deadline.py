@@ -33,6 +33,19 @@ def budget(seconds: float | None):
         _deadline = saved
 
 
+@contextmanager
+def fresh(seconds: float):
+    """A separate budget that ignores any enclosing one (restored afterwards): for work whose
+    result is cached and must not depend on how much of the caller's budget is left."""
+    global _deadline
+    saved = _deadline
+    _deadline = time.monotonic() + seconds
+    try:
+        yield
+    finally:
+        _deadline = saved
+
+
 def check():
     if _deadline is not None and time.monotonic() > _deadline:
         raise Timeout()

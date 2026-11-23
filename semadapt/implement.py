@@ -41,6 +41,12 @@ def impl_request(project: Project, state: MigrationState, fname: str, rnd: int, 
     calls = "\n".join(f"  {state.functions[c].contract.target}   // contract:\n" +
                       "\n".join("      " + l for l in state.functions[c].contract.text().splitlines())
                       for c in callees) or "  (none)"
+    from .conversions import rust_helpers
+    convs = [h for h in rust_helpers(project, state) if h["caller"] == fname]
+    if convs:
+        feedback = ("\nConversions on data flows (verified against the contracts; already defined in the crate, "
+                    "apply them exactly):\n" + "\n".join(f"  {h['source'].replace(chr(10), chr(10) + '  ')}\n    -> {h['call']}"
+                                                          for h in convs) + "\n" + feedback)
     prompt = f"""Implement the Rust function below. Its interface and the mapping from the C function
 are FROZEN: implement exactly `{fs.contract.target}` so that for every valid C input x,
 f_t(alpha(x)) == beta(x, f_s(x)).
@@ -77,8 +83,11 @@ class Crate:
 
 
 def assemble(project: Project, state: MigrationState) -> Crate:
+    from .conversions import rust_helpers
     structs = parse_struct_decls(state.types)
     parts = [print_struct_decls(structs), ""]
+    for h in rust_helpers(project, state):     # verified conversions on data flows (M4)
+        parts += [h["source"], ""]
     spans = {}
     for f in project.topo_order():
         code = state.functions[f].implementation
@@ -136,8 +145,12 @@ def derive_tests(project: Project, state: MigrationState, fname: str, max_tests:
     from .wraps import wrap_tests
     p = contract_problem(project, state, fname)
     m = state.functions[fname].contract.adapter(parse_struct_decls(state.types))
-    # wrap-around witnesses first: there are few of them and no other source aims at them
-    models = [(t.model, f"C defines this wrap-around: {t.desc}") for t in wrap_tests(p, m)]
+    from .replay import witness_models
+    # natively confirmed counterexamples that rejected earlier proposals come first: a body that
+    # re-introduces a rejected representation fails them; then wrap-around witnesses (few, and
+    # no other source aims at them)
+    models = witness_models(state, p, fname)
+    models += [(t.model, f"C defines this wrap-around: {t.desc}") for t in wrap_tests(p, m)]
     for t in generate_mutation_tests(p, observe=m):
         models.append((t.model, f"kills source mutant {t.mutant.operator}: {t.mutant.desc}"))
     for t in generate_tests(p, m):

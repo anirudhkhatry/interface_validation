@@ -4,7 +4,8 @@ Representation decisions (contracts), validation evidence (findings/counterexamp
 implementation status are kept separate. Everything is plain JSON so a run can stop while
 an LLM batch is pending and resume later.
 
-Mapping status:        proposed -> falsified | inconclusive (a check timed out) | validated | certified -> frozen
+Mapping status:        proposed -> falsified | vacuous (requires admits no input) | inconclusive (a check
+                       timed out, or no execution within the bound) | validated | certified -> frozen
 Implementation status: not_started | compiling | failing_tests | passing_tests
 """
 from __future__ import annotations
@@ -17,7 +18,10 @@ from pathlib import Path
 from . import dsl
 from .syntax import parse_signature, parse_term, print_signature, print_term
 
-MAPPING_STATUSES = ("proposed", "falsified", "inconclusive", "validated", "certified")
+MAPPING_STATUSES = ("proposed", "falsified", "vacuous", "inconclusive", "validated", "certified")
+# The note's report vocabulary (Step 7) for each stored status.
+VERDICTS = {"proposed": "-", "falsified": "refuted", "vacuous": "vacuous", "inconclusive": "unknown (undecided)",
+            "validated": "unknown (bounded)", "certified": "verified"}
 
 
 @dataclass
@@ -30,6 +34,7 @@ class Contract:
     requires: list = field(default_factory=list)   # predicate texts (D)
     obligations: list = field(default_factory=list)
     rationale: str = ""
+    invariants: list = field(default_factory=list)  # proposed loop invariants (predicate texts), never trusted
 
     def signature(self, structs) -> dsl.RSig:
         return parse_signature(self.target, structs)
@@ -59,6 +64,8 @@ class Contract:
             lines.append(f"beta.post.{k} = {v}")
         for o in self.obligations:
             lines.append(f"oblig      {o}")
+        for i in self.invariants:
+            lines.append(f"invariant  {i}")
         return "\n".join(lines)
 
 
@@ -73,6 +80,7 @@ class FunctionState:
     implementation: str | None = None
     implementation_status: str = "not_started"
     feedback: str = ""                          # pending test/compiler feedback for the next attempt
+    assumptions: list = field(default_factory=list)   # assumption report (checks.assumption_report)
     history: list = field(default_factory=list)
 
 
@@ -85,7 +93,8 @@ class EdgeState:
     caller: str
     requirement: str = "unchecked"     # unchecked | direct | adapter | impossible
     adapter: str | None = None         # term text over the producer's target value `v`
-    status: str = "unchecked"
+    status: str = "unchecked"          # conversions (M4): verified | validated | refuted | missing | impossible
+    attempts: list = field(default_factory=list)   # refuted LLM conversions with counterexamples (CEGIS)
 
 
 @dataclass
@@ -98,6 +107,9 @@ class CounterexampleState:
     affected: list
     repair_status: str = "open"   # open | repaired | dismissed
     round: int = 0
+    confirmed: bool | None = None  # replayed on the compiled C (replay.py); None = not replayed
+    replay: str = ""
+    witnesses: list = field(default_factory=list)   # confirmed concrete C inputs: [{"function", "inputs"}]
 
 
 @dataclass
@@ -135,11 +147,11 @@ class MigrationState:
         return all(f.frozen for f in self.functions.values())
 
     def table(self) -> str:
-        rows = [f"{'function':<12} {'mapping':<11} {'impl':<14} target"]
+        rows = [f"{'function':<12} {'mapping':<13} {'verdict':<20} {'impl':<14} target"]
         for f in self.functions.values():
             tgt = f.contract.target if f.contract else "-"
-            rows.append(f"{f.name:<12} {f.mapping_status + ('*' if f.frozen else ''):<11} "
-                        f"{f.implementation_status:<14} {tgt}")
+            rows.append(f"{f.name:<12} {f.mapping_status + ('*' if f.frozen else ''):<13} "
+                        f"{VERDICTS.get(f.mapping_status, '-'):<20} {f.implementation_status:<14} {tgt}")
         return "\n".join(rows)
 
 

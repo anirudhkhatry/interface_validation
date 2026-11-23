@@ -41,11 +41,28 @@ DSL_GUIDE = """Contract language (one contract per C function f):
              Pre(e) / Post(e) (C memory before / after the call) and the C parameters
   beta_post: for every `&mut` Rust parameter, its expected final value (usually Post(...))
   requires : C preconditions (predicates); obligations: extra transition predicates
-Terms: variables, integer literals, *p, e.field, (e as T), a + b, a - b, (a, b),
+  invariants (optional): loop invariants that help prove the obligations for every input size,
+             predicates over the C parameters and the loop's variables at the loop head, Pre(e) =
+             memory at entry, Post(e) = memory at the loop head, e.g. "Post(Slice(dst, i)) == Pre(Slice(src, i))",
+             "total as i128 == Sum(Pre(Slice(data, i)))". They are checked, never trusted.
+Terms: variables, integer literals (3, -1, 0xff), *p, e.field, (e as T), (a, b),
+  a + b, a - b, a * b, a / b, a % b, a << k, a >> k, a & b, a | b, a ^ b (Rust precedence; exact
+  wrapping operations of the operands' type, no C undefined behaviour; / and % need a non-zero divisor),
   Name { field: term, ... } (Rust struct literal), Some(e), None, Ok(e), Err(e),
   If(pred, a, b), Slice(p, n), SliceMut(p, n), VecView(p, len, cap), OptionIf(pred, e),
   Pre(e), Post(e), Return.
-Predicates: a == b, a != b, <, <=, >, >=, p && q, p || q, !(p), p => q, ValidRegion(p, n), NonNull(p).
+Spec terms over a sequence s (e.g. Slice(p, n)): Sum(s) (exact, i128; e.g. Sum(Pre(Slice(d, n))) as u32),
+  Strip(s) (leading zeros removed), Count(s, v), Len(s), Set(s) (HashSet<T> / BTreeSet<T>),
+  Sorted(s) (Vec<T> in ascending order: equal iff permutations), Reverse(s), Push(s, x), Init(s).
+Floats: f32 / f64, literals 1.5, 2e-3, 0.5f32; + - * / % and comparisons; (x as f64), (f as i32) (saturating).
+Chars: Rust char; 'a', '\\n'; (b as char) for a C char / uint8_t byte; CharOf(e) for a code point.
+Strings (&str / String): CStr(p) (NUL-terminated C string, without the NUL), StrN(p, n) (n bytes at p).
+Enums: fieldless enums declared in "types" ("enum Color { Red = 0, Green = 1 }"); EnumOf(Color, e)
+  (the variant with discriminant e), Color::Red, (c as i32).
+Nullable pointers: NullOr(p, e) = None if p is NULL else Some(e) (Option<T> / Option<Box<T>>);
+  EmptyVec = the empty Vec (e.g. If(NonNull(p), VecView(p, n), EmptyVec)).
+Predicates: true, false, a == b, a != b, <, <=, >, >=, p && q, p || q, !(p), p => q, ValidRegion(p, n), NonNull(p);
+  in obligations also Frame(e) (unchanged) and FrameOutside(p, n) (nothing outside p[0:n] written).
 Example (C `int find_first(const int *a, size_t n, int target, size_t *pos)`):
   {"target": "fn find_first(a: &[i32], target: i32) -> Option<usize>",
    "requires": ["ValidRegion(a, n)", "ValidRegion(pos, 1)"],
@@ -53,7 +70,8 @@ Example (C `int find_first(const int *a, size_t n, int target, size_t *pos)`):
    "beta_ret": "If(Return != 0, Some(Post(*pos)), None)", "beta_post": {},
    "obligations": ["Return == 0 => Frame(*pos)"]}
 Rust struct types you introduce go in "types" as Rust source, e.g.
-  "struct Person { age: i32 }"  (all fields integer or other declared structs)."""
+  "struct Person { age: i32 }"  (fields: integers, bool, f32/f64, char, String, Vec<T>, declared enums
+  and structs)."""
 
 
 # ------------------------------------------------------------- prompts
@@ -99,7 +117,7 @@ C source:
 
 Reply with JSON: {{"types": "<Rust struct declarations>",
  "functions": {{"<c function>": {{"target": ..., "requires": [...], "alpha": {{...}},
-   "beta_ret": ..., "beta_post": {{...}}, "obligations": [...], "rationale": "<one sentence>"}}}}}}"""
+   "beta_ret": ..., "beta_post": {{...}}, "obligations": [...], "invariants": [...], "rationale": "<one sentence>"}}}}}}"""
     return Request(f"propose-{project.name}-r{rnd}", prompt, SYSTEM, max_tokens=8000, json=True)
 
 
@@ -152,10 +170,12 @@ def apply_proposal(state: MigrationState, text: str, source: str) -> list[str]:
             continue
         contract = Contract(c["target"], dict(c.get("alpha", {})), c.get("beta_ret", "()"),
                             dict(c.get("beta_post", {})), list(c.get("requires", [])),
-                            list(c.get("obligations", [])), c.get("rationale", ""))
+                            list(c.get("obligations", [])), c.get("rationale", ""), list(c.get("invariants", [])))
         try:
             contract.signature(structs)
             contract.adapter(structs)
+            for i in contract.invariants:
+                parse_term(i, structs)
         except (SyntaxError_, KeyError, ValueError) as e:
             problems.append(f"{name}: {e}")
         fs = state.functions[name]
@@ -324,12 +344,19 @@ def _ask(client, req: Request, cache_dir: Path, state: MigrationState):
     return None if out is None else out[req.id]
 
 
+def _conversions(project: Project, state: MigrationState, client, cache_dir: Path, log) -> str:
+    """After freezing: conversions that deterministic construction (check E) did not find are
+    asked from the LLM and verified (M4, `conversions.resolve`). 'frozen' or 'waiting'."""
+    from .conversions import resolve
+    return "frozen" if resolve(project, state, client, cache_dir, log) == "done" else "waiting"
+
+
 def interface_loop(project: Project, state: MigrationState, client, cache_dir: Path,
                    max_rounds: int = 5, log=print) -> str:
     """Run until the contracts are frozen ('frozen'), the LLM must answer ('waiting'), or
     the round budget is exhausted ('stuck')."""
     if all(f.frozen for f in state.functions.values()) and state.functions:
-        return "frozen"
+        return _conversions(project, state, client, cache_dir, log)
     if any(f.contract is None for f in state.functions.values()):
         text = _ask(client, propose_request(project, state.round), cache_dir, state)
         if text is None:
@@ -338,8 +365,10 @@ def interface_loop(project: Project, state: MigrationState, client, cache_dir: P
         log(f"round {state.round}: installed LLM proposal" + (f" (problems: {problems})" if problems else ""))
     while state.round < max_rounds:
         findings = run_checks(project, state)
-        failed = [f for f in findings if not f.ok]
-        timeouts = [f for f in findings if f.verdict == "timeout"]
+        # a refuted conversion or a fan-in failure (check E, no affected function) is repaired on
+        # the edge (`conversions.resolve`), not in the contracts
+        failed = [f for f in findings if not f.ok and not (f.check == "E" and not f.affected)]
+        timeouts = [f for f in findings if f.verdict in ("timeout", "unchecked")]
         log(f"round {state.round}: {len(findings) - len(failed) - len(timeouts)} obligations valid, "
             f"{len(failed)} counterexample(s), {len(timeouts)} timeout(s)")
         for f in failed + timeouts:
@@ -352,7 +381,7 @@ def interface_loop(project: Project, state: MigrationState, client, cache_dir: P
                     c.repair_status = "repaired"
             state.note("no counterexamples; contracts frozen" +
                        (f" ({len(timeouts)} obligation(s) undecided: timeout)" if timeouts else ""))
-            return "frozen"
+            return _conversions(project, state, client, cache_dir, log)
         state.round += 1
         changes = widen_records(project, state, findings)
         if changes:

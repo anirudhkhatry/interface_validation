@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 from .types import (CFunPtr, CInt, CPtr, CStruct, CVoid, RBool, RClosure, ROption, RRange, RRef,
                     RResult, RSlice, RStruct, RTuple, RUnit, RVec, TAny, Type, compatible, is_int,
-                    rust_of, strip_ref, unify, R_USIZE, RInt)
+                    rust_of, strip_ref, unify, R_USIZE, RInt, RSet, RChar, RFieldlessEnum, RFloat, RStr)
 
 
 class Term:
@@ -62,9 +62,74 @@ class Cast(Term):
 
 @dataclass(frozen=True, eq=True)
 class Arith(Term):
-    op: str  # '+', '-'
+    """Binary arithmetic. Integers: `+ - * / % << >> & | ^`, exact bit-vector operations of the
+    operands' type (wrapping, no C undefined behaviour; see `ARITH_OPS`). Floats: `+ - * / %`."""
+    op: str
     a: Term
     b: Term
+
+
+ARITH_OPS = ("+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^")
+INT_ONLY_OPS = ("<<", ">>", "&", "|", "^")
+
+
+@dataclass(frozen=True, eq=True)
+class FloatConst(Term):
+    """A float literal `1.5`, `2e-3`, `0.5f32`; `ty` = RFloat(None) when unsuffixed."""
+    value: float
+    ty: Type = RFloat(None)
+
+
+@dataclass(frozen=True, eq=True)
+class CharOf(Term):
+    """`CharOf(e)`: the Rust `char` with code point `e` (an integer); defined only when `e` is a
+    Unicode scalar value (side condition)."""
+    e: Term
+
+
+@dataclass(frozen=True, eq=True)
+class CStr(Term):
+    """`CStr(p)`: the bytes of the NUL-terminated C string at `p` (without the NUL), as `&str` /
+    `String`. Defined only when a NUL lies inside p's valid region."""
+    p: Term
+
+
+@dataclass(frozen=True, eq=True)
+class StrN(Term):
+    """`StrN(p, n)`: the `n` bytes at `p` (a length-carrying C string), as `&str` / `String`."""
+    p: Term
+    n: Term
+
+
+@dataclass(frozen=True, eq=True)
+class EnumOf(Term):
+    """`EnumOf(Name, e)`: the variant of the fieldless enum `Name` whose discriminant is the
+    integer `e`; defined only when `e` is one of the declared discriminants (side condition).
+    `discs`: the declared discriminants, filled in by the parser from the `types` text."""
+    name: str
+    e: Term
+    discs: tuple | None = field(default=None, compare=False, hash=False)
+
+
+@dataclass(frozen=True, eq=True)
+class EnumVariant(Term):
+    """`Name::Variant`, a variant of a declared fieldless enum (`disc` filled in by the parser)."""
+    name: str
+    variant: str
+    disc: int | None = field(default=None, compare=False, hash=False)
+
+
+@dataclass(frozen=True, eq=True)
+class EmptyVec(Term):
+    """`EmptyVec`: the empty `Vec` (`Vec::new()`), of any element type."""
+
+
+@dataclass(frozen=True, eq=True)
+class NullOr(Term):
+    """`NullOr(p, e)`: `None` if the pointer `p` is NULL, else `Some(e)` (`e` evaluated only then);
+    the usual image of a nullable C pointer as `Option<T>` / `Option<Box<T>>`."""
+    p: Term
+    e: Term
 
 
 @dataclass(frozen=True, eq=True)
@@ -116,6 +181,68 @@ class Prefix(Term):
 
 
 @dataclass(frozen=True, eq=True)
+class SumOf(Term):
+    """Sum of a sequence's elements, exact (as i128). `Sum(s)`."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class Strip(Term):
+    """The sequence without its leading zeros (all of it if every element is 0). `Strip(s)`."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class CountOf(Term):
+    """Number of positions of `s` holding `v`, as usize. `Count(s, v)`."""
+    s: Term
+    v: Term
+
+
+@dataclass(frozen=True, eq=True)
+class SetOf(Term):
+    """The set of a sequence's elements (order and multiplicity erased): HashSet / BTreeSet. `Set(s)`."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class SortedOf(Term):
+    """The sequence's elements in ascending order, as a Vec: equal iff permutations (a multiset). `Sorted(s)`."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class Reverse(Term):
+    """The sequence in reverse order. `Reverse(s)` (M4: conversions such as digit order)."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class Push(Term):
+    """The sequence with `x` appended. `Push(s, x)` (e.g. re-adding a 0 terminator)."""
+    s: Term
+    x: Term
+
+
+@dataclass(frozen=True, eq=True)
+class Init(Term):
+    """The sequence without its last element (empty stays empty). `Init(s)`."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class Len(Term):
+    """Length of a sequence, as usize. `Len(s)` (final decoders, plan M6)."""
+    s: Term
+
+
+@dataclass(frozen=True, eq=True)
+class Unwrap(Term):
+    """The payload of `Some(v)` / `Ok(v)`. `Unwrap(o)` (final decoders over Rust results, plan M6)."""
+    e: Term
+
+
+@dataclass(frozen=True, eq=True)
 class Range(Term):
     lo: Term
     hi: Term
@@ -145,6 +272,12 @@ class VecView(Term):
 class Closure(Term):
     f: Term
     ctx: Term
+
+
+@dataclass(frozen=True, eq=True)
+class FrozenClosure(Closure):
+    """With stateful callbacks: λx. f(x, ctx₀), a closure that calls the callback with the
+    context's state at entry every time (its updates are lost). Without: same as Closure."""
 
 
 @dataclass(frozen=True, eq=True)
@@ -242,6 +375,13 @@ class Frame(Pred):
 
 
 @dataclass(frozen=True, eq=True)
+class FrameOutside(Pred):
+    """Memory of the region behind `p` is unchanged outside p[0:n) (cells within the region's size)."""
+    p: Term
+    n: Term
+
+
+@dataclass(frozen=True, eq=True)
 class And(Pred):
     ps: tuple
 
@@ -263,7 +403,18 @@ class Implies(Pred):
 
 
 @dataclass(frozen=True, eq=True)
+class IsSome(Pred):
+    """`IsSome(o)`: o is `Some(_)` (or `Ok(_)`) (final decoders over Rust results, plan M6)."""
+    e: Term
+
+
+@dataclass(frozen=True, eq=True)
 class TrueP(Pred):
+    pass
+
+
+@dataclass(frozen=True, eq=True)
+class FalseP(Pred):
     pass
 
 
@@ -285,6 +436,26 @@ def lit(v: int) -> Const:
 
 # -------------------------------------------------------- pretty printing
 
+_CHAR_ESC = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\\": "\\\\", "'": "\\'"}
+
+
+def char_text(code: int) -> str:
+    """Rust char literal for a code point: 'a', '\\n', '\\u{e9}'."""
+    c = chr(code)
+    if c in _CHAR_ESC:
+        return f"'{_CHAR_ESC[c]}'"
+    if 0x20 <= code < 0x7f:
+        return f"'{c}'"
+    return f"'\\u{{{code:x}}}'"
+
+
+def _float_text(value: float, ty) -> str:
+    s = repr(float(value))
+    if "e" not in s and "." not in s:          # inf / nan have no literal
+        raise TypeError(f"no literal for float {value}")
+    suffix = f"f{ty.bits}" if isinstance(ty, RFloat) and ty.bits else ""
+    return s + suffix
+
 _PREC_ATOM = 10
 
 
@@ -296,11 +467,29 @@ def pretty(t) -> str:
     if isinstance(t, Hole):
         return f"?{t.name}"
     if isinstance(t, Const):
-        return str(t.value)
+        return char_text(t.value) if isinstance(t.ty, RChar) else str(t.value)
     if isinstance(t, Cast):
         return f"({pretty(t.e)} as {t.ty})"
     if isinstance(t, Arith):
         return f"{pretty(t.a)} {t.op} {pretty(t.b)}"
+    if isinstance(t, FloatConst):
+        return _float_text(t.value, t.ty)
+    if isinstance(t, CharOf):
+        return f"CharOf({pretty(t.e)})"
+    if isinstance(t, CStr):
+        return f"CStr({pretty(t.p)})"
+    if isinstance(t, StrN):
+        return f"StrN({pretty(t.p)}, {pretty(t.n)})"
+    if isinstance(t, EnumOf):
+        return f"EnumOf({t.name}, {pretty(t.e)})"
+    if isinstance(t, EnumVariant):
+        return f"{t.name}::{t.variant}"
+    if isinstance(t, EmptyVec):
+        return "EmptyVec"
+    if isinstance(t, NullOr):
+        return f"NullOr({pretty(t.p)}, {pretty(t.e)})"
+    if isinstance(t, FalseP):
+        return "false"
     if isinstance(t, Tuple):
         return f"({', '.join(pretty(i) for i in t.items)})"
     if isinstance(t, Field):
@@ -316,8 +505,30 @@ def pretty(t) -> str:
         return f"({pretty(t.p)} + {pretty(t.k)})"
     if isinstance(t, (Slice, SliceMut, Prefix)):
         return f"{type(t).__name__}({pretty(t.p)}, {pretty(t.n)})"
+    if isinstance(t, SumOf):
+        return f"Sum({pretty(t.s)})"
+    if isinstance(t, Strip):
+        return f"Strip({pretty(t.s)})"
+    if isinstance(t, CountOf):
+        return f"Count({pretty(t.s)}, {pretty(t.v)})"
+    if isinstance(t, SetOf):
+        return f"Set({pretty(t.s)})"
+    if isinstance(t, SortedOf):
+        return f"Sorted({pretty(t.s)})"
+    if isinstance(t, Reverse):
+        return f"Reverse({pretty(t.s)})"
+    if isinstance(t, Push):
+        return f"Push({pretty(t.s)}, {pretty(t.x)})"
+    if isinstance(t, Init):
+        return f"Init({pretty(t.s)})"
     if isinstance(t, Range):
         return f"Range({pretty(t.lo)}, {pretty(t.hi)})"
+    if isinstance(t, Len):
+        return f"Len({pretty(t.s)})"
+    if isinstance(t, Unwrap):
+        return f"Unwrap({pretty(t.e)})"
+    if isinstance(t, IsSome):
+        return f"IsSome({pretty(t.e)})"
     if isinstance(t, OptionIf):
         return f"OptionIf({pretty(t.p)}, {pretty(t.e)})"
     if isinstance(t, ResultIf):
@@ -326,7 +537,7 @@ def pretty(t) -> str:
         cap = f", {pretty(t.cap)}" if t.cap is not None else ""
         return f"VecView({pretty(t.p)}, {pretty(t.len)}{cap})"
     if isinstance(t, Closure):
-        return f"Closure({pretty(t.f)}, {pretty(t.ctx)})"
+        return f"{type(t).__name__}({pretty(t.f)}, {pretty(t.ctx)})"
     if isinstance(t, Return):
         return "Return"
     if isinstance(t, Pre):
@@ -357,6 +568,8 @@ def pretty(t) -> str:
         return f"Disjoint({pretty(t.r1[0])}[0:{pretty(t.r1[1])}], {pretty(t.r2[0])}[0:{pretty(t.r2[1])}])"
     if isinstance(t, Frame):
         return f"Frame({pretty(t.e)})"
+    if isinstance(t, FrameOutside):
+        return f"FrameOutside({pretty(t.p)}, {pretty(t.n)})"
     if isinstance(t, And):
         return " && ".join(f"({pretty(p)})" if isinstance(p, Or) else pretty(p) for p in t.ps) or "true"
     if isinstance(t, Or):
@@ -503,11 +716,19 @@ class AdapterTypeError(Exception):
     pass
 
 
-MEMORY_READERS = (Deref, Slice, SliceMut, Prefix, VecView)
+MEMORY_READERS = (Deref, Slice, SliceMut, Prefix, VecView, CStr, StrN)
 
 
 def _intlike(t) -> bool:
     return is_int(t) or isinstance(t, TAny)
+
+
+def _float(t) -> bool:
+    return isinstance(rust_of(t), RFloat)
+
+
+def _byte_ptr(t) -> bool:
+    return isinstance(t, CPtr) and isinstance(t.elem, CInt) and t.elem.bits == 8
 
 
 class TypeChecker:
@@ -545,16 +766,79 @@ class TypeChecker:
                         and have.mut == t.ty.mut):
                     self.err("slice cast must keep the element width and mutability", t)
                 return t.ty
+            src, dst = rust_of(have), t.ty
+            if isinstance(dst, RChar):            # u8 as char (an 8-bit C char is taken as its byte)
+                if not (isinstance(src, RChar) or (is_int(src) and src.bits == 8)):
+                    self.err("only 8-bit integers (bytes) cast to char; use CharOf(e) for code points", t)
+                return dst
+            if isinstance(src, RChar) or isinstance(src, RFieldlessEnum):
+                if not is_int(dst):               # char as u32, Enum as i32
+                    self.err(f"{src} casts to integer types only", t)
+                return dst
+            if _float(src) or isinstance(dst, RFloat):
+                if not ((_float(src) or _intlike(src)) and (isinstance(dst, RFloat) or is_int(dst))) \
+                        or (isinstance(dst, RFloat) and dst.bits is None):
+                    self.err("float casts are between integer and float types only", t)
+                return dst
             if not _intlike(have) or not _intlike(t.ty):
                 self.err("Cast applies to integers (or same-width integer slices) only", t)
             return t.ty
         if isinstance(t, Arith):
+            if t.op not in ARITH_OPS:
+                self.err(f"unknown arithmetic operator {t.op}", t)
             ta, tb = self.check(t.a, mode), self.check(t.b, mode)
+            if _float(ta) or _float(tb):
+                fa, fb = rust_of(ta), rust_of(tb)
+                if not (_float(ta) and _float(tb) and compatible(fa, fb)):
+                    self.err("float arithmetic needs two floats of the same type (write 2.0, not 2)", t)
+                if t.op in INT_ONLY_OPS:
+                    self.err(f"{t.op} applies to integers only", t)
+                return fa if fa.bits else fb
             if not (_intlike(ta) or isinstance(ta, TAny)) or not (_intlike(tb) or isinstance(tb, TAny)):
                 self.err("arithmetic on non-integers", t)
+            if t.op in ("<<", ">>"):              # the shift amount may have any integer type
+                return ta if is_int(ta) else tb
             if is_int(ta) and is_int(tb) and (ta.bits, ta.signed) != (tb.bits, tb.signed):
                 self.err("arithmetic on mismatched integer types", t)
             return ta if is_int(ta) else tb
+        if isinstance(t, FloatConst):
+            return t.ty
+        if isinstance(t, CharOf):
+            if not _intlike(self.check(t.e, mode)):
+                self.err("CharOf needs an integer code point", t)
+            return RChar()
+        if isinstance(t, (CStr, StrN)):
+            if not _byte_ptr(self.check(t.p, mode)):
+                self.err(f"{type(t).__name__} needs a pointer to bytes (char / uint8_t)", t)
+            if isinstance(t, StrN) and not _intlike(self.check(t.n, mode)):
+                self.err("StrN length must be an integer", t)
+            return RStr()
+        if isinstance(t, (EnumOf, EnumVariant)):
+            et = self.structs.get(t.name)
+            if not isinstance(et, RFieldlessEnum):
+                self.err(f"unknown fieldless enum {t.name} (declare it in types)", t)
+            if isinstance(t, EnumVariant):
+                if t.variant not in [n for n, _ in et.variants]:
+                    self.err(f"{t.name} has no variant {t.variant}", t)
+                if t.disc != et.disc(t.variant):
+                    self.err(f"{t.name}::{t.variant} was parsed without its declaration", t)
+                return et
+            if t.discs != et.discs():
+                self.err(f"EnumOf({t.name}, ..) was parsed without the enum's declaration", t)
+            if not _intlike(self.check(t.e, mode)):
+                self.err("EnumOf needs an integer discriminant", t)
+            return et
+        if isinstance(t, EmptyVec):
+            return RVec(TAny())
+        if isinstance(t, NullOr):
+            if not isinstance(self.check(t.p, mode), CPtr):
+                self.err("NullOr needs a pointer", t)
+            return ROption(rust_of(self.check(t.e, mode)))
+        if isinstance(t, Len):
+            st = strip_ref(self.check(t.s, mode))
+            if not isinstance(st, (RSlice, RVec, RStr)):
+                self.err("Len needs a sequence or a string", t)
+            return R_USIZE
         if isinstance(t, Tuple):
             return RTuple(tuple(self.check(i, mode) for i in t.items))
         if isinstance(t, Field):
@@ -614,6 +898,31 @@ class TypeChecker:
             if not _intlike(lt) or (t.cap is not None and not _intlike(self.check(t.cap, mode))):
                 self.err("VecView length/capacity must be integers", t)
             return RVec(rust_of(pt.elem))
+        if isinstance(t, (SumOf, Strip, CountOf, SetOf, SortedOf)):
+            st = strip_ref(self.check(t.s, mode))
+            if not isinstance(st, (RSlice, RVec)) or not is_int(st.elem):
+                self.err(f"{type(t).__name__} needs a sequence of integers", t)
+            if isinstance(t, SumOf):
+                return RInt(128, True)
+            if isinstance(t, Strip):
+                return st
+            if isinstance(t, SetOf):
+                return RSet(st.elem)
+            if isinstance(t, SortedOf):
+                return RVec(st.elem)
+            vt = self.check(t.v, mode)
+            if not (isinstance(vt, TAny) or (_intlike(vt) and compatible(rust_of(vt), st.elem))):
+                self.err("Count value must have the element type", t)
+            return R_USIZE
+        if isinstance(t, (Reverse, Push, Init)):
+            st = strip_ref(self.check(t.s, mode))
+            if not isinstance(st, (RSlice, RVec)) or not is_int(st.elem):
+                self.err(f"{type(t).__name__} needs a sequence of integers", t)
+            if isinstance(t, Push):
+                xt = self.check(t.x, mode)
+                if not (isinstance(xt, TAny) or (_intlike(xt) and compatible(rust_of(xt), st.elem))):
+                    self.err("Push value must have the element type", t)
+            return st
         if isinstance(t, Range):
             lo, hi = self.check(t.lo, mode), self.check(t.hi, mode)
             if not _intlike(lo) or not _intlike(hi):
@@ -635,7 +944,7 @@ class TypeChecker:
                 self.err("callback's last parameter must be the context type", t)
             return RClosure(tuple(rust_of(p) for p in ft.params[:-1]), rust_of(ft.ret))
         if isinstance(t, Return):
-            if mode != "gamma":
+            if mode not in ("gamma", "state"):   # inside Pre/Post too: Post(VecView(Return.data, Return.len)), Post(Slice(out, Return))
                 self.err("Return is only meaningful in gamma", t)
             return self.csig.ret
         if isinstance(t, (Pre, Post)):
@@ -666,13 +975,25 @@ class TypeChecker:
             self.err("expected a predicate", p)
         if isinstance(p, Cmp):
             ta, tb = self.check(p.a, mode), self.check(p.b, mode)
+            if (_float(ta) and isinstance(p.b, Const)) or (_float(tb) and isinstance(p.a, Const)):
+                self.err("comparison of a float with an integer literal (write 2.0, not 2)", p)
             if isinstance(ta, TAny) or isinstance(tb, TAny):
                 return
             if _intlike(ta) and _intlike(tb):
                 if (ta.bits, ta.signed) != (tb.bits, tb.signed):
                     self.err("comparison of mismatched integer types", p)
                 return
+            if _float(ta) or _float(tb):          # IEEE comparisons (NaN: all false but !=)
+                if not (_float(ta) and _float(tb) and compatible(rust_of(ta), rust_of(tb))):
+                    self.err("comparison of a float with a non-float or another float type", p)
+                return
+            if isinstance(ta, RChar) and isinstance(tb, RChar):
+                return                             # chars are ordered by code point
             if p.op in ("==", "!=") and compatible(rust_of(ta), rust_of(tb)):
+                return
+            sa, sb = strip_ref(ta), strip_ref(tb)       # slice vs Vec contents (e.g. Post(..) == Sorted(..))
+            if p.op in ("==", "!=") and isinstance(sa, (RSlice, RVec)) and isinstance(sb, (RSlice, RVec)) \
+                    and compatible(sa.elem, sb.elem):
                 return
             self.err("ill-typed comparison", p)
         elif isinstance(p, NonNull):
@@ -690,6 +1011,11 @@ class TypeChecker:
             if mode != "gamma":
                 self.err("Frame relates pre- and post-state; only allowed in obligations", p)
             self.check(p.e, "state")
+        elif isinstance(p, FrameOutside):
+            if mode != "gamma":
+                self.err("FrameOutside relates pre- and post-state; only allowed in obligations", p)
+            if not isinstance(self.check(p.p, "state"), CPtr) or not _intlike(self.check(p.n, "state")):
+                self.err("FrameOutside needs (pointer, integer)", p)
         elif isinstance(p, (And, Or)):
             for q in p.ps:
                 self.check_pred(q, mode)
@@ -698,7 +1024,7 @@ class TypeChecker:
         elif isinstance(p, Implies):
             self.check_pred(p.a, mode)
             self.check_pred(p.b, mode)
-        elif isinstance(p, TrueP):
+        elif isinstance(p, (TrueP, FalseP)):
             pass
         else:
             self.err("unknown predicate", p)

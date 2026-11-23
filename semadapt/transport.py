@@ -160,6 +160,10 @@ def render_struct_defs(structs: dict) -> str:
     """Rust definitions for the given RStructs (name -> RStruct), deriving what tests need."""
     out = []
     for st in structs.values():
+        if not hasattr(st, "fields"):         # fieldless enums
+            from .syntax import print_struct_decls
+            out.append(print_struct_decls({st.name: st}) + "\n")
+            continue
         fields = "".join(f"    {n}: {t},\n" for n, t in st.fields)
         out.append(f"#[derive(Debug, Clone, Copy, PartialEq, Eq)]\nstruct {st.name} {{\n{fields}}}\n")
     return "\n".join(out)
@@ -209,6 +213,8 @@ def interpreter_oracle(problem: Problem, model) -> dict:
             continue
         size = model.eval(region_size(problem.inputs.regions, name), model_completion=True).as_long()
         for path, leaf in leaf_paths(t.elem):
+            if not isinstance(leaf, CInt):   # pointer fields (M5): no concrete value to compare
+                continue
             key = field_region(name, path)
             out["post"][key] = [concretize_int(z3.Select(cp.outcome.post[key], i), model, leaf) for i in range(size)]
     return out
@@ -254,7 +260,7 @@ def render_c_harness(problem: Problem, model) -> str:
                 continue
             size = model.eval(region_size(problem.inputs.regions, name), model_completion=True).as_long()
             et = t.elem
-            setup.append(f"    {et} *buf_{name} = calloc({max(size, 1)}, sizeof({et}));")
+            setup.append(f"    {et} *buf_{name} = calloc({size}, sizeof({et}));")   # exact: ASan sees overruns
             for path, leaf in leaf_paths(et):
                 key, acc = field_region(name, path), ".".join(path)
                 for i in range(size):
@@ -274,7 +280,7 @@ def render_c_harness(problem: Problem, model) -> str:
                 continue
             size = model.eval(problem.inputs.regions[name].size, model_completion=True).as_long()
             et = t.elem
-            setup.append(f"    {et} *buf_{name} = malloc({max(size, 1)} * sizeof({et}));")
+            setup.append(f"    {et} *buf_{name} = malloc({size} * sizeof({et}));")
             for i in range(size):
                 setup.append(f"    buf_{name}[{i}] = {_c_lit(concretize_int(z3.Select(problem.inputs.mem[name], i), model, et), et)};")
             args.append(f"buf_{name}")
@@ -318,7 +324,10 @@ def render_c_harness(problem: Problem, model) -> str:
         callline = f"    {fn.ret} r = {call};\n" + "\n".join(outs)
     else:
         callline = f"    {call};\n    printf(\"ret void\\n\");"
-    return ("#include <stdio.h>\n#include <stdlib.h>\n#include <stddef.h>\n" + problem.cprog.source + "\n\n"
+    # the standard headers behind cfront.PRELUDE's typedefs (sources excerpted without their includes)
+    return ("#include <stdio.h>\n#include <stdlib.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
+            "#include <assert.h>\n#include <string.h>\n"
+            "#include <limits.h>\n#include <string.h>\n#include <sys/types.h>\n" + problem.cprog.source + "\n\n"
             + "\n\n".join(pre) + "\n\nint main(void) {\n" + "\n".join(setup) + "\n" + callline + "\n"
             + "\n".join(prints + frees) + "\n    return 0;\n}\n")
 
@@ -342,11 +351,18 @@ def _gcc_flags(d) -> list:
 
 def run_c_oracle(problem: Problem, model) -> dict:
     """Compile and run the native C harness; returns the same shape as interpreter_oracle."""
+    return run_c_harness(render_c_harness(problem, model))
+
+
+def run_c_harness(source: str, include_dirs=()) -> dict:
+    """Compile and run a harness from `render_c_harness` (with sanitizers when available);
+    `include_dirs` are searched for the project's own headers."""
     with tempfile.TemporaryDirectory() as d:
         src, exe = os.path.join(d, "h.c"), os.path.join(d, "h")
         with open(src, "w") as f:
-            f.write(render_c_harness(problem, model))
-        c = subprocess.run(["gcc", "-O0", "-w", *_gcc_flags(d), src, "-o", exe], capture_output=True, text=True)
+            f.write(source)
+        incs = [f"-I{i}" for i in include_dirs]
+        c = subprocess.run(["gcc", "-O0", "-w", *_gcc_flags(d), *incs, src, "-o", exe], capture_output=True, text=True)
         if c.returncode != 0:
             raise RuntimeError("gcc failed:\n" + c.stderr)
         r = subprocess.run([exe], capture_output=True, text=True, timeout=30)

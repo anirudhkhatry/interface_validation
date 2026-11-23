@@ -56,15 +56,20 @@ class PtrV:
 
 @dataclass
 class OpaqueV:
-    """`void *` context values: an uninterpreted 64-bit token."""
+    """`void *` context values: an uninterpreted 64-bit token. With stateful callbacks the
+    token addresses a one-cell region `region` holding the context's abstract state."""
     term: Any
+    region: str | None = None
 
 
 @dataclass
 class FunV:
-    """A C function pointer: an uninterpreted z3 function (restricted callback model)."""
+    """A C function pointer: an uninterpreted z3 function (restricted callback model).
+    Stateful callbacks (`next` set): a call f(x, ctx) with context state c returns
+    decl(x, c) = G(x, c) and moves the state to next(x, c) = H(x, c)."""
     decl: Any
     name: str
+    next: Any = None
 
 
 @dataclass
@@ -83,6 +88,18 @@ class SeqV:
 
     def elem(self, i) -> IntV:
         return IntV(self.at(i), self.elem_bits, self.elem_signed)
+
+
+@dataclass
+class SetV:
+    """The set of a sequence's elements (Rust HashSet / BTreeSet)."""
+    seq: SeqV
+
+
+@dataclass
+class MsetV:
+    """A sequence's elements in ascending order (Rust `Vec<T>`): compared as a multiset."""
+    seq: SeqV
 
 
 @dataclass
@@ -123,6 +140,8 @@ class ClosureV:
     uf: Any = None        # for adapter-built closures: (FuncDecl, ctx_token)
     ret_bits: int = 32
     ret_signed: bool = True
+    state: Any = None     # stateful callbacks: the context state the closure owns (FnMut) ...
+    frozen: bool = False  # ... or, frozen, the state it keeps for every call (x -> G(x, c0))
 
 
 # --------------------------------------------------------------- operations
@@ -160,10 +179,43 @@ def convert_int(v: IntV, bits: int, signed: bool) -> IntV:
     return IntV(t, bits, signed)
 
 
-def val_eq(a, b, N: int):
-    """Semantic equality of two abstract values (logical contents for sequences)."""
+def _same_elems(a: SeqV, b: SeqV):
+    """Sequences of different element widths meet only when one is the literal empty sequence
+    (`EmptyVec`, element type open): it takes the other's element type."""
+    if a.elem_bits == b.elem_bits:
+        return a, b
+
+    def empty_like(x, y):
+        return SeqV(z3.K(BV64, z3.BitVecVal(0, y.elem_bits)), x.off, x.len, y.elem_bits, y.elem_signed, x.kind, x.cap)
+    if z3.is_bv_value(a.len) and a.len.as_long() == 0:
+        return empty_like(a, b), b
+    if z3.is_bv_value(b.len) and b.len.as_long() == 0:
+        return a, empty_like(b, a)
+    return a, b
+
+
+def val_eq(a, b, N: int | None, same_run: bool = False):
+    """Semantic equality of two abstract values (logical contents for sequences).
+
+    N bounds the sequence comparison to the first N elements (bounded checking); N=None
+    compares every element (`len` equal and ∀k < len), for unbounded proofs.
+    C pointers (e.g. inside a struct) compare only within one run (`same_run`: Frame(*p)), as
+    (block, offset) or both NULL; across two runs block names mean nothing (TypeError)."""
+    if same_run and isinstance(a, PtrV) and isinstance(b, PtrV):
+        na = z3.BoolVal(True) if a.region is None else a.null
+        nb = z3.BoolVal(True) if b.region is None else b.null
+        same = z3.BoolVal(a.region == b.region and a.region is not None)
+        return z3.Or(z3.And(na, nb), z3.And(z3.Not(na), z3.Not(nb), same, a.off == b.off if z3.is_true(same) else same))
+    if same_run and isinstance(a, StructV) and isinstance(b, StructV) and set(a.fields) == set(b.fields):
+        return z3.And([val_eq(a.fields[k], b.fields[k], N, True) for k in a.fields] or [z3.BoolVal(True)])
     if isinstance(a, UnitV) and isinstance(b, UnitV):
         return z3.BoolVal(True)
+    if type(a).__name__ == "LitV" or type(b).__name__ == "LitV":      # untyped integer literals
+        if type(a).__name__ == "LitV" and type(b).__name__ == "LitV":
+            return z3.BoolVal(a.value == b.value)
+        lit, other = (a, b) if type(a).__name__ == "LitV" else (b, a)
+        if isinstance(other, IntV):
+            return other.term == z3.BitVecVal(lit.value, other.bits)
     if isinstance(a, IntV) and isinstance(b, IntV):
         if a.bits != b.bits:
             b = convert_int(b, a.bits, a.signed)
@@ -171,11 +223,23 @@ def val_eq(a, b, N: int):
     if isinstance(a, BoolV) or isinstance(b, BoolV):
         return as_bool(a) == as_bool(b)
     if isinstance(a, SeqV) and isinstance(b, SeqV):
+        a, b = _same_elems(a, b)
         cs = [a.len == b.len]
+        if N is None:
+            k = z3.BitVec("seq!k", 64)
+            return z3.And(a.len == b.len, z3.ForAll([k], z3.Implies(z3.ULT(k, a.len), a.at(k) == b.at(k))))
         for i in range(N):
             iv = u64(i)
             cs.append(z3.Implies(z3.ULT(iv, a.len), a.at(iv) == b.at(iv)))
         return z3.And(cs)
+    if isinstance(a, SetV) and isinstance(b, SetV):
+        return z3.And(_subset(a.seq, b.seq, N), _subset(b.seq, a.seq, N))
+    if isinstance(a, MsetV) and isinstance(b, MsetV):
+        return _same_counts(a.seq, b.seq, N)
+    if isinstance(a, SeqV) and isinstance(b, MsetV):
+        a, b = b, a
+    if isinstance(a, MsetV) and isinstance(b, SeqV):     # a plain Vec equals Sorted(s): sorted, same multiset
+        return z3.And(_same_counts(a.seq, b, N), _ascending(b, N))
     if isinstance(a, OptV) and isinstance(b, OptV):
         both = z3.And(a.some, b.some)
         if a.val is None or b.val is None:
@@ -198,11 +262,50 @@ def val_eq(a, b, N: int):
         return z3.And([val_eq(x, y, N) for x, y in zip(a.items, b.items)] or [z3.BoolVal(True)])
     if isinstance(a, RangeV) and isinstance(b, RangeV):
         return z3.And(val_eq(a.lo, b.lo, N), val_eq(a.hi, b.hi, N))
+    if isinstance(a, ClosureV) and isinstance(b, ClosureV) and a.state is not None and b.state is not None \
+            and a.frozen == b.frozen and a.uf[0] == b.uf[0]:
+        if not a.frozen:              # FnMut closures over the same callback: equal owned states
+            return a.state == b.state
+        decl = a.uf[0]                # Fn closures x -> G(x, c0): equal as functions
+        xs = [z3.FreshConst(decl.domain(i), "clo!x") for i in range(decl.arity() - 1)]
+        return z3.ForAll(xs, decl(*xs, a.state) == decl(*xs, b.state))
     if isinstance(a, StructV) and isinstance(b, StructV):
         if set(a.fields) != set(b.fields):
             return z3.BoolVal(False)
         return z3.And([val_eq(a.fields[k], b.fields[k], N) for k in a.fields] or [z3.BoolVal(True)])
     raise TypeError(f"cannot compare {type(a).__name__} with {type(b).__name__}")
+
+
+def _subset(x: SeqV, y: SeqV, N):
+    """Every element of x occurs in y."""
+    if N is None:
+        i, j = z3.BitVec("set!i", 64), z3.BitVec("set!j", 64)
+        return z3.ForAll([i], z3.Implies(z3.ULT(i, x.len),
+                                         z3.Exists([j], z3.And(z3.ULT(j, y.len), y.at(j) == x.at(i)))))
+    return z3.And([z3.Implies(z3.ULT(u64(i), x.len),
+                              z3.Or([z3.And(z3.ULT(u64(j), y.len), y.at(u64(j)) == x.at(u64(i))) for j in range(N)]))
+                   for i in range(N)])
+
+
+def _same_counts(x: SeqV, y: SeqV, N):
+    """x and y are permutations of each other: equal lengths, every element equally often."""
+    from . import spec
+    def counts_agree(s, i):
+        v = s.at(i)
+        return spec.seq_count(x, v, N) == spec.seq_count(y, v, N)
+    if N is None:
+        i = z3.BitVec("mset!i", 64)
+        return z3.And(x.len == y.len, z3.ForAll([i], z3.Implies(z3.ULT(i, x.len), counts_agree(x, i))))
+    return z3.And([x.len == y.len] + [z3.Implies(z3.ULT(u64(i), x.len), counts_agree(x, u64(i))) for i in range(N)])
+
+
+def _ascending(s: SeqV, N):
+    le = (lambda a, b: a <= b) if s.elem_signed else z3.ULE
+    if N is None:
+        i = z3.BitVec("mset!j", 64)
+        return z3.ForAll([i], z3.Implies(z3.ULT(i + 1, s.len), le(s.at(i), s.at(i + 1))))
+    return z3.And([z3.Implies(z3.ULT(u64(i + 1), s.len), le(s.at(u64(i)), s.at(u64(i + 1)))) for i in range(N)]
+                  or [z3.BoolVal(True)])
 
 
 def ite_val(c, a, b):
@@ -220,9 +323,14 @@ def ite_val(c, a, b):
     if isinstance(a, UnitV) and isinstance(b, UnitV):
         return a
     if isinstance(a, SeqV) and isinstance(b, SeqV):
+        a, b = _same_elems(a, b)
         cap = None if a.cap is None or b.cap is None else z3.If(c, a.cap, b.cap)
         return SeqV(z3.If(c, a.arr, b.arr), z3.If(c, a.off, b.off), z3.If(c, a.len, b.len),
                     a.elem_bits, a.elem_signed, a.kind, cap)
+    if isinstance(a, SetV) and isinstance(b, SetV):
+        return SetV(ite_val(c, a.seq, b.seq))
+    if isinstance(a, MsetV) and isinstance(b, MsetV):
+        return MsetV(ite_val(c, a.seq, b.seq))
     if isinstance(a, OptV) and isinstance(b, OptV):
         return OptV(z3.If(c, a.some, b.some), ite_val(c, a.val, b.val))
     if isinstance(a, ResV) and isinstance(b, ResV):
@@ -259,6 +367,10 @@ def concretize(v, model, N: int = 64):
             cap = None if v.cap is None else model.eval(v.cap, model_completion=True).as_long()
             return {"vec": items, "cap": cap}
         return items
+    if isinstance(v, SetV):
+        return {"set": sorted(set(concretize(v.seq, model, N)))}
+    if isinstance(v, MsetV):
+        return sorted(concretize(v.seq, model, N))
     if isinstance(v, OptV):
         if z3.is_true(model.eval(v.some, model_completion=True)):
             return ("Some", concretize(v.val, model, N))

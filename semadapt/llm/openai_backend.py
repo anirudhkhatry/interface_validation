@@ -76,6 +76,9 @@ class OpenAIBackend(Backend):
                 kwargs["api_key"] = key
             if cfg.base_url:
                 kwargs["base_url"] = cfg.base_url
+            # gzip only: the installed httpx2's zstd/brotli decoder fails on compressed 200 responses
+            # ("TypeError: process() takes no keyword arguments")
+            kwargs["default_headers"] = {"Accept-Encoding": "gzip, deflate"}
             sdk_client = openai.OpenAI(**kwargs)
         self.client = sdk_client
 

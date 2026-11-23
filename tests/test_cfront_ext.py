@@ -357,3 +357,176 @@ int get(int i) { return t[i & 1] + k; }
 int bump(void) { counter++; return counter; }
 void poke(void) { w[0] = 1; }""")
     assert set(p.tables) == {"t"} and set(p.mutable_globals) == {"counter", "w"}
+
+
+# ------------------------------------------- M5: pointers inside structs, heap blocks
+
+
+def _kinds(src, fname, N=3):
+    prog = parse_c(src)
+    inp = make_c_inputs(prog[fname], N)
+    paths = explore(lambda c: run_c(prog, inp, c), list(inp.bounds), loop_cap=N + 2, merge=True)
+    return prog, inp, paths
+
+
+BYTES_SRC = """
+typedef struct { uint8_t *data; size_t len; } Bytes;
+Bytes make(const uint8_t *src, size_t n) {
+    Bytes b = { malloc(n), n };
+    for (size_t i = 0; i < n; ++i) b.data[i] = src[i];
+    return b;
+}
+uint32_t total(Bytes b) { uint32_t t = 0; for (size_t i = 0; i < b.len; ++i) t += b.data[i]; return t; }
+uint32_t roundtrip(const uint8_t *src, size_t n) { Bytes b = make(src, n); return total(b); }
+"""
+
+
+def test_struct_parameter_with_a_pointer_field_gets_its_own_region():
+    _, inp, paths = _kinds(BYTES_SRC, "total")
+    b = inp.args["b"]
+    assert b.fields["data"].region == "b.data" and "b.data" in inp.mem
+    assert inp.regions["b.data"].size.eq(z3.BitVec("b.data!size", 64))
+    # reading past the region's size (b.len larger than the allocation) is undefined
+    assert {p.outcome.msg for p in paths if p.outcome.kind == "ub"} >= {"out-of-bounds read of b.data", "NULL read"}
+
+
+def test_malloc_block_is_returned_inside_a_struct_and_read_by_the_caller():
+    def prop(inp, out):
+        src = inp.mem["src"]
+        return out.value.term == sum(z3.ZeroExt(24, z3.Select(src, i)) for i in range(2))
+    prog = parse_c(BYTES_SRC)
+    inp = make_c_inputs(prog["roundtrip"], 3)
+    paths = explore(lambda c: run_c(prog, inp, c), list(inp.bounds), loop_cap=5, merge=True)
+    rets = [p for p in paths if p.outcome.kind == "ret"]
+    assert rets and all("heap" not in p.outcome.msg for p in paths)     # only reads of src can fail
+    two = [p for p in rets if z3.Solver().check(p.cond, inp.args["n"].term == 2) == z3.sat]
+    s = z3.Solver()
+    s.add(two[0].cond, inp.args["n"].term == 2, z3.Not(prop(inp, two[0].outcome)))
+    assert s.check() == z3.unsat
+    out = rets[0].outcome
+    assert "heap#1" in out.regions and out.regions["heap#1"].param == "heap#1"
+
+
+def test_heap_blocks_calloc_zero_free_and_undefined_uses():
+    src = """
+    int zero(size_t n) { int *p = calloc(n, sizeof(int)); int r = n ? p[n - 1] : 0; free(p); return r; }
+    int uaf(void) { int *p = malloc(4); *p = 1; free(p); return *p; }
+    int dbl(void) { char *p = malloc(1); free(p); free(p); return 0; }
+    int oob(void) { short *p = malloc(4); p[2] = 1; return 0; }
+    int nul(void) { free(NULL); return 3; }
+    int stack(void) { int x[2]; free(x); return 0; }
+    """
+    _, inp, paths = _kinds(src, "zero")
+    assert {p.outcome.msg for p in paths if p.outcome.kind == "ub"} == {"calloc size overflows size_t (the allocation fails)"}
+    rets = [p for p in paths if p.outcome.kind == "ret"]
+    assert rets and z3.Solver().check(z3.Or([z3.And(p.cond, p.outcome.value.term != 0) for p in rets])) == z3.unsat
+    for f, msg in (("uaf", "after free"), ("dbl", "double free"), ("oob", "out-of-bounds write"),
+                   ("stack", "not allocated by malloc")):
+        _, _, paths = _kinds(src, f)
+        assert [p.outcome.kind for p in paths] == ["ub"] and msg in paths[0].outcome.msg, (f, paths[0].outcome.msg)
+    _, _, paths = _kinds(src, "nul")
+    assert [p.outcome.kind for p in paths] == ["ret"]
+
+
+def test_heap_type_punning_and_unsupported_pointer_fields_are_reported():
+    src = """
+    typedef struct { int *p; } Box;
+    typedef struct { int **pp; } Box2;
+    int pun(void) { void *v = malloc(8); int *a = v; char *c = v; a[0] = 1; return c[0]; }
+    int second(Box *b) { return b[1].p[0]; }
+    int deep(Box2 *b) { return 0; }
+    void retarget(Box *b, int *q) { b->p = q; }
+    """
+    with pytest.raises(CUnsupported, match="type punning"):
+        _kinds(src, "pun")
+    with pytest.raises(CUnsupported, match="other than the first"):
+        _kinds(src, "second")                       # only the first struct's pointer fields are modelled
+    with pytest.raises(CUnsupported, match="struct field"):
+        make_c_inputs(parse_c(src)["deep"], 3)
+    with pytest.raises(CUnsupported, match="another block into input field"):
+        _kinds(src, "retarget")
+
+
+POLY_SRC = """
+#include <string.h>
+typedef struct { int64_t *coeffs; size_t size; } Poly;
+int64_t coef_sum(const Poly *p) {
+    if (!p || p->size == 0) return 0;
+    int64_t s = 0;
+    for (size_t i = 0; i < p->size; ++i) s += p->coeffs[i];
+    return s;
+}
+int set_zero(const Poly *p) { memset(p->coeffs, 0, p->size * sizeof(int64_t)); return 0; }
+int64_t zero_then_sum(const Poly *p) { set_zero(p); return coef_sum(p); }
+int local(void) { int64_t buf[2] = {3, 4}; Poly q; q.coeffs = buf; q.size = 2; return (int)coef_sum(&q); }
+int on_heap(void) {
+    Poly *q = malloc(sizeof(Poly));
+    q->size = 2; q->coeffs = calloc(2, sizeof(int64_t)); q->coeffs[1] = 5;
+    int r = (int)coef_sum(q);
+    free(q->coeffs); free(q);
+    return r;
+}
+"""
+
+
+def test_pointer_fields_in_struct_memory():
+    """`Poly *p` with `int64_t *coeffs`: the field's cells (`p.coeffs`) hold the pointer, the block it
+    points to is `p->coeffs`; local and heap structs may point their fields anywhere."""
+    prog, inp, paths = _kinds(POLY_SRC, "coef_sum")
+    assert {"p.coeffs", "p.size", "p->coeffs"} <= set(inp.regions) and "p.coeffs!null" in inp.mem
+    assert any(p.outcome.msg == "out-of-bounds read of p->coeffs" for p in paths)
+    for f, want in (("local", 7), ("on_heap", 5)):
+        _, _, paths = _kinds(POLY_SRC, f)
+        assert [p.outcome.kind for p in paths] == ["ret"]
+        assert z3.simplify(paths[0].outcome.value.term).as_long() == want
+
+
+CONTRACTS = {"types": "", "functions": {
+    "coef_sum": {"target": "fn coef_sum(p: &[i64]) -> i64",
+                 "requires": ["ValidRegion(p, 1)", "ValidRegion(p.coeffs, p.size)", "p.size <= 1"],
+                 "alpha": {"p": "Slice(p.coeffs, p.size)"}, "beta_ret": "Return"},
+    "set_zero": {"target": "fn set_zero(p: &mut [i64]) -> i32",
+                 "requires": ["ValidRegion(p, 1)", "ValidRegion(p.coeffs, p.size)"],
+                 "alpha": {"p": "SliceMut(p.coeffs, p.size)"}, "beta_ret": "Return",
+                 "beta_post": {"p": "Post(SliceMut(p.coeffs, p.size))"}, "obligations": ["Frame(*p)"]},
+    "zero_then_sum": {"target": "fn zero_then_sum(p: &mut [i64]) -> i64",
+                      "requires": ["ValidRegion(p, 1)", "ValidRegion(p.coeffs, p.size)", "p.size <= 1"],
+                      "alpha": {"p": "SliceMut(p.coeffs, p.size)"}, "beta_ret": "Return",
+                      "beta_post": {"p": "Post(SliceMut(p.coeffs, p.size))"}},
+    "local": {"target": "fn local() -> i32", "alpha": {}, "beta_ret": "Return", "obligations": ["Return == 7"]},
+    "on_heap": {"target": "fn on_heap() -> i32", "alpha": {}, "beta_ret": "Return", "obligations": ["Return == 5"]}}}
+
+
+@pytest.mark.parametrize("hide_write", [False, True])
+def test_checks_over_pointer_fields_in_struct_memory(tmp_path, hide_write):
+    """set_zero writes through `p->coeffs` although p is `const Poly *`: an interface taking the
+    coefficients as `&[i64]` drops that effect, and the caller observes it (check D, cut)."""
+    import copy
+    import json
+    from semadapt.checks import run_checks
+    from semadapt.interface import apply_proposal, init_state
+    from semadapt.project import load_project
+    (tmp_path / "poly.c").write_text(POLY_SRC)
+    (tmp_path / "migration.json").write_text(json.dumps({
+        "name": "poly", "entry_points": ["zero_then_sum"], "observations": {"zero_then_sum": ["ret", "p"]}, "N": 2}))
+    c = copy.deepcopy(CONTRACTS)
+    if hide_write:
+        f = c["functions"]["set_zero"]
+        f["target"], f["alpha"]["p"] = "fn set_zero(p: &[i64]) -> i32", "Slice(p.coeffs, p.size)"
+        del f["beta_post"]
+    p = load_project(tmp_path)
+    st = init_state(p)
+    assert apply_proposal(st, json.dumps(c), "test") == []
+    fs = {(f.check, f.subject): f for f in run_checks(p, st)}
+    assert fs[("A", "set_zero")].ok and fs[("A", "local")].ok and fs[("A", "on_heap")].ok
+    cut = fs[("D", "set_zero@zero_then_sum")]
+    assert cut.ok != hide_write, str(cut)
+    assert st.functions["local"].mapping_status == "certified"
+
+
+def test_allocation_inside_a_loop_is_not_summarized():
+    from semadapt import summaries
+    from semadapt.dsl import Adapter, Unit
+    src = """int f(size_t n) { int s = 0; for (size_t i = 0; i < n; ++i) { int *p = malloc(4); *p = 1; s += *p; } return s; }"""
+    r = summaries.prove(parse_c(src), "f", Adapter(domain=[], alpha={}, gamma_ret=Return()))
+    assert not r.proved and "allocated inside a loop" in r.reason
