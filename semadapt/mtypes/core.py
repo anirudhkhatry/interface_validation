@@ -1072,6 +1072,14 @@ def _compat_cached(a: T, b: T) -> Compat:
     return _compat(a, b)
 
 
+def _is_dyn_any(t: T) -> bool:
+    """`dyn Any` (`dyn std::any::Any`, with or without `+ Send` / `'static` bounds)."""
+    if t.kind != TK.OTHER:
+        return False
+    words = re.findall(r"[A-Za-z_]\w*", t.name)
+    return bool(words) and words[0] == "dyn" and "Any" in words and not ({"Fn", "FnMut", "FnOnce"} & set(words))
+
+
 def _compat(a: T, b: T) -> Compat:
     """Structural subtyping of type trees (design-pointers.md): conflicts, paired scalar leaves
     and the local conversions used."""
@@ -1079,6 +1087,13 @@ def _compat(a: T, b: T) -> Compat:
 
     def go(x: T, y: T, px: tuple, py: tuple, inv: bool) -> str | None:
         kx, ky = x.kind, y.kind
+        if ky == TK.OTHER and _is_dyn_any(y) and py and py[-1] in ("&", "box") and not _is_dyn_any(x) \
+                and kx not in (TK.OTHER, TK.STR, TK.SLICE):
+            # an unsized coercion: behind a pointer any sized 'static type is a `dyn Any`
+            # (`Box<Dict>` as `Box<dyn Any>`, C's `void *` taking any object); other traits are not
+            # checked, so only Any
+            notes.append(f"unsized coercion: {x} → {y}")
+            return None
         if kx == TK.SCALAR and ky == TK.SCALAR:
             if x.name != y.name and inv:
                 # behind `&mut` the value is written back into the same memory: no conversion

@@ -1,5 +1,20 @@
 # mtypes checker: changes
 
+## Branch `mtypes-generics-relations`, part 3: unsized coercion to `dyn Any` (dict)
+
+* `core._compat`: behind a pointer (`Box`, `&`, `&mut`, `Rc`), a sized type is accepted where
+  `dyn Any` is expected, with a note "unsized coercion" (`Box<Dict>` for `fn(Box<dyn Any>)`: C's
+  `free(void *)` taking any object, dropped). Only `Any`, which every 'static type implements; another
+  trait (`dyn Display`) stays incompatible, as do unsized types (`[u8]`) and values not behind a pointer.
+* dict: the LLM's `dict_destroy(dict: Box<Dict>)` with the allocator's `free: fn(Box<dyn Any>)` was
+  rejected only by this; it is accepted (the refinement layer reports 105 statements it cannot see in
+  dict, so this is mostly a type-level result). libutf was repaired by the LLM in 2 rounds (a local
+  `start` that `p - start` made relevant). Best proposal per project: **99 of 100** accepted; mvptree
+  (a C bug) remains.
+* Regression over all 713 saved proposals: 5 change, each only losing conflicts that were this
+  coercion (Simple-Config ×4, dict).
+* Test: `test_unsized_coercion_to_dyn_any_only`.
+
 ## Branch `mtypes-generics-relations`, part 2: pointers into arrays (worsp, chtrie)
 
 A general change to how the refinement layer models C pointers and to the relation language; no

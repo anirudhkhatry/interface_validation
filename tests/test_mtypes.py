@@ -1273,6 +1273,17 @@ def test_pointer_index_relation_spellings_and_field_invariant():
     assert res.status == "rejected" and any("not total" in c.message for c in res.refine.conflicts)
 
 
+def test_unsized_coercion_to_dyn_any_only():
+    """dict's allocator: `free(void *)` as `fn(Box<dyn Any>)` takes a `Box<Dict>` (an unsized coercion,
+    valid Rust); other traits are not checked, and only behind a pointer."""
+    from semadapt.mtypes.core import compat, parse_rtype
+    ok = lambda a, b: compat(parse_rtype(a), parse_rtype(b)).reason is None
+    assert ok("Box<Dict>", "Box<dyn std::any::Any>") and ok("&mut Dict", "&mut dyn Any")
+    assert not ok("Box<Dict>", "Box<dyn Display>")      # a trait the checker cannot check
+    assert not ok("Box<[u8]>", "Box<dyn Any>")          # unsized: no coercion in Rust either
+    assert not ok("Dict", "dyn Any")                    # not behind a pointer
+
+
 def test_relation_syntax_casts_address_of_and_pointer_difference():
     from semadapt.mtypes.refine_logic import parse, show
     assert show(parse("ch' == (unsigned char)ch")) == "(ch' == (unsigned char)ch)"
