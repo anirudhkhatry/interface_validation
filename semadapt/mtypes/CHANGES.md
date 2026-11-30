@@ -1,5 +1,21 @@
 # mtypes checker: changes
 
+## Relations removed: identity types only
+
+A slot's Rust value is its C value. A relation other than identity (`x' == x`), `len_of` (a length a
+slice absorbs), parameter groups, `"signature"`, struct relations / invariants, `requires` and `enums`
+make a proposal invalid ("not supported: nothing checks them"), and the propose prompt offers identity
+types only (a C (pointer, length) pair is a slice and a `usize`; `fn` types match C function pointers
+one for one). Removed: `relations.py` (the relation parser, `type_layer_doc`), the slots whose flows a
+relation left unchecked ("relations off" opaque statements), the relation grammar of the invalid
+feedback, `Proposal.refined/absorbed/field_len`. Kept: `csem.relation_formula`, which the checker uses
+for its own value sets (a wrapping integer `v' == v % 256`). For one run the relations were a switch
+(`--no-relations`); the main run, eval/mtypes_types_no_relations (98/100, every accepted proposal checked
+in full), was made with it, and today's checker gives its verdicts, reports, prompts and feedback
+unchanged. The 99/100 run with relations (eval/mtypes_types_null_rules_full, below) was removed from the
+tree. Stage 2 (counterfactual_tests) read a slice's length from `len_of`: without it, a slice parameter
+is not recordable (tests marked xfail; pending).
+
 ## Branch `mtypes-ablation`: only the checker of the 99/100 run (eval/mtypes_types_null_rules_full)
 
 The branch keeps only what that run used: the type layer with every addition of the rules deck, rule

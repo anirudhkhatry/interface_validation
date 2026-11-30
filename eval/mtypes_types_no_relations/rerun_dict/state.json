@@ -1,0 +1,981 @@
+{
+ "round": 11,
+ "handle": null,
+ "projects": {
+  "dict": {
+   "status": "rejected",
+   "next": "# C source\n/* Front-end shim (not part of dict). The checker's declaration front end (cfront) parses the\n * sources without their #include lines and has no <stdarg.h> macros, so `va_arg(ap, void *)` is a\n * syntax error there and the whole file is rejected. These definitions exist only for that parse\n * (they make the variadic helpers parse; cfront then skips them as unsupported). CBMC defines\n * __CPROVER__, so the harness sees none of this and compiles the real dict.c with <stdarg.h>. */\n#ifndef __CPROVER__\ntypedef int wchar_t;               /* <wchar.h> */\n#define va_start(ap, last) ((void)0)\n#define va_end(ap) ((void)0)\n#define va_arg(ap, T) (*(T *)(ap))\n#endif\n#ifndef __DICT_H__\n#define __DICT_H__\n\n#include <stdio.h>\n#include <errno.h>\n#include <wchar.h>\n#include <assert.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n\ntypedef enum\n{\n    DICT_CHAR,     // char\n    DICT_WCHAR,    // wchar_t\n    DICT_I32,      // int32_t\n    DICT_U32,      // uint32_t\n    DICT_F32,      // float\n    DICT_I64,      // int64_t\n    DICT_U64,      // uint64_t\n    DICT_F64,      // double\n    DICT_PTR,      // void*\n    DICT_STR,      // char*\n    DICT_STRUCT,   // struct\n} dict_type_t;\n\ntypedef void (*dict_deep_copy)( void* dest, const void* src );      // if not specified, memcpy will be performed for DICT_STRUCT, strdup will be performed for DICT_STR, shallow copy for all others\ntypedef void (*dict_desctructor)( void* ptr );                      // needs to be specified if has inner allocation\n\ntypedef int (*dict_cmpr)( const void* ptr1, const void* ptr2 );     // used to compare if key is equal, return 0 if equal. \ntypedef uint64_t (*dict_hash)( const void* ptr );                   // return the hash code of the type. Two equal object should return the same code. \n\ntypedef void* (*dict_malloc)( size_t size );                        // malloc for custom allocator\ntypedef void  (*dict_free)( void* ptr );                            // free for custom alloc\n\ntypedef struct\n{\n    dict_malloc    malloc;      // must be provided if a custom allocator is desired\n    dict_free      free;        // not necessary, because things like an arena alloc may not have a free function\n} dict_alloc_t;\n\ntypedef struct\n{\n    dict_type_t         type;\n    size_t              size;\n    dict_deep_copy      copy;   // if not provided, memcpy for DICT_STRUCT, and strdup for DICT_STR, shallow copy for DICT_PTR. \n    dict_desctructor    free;   // only needed if copy is provided\n    dict_hash           hash;\n    dict_cmpr           cmpr;\n} dict_key_attr_t;\n\ntypedef struct\n{\n    size_t              size;\n    dict_desctructor    free;   // free the inside alloation, the value address space is managed by the library. \n} dict_val_attr_t;\n\ntypedef struct\n{\n    dict_key_attr_t     key;    // key attribute\n    dict_val_attr_t     val;    // val attribute\n    dict_alloc_t        alloc;  // cumstom alloc set for dict\n} dict_args_t;\n\ntypedef struct dict dict_t;\n\n\n// function\ndict_t*     dict_create( dict_args_t args );                                    // dictionary constructor, return a pointer of `dict_t`\ndict_t*     dict_new( dict_type_t key_type, size_t key_size, size_t val_size ); // dictionary constructor, return a pointer of `dict_t`. Easier to use, but with less control. \nvoid        dict_destroy( dict_t* dict );                                       // dictionary destructor. Free the memory used by dict, also free each key and value if destructor provided. \nvoid*       dict_get( dict_t* dict, /* T key */... );                           // for DICT_STRUCT, pass in the address of the struct. Return the address of `val` to the corresponding `key`. Create new key-val pair if the input key was not in the dictionary. \nbool        dict_remove( dict_t* dict, /* T key */... );                        // for DICT_STRUCT, pass in the address of the struct. Return true if key deleted and it was in the dict. \nbool        dict_has( const dict_t* dict, /* T key */... );                     // for DICT_STRUCT, pass in the address of the struct. Return true if key is in the dict. \nsize_t      dict_len( const dict_t* dict );                                     // return the total amount of pairs exist in the dict\nconst void* dict_key( const dict_t* dict, size_t* size );                       // return an array contains all the keys of the dict unordered. The array is allocated by `alloc.malloc` if specified, otherwise libc malloc is used. Don't change the key in the array since shallow copy is used. \nvoid*       dict_serialize( const dict_t* dict, size_t* bytes );                // return the pointer to the encoded data, allocated using specified `malloc`. \ndict_t*     dict_deserialize( dict_args_t args, const void* data );             // this function does not free `data`, you still need to free `data` if necessary. \n\n\n\n// dict_create_args( dict_key_attr_t key, dict_key_attr_t val, dict_alloc_t alloc )\n// .key = { .type, .size, .copy, .free, .hash, .cmpr }\n// .val = { .size, .free }\n// .alloc = { .malloc, .free }\n#define dict_create_args( ... )                     dict_create( (dict_args_t) { __VA_ARGS__ } )\n\n\n#endif  // __DICT_H__\n\n\n#define DEFAULT_MOD     8\n#define DEFAULT_STEP    2\n#define HASH_BASE       256LLU\n#define HASH_MOD        1000000007LLU\n#define ASSERT_MEM(x)   if(x==NULL){fprintf(stderr,\"[ERRO]: out of memory.\\n\");exit(1);}\n\ntypedef struct dict_elem dict_elem_t;\nstruct dict_elem\n{\n    uint64_t        code;\n    dict_elem_t*    prev;\n    dict_elem_t*    next;\n    char            key[];\n};\n\ntypedef struct dict_list\n{\n    size_t          size;\n    dict_elem_t*    head;\n    dict_elem_t*    tail;\n} dict_list_t;\n\nstruct dict\n{\n    dict_key_attr_t     key;\n    dict_val_attr_t     val;\n    dict_alloc_t        alloc;\n    size_t              mod;\n    dict_list_t*        list;\n    void*               key_temp;\n};\n\n\nstatic inline bool dict_reshape( dict_t* restrict dict, size_t step )\n{\n    size_t old_size = dict->mod;\n    size_t new_size = old_size * step * DEFAULT_STEP;\n\n    dict_list_t* old_list = dict->list;\n    dict_list_t* new_list = dict->alloc.malloc( sizeof (dict_list_t) * new_size );\n\n    if ( new_list == NULL ) return false;\n\n    dict->mod   = new_size;\n    dict->list  = new_list;\n\n    memset( dict->list, 0, sizeof (dict_list_t) * new_size );\n\n    dict_elem_t* curr;\n    dict_elem_t* next;\n    uint64_t index;\n    for ( size_t i = 0; i < old_size; i++ )\n    {\n        curr = old_list[i].head;\n        while ( curr != NULL )\n        {\n            next    = curr->next;\n            index   = curr->code % new_size;\n            \n            if ( new_list[ index ].head == NULL )\n            {\n                new_list[ index ].head = new_list[ index ].tail = curr;\n                curr->prev = NULL;\n            }\n            else\n            {\n                new_list[ index ].tail->next = curr;\n                new_list[ index ].tail = curr;\n                curr->prev = new_list[ index ].tail;\n            }\n            new_list[ index ].size++;\n            curr = next;\n        }\n    }\n\n    for ( size_t i = 0; i < new_size; i++ )\n    {\n        new_list[i].tail->next = NULL;\n    }\n\n    if ( dict->alloc.free != NULL )\n    {\n        dict->alloc.free( old_list );\n    }\n\n    return true;\n}\n\n\nstatic inline void* dict_get_key( const dict_t* restrict dict, va_list ap )\n{\n    void* key = dict->key_temp;\n    if ( dict->key.copy != NULL )\n    {\n        void* data = va_arg( ap, void* );\n        dict->key.copy( key, data );\n    }\n    else\n    {\n        switch ( dict->key.type )\n        {\n            case DICT_CHAR:         *(char*)        key = va_arg( ap, int );            break;\n            case DICT_WCHAR:        *(wchar_t*)     key = va_arg( ap, int );            break;\n            case DICT_I32:          *(int32_t*)     key = va_arg( ap, int32_t );        break;\n            case DICT_U32:          *(uint32_t*)    key = va_arg( ap, uint32_t );       break;\n            case DICT_F32:          *(float*)       key = va_arg( ap, double );         break;\n            case DICT_I64:          *(int64_t*)     key = va_arg( ap, int64_t );        break;\n            case DICT_U64:          *(uint64_t*)    key = va_arg( ap, uint64_t );       break;\n            case DICT_F64:          *(double*)      key = va_arg( ap, double );         break;\n            case DICT_PTR:          *(void**)       key = va_arg( ap, void* );          break;\n            case DICT_STR:\n            {\n                char* str = va_arg( ap, char* );\n                *(char**) key = dict->alloc.malloc( strlen(str) + 1 );\n                ASSERT_MEM( *(char**) key );\n                strcpy( *(char**) key, str );\n                break;\n            }\n            case DICT_STRUCT:\n            {\n                void* data = va_arg( ap, void* );\n                memcpy( key, data, dict->key.size );\n                break;\n            }\n            default:                fprintf( stderr, \"[ERRO]: illegal type.\\n\" );       exit(1);\n        }\n    }\n    return key;\n}\n\n\nstatic inline uint64_t dict_get_hash( const dict_t* restrict dict, void* restrict key )\n{\n    uint64_t code = 0;\n    if ( dict->key.hash != NULL )\n    {\n        code = dict->key.hash( key );\n    }\n    else\n    {\n        size_t length;\n        switch ( dict->key.type )\n        {\n            case DICT_CHAR:         code = *(char*)     key;    break;\n            case DICT_WCHAR:        code = *(wchar_t*)  key;    break;\n            case DICT_I32:          code = *(int32_t*)  key;    break;\n            case DICT_U32:          code = *(uint32_t*) key;    break;\n            case DICT_F32:          code = *(float*)    key;    break;\n            case DICT_I64:          code = *(int64_t*)  key;    break;\n            case DICT_U64:          code = *(uint64_t*) key;    break;\n            case DICT_F64:          code = *(double*)   key;    break;\n            case DICT_PTR:\n            {\n                code = *(uintptr_t*) key;\n                break;\n            }\n            case DICT_STR:          \n                length = strlen( *(char**) key );\n                for ( size_t i = 0; i < length; i++ )\n                {\n                    code = ( code * HASH_BASE + ( *(char**) key )[i] ) % HASH_MOD;\n                }\n                break;\n            case DICT_STRUCT:\n                length = dict->key.size;\n                for ( size_t i = 0; i < length; i++ )\n                {\n                    code = ( code * HASH_BASE + ( (char*) key )[i] ) % HASH_MOD;\n                }\n                break;\n            default:\n            {\n                fprintf( stderr, \"[ERRO]: illegal type.\\n\" );\n                exit(1);\n            }\n        }\n    }\n    return code;\n}\n\n\nstatic inline void dict_free_key( const dict_t* restrict dict, void* restrict key )\n{\n    if ( dict->key.copy != NULL && dict->key.free != NULL )\n    {\n        dict->key.free( key );\n    }\n    else if ( dict->key.type == DICT_STR )\n    {\n        dict->alloc.free( *(char**) key );\n    }\n}\n\n\nstatic inline void dict_free_val( const dict_t* restrict dict, void* restrict val )\n{\n    if ( dict->val.free != NULL )\n    {\n        dict->val.free( val );\n    }\n}\n\n\nstatic inline void dict_free_node( const dict_t* restrict dict, dict_elem_t* restrict node )\n{\n    if ( dict->alloc.free != NULL )\n    {\n        dict->alloc.free( node );\n    }\n}\n\n\nstatic inline void dict_delete_node( dict_list_t* restrict list, dict_elem_t* restrict curr )\n{\n    if ( curr == list->head )\n    {\n        list->head = curr->next;\n    }\n    if ( curr == list->tail )\n    {\n        list->tail = curr->prev;\n    }\n    if ( curr->prev != NULL )\n    {\n        curr->prev->next = curr->next;\n    }\n    if ( curr->next != NULL )\n    {\n        curr->next->prev = curr->prev;\n    }\n    list->size--;\n}\n\n\ndict_t* dict_create( dict_args_t args )\n{\n    size_t key_size;\n    switch ( args.key.type )\n    {\n        case DICT_CHAR:    key_size = sizeof ( char );                      break;\n        case DICT_WCHAR:   key_size = sizeof ( wchar_t );                   break;\n        case DICT_I32:     key_size = sizeof ( int32_t );                   break;\n        case DICT_U32:     key_size = sizeof ( uint32_t );                  break;\n        case DICT_F32:     key_size = sizeof ( float );                     break;\n        case DICT_I64:     key_size = sizeof ( int64_t );                   break;\n        case DICT_U64:     key_size = sizeof ( uint64_t );                  break;\n        case DICT_F64:     key_size = sizeof ( double );                    break;\n        case DICT_PTR:     key_size = sizeof ( void* );                     break;\n        case DICT_STR:     key_size = sizeof ( char* );                     break;\n        case DICT_STRUCT:  \n        {\n            key_size = ( args.key.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );\n            break;\n        }\n        default:           fprintf( stderr, \"[ERRO]: illegal type.\\n\" );    exit(1);\n    }\n\n    size_t val_size = ( args.val.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );\n\n    dict_t* dict = NULL;\n    if ( args.alloc.malloc != NULL )\n    {\n        dict = args.alloc.malloc( sizeof (dict_t) );\n        ASSERT_MEM( dict );\n        dict->alloc = args.alloc;\n    }\n    else\n    {\n        dict = malloc( sizeof (dict_t) );\n        ASSERT_MEM( dict );\n        dict->alloc = (dict_alloc_t)\n        {\n            .malloc = malloc,\n            .free   = free,\n        };\n    }\n\n    dict->key = args.key;\n    dict->key.size = key_size;\n\n    dict->val = args.val;\n    dict->val.size = val_size;\n\n    dict->key_temp = dict->alloc.malloc( dict->key.size );\n    ASSERT_MEM( dict->key_temp );\n\n    dict->mod   = DEFAULT_MOD;\n    dict->list  = dict->alloc.malloc( sizeof (dict_list_t) * dict->mod );\n    ASSERT_MEM( dict->list );\n    memset( dict->list, 0, sizeof (dict_list_t) * dict->mod );\n\n    return dict;\n}\n\n\ndict_t* dict_new( dict_type_t key_type, size_t key_size, size_t val_size )\n{\n    return dict_create( (dict_args_t)\n    {\n        .key = (dict_key_attr_t)\n        {\n            .type = key_type,\n            .size = key_size,\n        },\n        .val = (dict_val_attr_t)\n        {\n            .size = val_size,\n        },\n        .alloc = (dict_alloc_t) { 0 },\n    });\n}\n\n\nvoid dict_destroy( dict_t* restrict dict )\n{\n    for ( size_t i = 0; i < dict->mod; i++ )\n    {\n        dict_elem_t* curr = dict->list[i].head;\n        dict_elem_t* next;\n        while ( curr != NULL )\n        {\n            next = curr->next;\n            \n            dict_free_key( dict, curr->key );\n            if ( dict->val.size != 0 )\n            {\n                dict_free_val( dict, curr->key + dict->key.size );\n            }\n            dict_free_node( dict, curr );\n\n            curr = next;\n        }\n    }\n\n    if ( dict->alloc.free != NULL )\n    {\n        dict->alloc.free( dict->key_temp );\n        dict->alloc.free( dict->list );\n        dict->alloc.free( dict );\n        dict = NULL;\n    }\n}\n\n\nvoid* dict_get( dict_t* restrict dict, ... )\n{\n    va_list ap;\n    va_start( ap, dict );\n\n    // get the key\n    void* key = dict_get_key( dict, ap );\n\n    va_end(ap);\n\n    // get hash code\n    uint64_t code = dict_get_hash( dict, key );\n\n    // get into the linked list\n    size_t index = code % dict->mod;\n    for ( dict_elem_t* curr = dict->list[ index ].head; curr != NULL; curr = curr->next )\n    {\n        if ( curr->code != code ) continue;\n        if ( dict->key.cmpr != NULL )\n        {\n            if ( dict->key.cmpr( curr->key, key ) == 0 )\n            {\n                dict_free_key( dict, key );\n                return curr->key + dict->key.size;\n            }\n        }\n        else\n        {\n            switch ( dict->key.type )\n            {\n                case DICT_CHAR:\n                case DICT_WCHAR:\n                case DICT_I32:\n                case DICT_U32:\n                case DICT_F32:\n                case DICT_I64:\n                case DICT_U64:\n                case DICT_F64:\n                case DICT_PTR:\n                case DICT_STRUCT:\n                {\n                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )\n                    {\n                        dict_free_key( dict, key );\n                        return curr->key + dict->key.size;\n                    }\n                    break;\n                }\n                case DICT_STR:\n                {\n                    if ( strcmp( *(char**) curr->key, *(char**) key ) == 0 )\n                    {\n                        dict_free_key( dict, key );\n                        return curr->key + dict->key.size;\n                    }\n                    break;\n                }\n                default:\n                {\n                    fprintf( stderr, \"[ERRO]: illegal type.\\n\" );\n                    exit(1);\n                }\n            }\n        }\n    }\n\n    // doesn't already appear in the list\n    dict_elem_t* elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );\n    ASSERT_MEM( elem );\n    *elem = (dict_elem_t)\n    {\n        .code   = code,\n        .prev   = dict->list[ index ].tail,\n    };\n    memcpy( elem->key, key, dict->key.size );\n    memset( elem->key + dict->key.size, 0, dict->val.size );\n    if ( dict->list[ index ].size == 0 )\n    {\n        dict->list[ index ].head = dict->list[ index ].tail = elem;\n    }\n    else\n    {\n        dict->list[ index ].tail->next = elem;\n        dict->list[ index ].tail = elem;\n    }\n    if ( dict->list[ index ].size++ > dict->mod )\n    {\n        if ( dict_reshape( dict, 1 ) == false )\n        {\n            return NULL;\n        }\n    }\n    return elem->key + dict->key.size;\n}\n\n\nbool dict_remove( dict_t* restrict dict, ... )\n{\n    va_list ap;\n    va_start( ap, dict );\n\n    // get the key\n    void* key = dict_get_key( dict, ap );\n\n    va_end(ap);\n\n    // get hash code\n    uint64_t code = dict_get_hash( dict, key );\n\n    // get into the linked list\n    size_t index = code % dict->mod;\n    for ( dict_elem_t* curr = dict->list[ index ].head; curr != NULL; curr = curr->next )\n    {\n        if ( curr->code != code ) continue;\n        if ( dict->key.cmpr != NULL )\n        {\n            if ( dict->key.cmpr( curr->key, key ) == 0 )\n            {\n                // redirect node\n                dict_free_key( dict, key );\n                dict_delete_node( &dict->list[ index ], curr );\n                // delete key and val and node\n                dict_free_key( dict, curr->key );\n                dict_free_val( dict, curr->key + dict->key.size );\n                dict_free_node( dict, curr );\n                return true;\n            }\n        }\n        else\n        {\n            switch ( dict->key.type )\n            {\n                case DICT_CHAR:\n                case DICT_WCHAR:\n                case DICT_I32:\n                case DICT_U32:\n                case DICT_F32:\n                case DICT_I64:\n                case DICT_U64:\n                case DICT_F64:\n                case DICT_PTR:\n                case DICT_STRUCT:\n                {\n                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )\n                    {\n                        // redirect node\n                        dict_free_key( dict, key );\n                        dict_delete_node( &dict->list[ index ], curr );\n                        // delete key and val and node\n                        dict_free_key( dict, curr->key );\n                        dict_free_val( dict, curr->key + dict->key.size );\n                        dict_free_node( dict, curr );\n                        return true;\n                    }\n                    break;\n                }\n                case DICT_STR:\n                {\n                    if ( strcmp( curr->key, key ) == 0 )\n                    {\n                        // redirect node\n                        dict_free_key( dict, key );\n                        dict_delete_node( &dict->list[ index ], curr );\n                        // delete key and val and node\n                        dict_free_key( dict, curr->key );\n                        dict_free_val( dict, curr->key + dict->key.size );\n                        dict_free_node( dict, curr );\n                        return true;\n                    }\n                    break;\n                }\n                default:\n                {\n                    fprintf( stderr, \"[ERRO]: illegal type.\\n\" );\n                    exit(1);\n                }\n            }\n        }\n    }\n\n    // doesn't already appear in the list\n    dict_free_key( dict, key );\n    return false;\n}\n\n\nbool dict_has( const dict_t* restrict dict, ... )\n{\n    va_list ap;\n    va_start( ap, dict );\n\n    void* key = dict_get_key( dict, ap );\n\n    va_end(ap);\n\n    uint64_t code = dict_get_hash( dict, key );\n\n    // get into the linked list\n    size_t index = code % dict->mod;\n    for ( dict_elem_t* curr = dict->list[ index ].head; curr != NULL; curr = curr->next )\n    {\n        if ( curr->code != code ) continue;\n        if ( dict->key.cmpr != NULL )\n        {\n            if ( dict->key.cmpr( curr->key, key ) == 0 )\n            {\n                return true;\n            }\n        }\n        else\n        {\n            switch ( dict->key.type )\n            {\n                case DICT_CHAR:\n                case DICT_WCHAR:\n                case DICT_I32:\n                case DICT_U32:\n                case DICT_F32:\n                case DICT_I64:\n                case DICT_U64:\n                case DICT_F64:\n                case DICT_PTR:\n                case DICT_STRUCT:\n                {\n                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )\n                    {\n                        dict_free_key( dict, key );\n                        return true;\n                    }\n                    break;\n                }\n                case DICT_STR:\n                {\n                    if ( strcmp( curr->key, key ) == 0 )\n                    {\n                        dict_free_key( dict, key );\n                        return true;\n                    }\n                    break;\n                }\n                default:\n                {\n                    fprintf( stderr, \"[ERRO]: illegal type.\\n\" );\n                    exit(1);\n                }\n            }\n        }\n    }\n\n    // doesn't already appear in the list\n    dict_free_key( dict, key );\n    return false;\n}\n\n\nsize_t dict_len( const dict_t* restrict dict )\n{\n    size_t size = 0;\n    for ( size_t i = 0; i < dict->mod; i++ )\n    {\n        size += dict->list[i].size;\n    }\n    return size;\n}\n\n\nconst void* dict_key( const dict_t* restrict dict, size_t* restrict size )\n{\n    *size = dict_len( dict );\n\n    if ( *size == 0 )\n    {\n        return NULL;\n    }\n\n    char* arr = dict->alloc.malloc( dict->key.size * (*size) );\n\n    size_t index = 0;\n    for ( size_t i = 0; i < dict->mod; i++ )\n    {\n        for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )\n        {\n            memcpy( arr + ( dict->key.size * index ), curr->key, dict->key.size );\n            if ( index++ == *size ) return arr;\n        }\n    }\n\n    return arr;\n}\n\n\nvoid* dict_serialize( const dict_t* restrict dict, size_t* restrict bytes )\n{\n    size_t space;\n    if ( bytes == NULL )\n    {\n        bytes = &space;\n    }\n\n    // calculate key size and val size\n    uint32_t size = dict_len( dict );\n    uint32_t key_val_size[3] = { dict->key.size, dict->val.size, size };\n    size_t   elem_size = dict->key.type == DICT_STR ? sizeof (uint32_t) + dict->val.size : dict->key.size + dict->val.size;\n\n    // calculate total size\n    if ( dict->key.type == DICT_STR )\n    {\n        *bytes = sizeof (uint32_t) * 3 + size * elem_size;\n    }\n    else\n    {\n        *bytes = sizeof (uint32_t) * 3 + size * elem_size;\n    }\n\n    // calculate key size if string type\n    #ifdef __STDC_NO_VLA__\n        uint32_t* strlen_table;\n        if (dict->key.type == DICT_STR )\n        {\n            strlen_table = dict->alloc.malloc( sizeof (uint32_t) * size );\n            ASSERT_MEM( strlen_table );\n        }\n    #else\n        uint32_t strlen_table[size];\n    #endif  // __STDC_NO_VLA__\n    if ( dict->key.type == DICT_STR )\n    {\n        size_t index = 0;\n        for ( size_t i = 0; i < dict->mod; i++ )\n        {\n            for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )\n            {\n                strlen_table[index] = (uint32_t) strlen( *(char**) curr->key );\n                *bytes += strlen_table[index];\n                index++;\n            }\n        }\n    }\n\n\n    // allocate memory\n    void* data = dict->alloc.malloc( *bytes );\n    if ( data == NULL )\n    {\n        *bytes = 0;\n        return NULL;\n    }\n    char* ptr = data;\n\n    // store header\n    memcpy( ptr, key_val_size, sizeof (uint32_t) * 3 );\n    ptr += sizeof (uint32_t) * 3;\n\n    // store individual items\n    if ( dict->key.type == DICT_STR )\n    {\n        size_t index = 0;\n        char* str_ptr = ptr + size * elem_size;\n        for ( size_t i = 0; i < dict->mod; i++ )\n        {\n            for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )\n            {\n                memcpy( ptr, &strlen_table[index], sizeof (uint32_t) );\n                ptr += sizeof (uint32_t);\n                memcpy( ptr, curr->key + dict->key.size, dict->val.size );\n                ptr += dict->val.size;\n                memcpy( str_ptr, *(char**) curr->key, strlen_table[index] );\n                str_ptr += strlen_table[index];\n                index++;\n            }\n        }\n    }\n    else\n    {\n        for ( size_t i = 0; i < dict->mod; i++ )\n        {\n            for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )\n            {\n                memcpy( ptr, curr->key, elem_size );\n                ptr += elem_size;\n            }\n        }\n    }\n\n    // clean up memory allocation\n    #ifdef __STDC_NO_VLA__\n        if ( dict->key.type != DICT_STR && dict->alloc.free != NULL )\n        {\n            dict->alloc.free( strlen_table );\n        }\n    #endif  // __STDC_NO_VLA__\n\n    return data;\n}\n\n\ndict_t* dict_deserialize( dict_args_t args, const void* restrict data )\n{\n    const char* ptr = data;\n    uint32_t key_val_size[3];\n    memcpy( key_val_size, ptr, sizeof (uint32_t) * 3 );\n    ptr += sizeof (uint32_t) * 3;\n\n    size_t key_size;\n    switch ( args.key.type )\n    {\n        case DICT_CHAR:    key_size = sizeof ( char );                      break;\n        case DICT_WCHAR:   key_size = sizeof ( wchar_t );                   break;\n        case DICT_I32:     key_size = sizeof ( int32_t );                   break;\n        case DICT_U32:     key_size = sizeof ( uint32_t );                  break;\n        case DICT_F32:     key_size = sizeof ( float );                     break;\n        case DICT_I64:     key_size = sizeof ( int64_t );                   break;\n        case DICT_U64:     key_size = sizeof ( uint64_t );                  break;\n        case DICT_F64:     key_size = sizeof ( double );                    break;\n        case DICT_PTR:     key_size = sizeof ( void* );                     break;\n        case DICT_STR:     key_size = sizeof ( char* );                     break;\n        case DICT_STRUCT:\n        {\n            key_size = ( args.key.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );\n            break;\n        }\n        default:           fprintf( stderr, \"[ERRO]: illegal type.\\n\" );    exit(1);\n    }\n\n    size_t val_size = ( args.val.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );\n\n    if ( key_size != key_val_size[0] )\n    {\n        fprintf( stderr, \"[ERRO]: key type conflict, data corrupted.\\n\" );\n        return NULL;\n    }\n\n    if ( val_size != key_val_size[1] )\n    {\n        fprintf( stderr, \"[ERRO]: val type conflict, data corrupted.\\n\" );\n        return NULL;\n    }\n\n    dict_t* dict = NULL;\n    if ( args.alloc.malloc != NULL )\n    {\n        dict = args.alloc.malloc( sizeof (dict_t) );\n        ASSERT_MEM( dict );\n        dict->alloc = args.alloc;\n    }\n    else\n    {\n        dict = malloc( sizeof (dict_t) );\n        ASSERT_MEM( dict );\n        dict->alloc = (dict_alloc_t)\n        {\n            .malloc = malloc,\n            .free   = free,\n        };\n    }\n\n    dict->key = args.key;\n    dict->key.size = key_size;\n\n    dict->val = args.val;\n    dict->val.size = val_size;\n\n    dict->key_temp = dict->alloc.malloc( dict->key.size );\n    ASSERT_MEM( dict->key_temp );\n\n    dict->mod = DEFAULT_MOD;\n    dict->list  = dict->alloc.malloc( sizeof (dict_list_t) * dict->mod );\n    ASSERT_MEM( dict->list );\n    memset( dict->list, 0, sizeof (dict_list_t) * dict->mod );\n\n    // assign all the values\n    size_t elem_size = dict->key.type == DICT_STR ? sizeof (uint32_t) + dict->val.size : dict->key.size + dict->val.size;\n    size_t index;\n    uint64_t code;\n    dict_elem_t* elem;\n    if ( dict->key.type == DICT_STR )\n    {\n        const char* str_ptr = ptr + key_val_size[2] * elem_size;\n        for ( size_t i = 0; i < key_val_size[2]; i++ )\n        {\n            elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );\n            ASSERT_MEM( elem );\n            // copy string\n            *(char**) elem->key = dict->alloc.malloc( *(uint32_t*) ptr + 1 );\n            ASSERT_MEM( elem->key );\n            memcpy( *(char**) elem->key, str_ptr, *(uint32_t*) ptr );\n            ( *(char**) elem->key )[ *(uint32_t*) ptr ] = 0;\n            str_ptr += *(uint32_t*) ptr;\n            ptr += sizeof (uint32_t);\n            memcpy( elem->key + dict->key.size, ptr, dict->val.size );\n            ptr += dict->val.size;\n            code = dict_get_hash( dict, elem->key );\n            elem->code = code;\n            index = code % dict->mod;\n            elem->prev = dict->list[index].tail;\n            elem->next = NULL;\n            if ( dict->list[index].size++ == 0 )\n            {\n                dict->list[index].head = dict->list[index].tail = elem;\n            }\n            else \n            {\n                dict->list[index].tail->next = elem;\n                dict->list[index].tail = elem;\n            }\n        }\n    }\n    else \n    {\n        for ( size_t i = 0; i < key_val_size[2]; i++ )\n        {\n            elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );\n            ASSERT_MEM( elem );\n            memcpy( elem->key, ptr, elem_size );\n            ptr += elem_size;\n            code = dict_get_hash( dict, elem->key );\n            elem->code = code;\n            index = code % dict->mod;\n            elem->prev = dict->list[index].tail;\n            elem->next = NULL;\n            if ( dict->list[index].size++ == 0 )\n            {\n                dict->list[index].head = dict->list[index].tail = elem;\n            }\n            else\n            {\n                dict->list[index].tail->next = elem;\n                dict->list[index].tail = elem;\n            }\n        }\n    }\n\n    size_t max = 0;\n    for ( size_t i = 0; i < dict->mod; i++ )\n    {\n        if ( dict->list[i].size > max )\n        {\n            max = dict->list[i].size;\n        }\n    }\n\n    if ( max <= DEFAULT_MOD ) return dict;\n    max /= DEFAULT_MOD;\n    if ( dict_reshape( dict, max ) == false )\n    {\n        return NULL;\n    }\n    return dict;\n}\n\n# Slots to type\ndict_reshape(dict: struct dict*, step: size_t) -> bool\n  locals: curr: struct dict_elem*, i: size_t, i_2: size_t, index: size_t, new_list: struct dict_list*, new_size: size_t, next: struct dict_elem*, old_list: struct dict_list*, old_size: size_t\ndict_get_key(dict: const struct dict*, ap: void*) -> void*\n  locals: data: void*, key: void*\ndict_get_hash(dict: const struct dict*, key: void*) -> size_t\n  locals: code: size_t\ndict_free_key(dict: const struct dict*, key: void*) -> void\ndict_free_val(dict: const struct dict*, val: void*) -> void\ndict_free_node(dict: const struct dict*, node: struct dict_elem*) -> void\ndict_delete_node(list: struct dict_list*, curr: struct dict_elem*) -> void\ndict_create(args: dict_args_t) -> struct dict*  [public]\n  locals: dict: struct dict*, key_size: size_t, val_size: size_t\ndict_new(key_type: int, key_size: size_t, val_size: size_t) -> struct dict*  [public]\ndict_destroy(dict: struct dict*) -> void  [public]\n  locals: curr: struct dict_elem*, i: size_t, next: struct dict_elem*\ndict_get(dict: struct dict*) -> void*  [public]\n  locals: ap: void*, code: size_t, curr: struct dict_elem*, elem: struct dict_elem*, index: size_t, key: void*\ndict_remove(dict: struct dict*) -> bool  [public]\n  locals: ap: void*, code: size_t, curr: struct dict_elem*, index: size_t, key: void*\ndict_has(dict: const struct dict*) -> bool  [public]\n  locals: ap: void*, code: size_t, curr: struct dict_elem*, index: size_t, key: void*\ndict_len(dict: const struct dict*) -> size_t  [public]\n  locals: i: size_t, size: size_t\ndict_key(dict: const struct dict*, size: size_t*) -> const void*  [public]\n  locals: arr: char*\ndict_serialize(dict: const struct dict*, bytes: size_t*) -> void*  [public]\n  locals: data: void*, elem_size: size_t, index: size_t, key_val_size: unsigned*, size: unsigned, space: size_t, strlen_table: unsigned*\ndict_deserialize(args: dict_args_t, data: const void*) -> struct dict*  [public]\n  locals: code: size_t, dict: struct dict*, elem: struct dict_elem*, i_3: size_t, index: size_t, key_size: size_t, max: size_t, val_size: size_t\n\n# C structs whose fields the functions use (fields to type marked *)\nstruct dict { *key: dict_key_attr_t, *val: dict_val_attr_t, *alloc: dict_alloc_t, *mod: size_t, *list: struct dict_list*, *key_temp: void* }\nstruct dict_alloc_t { *malloc: void*(*)(size_t), *free: void(*)(void*) }\nstruct dict_args_t { *key: dict_key_attr_t, *val: dict_val_attr_t, *alloc: dict_alloc_t }\nstruct dict_elem { *code: size_t, *prev: struct dict_elem*, *next: struct dict_elem*, *key: char* }\nstruct dict_key_attr_t { *type: int, *size: size_t, *copy: void(*)(void*, const void*), *free: void(*)(void*), *hash: size_t(*)(const void*), *cmpr: int(*)(const void*, const void*) }\nstruct dict_list { *size: size_t, *head: struct dict_elem*, *tail: struct dict_elem* }\nstruct dict_val_attr_t { *size: size_t, *free: void(*)(void*) }\n\n[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.\n\nPropose a migration type for every slot below: each function's parameters and\nresult, each listed local, and the fields of the C structs the functions use. A type is a Rust type\nrelated to the C value by identity: integers (\"i32\", \"usize\", ...), \"bool\", \"char\", references and\nowning pointers to the C value's pointee (\"&T\", \"&mut T\", \"Box<T>\", \"Rc<RefCell<T>>\"), slices / vectors / arrays of\nits elements (\"&[u8]\", \"&mut [i32]\", \"Vec<T>\", \"[u8; 16]\"), strings (\"&str\", \"String\"), \"Option<...>\"\nfor a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw\npointers (\"*const T\", \"*mut T\", \"NonNull<T>\"), \"c_void\" and libc types (\"libc::FILE\") make a proposal\ninvalid; a struct that borrows declares its lifetime (\"Reader<'a>\" with \"data\": \"&'a [u8]\"), and a\nborrowed result names the parameter it borrows from when there are several (\"fn f<'a>(a: &'a [u8],\nb: &[u8]) -> &'a [u8]\"). Every slot gets a type only, no relation: its Rust\nvalue is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of\nits own: a C (pointer, length) pair is a slice and a \"usize\" (\"buf\": \"&[u8]\", \"n\": \"usize\"). Map each C struct once:\n  \"structs\": {\"node\": {\"rust\": \"Node\", \"fields\": {\"key\": \"i32\", \"next\": \"Option<Box<Node>>\"}}}\nC code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a\nfunction lists its type parameters, \"generics\": [\"T\"], and uses T in its types (\"&mut [T]\",\n\"fn(&T, &T) -> i32\"); a struct declares them in its name (\"rust\": \"Queue<'a, T>\", \"data\": \"&'a mut [T]\").\nEach call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,\nused as `base + i * width`) has no Rust parameter: {\"size_of\": \"T\"} (as a struct field too).\nAnswer with one JSON object:\n  {\"structs\": {...}, \"functions\": {\"f\": {\"params\": {\"p\": \"T\", \"n\": \"usize\"}, \"ret\": \"T\",\n                                          \"locals\": {\"x\": \"T\"}}}}\n\n# Checker feedback on your previous answer\n\nYour proposal is inconsistent. Each conflict names the constraints and the proposed\ntypes that cannot hold together; change at least one proposed type in each.\n\nConflict 1:\n  In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\nConflict 2:\n  In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\nConflict 3:\n  In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\nConflict 4:\n  In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\nConflict 5:\n  In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)\nConflict 6:\n  In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\nConflict 7:\n  In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\nConflict 8:\n  In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)\nConflict 9:\n  In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)\nConflict 10:\n  In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)\nConflict 11:\n  In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)\nConflict 12:\n  In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)\nConflict 13:\n  In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)\n\nPrevious proposal:\n{\n  \"structs\": {\n    \"dict\": {\n      \"rust\": \"Dict\",\n      \"fields\": {\n        \"key\": \"DictKeyAttr\",\n        \"val\": \"DictValAttr\",\n        \"alloc\": \"DictAlloc\",\n        \"mod\": \"usize\",\n        \"list\": \"Vec<DictList>\",\n        \"key_temp\": \"Vec<u8>\"\n      }\n    },\n    \"dict_alloc_t\": {\n      \"rust\": \"DictAlloc\",\n      \"fields\": {\n        \"malloc\": \"Option<fn(usize) -> Option<Vec<u8>>>\",\n        \"free\": \"Option<fn(Vec<u8>)>\"\n      }\n    },\n    \"dict_args_t\": {\n      \"rust\": \"DictArgs\",\n      \"fields\": {\n        \"key\": \"DictKeyAttr\",\n        \"val\": \"DictValAttr\",\n        \"alloc\": \"DictAlloc\"\n      }\n    },\n    \"dict_elem\": {\n      \"rust\": \"DictElem\",\n      \"fields\": {\n        \"code\": \"usize\",\n        \"prev\": \"Option<std::rc::Weak<std::cell::RefCell<DictElem>>>\",\n        \"next\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"key\": \"Vec<u8>\"\n      }\n    },\n    \"dict_key_attr_t\": {\n      \"rust\": \"DictKeyAttr\",\n      \"fields\": {\n        \"type\": \"i32\",\n        \"size\": \"usize\",\n        \"copy\": \"Option<fn(&mut [u8], &[u8])>\",\n        \"free\": \"Option<fn(&mut [u8])>\",\n        \"hash\": \"Option<fn(&[u8]) -> usize>\",\n        \"cmpr\": \"Option<fn(&[u8], &[u8]) -> i32>\"\n      }\n    },\n    \"dict_list\": {\n      \"rust\": \"DictList\",\n      \"fields\": {\n        \"size\": \"usize\",\n        \"head\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"tail\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\"\n      }\n    },\n    \"dict_val_attr_t\": {\n      \"rust\": \"DictValAttr\",\n      \"fields\": {\n        \"size\": \"usize\",\n        \"free\": \"Option<fn(&mut [u8])>\"\n      }\n    }\n  },\n  \"functions\": {\n    \"dict_reshape\": {\n      \"params\": {\n        \"dict\": \"&mut Dict\",\n        \"step\": \"usize\"\n      },\n      \"ret\": \"bool\",\n      \"locals\": {\n        \"curr\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"i\": \"usize\",\n        \"i_2\": \"usize\",\n        \"index\": \"usize\",\n        \"new_list\": \"Option<Vec<DictList>>\",\n        \"new_size\": \"usize\",\n        \"next\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"old_list\": \"Vec<DictList>\",\n        \"old_size\": \"usize\"\n      }\n    },\n    \"dict_get_key\": {\n      \"generics\": [\n        \"'a\"\n      ],\n      \"params\": {\n        \"dict\": \"&'a mut Dict\",\n        \"ap\": \"&[u8]\"\n      },\n      \"ret\": \"&'a mut [u8]\",\n      \"locals\": {\n        \"data\": \"&[u8]\",\n        \"key\": \"&'a mut [u8]\"\n      }\n    },\n    \"dict_get_hash\": {\n      \"params\": {\n        \"dict\": \"&Dict\",\n        \"key\": \"&[u8]\"\n      },\n      \"ret\": \"usize\",\n      \"locals\": {\n        \"code\": \"usize\"\n      }\n    },\n    \"dict_free_key\": {\n      \"params\": {\n        \"dict\": \"&Dict\",\n        \"key\": \"&mut [u8]\"\n      },\n      \"ret\": \"()\",\n      \"locals\": {}\n    },\n    \"dict_free_val\": {\n      \"params\": {\n        \"dict\": \"&Dict\",\n        \"val\": \"&mut [u8]\"\n      },\n      \"ret\": \"()\",\n      \"locals\": {}\n    },\n    \"dict_free_node\": {\n      \"params\": {\n        \"dict\": \"&Dict\",\n        \"node\": \"std::rc::Rc<std::cell::RefCell<DictElem>>\"\n      },\n      \"ret\": \"()\",\n      \"locals\": {}\n    },\n    \"dict_delete_node\": {\n      \"params\": {\n        \"list\": \"&mut DictList\",\n        \"curr\": \"std::rc::Rc<std::cell::RefCell<DictElem>>\"\n      },\n      \"ret\": \"()\",\n      \"locals\": {}\n    },\n    \"dict_create\": {\n      \"params\": {\n        \"args\": \"DictArgs\"\n      },\n      \"ret\": \"Box<Dict>\",\n      \"locals\": {\n        \"dict\": \"Box<Dict>\",\n        \"key_size\": \"usize\",\n        \"val_size\": \"usize\"\n      }\n    },\n    \"dict_new\": {\n      \"params\": {\n        \"key_type\": \"i32\",\n        \"key_size\": \"usize\",\n        \"val_size\": \"usize\"\n      },\n      \"ret\": \"Box<Dict>\",\n      \"locals\": {}\n    },\n    \"dict_destroy\": {\n      \"params\": {\n        \"dict\": \"Box<Dict>\"\n      },\n      \"ret\": \"()\",\n      \"locals\": {\n        \"curr\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"i\": \"usize\",\n        \"next\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\"\n      }\n    },\n    \"dict_get\": {\n      \"generics\": [\n        \"'a\"\n      ],\n      \"params\": {\n        \"dict\": \"&'a mut Dict\"\n      },\n      \"ret\": \"Option<&'a mut [u8]>\",\n      \"locals\": {\n        \"ap\": \"&[u8]\",\n        \"code\": \"usize\",\n        \"curr\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"elem\": \"std::rc::Rc<std::cell::RefCell<DictElem>>\",\n        \"index\": \"usize\",\n        \"key\": \"&mut [u8]\"\n      }\n    },\n    \"dict_remove\": {\n      \"params\": {\n        \"dict\": \"&mut Dict\"\n      },\n      \"ret\": \"bool\",\n      \"locals\": {\n        \"ap\": \"&[u8]\",\n        \"code\": \"usize\",\n        \"curr\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"index\": \"usize\",\n        \"key\": \"&mut [u8]\"\n      }\n    },\n    \"dict_has\": {\n      \"params\": {\n        \"dict\": \"&mut Dict\"\n      },\n      \"ret\": \"bool\",\n      \"locals\": {\n        \"ap\": \"&[u8]\",\n        \"code\": \"usize\",\n        \"curr\": \"Option<std::rc::Rc<std::cell::RefCell<DictElem>>>\",\n        \"index\": \"usize\",\n        \"key\": \"&mut [u8]\"\n      }\n    },\n    \"dict_len\": {\n      \"params\": {\n        \"dict\": \"&Dict\"\n      },\n      \"ret\": \"usize\",\n      \"locals\": {\n        \"i\": \"usize\",\n        \"size\": \"usize\"\n      }\n    },\n    \"dict_key\": {\n      \"params\": {\n        \"dict\": \"&Dict\",\n        \"size\": \"&mut usize\"\n      },\n      \"ret\": \"Option<Vec<u8>>\",\n      \"locals\": {\n        \"arr\": \"Option<Vec<u8>>\"\n      }\n    },\n    \"dict_serialize\": {\n      \"params\": {\n        \"dict\": \"&Dict\",\n        \"bytes\": \"Option<&mut usize>\"\n      },\n      \"ret\": \"Option<Vec<u8>>\",\n      \"locals\": {\n        \"data\": \"Option<Vec<u8>>\",\n        \"elem_size\": \"usize\",\n        \"index\": \"usize\",\n        \"key_val_size\": \"[u32; 3]\",\n        \"size\": \"u32\",\n        \"space\": \"usize\",\n        \"strlen_table\": \"Vec<u32>\"\n      }\n    },\n    \"dict_deserialize\": {\n      \"params\": {\n        \"args\": \"DictArgs\",\n        \"data\": \"&[u8]\"\n      },\n      \"ret\": \"Option<Box<Dict>>\",\n      \"locals\": {\n        \"code\": \"usize\",\n        \"dict\": \"Box<Dict>\",\n        \"elem\": \"std::rc::Rc<std::cell::RefCell<DictElem>>\",\n        \"i_3\": \"usize\",\n        \"index\": \"usize\",\n        \"key_size\": \"usize\",\n        \"max\": \"usize\",\n        \"val_size\": \"usize\"\n      }\n    }\n  }\n}\n\nAnswer with the full corrected proposal (same JSON format).\n\nOnly these parts may change; everything else is fixed and any change to it is discarded:\n  functions: dict_create, dict_deserialize, dict_destroy, dict_free_node, dict_get, dict_get_key, dict_remove, dict_reshape\n  structs: dict\n# Your previous proposals (oldest first)\n\nEach round: the checker's verdict and findings, and the slots you changed from the round\nbefore. If you are undoing an earlier change, the two conflicts pull one value two ways:\nchange a slot that both of them involve instead.\n\nRound 1: REJECTED\n  checker (30):\n    In dict_delete_node, `curr->prev->next = curr->next` is inconsistent: curr->prev is reached through curr, which is &std::rc::Rc<std::cell::RefCell<DictElem>>: the write needs a mutable reference all the way.\n    In dict_remove, the call `dict_delete_node(&dict->list[index], curr)` is inconsistent: the Some value of curr is a Rc<RefCell<DictElem>>, but dict_delete_node's parameter curr is &std::rc::Rc<std::cell::RefCell<DictElem>>. (DictElem and Rc<RefCell<DictElem>> are incompatible)\n    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_get_key, `dict->key_temp` is inconsistent: field Dict.key_temp is a std::cell::RefCell<Vec<u8>>, but key is a std::cell::RefMut<'a, [u8]>. (RefCell<Vec<u8>> and RefMut<[u8]> are incompatible)\n    ... and 22 more\n\nRound 3: REJECTED\n  changed (13):\n    dict_delete_node.params.curr: \"&std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"\n    dict_get.locals.key: \"std::cell::RefMut<'_, [u8]>\" -> \"&mut [u8]\"\n    dict_get.ret: \"Option<std::cell::RefMut<'a, [u8]>>\" -> \"Option<&'a mut [u8]>\"\n    dict_get_key.locals.key: \"std::cell::RefMut<'a, [u8]>\" -> \"&'a mut [u8]\"\n    dict_get_key.params.dict: \"&'a Dict\" -> \"&'a mut Dict\"\n    dict_get_key.ret: \"std::cell::RefMut<'a, [u8]>\" -> \"&'a mut [u8]\"\n    dict_has.locals.key: \"std::cell::RefMut<'_, [u8]>\" -> \"&mut [u8]\"\n    dict_has.params.dict: \"&Dict\" -> \"&mut Dict\"\n    dict_key.locals.arr: \"Vec<u8>\" -> \"Option<Vec<u8>>\"\n    dict_remove.locals.key: \"std::cell::RefMut<'_, [u8]>\" -> \"&mut [u8]\"\n    dict_reshape.locals.new_list: \"Vec<DictList>\" -> \"Option<Vec<DictList>>\"\n    dict_serialize.locals.data: \"Vec<u8>\" -> \"Option<Vec<u8>>\"\n    struct dict.key_temp: \"std::cell::RefCell<Vec<u8>>\" -> \"Vec<u8>\"\n  checker (13):\n    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)\n    In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)\n    ... and 5 more\n\nRound 4: REJECTED\n  changed (10):\n    dict_create.locals.dict: \"Box<Dict>\" -> \"Option<Vec<u8>>\"\n    dict_deserialize.locals.dict: \"Box<Dict>\" -> \"Option<Vec<u8>>\"\n    dict_deserialize.locals.elem: \"std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"Option<Vec<u8>>\"\n    dict_destroy.params.dict: \"Box<Dict>\" -> \"Vec<u8>\"\n    dict_free_node.params.node: \"std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"Vec<u8>\"\n    dict_get.locals.elem: \"std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"Option<Vec<u8>>\"\n    dict_reshape.locals.new_list: \"Option<Vec<DictList>>\" -> \"Option<Vec<u8>>\"\n    dict_reshape.locals.old_list: \"Vec<DictList>\" -> \"Option<Vec<u8>>\"\n    struct dict.key_temp: \"Vec<u8>\" -> \"Option<Vec<u8>>\"\n    struct dict.list: \"Vec<DictList>\" -> \"Option<Vec<u8>>\"\n  checker (31):\n    In dict_reshape, `old_list[i].head` is inconsistent: old_list[i] is u8, not a pointer, array or struct.\n    In dict_reshape, `new_list[index].head` is inconsistent: new_list[index] is u8, not a pointer, array or struct.\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<u8>>.\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Option<Vec<u8>>, but `dict->alloc.free(old_list)` is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_create, `dict->alloc = args.alloc` is inconsistent: dict is Option<Vec<u8>>, not a struct (it has no field alloc).\n    In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Option<Vec<u8>>.\n    In dict_create, `return dict;` is inconsistent: the Some value of dict is a Vec<u8>, but dict_create's result is a Box<Dict>. (Vec<u8> and Box<Dict> are incompatible)\n    In dict_destroy, `dict->mod` is inconsistent: dict is Vec<u8>, not a struct (it has no field mod).\n    ... and 23 more\n\nRound 5: REJECTED\n  changed (10):\n    dict_create.locals.dict: \"Option<Vec<u8>>\" -> \"Box<Dict>\"\n    dict_deserialize.locals.dict: \"Option<Vec<u8>>\" -> \"Box<Dict>\"\n    dict_deserialize.locals.elem: \"Option<Vec<u8>>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"\n    dict_destroy.params.dict: \"Vec<u8>\" -> \"Box<Dict>\"\n    dict_free_node.params.node: \"Vec<u8>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"\n    dict_get.locals.elem: \"Option<Vec<u8>>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"\n    dict_reshape.locals.new_list: \"Option<Vec<u8>>\" -> \"Option<Vec<DictList>>\"\n    dict_reshape.locals.old_list: \"Option<Vec<u8>>\" -> \"Vec<DictList>\"\n    struct dict.key_temp: \"Option<Vec<u8>>\" -> \"Vec<u8>\"\n    struct dict.list: \"Option<Vec<u8>>\" -> \"Vec<DictList>\"\n  checker (13):\n    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)\n    In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)\n    ... and 5 more\n\nRound 7: REJECTED\n  changed (1):\n    struct dict.key_temp: \"Vec<u8>\" -> \"Option<Vec<u8>>\"\n  checker (13):\n    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)\n    In dict_get_key, `dict->key_temp` is inconsistent: field Dict.key_temp is a Option<Vec<u8>>, but key is &'a mut [u8]. (Option<Vec<u8>> may be None (NULL), but &mut [u8] cannot)\n    In dict_destroy, `dict->alloc.free(dict->key_temp)` is inconsistent: field Dict.key_temp is a Option<Vec<u8>>, but `dict->alloc.free(dict->key_temp)` is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)\n    ... and 5 more\n\nRound 9: REJECTED\n  changed (1):\n    struct dict.key_temp: \"Option<Vec<u8>>\" -> \"Vec<u8>\"\n  checker (13):\n    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)\n    In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)\n    ... and 5 more\n\nRound 11: REJECTED\n  checker (13):\n    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)\n    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)\n    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)\n    In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)\n    In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)\n    ... and 5 more\n",
+   "history": [
+    {
+     "round": 1,
+     "usage": {
+      "completion_tokens": 2751,
+      "prompt_tokens": 9351,
+      "total_tokens": 12102,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 814,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 9348,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop",
+      "cached": true
+     },
+     "cost": 0.0462,
+     "error": null,
+     "checker": "0467af22b05c3047",
+     "hard_violated": 44,
+     "status": "rejected",
+     "cores": 31,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_delete_node",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_key",
+       "dict_free_node",
+       "dict_free_val",
+       "dict_get",
+       "dict_get_hash",
+       "dict_get_key",
+       "dict_has",
+       "dict_key",
+       "dict_remove",
+       "dict_reshape",
+       "dict_serialize"
+      ],
+      [
+       "dict",
+       "dict_elem"
+      ]
+     ]
+    },
+    {
+     "round": 2,
+     "usage": {
+      "completion_tokens": 529,
+      "prompt_tokens": 14474,
+      "total_tokens": 15003,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 287,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 14471,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop",
+      "cached": true
+     },
+     "cost": 0.0342,
+     "error": "unparsable reply: the reply is not a proposal (no \"functions\")",
+     "status": "no proposal"
+    },
+    {
+     "round": 3,
+     "usage": {
+      "completion_tokens": 2173,
+      "prompt_tokens": 14538,
+      "total_tokens": 16711,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 285,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 14535,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0508,
+     "error": null,
+     "discarded_slots": 0,
+     "changed_slots": 13,
+     "total_slots": 105,
+     "checker": "81acd18b2fb47ab2",
+     "hard_violated": 14,
+     "status": "rejected",
+     "cores": 14,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_node",
+       "dict_get",
+       "dict_get_key",
+       "dict_remove",
+       "dict_reshape"
+      ],
+      [
+       "dict"
+      ]
+     ]
+    },
+    {
+     "round": 4,
+     "usage": {
+      "completion_tokens": 2405,
+      "prompt_tokens": 13866,
+      "total_tokens": 16271,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 530,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 13863,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0518,
+     "error": null,
+     "discarded_slots": 0,
+     "changed_slots": 9,
+     "total_slots": 105,
+     "checker": "81acd18b2fb47ab2",
+     "hard_violated": 148,
+     "status": "rejected",
+     "cores": 33,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_delete_node",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_key",
+       "dict_free_node",
+       "dict_free_val",
+       "dict_get",
+       "dict_get_hash",
+       "dict_get_key",
+       "dict_has",
+       "dict_key",
+       "dict_len",
+       "dict_new",
+       "dict_remove",
+       "dict_reshape",
+       "dict_serialize"
+      ],
+      [
+       "dict",
+       "dict_elem",
+       "dict_list"
+      ]
+     ]
+    },
+    {
+     "round": 5,
+     "usage": {
+      "completion_tokens": 2149,
+      "prompt_tokens": 15362,
+      "total_tokens": 17511,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 261,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 15359,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0522,
+     "error": null,
+     "discarded_slots": 0,
+     "changed_slots": 9,
+     "total_slots": 105,
+     "checker": "81acd18b2fb47ab2",
+     "hard_violated": 14,
+     "status": "rejected",
+     "cores": 14,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_node",
+       "dict_get",
+       "dict_get_key",
+       "dict_remove",
+       "dict_reshape"
+      ],
+      [
+       "dict"
+      ]
+     ]
+    },
+    {
+     "round": 6,
+     "usage": {
+      "completion_tokens": 502,
+      "prompt_tokens": 15270,
+      "total_tokens": 15772,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 352,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 15267,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0356,
+     "error": "unparsable reply: the reply is not a proposal (no \"functions\")",
+     "status": "no proposal"
+    },
+    {
+     "round": 7,
+     "usage": {
+      "completion_tokens": 2218,
+      "prompt_tokens": 15334,
+      "total_tokens": 17552,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 328,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 15331,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0528,
+     "error": null,
+     "discarded_slots": 0,
+     "changed_slots": 1,
+     "total_slots": 105,
+     "checker": "81acd18b2fb47ab2",
+     "hard_violated": 14,
+     "status": "rejected",
+     "cores": 14,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_node",
+       "dict_get",
+       "dict_get_key",
+       "dict_remove",
+       "dict_reshape"
+      ],
+      [
+       "dict"
+      ]
+     ]
+    },
+    {
+     "round": 8,
+     "usage": {
+      "completion_tokens": 713,
+      "prompt_tokens": 15820,
+      "total_tokens": 16533,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 437,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 15817,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0388,
+     "error": "unparsable reply: the reply is not a proposal (no \"functions\")",
+     "status": "no proposal"
+    },
+    {
+     "round": 9,
+     "usage": {
+      "completion_tokens": 2193,
+      "prompt_tokens": 15884,
+      "total_tokens": 18077,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 305,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 15881,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0537,
+     "error": null,
+     "discarded_slots": 0,
+     "changed_slots": 1,
+     "total_slots": 105,
+     "checker": "a04c7917a524bec2",
+     "hard_violated": 14,
+     "status": "rejected",
+     "cores": 14,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_node",
+       "dict_get",
+       "dict_get_key",
+       "dict_remove",
+       "dict_reshape"
+      ],
+      [
+       "dict"
+      ]
+     ]
+    },
+    {
+     "round": 10,
+     "usage": {
+      "completion_tokens": 437,
+      "prompt_tokens": 16435,
+      "total_tokens": 16872,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 278,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 16432,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0372,
+     "error": "unparsable reply: the reply is not a proposal (no \"functions\")",
+     "status": "no proposal"
+    },
+    {
+     "round": 11,
+     "usage": {
+      "completion_tokens": 2337,
+      "prompt_tokens": 16499,
+      "total_tokens": 18836,
+      "completion_tokens_details": {
+       "accepted_prediction_tokens": 0,
+       "audio_tokens": 0,
+       "reasoning_tokens": 449,
+       "rejected_prediction_tokens": 0,
+       "text_tokens": null
+      },
+      "prompt_tokens_details": {
+       "audio_tokens": 0,
+       "cache_write_tokens": 16496,
+       "cached_tokens": 0,
+       "image_tokens": null,
+       "text_tokens": null
+      },
+      "finish_reason": "stop"
+     },
+     "cost": 0.0564,
+     "error": null,
+     "discarded_slots": 0,
+     "changed_slots": 0,
+     "total_slots": 105,
+     "checker": "b776790cc94ab4c2",
+     "hard_violated": 14,
+     "status": "rejected",
+     "cores": 14,
+     "errors": 0,
+     "free": [
+      [
+       "dict_create",
+       "dict_deserialize",
+       "dict_destroy",
+       "dict_free_node",
+       "dict_get",
+       "dict_get_key",
+       "dict_remove",
+       "dict_reshape"
+      ],
+      [
+       "dict"
+      ]
+     ]
+    }
+   ],
+   "last_doc": {
+    "structs": {
+     "dict": {
+      "rust": "Dict",
+      "fields": {
+       "key": "DictKeyAttr",
+       "val": "DictValAttr",
+       "alloc": "DictAlloc",
+       "mod": "usize",
+       "list": "Vec<DictList>",
+       "key_temp": "Vec<u8>"
+      }
+     },
+     "dict_alloc_t": {
+      "rust": "DictAlloc",
+      "fields": {
+       "malloc": "Option<fn(usize) -> Option<Vec<u8>>>",
+       "free": "Option<fn(Vec<u8>)>"
+      }
+     },
+     "dict_args_t": {
+      "rust": "DictArgs",
+      "fields": {
+       "key": "DictKeyAttr",
+       "val": "DictValAttr",
+       "alloc": "DictAlloc"
+      }
+     },
+     "dict_elem": {
+      "rust": "DictElem",
+      "fields": {
+       "code": "usize",
+       "prev": "Option<std::rc::Weak<std::cell::RefCell<DictElem>>>",
+       "next": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "key": "Vec<u8>"
+      }
+     },
+     "dict_key_attr_t": {
+      "rust": "DictKeyAttr",
+      "fields": {
+       "type": "i32",
+       "size": "usize",
+       "copy": "Option<fn(&mut [u8], &[u8])>",
+       "free": "Option<fn(&mut [u8])>",
+       "hash": "Option<fn(&[u8]) -> usize>",
+       "cmpr": "Option<fn(&[u8], &[u8]) -> i32>"
+      }
+     },
+     "dict_list": {
+      "rust": "DictList",
+      "fields": {
+       "size": "usize",
+       "head": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "tail": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>"
+      }
+     },
+     "dict_val_attr_t": {
+      "rust": "DictValAttr",
+      "fields": {
+       "size": "usize",
+       "free": "Option<fn(&mut [u8])>"
+      }
+     }
+    },
+    "functions": {
+     "dict_reshape": {
+      "params": {
+       "dict": "&mut Dict",
+       "step": "usize"
+      },
+      "ret": "bool",
+      "locals": {
+       "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "i": "usize",
+       "i_2": "usize",
+       "index": "usize",
+       "new_list": "Option<Vec<DictList>>",
+       "new_size": "usize",
+       "next": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "old_list": "Vec<DictList>",
+       "old_size": "usize"
+      }
+     },
+     "dict_get_key": {
+      "generics": [
+       "'a"
+      ],
+      "params": {
+       "dict": "&'a mut Dict",
+       "ap": "&[u8]"
+      },
+      "ret": "&'a mut [u8]",
+      "locals": {
+       "data": "&[u8]",
+       "key": "&'a mut [u8]"
+      }
+     },
+     "dict_get_hash": {
+      "params": {
+       "dict": "&Dict",
+       "key": "&[u8]"
+      },
+      "ret": "usize",
+      "locals": {
+       "code": "usize"
+      }
+     },
+     "dict_free_key": {
+      "params": {
+       "dict": "&Dict",
+       "key": "&mut [u8]"
+      },
+      "ret": "()",
+      "locals": {}
+     },
+     "dict_free_val": {
+      "params": {
+       "dict": "&Dict",
+       "val": "&mut [u8]"
+      },
+      "ret": "()",
+      "locals": {}
+     },
+     "dict_free_node": {
+      "params": {
+       "dict": "&Dict",
+       "node": "std::rc::Rc<std::cell::RefCell<DictElem>>"
+      },
+      "ret": "()",
+      "locals": {}
+     },
+     "dict_delete_node": {
+      "params": {
+       "list": "&mut DictList",
+       "curr": "std::rc::Rc<std::cell::RefCell<DictElem>>"
+      },
+      "ret": "()",
+      "locals": {}
+     },
+     "dict_create": {
+      "params": {
+       "args": "DictArgs"
+      },
+      "ret": "Box<Dict>",
+      "locals": {
+       "dict": "Box<Dict>",
+       "key_size": "usize",
+       "val_size": "usize"
+      }
+     },
+     "dict_new": {
+      "params": {
+       "key_type": "i32",
+       "key_size": "usize",
+       "val_size": "usize"
+      },
+      "ret": "Box<Dict>",
+      "locals": {}
+     },
+     "dict_destroy": {
+      "params": {
+       "dict": "Box<Dict>"
+      },
+      "ret": "()",
+      "locals": {
+       "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "i": "usize",
+       "next": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>"
+      }
+     },
+     "dict_get": {
+      "generics": [
+       "'a"
+      ],
+      "params": {
+       "dict": "&'a mut Dict"
+      },
+      "ret": "Option<&'a mut [u8]>",
+      "locals": {
+       "ap": "&[u8]",
+       "code": "usize",
+       "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "elem": "std::rc::Rc<std::cell::RefCell<DictElem>>",
+       "index": "usize",
+       "key": "&mut [u8]"
+      }
+     },
+     "dict_remove": {
+      "params": {
+       "dict": "&mut Dict"
+      },
+      "ret": "bool",
+      "locals": {
+       "ap": "&[u8]",
+       "code": "usize",
+       "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "index": "usize",
+       "key": "&mut [u8]"
+      }
+     },
+     "dict_has": {
+      "params": {
+       "dict": "&mut Dict"
+      },
+      "ret": "bool",
+      "locals": {
+       "ap": "&[u8]",
+       "code": "usize",
+       "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+       "index": "usize",
+       "key": "&mut [u8]"
+      }
+     },
+     "dict_len": {
+      "params": {
+       "dict": "&Dict"
+      },
+      "ret": "usize",
+      "locals": {
+       "i": "usize",
+       "size": "usize"
+      }
+     },
+     "dict_key": {
+      "params": {
+       "dict": "&Dict",
+       "size": "&mut usize"
+      },
+      "ret": "Option<Vec<u8>>",
+      "locals": {
+       "arr": "Option<Vec<u8>>"
+      }
+     },
+     "dict_serialize": {
+      "params": {
+       "dict": "&Dict",
+       "bytes": "Option<&mut usize>"
+      },
+      "ret": "Option<Vec<u8>>",
+      "locals": {
+       "data": "Option<Vec<u8>>",
+       "elem_size": "usize",
+       "index": "usize",
+       "key_val_size": "[u32; 3]",
+       "size": "u32",
+       "space": "usize",
+       "strlen_table": "Vec<u32>"
+      }
+     },
+     "dict_deserialize": {
+      "params": {
+       "args": "DictArgs",
+       "data": "&[u8]"
+      },
+      "ret": "Option<Box<Dict>>",
+      "locals": {
+       "code": "usize",
+       "dict": "Box<Dict>",
+       "elem": "std::rc::Rc<std::cell::RefCell<DictElem>>",
+       "i_3": "usize",
+       "index": "usize",
+       "key_size": "usize",
+       "max": "usize",
+       "val_size": "usize"
+      }
+     }
+    }
+   },
+   "trail": [
+    {
+     "round": 1,
+     "status": "rejected",
+     "said": [
+      "In dict_delete_node, `curr->prev->next = curr->next` is inconsistent: curr->prev is reached through curr, which is &std::rc::Rc<std::cell::RefCell<DictElem>>: the write needs a mutable reference all the way.",
+      "In dict_remove, the call `dict_delete_node(&dict->list[index], curr)` is inconsistent: the Some value of curr is a Rc<RefCell<DictElem>>, but dict_delete_node's parameter curr is &std::rc::Rc<std::cell::RefCell<DictElem>>. (DictElem and Rc<RefCell<DictElem>> are incompatible)",
+      "In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_get_key, `dict->key_temp` is inconsistent: field Dict.key_temp is a std::cell::RefCell<Vec<u8>>, but key is a std::cell::RefMut<'a, [u8]>. (RefCell<Vec<u8>> and RefMut<[u8]> are incompatible)",
+      "In dict_get_key, `dict->key.copy(key, data)` is inconsistent: key is a std::cell::RefMut<'a, [u8]>, but `dict->key.copy(key, data)` is &mut [u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a std::cell::RefCell<Vec<u8>>. (Option<Vec<u8>> may be None (NULL), but RefCell<Vec<u8>> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->key_temp)` is inconsistent: field Dict.key_temp is a std::cell::RefCell<Vec<u8>>, but `dict->alloc.free(dict->key_temp)` is a Vec<u8>. (RefCell<Vec<u8>> and Vec<u8> are incompatible)",
+      "In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a std::cell::RefCell<Vec<u8>>. (Option<Vec<u8>> may be None (NULL), but RefCell<Vec<u8>> cannot)",
+      "In dict_get, the call `dict_get_hash(dict, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but dict_get_hash's parameter key is &[u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_get, `dict->key.cmpr(curr->key, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but `dict->key.cmpr(curr->key, key)` is &[u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_get, the call `dict_free_key(dict, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but dict_free_key's parameter key is &mut [u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_remove, the call `dict_get_hash(dict, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but dict_get_hash's parameter key is &[u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_remove, `dict->key.cmpr(curr->key, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but `dict->key.cmpr(curr->key, key)` is &[u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_remove, the call `dict_free_key(dict, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but dict_free_key's parameter key is &mut [u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_has, the call `dict_get_hash(dict, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but dict_get_hash's parameter key is &[u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_has, `dict->key.cmpr(curr->key, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but `dict->key.cmpr(curr->key, key)` is &[u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_has, the call `dict_free_key(dict, key)` is inconsistent: key is a std::cell::RefMut<'_, [u8]>, but dict_free_key's parameter key is &mut [u8]. (RefMut<[u8]> and [u8] are incompatible)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)",
+      "In dict_get, `return curr->key + dict->key.size;` is inconsistent: field DictElem.key is a Vec<u8>, but dict_get's result is a Option<std::cell::RefMut<'a, [u8]>>. (Vec<u8> and RefMut<[u8]> are incompatible)",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)",
+      "In dict_key, `dict->alloc.malloc(dict->key.size * (*size))` is inconsistent: `dict->alloc.malloc(dict->key.size * (*size))` is a Option<Vec<u8>>, but arr is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_serialize, `dict->alloc.malloc(*bytes)` is inconsistent: `dict->alloc.malloc(*bytes)` is a Option<Vec<u8>>, but data is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)"
+     ],
+     "changed": []
+    },
+    {
+     "round": 3,
+     "status": "rejected",
+     "said": [
+      "In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)",
+      "In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)"
+     ],
+     "changed": [
+      "dict_delete_node.params.curr: \"&std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"",
+      "dict_get.locals.key: \"std::cell::RefMut<'_, [u8]>\" -> \"&mut [u8]\"",
+      "dict_get.ret: \"Option<std::cell::RefMut<'a, [u8]>>\" -> \"Option<&'a mut [u8]>\"",
+      "dict_get_key.locals.key: \"std::cell::RefMut<'a, [u8]>\" -> \"&'a mut [u8]\"",
+      "dict_get_key.params.dict: \"&'a Dict\" -> \"&'a mut Dict\"",
+      "dict_get_key.ret: \"std::cell::RefMut<'a, [u8]>\" -> \"&'a mut [u8]\"",
+      "dict_has.locals.key: \"std::cell::RefMut<'_, [u8]>\" -> \"&mut [u8]\"",
+      "dict_has.params.dict: \"&Dict\" -> \"&mut Dict\"",
+      "dict_key.locals.arr: \"Vec<u8>\" -> \"Option<Vec<u8>>\"",
+      "dict_remove.locals.key: \"std::cell::RefMut<'_, [u8]>\" -> \"&mut [u8]\"",
+      "dict_reshape.locals.new_list: \"Vec<DictList>\" -> \"Option<Vec<DictList>>\"",
+      "dict_serialize.locals.data: \"Vec<u8>\" -> \"Option<Vec<u8>>\"",
+      "struct dict.key_temp: \"std::cell::RefCell<Vec<u8>>\" -> \"Vec<u8>\""
+     ]
+    },
+    {
+     "round": 4,
+     "status": "rejected",
+     "said": [
+      "In dict_reshape, `old_list[i].head` is inconsistent: old_list[i] is u8, not a pointer, array or struct.",
+      "In dict_reshape, `new_list[index].head` is inconsistent: new_list[index] is u8, not a pointer, array or struct.",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<u8>>.",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Option<Vec<u8>>, but `dict->alloc.free(old_list)` is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_create, `dict->alloc = args.alloc` is inconsistent: dict is Option<Vec<u8>>, not a struct (it has no field alloc).",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Option<Vec<u8>>.",
+      "In dict_create, `return dict;` is inconsistent: the Some value of dict is a Vec<u8>, but dict_create's result is a Box<Dict>. (Vec<u8> and Box<Dict> are incompatible)",
+      "In dict_destroy, `dict->mod` is inconsistent: dict is Vec<u8>, not a struct (it has no field mod).",
+      "In dict_destroy, the call `dict_free_key(dict, curr->key)` is inconsistent: dict is a Vec<u8>, but dict_free_key's parameter dict is &Dict. (Vec<u8> and Dict are incompatible)",
+      "In dict_destroy, the call `dict_free_val(dict, curr->key + dict->key.size)` is inconsistent: dict is a Vec<u8>, but dict_free_val's parameter dict is &Dict. (Vec<u8> and Dict are incompatible)",
+      "In dict_destroy, the call `dict_free_node(dict, curr)` is inconsistent: dict is a Vec<u8>, but dict_free_node's parameter dict is &Dict. (Vec<u8> and Dict are incompatible)",
+      "In dict_get, `dict->list[index].head` is inconsistent: dict->list[index] is u8, not a pointer, array or struct.",
+      "In dict_get, `elem->key` is inconsistent: elem is Option<Vec<u8>>, not a struct (it has no field key).",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a Option<Vec<u8>>.",
+      "In dict_get, `*elem = (dict_elem_t){.code = code, .prev = dict->list[index].tail}` is inconsistent: `(dict_elem_t){.code = code, .prev = dict->list[index].tail}` is a DictElem, but the elements of elem are u8. (target types DictElem and u8 are incompatible)",
+      "In dict_remove, `dict->list[index].head` is inconsistent: dict->list[index] is u8, not a pointer, array or struct.",
+      "In dict_remove, the call `dict_delete_node(&dict->list[index], curr)` is inconsistent: &(elements of dict->list) is &mut u8, but dict_delete_node's parameter list is &mut DictList. (u8 and DictList are incompatible)",
+      "In dict_has, `dict->list[index].head` is inconsistent: dict->list[index] is u8, not a pointer, array or struct.",
+      "In dict_len, `dict->list[i].size` is inconsistent: dict->list[i] is u8, not a pointer, array or struct.",
+      "In dict_key, `dict->list[i].head` is inconsistent: dict->list[i] is u8, not a pointer, array or struct.",
+      "In dict_serialize, `dict->list[i].head` is inconsistent: dict->list[i] is u8, not a pointer, array or struct.",
+      "In dict_deserialize, `dict->alloc = args.alloc` is inconsistent: dict is Option<Vec<u8>>, not a struct (it has no field alloc).",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Option<Vec<u8>>.",
+      "In dict_deserialize, `elem->key` is inconsistent: elem is Option<Vec<u8>>, not a struct (it has no field key).",
+      "In dict_deserialize, the call `dict_get_hash(dict, elem->key)` is inconsistent: the Some value of dict is a Vec<u8>, but dict_get_hash's parameter dict is &Dict. (Vec<u8> and Dict are incompatible)",
+      "In dict_deserialize, `return dict;` is inconsistent: the Some value of dict is a Vec<u8>, but dict_deserialize's result is a Option<Box<Dict>>. (Vec<u8> and Box<Dict> are incompatible)",
+      "In dict_deserialize, the call `dict_reshape(dict, max)` is inconsistent: the Some value of dict is a Vec<u8>, but dict_reshape's parameter dict is &mut Dict. (Vec<u8> and Dict are incompatible)",
+      "In dict_get_key, `dict->key_temp` is inconsistent: field Dict.key_temp is a Option<Vec<u8>>, but key is &'a mut [u8]. (Option<Vec<u8>> may be None (NULL), but &mut [u8] cannot)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a Vec<u8>, but `dict->alloc.free(node)` is a Vec<u8>.",
+      "In dict_destroy, the call `dict_free_node(dict, curr)` is inconsistent: the Some value of curr is a Rc<RefCell<DictElem>>, but dict_free_node's parameter node is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_remove, the call `dict_free_node(dict, curr)` is inconsistent: the Some value of curr is a Rc<RefCell<DictElem>>, but dict_free_node's parameter node is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)"
+     ],
+     "changed": [
+      "dict_create.locals.dict: \"Box<Dict>\" -> \"Option<Vec<u8>>\"",
+      "dict_deserialize.locals.dict: \"Box<Dict>\" -> \"Option<Vec<u8>>\"",
+      "dict_deserialize.locals.elem: \"std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"Option<Vec<u8>>\"",
+      "dict_destroy.params.dict: \"Box<Dict>\" -> \"Vec<u8>\"",
+      "dict_free_node.params.node: \"std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"Vec<u8>\"",
+      "dict_get.locals.elem: \"std::rc::Rc<std::cell::RefCell<DictElem>>\" -> \"Option<Vec<u8>>\"",
+      "dict_reshape.locals.new_list: \"Option<Vec<DictList>>\" -> \"Option<Vec<u8>>\"",
+      "dict_reshape.locals.old_list: \"Vec<DictList>\" -> \"Option<Vec<u8>>\"",
+      "struct dict.key_temp: \"Vec<u8>\" -> \"Option<Vec<u8>>\"",
+      "struct dict.list: \"Vec<DictList>\" -> \"Option<Vec<u8>>\""
+     ]
+    },
+    {
+     "round": 5,
+     "status": "rejected",
+     "said": [
+      "In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)",
+      "In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)"
+     ],
+     "changed": [
+      "dict_create.locals.dict: \"Option<Vec<u8>>\" -> \"Box<Dict>\"",
+      "dict_deserialize.locals.dict: \"Option<Vec<u8>>\" -> \"Box<Dict>\"",
+      "dict_deserialize.locals.elem: \"Option<Vec<u8>>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"",
+      "dict_destroy.params.dict: \"Vec<u8>\" -> \"Box<Dict>\"",
+      "dict_free_node.params.node: \"Vec<u8>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"",
+      "dict_get.locals.elem: \"Option<Vec<u8>>\" -> \"std::rc::Rc<std::cell::RefCell<DictElem>>\"",
+      "dict_reshape.locals.new_list: \"Option<Vec<u8>>\" -> \"Option<Vec<DictList>>\"",
+      "dict_reshape.locals.old_list: \"Option<Vec<u8>>\" -> \"Vec<DictList>\"",
+      "struct dict.key_temp: \"Option<Vec<u8>>\" -> \"Vec<u8>\"",
+      "struct dict.list: \"Option<Vec<u8>>\" -> \"Vec<DictList>\""
+     ]
+    },
+    {
+     "round": 7,
+     "status": "rejected",
+     "said": [
+      "In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)",
+      "In dict_get_key, `dict->key_temp` is inconsistent: field Dict.key_temp is a Option<Vec<u8>>, but key is &'a mut [u8]. (Option<Vec<u8>> may be None (NULL), but &mut [u8] cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->key_temp)` is inconsistent: field Dict.key_temp is a Option<Vec<u8>>, but `dict->alloc.free(dict->key_temp)` is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)"
+     ],
+     "changed": [
+      "struct dict.key_temp: \"Vec<u8>\" -> \"Option<Vec<u8>>\""
+     ]
+    },
+    {
+     "round": 9,
+     "status": "rejected",
+     "said": [
+      "In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)",
+      "In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)"
+     ],
+     "changed": [
+      "struct dict.key_temp: \"Option<Vec<u8>>\" -> \"Vec<u8>\""
+     ]
+    },
+    {
+     "round": 11,
+     "status": "rejected",
+     "said": [
+      "In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)",
+      "In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)",
+      "In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Option<Vec<DictList>>. (u8 and DictList are incompatible)",
+      "In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)",
+      "In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)",
+      "In dict_create, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_destroy, `dict->alloc.free(dict)` is inconsistent: dict is a Box<Dict>, but `dict->alloc.free(dict)` is a Vec<u8>. (Box<Dict> and Vec<u8> are incompatible)",
+      "In dict_get, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)",
+      "In dict_deserialize, `args.alloc.malloc(sizeof(dict_t))` is inconsistent: `args.alloc.malloc(sizeof(dict_t))` is a Option<Vec<u8>>, but dict is a Box<Dict>. (Option<Vec<u8>> may be None (NULL), but Box<Dict> cannot)",
+      "In dict_deserialize, `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is inconsistent: `dict->alloc.malloc(((sizeof(dict_elem_t)) + dict->key.size) + dict->val.size)` is a Option<Vec<u8>>, but elem is a std::rc::Rc<std::cell::RefCell<DictElem>>. (Option<Vec<u8>> may be None (NULL), but Rc<RefCell<DictElem>> cannot)"
+     ],
+     "changed": []
+    }
+   ],
+   "free": [
+    [
+     "dict_create",
+     "dict_deserialize",
+     "dict_destroy",
+     "dict_free_node",
+     "dict_get",
+     "dict_get_key",
+     "dict_remove",
+     "dict_reshape"
+    ],
+    [
+     "dict"
+    ]
+   ]
+  }
+ },
+ "spent": 0.5097360000000001,
+ "checker": [
+  {
+   "started": "2026-11-30 21:51:06",
+   "commit": "7f4bbdc68f4dc84b555ccf77b38a299c436d61d8",
+   "dirty": true,
+   "hash": "0467af22b05c3047",
+   "len_of": false,
+   "relations": false
+  }
+ ]
+}

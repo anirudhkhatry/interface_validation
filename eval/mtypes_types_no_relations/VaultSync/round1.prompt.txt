@@ -1,0 +1,1779 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/src/cli/cli_main.c
+#include "../../include/cli/cli_main.h"
+#include "../../include/cli/cli_vm.h"
+#include "../../include/logging/logger.h"
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stdio.h>
+/**
+ * The code that is wrapped by comment like thats "----" should be replaced by the right code
+*/
+
+/**
+ * the cli
+*/
+void run_cli(int argc, char const *argv[]) {
+    if (argc < 2) {
+        invalid_args();
+        return;
+    } 
+    else if (argc < 3) {
+        int init_action = !strcmp(argv[1], ARG_INIT);
+        int commit_action = !strcmp(argv[1], ARG_COMMIT);
+        int help_action = !strcmp(argv[1], ARG_HELP) || !strcmp(argv[1], ARG_HELP_SC);
+
+        if (init_action) init_repository();
+        else if (commit_action) commit_changes();
+        else if (help_action) getting_help();   
+        else invalid_args();
+
+        return;
+    } else if ((argc < 4) && strcmp(argv[1], ARG_ROLLBACK) == 0) {
+        rollback_changes(argv[2]);
+        return;
+    }
+    
+    if (strcmp(argv[1], ARG_ADD_CHANGES) == 0) {
+        // TODO: check if files empty
+        track_changes(argc, argv);
+
+        return; 
+    }
+
+    invalid_args();
+}
+
+void getting_help() {    
+    printf("Usage: vaultsync [OPTIONS] COMMAND\n\n");
+    printf("Options:\n");
+    printf("  -h, --help     Show help message and exit\n\n");
+    printf("Commands:\n");
+    printf("  init           Initialize a repository\n");
+    printf("  commit         Make a commit\n");
+    printf("  add [files]    Add files to be tracked in the next commit\n\n");
+    printf("For more information, see 'man vaultsync'\n");
+}
+
+void invalid_args() {
+    logger(INFO_TAG, "Invalid arguments, check --help");
+}
+
+// ---- c/src/cli/cli_vm.c
+#include "../../include/cli/cli_vm.h"
+#include "../../include/logging/logger.h"
+#include "../../include/vm/author.h"
+#include "../../include/vm/repository.h"
+#include "../../include/vm/common.h"
+#include "../../include/vm/commit.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+
+void init_repository() {
+    struct author* author = NULL;
+    if ((author = load_author()) == NULL) {
+        logger(ERROR_TAG, "Can not getting the author, check the default config at ~/.vsync_rc");
+        return;
+    }
+    
+    struct repository* repo = NULL;
+    if (init_repo(repo, author) == SUCCESS) {
+        logger(INFO_TAG, "Initialization done");
+    }
+}
+
+void track_changes(int n, char const *paths[]) {
+    int i = 2;
+    struct file_node* files = NULL;
+    while (i < n) {
+        files = addFile(files, paths[i++]);
+    }
+
+    // TODO: control the entered file before consume them
+    struct repository* repo = NULL;
+    if ((repo = load_repository()) == NULL) {
+        logger(ERROR_TAG, "Can not getting the repo info");
+        return;            
+    }
+
+    if (add_changes(repo, files) == SUCCESS) {
+        logger(INFO_TAG, "Files has been tracked successfully");
+    }
+}
+
+void commit_changes() {
+    struct commit* new_commit = (struct commit*) malloc(sizeof(struct commit));
+    struct repository* repo = NULL;
+    struct author* author;
+
+    if ((author = load_author()) == NULL) {
+        logger(ERROR_TAG, "Can not getting the author, check the default config at ~/.vsync_rc");
+        return;
+    }
+
+    if ((repo = load_repository()) == NULL) {
+        logger(ERROR_TAG, "Can not getting the repo info");
+        return;            
+    }
+
+    if (make_commit(repo, author, new_commit) == SUCCESS) {
+        logger(INFO_TAG, "The commit has been done successfully");
+    } 
+}
+
+void rollback_changes(const char* hash) {
+    struct repository* repo = NULL;
+    if ((repo = load_repository()) == NULL) {
+        logger(ERROR_TAG, "Can not getting the repo info");
+        return;            
+    }
+
+    if (rollback(repo, hash) == SUCCESS) {
+        logger(INFO_TAG, "The rollback has been successfully done");
+    }
+}
+
+// ---- c/src/crypto/hashing.c
+#include "../../include/crypto/hashing.h"
+#include "../../include/vm/commit.h"
+#include <stdio.h>
+#include <openssl/sha.h>
+#include <openssl/rand.h>
+#include <time.h>
+#include <stdlib.h>
+
+void generate_random_data(char *word, int length) {
+    const char charset[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const size_t charset_size = sizeof(charset) - 1;
+
+    for (int i = 0; i < length; i++) {
+        if (RAND_bytes((unsigned char *)&word[i], 1) != 1) {
+            fprintf(stderr, "Error generating random byte.\n");
+            exit(EXIT_FAILURE);
+        }
+
+        // Map the random byte to the charset
+        word[i] = charset[word[i] % charset_size];
+    }
+
+    word[length] = '\0';  // Null-terminate the string
+}
+
+void generate_hash(const char *data, int length, unsigned char *hash) {
+    SHA256_CTX sha256;
+    SHA256_Init(&sha256);
+    SHA256_Update(&sha256, data, length);
+    SHA256_Final(hash, &sha256);
+}
+
+// ---- c/src/logging/logger.c
+#include "../../include/logging/logger.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include<string.h>
+#include<errno.h>
+
+
+// TODO: take care of std output such as stderr, stdout
+// TODO: handle log file in .vaultsync
+void logger(enum LOGGING_TAG tag, const char* message) {
+   time_t now;
+   time(&now);
+   char* time_now = ctime(&now);
+   time_now[strlen(time_now) - 1] = 0;
+   switch(tag) {
+      case INFO_TAG:
+         printf("%s " COLOR_BOLD "[%s]" COLOR_OFF ": %s\n", time_now, "INFO", message);
+         break;
+      case ERROR_TAG:
+         fprintf(stderr, "%s " KRED COLOR_BOLD "[%s]" COLOR_OFF KNORMAL ": %s (%s)\n", time_now, "ERROR", message, strerror(errno));
+         break;
+      case WARNING_TAG:
+         printf("%s " COLOR_BOLD "[%s]" COLOR_OFF ": %s\n", time_now, "WARNING", message);
+         break;
+      default:
+   }
+}
+
+// ---- c/src/main.c
+#include "../include/cli/cli_main.h"
+
+int main(int argc, char const *argv[]) {
+    run_cli(argc, argv);
+    return 0;
+}
+
+// ---- c/src/vm/commit.c
+#include "../../include/vm/common.h"
+#include "../../include/vm/commit.h"
+#include "../../include/logging/logger.h"
+#include "../../include/vm/hashmap.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+
+
+int add_changes(struct repository *repo, struct file_node* files) {
+
+    // step1: check if track file is exist -> if not create it
+    char track_dir_path[MAX_PATH];
+    strcpy(track_dir_path, repo->dir);
+    strcat(track_dir_path, "/.vsync");
+    // check if .vsync exists
+    DIR* dir = opendir(track_dir_path);
+    if (dir == NULL)
+    {
+        logger(ERROR_TAG, "[add_changes] Can't find .vsync");
+        return FAIL;
+    }
+    closedir(dir);
+
+    strcat(track_dir_path, "/tracked"); 
+    // check if tracked dir exists
+    dir = opendir(track_dir_path);
+    if (dir == NULL)
+    {
+        if (mkdir(track_dir_path, 0777) != 0)
+        {
+            logger(ERROR_TAG, "Can not create a tracking dir");
+            return FAIL;
+        }
+    }
+    closedir(dir);
+
+    // check if track file exist + load infos + update changes
+    struct hash_map* map = (struct hash_map*) malloc(sizeof(struct hash_map));
+    init_hash_map(map);
+
+    char track_file_path[MAX_PATH];
+    strcpy(track_file_path, track_dir_path);
+    strcat(track_file_path, "/track");
+    if ((access(track_file_path, F_OK) == 0) && (populate_hashmap_from_file(map, track_dir_path, track_file_path) == FAIL)){
+        return FAIL;
+    }
+
+    // traversal the changes and old changes for removing duplicated ones
+    struct file_node* trav= files;
+    while (trav != NULL) {
+        // check if files existed
+        if (access(trav->path, F_OK) != 0) {
+            logger(ERROR_TAG, "Can not adding changes that not existed... check the added files");
+            clear_hash_map(map);
+            return FAIL;
+        }
+        
+        // check if a tracked changes is existed for this file
+        char* tr = get_hash_from_path(map, trav->path);
+
+        // remove it
+        if (tr != NULL) {
+
+            char old_file_path[MAX_PATH];
+            strcpy(old_file_path, track_dir_path);
+            strcat(old_file_path, "/");
+            strcat(old_file_path, tr);
+
+            
+            if (remove(old_file_path) != 0) {
+                logger(ERROR_TAG, "[add_changes] Can not adding changes");
+                return FAIL;
+            }
+
+            delete_from_map(map, trav->path);
+        }
+        
+        // generate the hash
+        char hash_string[HASH_LEN];  // +1 for null terminator
+        create_hash(hash_string);
+        insert_map(map, trav->path, hash_string, trav->path);
+
+        trav = trav->next;
+    }
+
+    // add this changes
+    if (make_changes(repo, map) == FAIL) {
+        logger(ERROR_TAG, "[add_changes] Can not persist changes");
+        return FAIL;
+    }
+
+
+    clear_hash_map(map);
+    return SUCCESS;
+}
+
+int make_changes(struct repository* repo, struct hash_map* map) {
+    char track_file_path[MAX_PATH];
+    char track_dir_path[MAX_PATH];
+    strcpy(track_dir_path, repo->dir);
+    strcat(track_dir_path, "/.vsync/tracked");
+    strcat(track_file_path, track_dir_path);
+    strcat(track_file_path, "/track");
+
+    FILE* track_file = fopen(track_file_path, "w");
+
+    if (track_file == NULL) {
+        logger(ERROR_TAG, "[make_changes] Can not open track file");
+        return FAIL;
+    }
+
+    // write the first letter
+    fprintf(track_file, "-\n");
+    fprintf(track_file, "-\n");
+
+    for (int i = 0; i < TABLE_SIZE; i++)
+    {
+        struct key_value* current = map->table[i];
+
+        while (current != NULL){  
+            char destination_path[MAX_PATH];
+            strcpy(destination_path, track_dir_path);
+            strcat(destination_path, "/");
+            strcat(destination_path, current->hash);
+
+            if (strcmp(current->raw_path, destination_path) != 0) {
+                FILE* changes_file = fopen(current->raw_path, "rb");
+                FILE* destination_file = fopen(destination_path, "wb");
+
+                if (changes_file == NULL) {
+                    logger(ERROR_TAG, "[make_changes] Can not open changes file");
+                    return FAIL;            
+                }
+                if (destination_file == NULL) {
+                    logger(ERROR_TAG, "[make_changes] Can not open destination file");
+                    return FAIL;            
+                }
+
+                // copying from source to destination
+                char buffer[1024];
+                size_t bytesRead;
+                while ((bytesRead = fread(buffer, 1, sizeof(buffer), changes_file)) > 0) {
+                    fwrite(buffer, 1, bytesRead, destination_file);
+                }
+
+                fclose(changes_file);
+                fclose(destination_file);
+            }
+
+            fprintf(track_file, "%s %s\n", current->path, current->hash);
+            current = current->next;
+        }
+        
+    }
+
+    fclose(track_file);
+    return SUCCESS;
+}
+
+int make_init_map_repo(struct repository* repo, struct hash_map* map, const char* path) {
+    DIR *dir = opendir(path);
+    struct dirent *entry;
+
+    // Check if the directory can be opened
+    if (dir == NULL) {
+        perror("[make_init_map_repo] Can not open the init commit dir");
+        return FAIL;
+    }
+
+
+    // Read each entry in the directory
+    while ((entry = readdir(dir)) != NULL) {
+        // Ignore "." and ".." directories
+        if (strcmp(entry->d_name, ".") != 0 
+            && strcmp(entry->d_name, "..") != 0
+            && strcmp(entry->d_name, ".vsync") != 0) {
+
+            // Construct the full path of the entry
+            char fullpath[PATH_MAX];
+            snprintf(fullpath, sizeof(fullpath), "%s/%s", path, entry->d_name);
+
+            // If the entry is a directory, recursively call the function
+            if (entry->d_type == DT_DIR) {
+                make_init_map_repo(repo, map, fullpath);
+            } else {
+                // generate the hash
+                char hash_string[HASH_LEN];  // +1 for null terminator
+                create_hash(hash_string);
+
+                insert_map(map, fullpath, hash_string, fullpath);
+            }
+        }
+    }
+    
+    return SUCCESS;
+}
+
+
+int create_commit(struct repository* repo, struct commit* commit, struct hash_map* map) {
+    // create the commit dir
+    char commit_path[MAX_PATH];
+    strcpy(commit_path, repo->dir);
+    strcat(commit_path, "/.vsync/");
+    strcat(commit_path, commit->hash);
+
+    if (mkdir(commit_path, 0777) != 0) {
+        logger(ERROR_TAG, "[create_commit] Can not create the commit dir");
+        return FAIL;
+    }
+    
+    // create the commit file and copy the raw the data
+    strcat(commit_path, "/commit");
+
+    FILE* commit_file = fopen(commit_path, "w");
+
+    if (commit_file == NULL) {
+        logger(ERROR_TAG, "[create_commit] Can not create the commit file");
+        return FAIL;
+    }
+
+    // write the basics info
+    fprintf(commit_file, "%s\n", commit->parent_hash);
+    fprintf(commit_file, "%s %s\n", commit->author->username, commit->author->mail);
+
+    // make commit path = ...../.vsync/hash/
+    commit_path[strlen(commit_path) - 6] = 0;
+    
+    for(int i = 0; i < TABLE_SIZE; i++) {
+        struct key_value* current = map->table[i];
+        
+        while (current != NULL)
+        {
+            // open the src file
+            FILE* source_file = fopen(current->raw_path, "rb");
+            if (source_file == NULL)
+            {
+                logger(ERROR_TAG, "[create_commit] can not open the src file");
+                return FAIL;
+            }
+            
+
+            // open the dest file
+            char destination_path[MAX_PATH];
+            strcpy(destination_path, commit_path);
+            strcat(destination_path, current->hash);
+
+            FILE* destination_file = fopen(destination_path, "wb");
+            if (destination_file == NULL)
+            {
+                logger(ERROR_TAG, "[create_commit] can not open the destination file");
+                return FAIL;
+            }
+            
+
+            // copying from source to destination
+            char buffer[1024];
+            size_t bytesRead;
+            while ((bytesRead = fread(buffer, 1, sizeof(buffer), source_file)) > 0) {
+                fwrite(buffer, 1, bytesRead, destination_file);
+            }
+
+            fclose(source_file);
+            fclose(destination_file);
+
+            fprintf(commit_file, "%s %s\n", current->path, current->hash);
+
+            current = current->next;
+        }
+    }
+
+
+    fclose(commit_file);
+
+    return SUCCESS;
+}
+
+
+int make_commit(struct repository* repo, struct author* author, struct commit* commit) {
+    create_hash(commit->hash);
+    strcpy(commit->parent_hash, repo->last_commit->hash);
+    commit->author = author;
+ 
+    // step1 looking at changes
+    // creating the hashmap
+    struct hash_map* changes_map = (struct hash_map*) malloc(sizeof(struct hash_map));
+    init_hash_map(changes_map);
+
+    char track_dir_path[MAX_PATH];
+    strcpy(track_dir_path, repo->dir);
+    strcat(track_dir_path, "/.vsync/tracked");
+
+    char track_file_path[MAX_PATH];
+    strcpy(track_file_path, track_dir_path);
+    strcat(track_file_path, "/track");
+
+    if ((access(track_file_path, F_OK) == 0) 
+    && (populate_hashmap_from_file(changes_map, track_dir_path, track_file_path) == FAIL)){
+        logger(ERROR_TAG, "[make_commit] Can not load changes to the map");
+        return FAIL;
+    }
+
+    // step2 looking for the last commit
+    char last_commit_dir_path[MAX_PATH];
+    char last_commit_file_path[MAX_PATH];
+
+    strcpy(last_commit_dir_path, repo->dir);
+    strcat(last_commit_dir_path, "/.vsync/");
+    strcat(last_commit_dir_path, repo->last_commit->hash);
+    
+    strcpy(last_commit_file_path, last_commit_dir_path);
+    strcat(last_commit_file_path, "/commit");
+
+    struct hash_map* last_commit_map = (struct hash_map*) malloc(sizeof(struct hash_map));
+    init_hash_map(last_commit_map);
+
+    if (populate_hashmap_from_file(last_commit_map, last_commit_dir_path, last_commit_file_path) == FAIL) {
+        logger(ERROR_TAG, "[make_commit] can not load commit file to the map");
+        return FAIL;
+    }
+    
+    // update changes and last commit
+    for (int i = 0; i < TABLE_SIZE; i++)
+    {
+        struct key_value* current = changes_map->table[i];
+        
+        while (current != NULL) {
+            char* hash = get_hash_from_path(last_commit_map, current->path);
+
+            if (hash != NULL)
+            {
+                delete_from_map(last_commit_map, current->path);
+            }
+            
+            insert_map(last_commit_map, current->path, current->hash, current->raw_path);
+
+            current = current->next;
+        }
+    }
+    
+    if (create_commit(repo, commit, last_commit_map) == FAIL)
+    {
+        logger(ERROR_TAG, "[make_commit] Can not create the commit");
+        return FAIL;
+    }
+    
+    clear_hash_map(last_commit_map);
+    clear_hash_map(changes_map);
+
+    repo->last_commit = commit;
+
+    if (write_repository_file(repo) == FAIL)
+    {
+        logger(ERROR_TAG, "[make_commit] Can not update the repository file");
+        return FAIL;
+    }
+    
+    if (delete_tracked_dir(repo) == FAIL)
+    {
+        logger(ERROR_TAG, "[make_commit] Can not delete old tracked files");
+        return FAIL;
+    }
+    
+    return SUCCESS;
+}
+
+int delete_tracked_dir(struct repository* repo) {
+    char tracked_dir_path[MAX_PATH];
+    strcpy(tracked_dir_path, repo->dir);
+    strcat(tracked_dir_path, "/.vsync/tracked");
+
+    DIR* tracked_dir = opendir(tracked_dir_path);
+    if (tracked_dir == NULL) return SUCCESS;
+    
+    struct dirent* entry;
+
+    while((entry = readdir(tracked_dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") != 0
+            && strcmp(entry->d_name, "..") != 0) {
+            char file_path[MAX_PATH];
+            strcpy(file_path, tracked_dir_path);
+            strcat(file_path, "/");
+            strcat(file_path, entry->d_name);
+
+            if (remove(file_path) != 0) {
+                logger(ERROR_TAG, "[delete_tracked_dir]");
+                closedir(tracked_dir);
+                return FAIL;
+            }
+        }
+    }   
+
+    closedir(tracked_dir);
+
+    if (rmdir(tracked_dir_path) != 0) {
+        logger(ERROR_TAG, "[delete_tracked_dir]");
+        return FAIL;
+    }
+    
+    return SUCCESS;
+}
+
+int rollback(struct repository* repo, const char* commit_hash) {
+    // step1: check if the dir exists
+    char commit_dir_path[MAX_PATH];
+    strcpy(commit_dir_path, repo->dir);
+    strcat(commit_dir_path, "/.vsync/");
+    strcat(commit_dir_path, commit_hash);
+
+    DIR* commit_dir = opendir(commit_dir_path);
+
+    if (commit_dir == NULL) {
+        logger(ERROR_TAG, "[rollback] Commit not found");
+        return FAIL;
+    }
+    closedir(commit_dir);
+
+    // step2: check if the commit file is exists then populate a hashmap from it
+    struct hash_map* commit_map = (struct hash_map*)malloc(sizeof(struct hash_map));
+    init_hash_map(commit_map);
+    
+    char commit_file_path[MAX_PATH];
+    strcpy(commit_file_path, commit_dir_path);
+    strcat(commit_file_path, "/commit");
+    if (access(commit_file_path, F_OK) != 0) {
+        logger(ERROR_TAG, "[rollback] Can not found the commit file");
+        return FAIL;
+    }
+
+    if (populate_hashmap_from_file(commit_map, commit_dir_path, commit_file_path) == FAIL) {
+        logger(ERROR_TAG, "[rollback] Can not populate the hashmap from the file");
+        return FAIL;    
+    }
+    
+    // step3: delete all the files and directories
+    if (reset_repo_dir(repo->dir, repo->dir) == FAIL) {
+        logger(ERROR_TAG, "[rollback] Can not delete files from the repository");
+        return FAIL; 
+    }
+    
+    // step4: create from the map the files and start copying them
+    if (make_rollback_commit(commit_map) == FAIL) {
+        logger(ERROR_TAG, "[rollback] Can not rollback files from the commit");
+        return FAIL;     
+    }
+
+    // step5: update the repository file
+    struct commit* commit = NULL;
+    if ((commit = load_commit(repo, commit_hash)) == NULL) {
+        logger(ERROR_TAG, "[rollback] Can not load the commit");
+        return FAIL; 
+    }
+    
+    free(repo->last_commit);
+    repo->last_commit = commit;
+
+    if (write_repository_file(repo) == FAIL) {
+        logger(ERROR_TAG, "[rollback] Can not update the repository file");
+        return FAIL;
+    }
+    
+    return SUCCESS;
+}
+
+int reset_repo_dir(const char* path, const char* root_path) {
+    DIR* dir = opendir(path);
+
+    if (dir != NULL) {
+        struct dirent* entry;
+
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") != 0
+                && strcmp(entry->d_name, "..") != 0
+                && strcmp(entry->d_name, ".vsync") != 0) {
+                char full_path[PATH_MAX];
+                snprintf(full_path, sizeof(full_path), "%s/%s", path, entry->d_name);
+
+                if (entry->d_type == DT_DIR) {
+                    // Recursively delete subdirectories
+                    if (reset_repo_dir(full_path, root_path) == FAIL) {
+                        closedir(dir);
+                        return FAIL;
+                    }
+                } else {
+                    // Delete regular files
+                    if (remove(full_path) != 0) {
+                        closedir(dir);
+                        return FAIL;
+                    }
+                }
+            }
+        }
+
+        closedir(dir);
+
+        // Remove the empty directory itself, but not the root directory
+        if (strcmp(path, root_path) != 0 && rmdir(path) != 0) {
+            return FAIL;
+        }
+
+        return SUCCESS;
+    }
+
+    return FAIL;
+}
+
+int make_rollback_commit(struct hash_map* map) {
+    for (int i = 0; i < TABLE_SIZE; i++) {
+        struct key_value* current = map->table[i];
+
+        while (current != NULL) {
+            if (create_directories(current->path) == FAIL) {
+                logger(ERROR_TAG, "[make_rollback_commit] can not create directories for copying");
+                return FAIL;
+            }
+            
+
+            FILE* src_file = fopen(current->raw_path, "rb");
+            if (src_file == NULL) {
+                logger(ERROR_TAG, "[make_rollback_commit] can not open the raw file");
+                return FAIL;
+            }
+
+            if (create_directories(current->path) == FAIL) {
+                logger(ERROR_TAG, "[make_rollback_commit] can not creating dirs for dest file");
+                fclose(src_file);
+                return FAIL;    
+            }
+            
+            FILE* dest_file = fopen(current->path, "wb");
+            if (dest_file == NULL) {
+                logger(ERROR_TAG, "[make_rollback_commit] can not open the destination file");
+                fclose(src_file);
+                return FAIL;            
+            }
+            
+            // copying from source to destination
+            char buffer[1024];
+            size_t bytesRead;
+            while ((bytesRead = fread(buffer, 1, sizeof(buffer), src_file)) > 0) {
+                fwrite(buffer, 1, bytesRead, dest_file);
+            }
+
+            fclose(src_file);
+            fclose(dest_file);
+            current = current->next;
+        }
+    }
+
+    return SUCCESS;
+}
+
+
+int create_directories(const char* path) {
+    if (path == NULL || strcmp(path, "") == 0) {
+        return SUCCESS;  // Empty path, nothing to create
+    }
+
+    char* path_copy = strdup(path);
+    if (path_copy == NULL) {
+        return FAIL;  // Memory allocation failure
+    }
+
+    char* last_slash = strrchr(path_copy, '/');
+    if (last_slash != NULL) {
+        // Exclude the file part from the path
+        *last_slash = '\0';
+        if (strcmp(path_copy, "") == 0) return SUCCESS;
+        // Recursively create parent directories
+        int parent_result = create_directories(path_copy);
+        if (parent_result != 0) {
+            free(path_copy);
+            return parent_result;  // Propagate failure from parent directory creation
+        }
+
+        // Check if the directory already exists
+        struct stat st;
+        if (stat(path_copy, &st) != 0) {
+            // Directory does not exist, create it
+
+            if (mkdir(path_copy, 0777) != 0) {
+                free(path_copy);
+                return FAIL;  // Failed to create directory
+            }
+        }
+    }
+
+    free(path_copy);
+    return SUCCESS;  // Success
+}
+
+
+
+struct commit* load_commit(struct repository* repo, const char* hash) {
+
+    char commit_file_path[MAX_PATH];
+    strcpy(commit_file_path, repo->dir);
+    strcat(commit_file_path, "/.vsync/");
+    strcat(commit_file_path, hash);
+    strcat(commit_file_path, "/commit");
+
+    FILE* commit_file = fopen(commit_file_path, "r");
+
+    if (commit_file == NULL) {
+        logger(ERROR_TAG, "[load_commit] Commit no found");
+        return NULL;
+    }
+
+    struct commit* commit = (struct commit*) malloc(sizeof(struct commit));
+    strcpy(commit->hash, hash);
+
+    struct author* author = (struct author*) malloc(sizeof(struct author));
+
+    char line[MAX_PATH];
+    fgets(line, MAX_PATH, commit_file);
+    line[strlen(line) - 1] = 0;
+
+    strcpy(commit->parent_hash, line);
+
+    fgets(line, MAX_PATH, commit_file);
+    line[strlen(line) - 1] = 0;
+
+    char* spacePos = strchr(line, ' ');
+    if (spacePos == NULL) {
+        logger(ERROR_TAG, "[load_commit] Author of commit not found");
+        free(commit);
+        free(author);
+        fclose(commit_file);
+        return NULL;
+    }
+    *spacePos = 0;
+
+    strcpy(author->username, line);
+    strcpy(author->mail, spacePos + 1);
+
+
+    commit->author = author;
+    
+
+    return commit;
+}
+
+// ---- c/src/vm/common.c
+#include "../../include/vm/common.h"
+#include <stdio.h>
+#include <dirent.h>
+#include <string.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include "../../include/crypto/hashing.h"
+
+
+int create_file(const char* filename, const char* content) {
+    FILE *file = fopen(filename, "w");
+    if (file == NULL) return FAIL;
+    if (fprintf(file, content) < 0) return FAIL;
+
+    fclose(file);
+
+    return SUCCESS;
+}
+
+int is_dir_exists(const char *parentDir, const char *targetDir) {
+
+    DIR *dir = opendir(parentDir);
+    if (dir == NULL) return FAIL;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_type == DT_DIR && strcmp(entry->d_name, targetDir) == 0) {
+            closedir(dir);
+            return 1; 
+        }
+    }
+
+    closedir(dir);
+    return 0;
+}
+
+
+int is_contains(char** arr, char* str) {
+    while(*arr != NULL) {
+        if (strcmp(*arr, str)) return 1;
+    }
+
+    return 0;
+}
+
+
+   
+void make_string(char* dest, const char* src, ...) {
+    strcpy(dest, src);
+
+    // Get a pointer to the variable argument list
+    va_list args;
+    va_start(args, src);
+
+    // Iterate through the remaining parameters and concatenate them
+    const char* current;
+    while ((current = va_arg(args, const char*)) != NULL) {
+        strcat(dest, current);
+    }
+
+    // Clean up the variable argument list
+    va_end(args);
+}
+
+void create_hash(char* str) {
+    // Set a seed for the random number generator
+    srand(time(NULL));
+
+    char random_data[RANDOM_SIZE];
+    generate_random_data(random_data, RANDOM_SIZE); 
+    // Generate hash from random data
+    char hash[HASH_LEN];
+    generate_hash(random_data, HASH_LEN, hash);
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+        sprintf(&str[2 * i], "%02x", hash[i]);
+    }
+    str[HASH_LEN] = 0;
+}
+
+// ---- c/src/vm/file.c
+#include "../../include/vm/file.h"
+#include <stdlib.h>
+
+
+struct file_node* addFile(struct file_node* head, const char* path) {
+    struct file_node* newNode = (struct file_node*)malloc(sizeof(struct file_node));
+    strcpy(newNode->path, path);
+    newNode->next = head;
+    return newNode;
+}
+
+
+struct file_node* removeFileByPath(struct file_node* head, const char* path) {
+    struct file_node* current = head;
+    struct file_node* previous = NULL;
+
+    while (current != NULL) {
+        if (strcmp(current->path, path) == 0) {
+            if (previous == NULL) {
+                head = current->next;
+            } else {
+                previous->next = current->next;
+            }
+
+            free(current);
+            return head; // Return the updated head
+        }
+
+        previous = current;
+        current = current->next;
+    }
+
+    return head;
+}
+
+
+
+struct file_node* findByPath(struct file_node* head, const char* path) {
+    struct file_node* current = head;
+
+    while (current != NULL) {
+        if (strcmp(current->path, path) == 0) {
+            return current; 
+        }
+
+        current = current->next;
+    }
+
+    return NULL;
+}
+
+// ---- c/src/vm/hashmap.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../../include/vm/hashmap.h"
+#include "../../include/logging/logger.h"
+#include "../../include/vm/common.h"
+
+
+void init_hash_map(struct hash_map* map) {
+    for (int i = 0; i < TABLE_SIZE; i++)
+    {
+        map->table[i] = NULL;
+    }
+    
+}
+
+
+unsigned int hash(const char* path) {
+    unsigned int hash_value = 0;
+    for (int i = 0; i < strlen(path); ++i) {
+        hash_value = hash_value * 31 + path[i];
+    }
+
+    return hash_value % TABLE_SIZE;
+}
+
+void insert_map(struct hash_map* map, const char* path, const char* hash_string, const char* raw_path) {
+    unsigned int index = hash(path);
+
+    struct key_value* newNode = (struct key_value*)malloc(sizeof(struct key_value));
+
+    // Ensure that the size of newNode->key and newNode->value can accommodate the strings
+    strcpy(newNode->path, path);
+    strcpy(newNode->hash, hash_string);
+    strcpy(newNode->raw_path, raw_path);
+
+    newNode->next = map->table[index];
+    map->table[index] = newNode;
+}
+
+
+char* get_hash_from_path(struct hash_map* map, const char* path) {
+    unsigned int index = hash(path);
+
+    struct key_value* current = map->table[index];
+    while (current != NULL) {  
+        if (strcmp(current->path, path) == 0) {
+    
+            return current->hash;
+        }
+        current = current->next;
+    }
+     
+    return NULL;
+}
+
+void delete_from_map(struct hash_map* map, const char* path) {
+    unsigned int index = hash(path);
+
+    struct key_value* current = map->table[index];
+    struct key_value* previous = NULL;
+
+    while (current != NULL) {
+        if (strcmp(current->path, path) == 0) {
+            if (previous == NULL) {
+                map->table[index] = current->next;
+            } else {
+                previous->next = current->next;
+            }
+
+            free(current);
+            return;
+        }
+
+        previous = current;
+        current = current->next;
+    }
+}
+
+void clear_hash_map(struct hash_map* map) {
+    for (int i = 0; i < TABLE_SIZE; i++) {
+        struct key_value* current = map->table[i];
+        while (current != NULL) {
+            struct key_value* temp = current;
+            current = current->next;
+            free(temp);
+        }
+        map->table[i] = NULL;
+    }
+}
+
+
+int populate_hashmap_from_file(struct hash_map* map, const char* raw_path, const char* filename) {
+    FILE* file = fopen(filename, "r");
+    if (file == NULL) {
+        logger(ERROR_TAG, "Can not populate a hashmap from such as this file");
+        return FAIL;
+    }
+
+    char line[HASH_LEN + 1 + MAX_PATH];
+    fgets(line, sizeof(line), file);
+    fgets(line, sizeof(line), file);
+    while (fgets(line, sizeof(line), file) != NULL) {
+        char* spacePos = strchr(line, ' ');
+        if (spacePos != NULL) {
+            *spacePos = '\0';  // Null-terminate the hash
+            char* path = line;
+            char* hash = spacePos + 1;
+            hash[strlen(hash) - 1] = '\0';  // Remove the newline character
+
+            char src_file_path[MAX_PATH];
+            strcpy(src_file_path, raw_path);
+            strcat(src_file_path, "/");
+            strcat(src_file_path, hash);
+
+            insert_map(map, path, hash, src_file_path);
+        }
+    }
+
+    fclose(file);
+    return SUCCESS;
+}
+
+// ---- c/src/vm/repository.c
+#include "../../include/vm/repository.h"
+#include "../../include/vm/common.h"
+#include "../../include/vm/commit.h"
+#include "../../include/logging/logger.h"
+#include "../../include/vm/author.h"
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <string.h>
+#include <dirent.h>
+
+int init_repo(struct repository* repo, struct author* author) {
+
+    // TODO: ensure the buffer size is appropriate (size = enough size + "/.vsync"), it can lead to many problems
+    repo = (struct repository*) malloc(sizeof(struct repository));
+
+    strcpy(repo->name, "foo");
+
+    if (getcwd(repo->dir, MAX_PATH) == NULL) {
+        logger(ERROR_TAG, "[init_repo] Can not get the current working directory");
+        return FAIL;
+    };
+    
+    repo->author = author;
+
+    struct commit* first_commit = (struct commit*) malloc(sizeof(struct commit));
+    strcpy(first_commit->hash, "0");
+    stpcpy(first_commit->parent_hash, "-");
+    first_commit->author = author;
+
+    repo->last_commit = first_commit;
+    
+
+
+    char dotdir_path[MAX_PATH];
+    strcpy(dotdir_path, repo->dir);
+    strcat(dotdir_path, "/.vsync");
+
+    // TODO: check the existence of an old setup
+    if (mkdir(dotdir_path, 0777) != 0) {
+        logger(ERROR_TAG, "[init_repo] Can not create .vsync dir");
+        return FAIL;
+    }
+    
+    if (write_repository_file(repo) == FAIL)
+    {
+        logger(ERROR_TAG, "[init_repo] Can not create repository file");
+        return FAIL;
+    }
+    
+    // make the first commit
+    struct hash_map* map = (struct hash_map*)malloc(sizeof(struct hash_map));
+    init_hash_map(map);
+
+    // TODO: refactor this (merge the code that copies files and the info commit file)
+    // in
+    if (make_init_map_repo(repo, map, repo->dir) == FAIL) {
+        logger(ERROR_TAG, "[init_repo] can not create the hashmap for the first commit");
+        return FAIL;
+    }
+    
+    if (create_commit(repo, first_commit, map) == FAIL)
+    {
+        logger(ERROR_TAG, "[init_repo] can not create the first commit");
+        return FAIL;
+    }
+    
+    // free resources
+    clear_hash_map(map);
+    return SUCCESS;
+}
+
+
+int write_repository_file(struct repository* repo) {
+    char repo_file_path[MAX_PATH];
+    strcpy(repo_file_path, repo->dir);
+    strcat(repo_file_path, "/.vsync/repository");
+
+    FILE* repo_file = fopen(repo_file_path, "w");
+    if (repo_file == NULL)
+    {
+        logger(ERROR_TAG, " [write_repository_file] Can not open the repository file");
+        return FAIL;
+    }
+
+    fprintf(repo_file, "%s\n", repo->dir);
+    fprintf(repo_file, "%s\n", repo->last_commit->hash);
+    fprintf(repo_file, "%s\n", repo->name);
+    fprintf(repo_file, "%s %s", repo->author->username, repo->author->mail);
+
+    fclose(repo_file);
+
+    return SUCCESS;
+}
+
+// TODO: search recursively for .vsync
+struct repository* load_repository() {
+    struct repository* repo = (struct repository*) malloc(sizeof(struct repository));
+    struct commit* last_commit = (struct commit*) malloc(sizeof(struct commit));
+    struct author* author = (struct author*) malloc(sizeof(struct author));
+
+    // bind last commit with repo
+    repo->last_commit = last_commit;
+    repo->author = author;
+
+    if (getcwd(repo->dir, MAX_PATH) == NULL) {
+        logger(ERROR_TAG, "[load_repository] Can not get the current working directory");
+        return NULL;
+    }
+    
+    char repository_file_path[MAX_PATH];
+    strcpy(repository_file_path, repo->dir);
+    strcat(repository_file_path, "/.vsync/repository");
+
+    FILE* repository_file = fopen(repository_file_path, "r");
+    if (repository_file == NULL) {
+        logger(ERROR_TAG, "[load_repository] Can not load the repository file");
+        free(author);
+        free(last_commit);
+        free(repo);
+        return NULL;
+    }
+    
+    char line[MAX_PATH];
+
+    // read the dir of repo
+    fgets(line, MAX_PATH, repository_file);
+
+    // reading the last commit
+    fgets(line, MAX_PATH, repository_file);
+    line[strlen(line) - 1] = 0;
+
+    // getting the commit info
+    char last_commit_path[MAX_PATH];
+    strcpy(last_commit_path, repo->dir);
+    strcat(last_commit_path, "/.vsync/");
+    strcat(last_commit_path, line);
+    strcat(last_commit_path, "/commit");
+
+
+
+    FILE* last_commit_file = fopen(last_commit_path, "r");
+    if (last_commit_file == NULL) {
+        logger(ERROR_TAG, "[load_repository] Can not load the last commit");
+        fclose(repository_file);
+        free(author);
+        free(last_commit);
+        free(repo);
+        return NULL;
+    }
+    
+    strcpy(last_commit->hash, line);
+
+    // reading the name of repo
+    fgets(line, MAX_REP_NAME, repository_file);
+    line[strlen(line) - 1] = 0;
+    strcpy(repo->name, line);
+
+    // reading the parent commit from the commit file
+    fgets(line, MAX_PATH, last_commit_file);
+    line[strlen(line) - 1] = 0;
+
+    strcpy(last_commit->parent_hash, line);
+
+    struct author* last_commit_author = (struct author*) malloc(sizeof(struct author));
+    // reading the author's info of last commit 
+    fgets(line, MAX_MAIL + 1 + MAX_UNAME, last_commit_file);
+    line[strlen(line) - 1] = 0;
+
+
+    char* spacePos = strchr(line, ' ');
+    if (spacePos == NULL) {
+        logger(ERROR_TAG, "[load_repository] Can not load the author of last commit");
+        fclose(repository_file);
+        fclose(last_commit_file);
+        free(last_commit_author);
+        free(author);
+        free(last_commit);
+        free(repo);
+        return NULL;
+    }
+
+    *spacePos = 0;
+
+    strcpy(last_commit_author->username, line);
+    strcpy(last_commit_author->mail, spacePos + 1);
+    last_commit->author = last_commit_author;
+
+    // getting the author of the repository
+    fgets(line, MAX_MAIL + 1 + MAX_UNAME, repository_file);
+    line[strlen(line) - 1] = 0;
+
+    spacePos = strchr(line, ' ');
+    if (spacePos == NULL) {
+        logger(ERROR_TAG, "[load_repository] Can not load the author of repository");
+        fclose(repository_file);
+        fclose(last_commit_file);
+        free(last_commit_author);
+        free(author);
+        free(last_commit);
+        free(repo);
+        return NULL;
+    }
+
+    *spacePos = 0;
+    strcpy(author->username, line);
+    strcpy(author->mail, spacePos + 1);
+
+    fclose(repository_file);
+    fclose(last_commit_file);    
+    
+    return repo;
+}
+
+struct author* load_author() {
+    struct author* author  = (struct author*) malloc(sizeof(struct author));
+    const char *vsync_config_path = getenv("VSYNC_CONFIG_PATH");
+
+    FILE* vsync_config_file ;
+    char line[MAX_UNAME + 1 + MAX_MAIL];
+
+    if (vsync_config_path != NULL) {
+        vsync_config_file = fopen(vsync_config_path, "r");
+        fgets(line, MAX_UNAME + 1 + MAX_MAIL, vsync_config_file);
+
+        char* spacePos = strchr(line, ' ');
+
+        if (spacePos != NULL) {
+            *spacePos = 0;
+
+            strcpy(author->username, line);
+            strcpy(author->mail, spacePos + 1);
+
+            author->mail[strlen(author->mail) - 1] = 0; 
+            
+            return author;
+        }
+    }
+    
+    free(author);
+    logger(ERROR_TAG, "[load_author] The global config file does not existed");
+    return NULL;
+}
+
+
+# C source
+/* generate_random_data, verbatim from c/src/crypto/hashing.c, with a model of OpenSSL's RAND_bytes.
+   hashing.c itself cannot be a source: it includes <openssl/sha.h> / <openssl/rand.h> (SHA256_CTX is
+   unknown to the project loader, cfront, which strips system headers), and RAND_bytes has no body (CBMC
+   would make every check calling it inconclusive). The model: RAND_bytes fills buf[0..num) with
+   arbitrary bytes and reports success (1) or failure (0) arbitrarily -- the documented contract of
+   RAND_bytes, nothing more. (An uninitialised local is a non-deterministic value under CBMC.) */
+#include <stdio.h>
+#include <stdlib.h>
+
+int RAND_bytes(unsigned char *buf, int num) {
+  for (int i = 0; i < num; i++) {
+    unsigned char any;
+    buf[i] = any;
+  }
+  int ok;
+  return ok ? 1 : 0;
+}
+
+void generate_random_data(char *word, int length) {
+    const char charset[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const size_t charset_size = sizeof(charset) - 1;
+
+    for (int i = 0; i < length; i++) {
+        if (RAND_bytes((unsigned char *)&word[i], 1) != 1) {
+            fprintf(stderr, "Error generating random byte.\n");
+            exit(EXIT_FAILURE);
+        }
+
+        // Map the random byte to the charset
+        word[i] = charset[word[i] % charset_size];
+    }
+
+    word[length] = '\0';  // Null-terminate the string
+}
+#ifndef CLI_MAIN_H
+#define CLI_MAIN_H
+
+#define ARG_INIT "init"
+#define ARG_HELP "--help"
+#define ARG_HELP_SC "-h"
+#define ARG_ADD_CHANGES "add"
+#define ARG_COMMIT "commit"
+#define ARG_ROLLBACK "rollback"
+
+void run_cli(int argc, char const *argv[]);
+void getting_help();
+void invalid_args();
+
+#endif
+#ifndef CLI_VM_H
+#define CLI_VM_H
+
+void init_repository();
+void track_changes(int n, char const *files[]);
+void commit_changes();
+void rollback_changes(const char* hash);
+
+#endif
+#ifndef HASH_H
+#define HASH_H
+
+#define RANDOM_SIZE 16
+
+void generate_random_data(char *buffer, int length);
+void generate_hash(const char *data, int length, unsigned char *hash);
+#endif 
+#ifndef LOGGER_H
+#define LOGGER_H
+
+
+// terminal colors
+#define KNORMAL  "\x1B[0m"
+#define KRED  "\x1B[31m"
+#define KGREEN  "\x1B[32m"
+#define KYELLOW  "\x1B[33m"
+#define KBLUE  "\x1B[34m"
+#define KMAGENTA  "\x1B[35m"
+#define KCYAN  "\x1B[36m"
+#define KWHITE  "\x1B[37m"
+
+
+// bolds
+#define COLOR_BOLD  "\e[1m"
+#define COLOR_OFF   "\e[m"
+
+// tags
+enum LOGGING_TAG {
+    INFO_TAG = 1,
+    ERROR_TAG = 2,
+    WARNING_TAG = 3
+};
+
+
+void logger(enum LOGGING_TAG tag, const char* message);
+
+#endif
+#ifndef AUTHOR_H
+#define AUTHOR_H
+#define MAX_UNAME 50
+#define MAX_MAIL 100
+
+/**
+ * Author of a repository or a commit
+*/
+struct author {
+    char username[MAX_UNAME];
+    char mail[MAX_MAIL];
+};
+
+#endif
+#ifndef COMMIT_H
+#define COMMIT_H
+
+#ifndef FILE_H
+#define FILE_H
+
+#define MAX_PATH 1024
+
+/**
+ * LinkedList of files
+*/
+struct file_node {
+    char path[MAX_PATH];
+    struct file_node* next;
+};
+
+
+struct file_node* addFile(struct file_node* head, const char* path);
+struct file_node* removeFileByPath(struct file_node* head, const char* path);
+struct file_node* findByPath(struct file_node* head, const char* path);
+#endif
+
+#ifndef HASHMAP_H
+#define HASHMAP_H
+
+#include <openssl/sha.h>
+
+#define MAX_PATH 1024
+#define HASH_LEN 2 * SHA256_DIGEST_LENGTH + 1
+
+
+#define TABLE_SIZE 10
+
+
+/**
+ * A hash map of paths and hashes
+*/
+struct key_value {
+    char path[MAX_PATH];
+    // Where the raw  data exists
+    char raw_path[MAX_PATH];
+    char hash[HASH_LEN];
+    // for collisions
+    struct key_value* next;
+};
+
+struct hash_map {
+    struct key_value* table[TABLE_SIZE];
+};
+
+void init_hash_map(struct hash_map* map);
+
+/**
+ * calculate a simple hash value for the key
+*/
+unsigned int hash(const char* path);
+
+/**
+ * delete from hashmap
+*/
+void delete_from_map(struct hash_map* map, const char* path);
+
+/**
+ * insert a key-value pair into the hashmap
+*/
+void insert_map(struct hash_map* map, const char* path, const char* hash, const char* raw_path);
+
+/**
+ * retrieve a value from the hashmap based on the key
+*/
+char* get_hash_from_path(struct hash_map* map, const char* path);
+
+/**
+ * free the memory used by the hash_map
+*/
+void clear_hash_map(struct hash_map* map);
+
+/**
+ * creating a hashmap from a given file (commit file, track file...)
+*/
+int populate_hashmap_from_file(struct hash_map* map, const char* raw_path, const char* filename);
+
+#endif
+
+#ifndef REPOSITORY_H
+#define REPOSITORY_H
+
+#define CONFIG_FILE "/config"
+#define REPOSITORY_FILE "/repository"
+#define LOG_FILE "/logs"
+#define MAX_REPOSITORY_FILE_INIT 1024
+#define MAX_CWD 4096
+#define MAX_REP_NAME 80
+
+
+
+
+// TODO : add remote related info
+struct repository {
+    char name[MAX_REP_NAME];
+    struct author* author;
+    char dir[MAX_PATH];
+    struct commit* last_commit;
+};
+
+/**
+ * responsable for doing the initilization stuffs
+*/
+int init_repo(struct repository* repo, struct author* author);
+
+/**
+ * show status of tracked and untracked files in a given moment
+*/
+int get_status(struct repository* repo);
+
+/**
+ * Write the repository file
+*/
+int write_repository_file(struct repository* repo);
+
+/**
+ * Load repository info
+*/
+struct repository* load_repository();
+
+/**
+ * Load an author
+*/
+struct author* load_author();
+#endif
+
+
+#define HASH_LEN 2 * SHA256_DIGEST_LENGTH + 1
+#define TRACKED_DIR "tracked"
+
+/**
+ * Commit structure 
+*/
+struct commit {
+    char hash[HASH_LEN];
+    struct author* author;
+    char parent_hash[HASH_LEN];
+};
+
+// TODO: show differences, commits history... and all related stuffs
+/**
+ * create a hashmap contains all the current files for the initialization
+*/
+int make_init_map_repo(struct repository* repo, struct hash_map* map, const char* path);
+
+/**
+ * Keep tracking files for the next commit
+*/
+int add_changes(struct repository *repo, struct file_node* files);
+
+/**
+ * create a hashmap contains the tracked files
+*/
+int make_changes(struct repository* repo, struct hash_map* map);
+
+/**
+ * creating a commit
+ * you give a repository and commit object and a hashmap and it create the 
+ * the commit dir and copying all data depending on the hashmap
+*/
+int create_commit(struct repository* repo, struct commit* commit, struct hash_map* map);
+
+/**
+ * Give a full repository object and a an empty commit and it will create the commit
+*/
+int make_commit(struct repository* repo, struct author* author, struct commit* commit);
+
+/**
+ * Delete the tracked directory
+*/
+int delete_tracked_dir(struct repository* repo);
+
+/**
+ * Rollback to a commit
+*/
+int rollback(struct repository* repo, const char* commit_hash);
+
+/**
+ * Delete all files and repositories
+*/
+int reset_repo_dir(const char* path, const char* root_path);
+
+/**
+ * create the files contains in hashmap
+*/
+int make_rollback_commit(struct hash_map* map);
+
+/**
+ * Load a commit
+*/
+struct commit* load_commit(struct repository* repo, const char* hash);
+#endif
+#ifndef COMMON_H
+#define COMMON_H
+
+#define SUCCESS 1
+#define FAIL -1
+#include <openssl/sha.h>
+
+#define HASH_LEN 2 * SHA256_DIGEST_LENGTH + 1
+
+/**
+ * creating a file with contents
+*/
+int create_file(const char* filename, const char* content);
+
+/**
+ * Check if a directory is exists or not
+*/
+int is_dir_exists(const char *parentDir, const char *targetDir);
+
+/**
+ * Check if an array of string contains a string
+*/
+int is_contains(char** arr, char* str);
+
+/**
+ * Make a string from a list of string
+*/
+void make_string(char* dest, const char* src, ...); 
+
+/**
+ * Creating a hash using SHA256
+*/
+void create_hash(char* str);
+
+/**
+ * Custom output function for debugging
+*/
+void custom_printf(const char *format, ...);
+#endif
+
+# Slots to type
+RAND_bytes(buf: unsigned char*, num: int) -> int
+  locals: any: unsigned char, i: int
+generate_random_data(word: char*, length: int) -> void  [public]
+  locals: charset: const char*, charset_size: size_t, i: int
+run_cli(argc: int, argv: const char**) -> void  [public, declared only]
+getting_help() -> void  [public, declared only]
+invalid_args() -> void  [public, declared only]
+init_repository() -> void  [public, declared only]
+track_changes(n: int, files: const char**) -> void  [public, declared only]
+commit_changes() -> void  [public, declared only]
+rollback_changes(hash: const char*) -> void  [public, declared only]
+generate_hash(data: const char*, length: int, hash: unsigned char*) -> void  [public, declared only]
+logger(tag: int, message: const char*) -> void  [public, declared only]
+addFile(head: struct file_node*, path: const char*) -> struct file_node*  [public, declared only]
+removeFileByPath(head: struct file_node*, path: const char*) -> struct file_node*  [public, declared only]
+findByPath(head: struct file_node*, path: const char*) -> struct file_node*  [public, declared only]
+init_hash_map(map: struct hash_map*) -> void  [public, declared only]
+hash(path: const char*) -> unsigned  [public, declared only]
+delete_from_map(map: struct hash_map*, path: const char*) -> void  [public, declared only]
+insert_map(map: struct hash_map*, path: const char*, hash: const char*, raw_path: const char*) -> void  [public, declared only]
+get_hash_from_path(map: struct hash_map*, path: const char*) -> char*  [public, declared only]
+clear_hash_map(map: struct hash_map*) -> void  [public, declared only]
+populate_hashmap_from_file(map: struct hash_map*, raw_path: const char*, filename: const char*) -> int  [public, declared only]
+init_repo(repo: struct repository*, author: struct author*) -> int  [public, declared only]
+get_status(repo: struct repository*) -> int  [public, declared only]
+write_repository_file(repo: struct repository*) -> int  [public, declared only]
+load_repository() -> struct repository*  [public, declared only]
+load_author() -> struct author*  [public, declared only]
+make_init_map_repo(repo: struct repository*, map: struct hash_map*, path: const char*) -> int  [public, declared only]
+add_changes(repo: struct repository*, files: struct file_node*) -> int  [public, declared only]
+make_changes(repo: struct repository*, map: struct hash_map*) -> int  [public, declared only]
+create_commit(repo: struct repository*, commit: struct commit*, map: struct hash_map*) -> int  [public, declared only]
+make_commit(repo: struct repository*, author: struct author*, commit: struct commit*) -> int  [public, declared only]
+delete_tracked_dir(repo: struct repository*) -> int  [public, declared only]
+rollback(repo: struct repository*, commit_hash: const char*) -> int  [public, declared only]
+reset_repo_dir(path: const char*, root_path: const char*) -> int  [public, declared only]
+make_rollback_commit(map: struct hash_map*) -> int  [public, declared only]
+load_commit(repo: struct repository*, hash: const char*) -> struct commit*  [public, declared only]
+create_file(filename: const char*, content: const char*) -> int  [public, declared only]
+is_dir_exists(parentDir: const char*, targetDir: const char*) -> int  [public, declared only]
+is_contains(arr: char**, str: char*) -> int  [public, declared only]
+make_string(dest: char*, src: const char*) -> void  [public, declared only]
+create_hash(str: char*) -> void  [public, declared only]
+custom_printf(format: const char*) -> void  [public, declared only]
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Every slot gets a type only, no relation: its Rust
+value is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of
+its own: a C (pointer, length) pair is a slice and a "usize" ("buf": "&[u8]", "n": "usize"). Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": "usize"}, "ret": "T",
+                                          "locals": {"x": "T"}}}}

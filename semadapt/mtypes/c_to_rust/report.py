@@ -1,5 +1,5 @@
-"""C→Rust wording of reports and prompts: Rust signatures and rustc stubs, the propose prompt and
-the relation grammar shown to the LLM, the Null conflict and C char byte notes, and the families of
+"""C→Rust wording of reports and prompts: Rust signatures and rustc stubs, the propose prompt shown
+to the LLM, the Null conflict and C char byte notes, and the families of
 Rust representations (text, bytes, sequences) used to group a value's slots."""
 from __future__ import annotations
 
@@ -42,8 +42,8 @@ def rust_signature(f: str, lf: LFunction, pr: Proposal) -> str:
         ps = []
         shown = set()
         for n in pr.param_order[f]:
-            if n in pr.absorbed.get(f, {}) or n in pr.size_of.get(f, {}):
-                continue                 # the length of a slice parameter, or size_of::<T>(): no Rust parameter
+            if n in pr.size_of.get(f, {}):
+                continue                 # size_of::<T>(): no Rust parameter
             if n in pr.groups.get(f, {}):
                 gname, gtype = pr.groups[f][n]
                 if gname not in shown:
@@ -61,7 +61,9 @@ def rust_signature(f: str, lf: LFunction, pr: Proposal) -> str:
     if out is not None and not isinstance(lf.ret, CVoid) and out.tgt_text != "()":
         ret = f" -> {_rust_type(out)}"
     # the named lifetimes the types use are parameters of the fn (`fn f<'a>(x: &'a T) -> &'a U`)
-    lts = sorted(set(re.findall(r"'([A-Za-z_]\w*)\b(?!')", params + ret)) - {"static", "_"})
+    # (not the ones a `for<'b>` binds: they are the fn type's own)
+    bound = {l for b in re.findall(r"\bfor\s*<([^>]*)>", params + ret) for l in re.findall(r"'(\w+)", b)}
+    lts = sorted(set(re.findall(r"'([A-Za-z_]\w*)\b(?!')", params + ret)) - {"static", "_"} - bound)
     # and so are its type parameters ("generics": ["T"]: `fn f<'a, T>(..)`)
     tps = list(pr.generics.get(f, ()))
     gen = f"<{', '.join([chr(39) + l for l in lts] + tps)}>" if lts or tps else ""
@@ -119,16 +121,9 @@ for a pointer that may be NULL, and Rust structs you map C structs to. The targe
 pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
 invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
 borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
-b: &[u8]) -> &'a [u8]"). Any other relation:
-{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
-"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
-A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
-own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
-whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
-"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
-Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
-of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
-and types its relevant C parameters under "locals". Map each C struct once:
+b: &[u8]) -> &'a [u8]"). Every slot gets a type only, no relation: its Rust
+value is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of
+its own: a C (pointer, length) pair is a slice and a "usize" ("buf": "&[u8]", "n": "usize"). Map each C struct once:
   "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
 C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
 function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
@@ -136,9 +131,8 @@ function lists its type parameters, "generics": ["T"], and uses T in its types (
 Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
 used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
 Answer with one JSON object:
-  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": "usize"}, "ret": "T",
                                           "locals": {"x": "T"}}}}"""
-
 
 def propose_prompt(funcs: dict, source: str, skipped: dict | None = None) -> str:
     out = ["# C source", source.strip(), "", "# Slots to type"]
@@ -171,42 +165,6 @@ def propose_prompt(funcs: dict, source: str, skipped: dict | None = None) -> str
     return "\n".join(out)
 
 
-RELATION_GRAMMAR = """Relation syntax (a relation is only needed where the Rust value is NOT the C value itself;
-for identity, give just the type, e.g. "&mut Blake2bParam" for a `blake2b_param *`):
-
-  relation ::= atom | relation && relation | relation || relation | !relation
-             | relation => relation | relation <=> relation | (relation) | true | false
-  atom     ::= term op term                    op: == != < <= > >=
-             | none(x') | is_some(x') | is_ok(x') | is_err(x')
-             | x' == a[lo..hi]                 the Rust sequence x' is the C memory a[lo], ..., a[hi-1]
-  term     ::= C value | Rust value | term (+ - * / %) term | -term | (cond ? term : term)
-             | (C integer type) term           C's conversion: "(unsigned char) ch", "(uint32_t) x"
-             | p - q                           pointers into one array: the elements between them
-  C value  ::= a C variable of this function | p->f | s.f | a[k] | NULL | integer | enum constant / macro
-             | &a[k] | p + k                   a pointer to element k
-  Rust value ::= x' (the Rust value of slot x; ret' or result' for the result)
-             | some(x') | ok(x') | err(x') | len(x') | cap(x') | x'.f | Enum::Variant
-  sugar:   x' == None,  x' == Some(e),  x' == Ok(e),  x' == Err(e),
-           x' == (c ? None : Some(e))  (constructors only on the right of x' ==)
-
-A pointer into an array represented in Rust by an index: "top' == top - pool" (top' is a usize: the
-offset of top in pool; `*(top - 1)` is then the element top' - 1 of pool's Rust sequence). `top - pool`
-is defined only while top points into pool, so the struct also states that as an invariant, with the
-bounds the C keeps: "invariant": "top - pool >= 0 && top - pool <= cap".
-
-Not in the syntax: function calls (sizeof, bytes(..)), `*p` on the Rust side, casts to non-integer
-types other than pointers. Examples:
-  "flag' == (flag != 0)"
-  "ret' == (ret == -1 ? None : Some(ret))"
-  "(none(p') <=> p == NULL)"
-  "(a, n)": {"type": "&[i32]", "name": "v", "relation": "v' == a[0..n]"}"""
-
-
-def _relation_syntax_error(errors: list) -> bool:
-    return any(k in e for e in errors for k in ("cannot parse relation", "not in the relation syntax",
-                                                  "unsupported construct in relation", "unsupported term"))
-
-
 def _family(t) -> str | None:
     """What a value of Rust type t holds, references / Box / Rc / RefCell / Option stripped: "text"
     (str, String), "bytes" ([u8], Vec<u8>, [u8; N]), "sequence of E", or the type itself."""
@@ -230,10 +188,6 @@ def _explain(c, pr, gen):
     return None
 
 
-def _relation_help(errors: list):
-    return RELATION_GRAMMAR if _relation_syntax_error(errors) else None
-
-
 def _representation_hint(families: set):
     if {"text", "bytes"} <= families:
         return ("    (a C char* the code writes into, indexes or advances is bytes: &mut [u8] / Vec<u8>;"
@@ -242,7 +196,7 @@ def _representation_hint(families: set):
 
 
 register(src_name="C", const_rules=("Use", "Mut", "Own", "Lifetime", "Op"), explain=_explain, value_note=_byte_reinterpretation,
-         relation_help=_relation_help, family=_family, representation_hint=_representation_hint,
+         relation_help=lambda errors: None, family=_family, representation_hint=_representation_hint,
          unsafe_title="Not safe Rust (raw pointers / c_void):", signature=rust_signature, compile_stubs=rustc_stubs,
          conversions_title="Conversions the Rust code needs (the types agree up to these):",
          stubs_label="rustc stubs", stubs_key="rustc")

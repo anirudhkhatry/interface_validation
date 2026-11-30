@@ -8,13 +8,19 @@ proposal; the loop repeats until the interfaces are consistent.
 
 ## The checker (`semadapt/mtypes`)
 
+General modules in `semadapt/mtypes/`, the C→Rust ones in `semadapt/mtypes/c_to_rust/`:
+
 | step | module |
 |---|---|
-| lower each C function to a small language; every parameter, result and relevant local is a slot | `lower.py` (C front end: `semadapt/cfront.py`) |
-| typing rules: each statement becomes hard and soft constraints between slot types | `rules.py`, `lifetimes.py`, `generics.py` |
-| migration types, subtyping, the relations the type layer reads | `core.py`, `relations.py` |
-| check with z3: SAT → accepted; UNSAT → minimal cores, one per independent conflict | `smt.py` |
-| reports, repair prompts, structured records | `report.py`, `artifacts.py` |
+| lower each C function to a small language; every parameter, result and relevant local is a slot | `ir.py`; `c_to_rust/lower.py` (C front end: `semadapt/cfront.py`) |
+| typing rules: each statement becomes hard and soft constraints between slot types | `constraints.py`; `c_to_rust/rules.py`, `lifetimes.py`, `generics.py` |
+| migration types and subtyping (C semantics, Rust types, their pairing) | `core.py`; `c_to_rust/csem.py`, `rtypes.py`, `pairing.py` |
+| check with z3: SAT → accepted; UNSAT → minimal cores, one per independent conflict | `smt.py`; `c_to_rust/soft.py` |
+| reports, repair prompts, structured records | `report.py`, `artifacts.py`; `c_to_rust/report.py` |
+
+A slot's Rust value is its C value (identity): a proposal with a relation, a length absorbed into a
+slice (`len_of`) or a parameter group is invalid, since nothing would check them; a C (pointer, length)
+pair is a slice and a `usize`.
 
 Besides the type rules, two Rust rules: **If-Let** (inside `if (p != NULL)`, a read of `p` is its `Some`
 value, as `if let Some(p) = p`) and **Null-Live** (a NULL that no read sees constrains nothing, Rust's
@@ -22,20 +28,23 @@ deferred `let p;`).
 
     PYTHONPATH=. python3 -m semadapt.mtypes.c_to_rust check <project dir or .c> <proposal.json>
 
-## The repair loop (`eval/mtypes_llm/run.py`)
+## The repair loop (`semadapt/mtypes/c_to_rust/run.py`)
 
-    PYTHONPATH=. python3 eval/mtypes_llm/run.py --rounds 11 --projects <a,b,...> --history --jobs 40 \
+    PYTHONPATH=. python3 -m semadapt.mtypes.c_to_rust.run --rounds 11 --projects <a,b,...> --history --jobs 40 \
         --out <run dir> [--cache-dir <dir>]
 
 Round 1 proposes, later rounds repair from the checker's feedback (every core, the representation
 groups, and with `--history` the earlier rounds); pinning keeps everything outside the conflicts fixed.
-The key is read from `/nas/secrets.env` (`openai-key`). `eval/mtypes_llm/save_artifacts.py` re-checks a
+The key is read from `/nas/secrets.env` (`openai-key`). `semadapt/mtypes/c_to_rust/save_artifacts.py` re-checks a
 finished run's proposals and writes each round's `check.json`.
 
 ## Results
 
-`eval/mtypes_types_null_rules_full/`: 100 CRUST-bench projects, 99 accepted after 10 repair rounds
-(`REPORT.md`, `rounds_bar.png`, every round's prompt, reply, proposal and report).
+`eval/mtypes_types_no_relations/`: 100 CRUST-bench projects with the checker's relations off (identity
+types only: no relations, no `len_of`, no parameter groups), 98 accepted after
+10 repair rounds, every accepted proposal checked in full (`REPORT.md`, `rounds_bar.png`, every round's
+prompt, reply, proposal and report), and each accepted interface as a crate that compiles
+(`<project>/interface/`, `interfaces.json`; `semadapt/mtypes/c_to_rust/build_interfaces.py`).
 
 ## Stage 2: counterfactual tests (`semadapt/counterfactual_tests/`)
 
@@ -54,7 +63,7 @@ outside the repository is read afterwards.
         [--interfaces <run dir>] [--out <dir>] [--cache-dir <dir>] [--cache-only [--replay-normalized]]
     PYTHONPATH=. python3 -m semadapt.counterfactual_tests.report <out dir>
 
-`--interfaces`: a run directory of `eval/mtypes_llm/run.py` (default `eval/mtypes_types_null_rules_full`;
+`--interfaces`: a run directory of `semadapt/mtypes/c_to_rust/run.py` (default `eval/mtypes_types_no_relations`;
 `eval/mtypes_llm_v4` is the older v4 run the first stage-2 run used). `--out` defaults to
 `eval/counterfactual_tests_runs/default` (run outputs are not committed). `--cache-only` never calls the
 LLM (a cache miss stops its mutant and the run exits 1). Needs gcc, patch, cargo/rustc, and the OpenAI key
@@ -62,5 +71,9 @@ in `/nas/secrets.env` (`openai-key`) or `OPENAI_API_KEY`.
 
 ## Data and tests
 
-`datasets/CRUST_bench/<project>/`: the CRUST-bench projects the loop reads (`datasets/CRUST_bench/README.md`). Tests:
+`datasets/CRUST_bench/<project>/`: the CRUST-bench projects the loop reads (`datasets/CRUST_bench/README.md`).
+`datasets/refactorbench_js/`: RefactorBench-JS (Chen 2026), 123 JavaScript/React decomposition fixtures
+(`refactoring/data/<fixture>/`: `src/`, the target file, a hidden test suite), as used by the
+relational-mutation-testing baseline (`run_additional_datasets.py --benchmark refactorbench_js`); copied
+unchanged from CRUST-bench/datasets/refactor-bench (`datasets/refactorbench_js/README.md`). Tests:
 `PYTHONPATH=. python3 -m pytest -q tests`.

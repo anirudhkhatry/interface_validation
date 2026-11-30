@@ -1,0 +1,267 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/fft.c
+#include "fft.h"
+
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+
+#define INTBITS(t)  (sizeof (t) * CHAR_BIT)
+
+
+#if defined (__GNUC__) || defined (__clang__)
+#define fft_clz(n)                                \
+  _Generic(n,                                     \
+        unsigned int: __builtin_clz(n),           \
+        unsigned long: __builtin_clzl(n),         \
+        unsigned long long: __builtin_clzll(n))
+
+#define likely(expr)    __builtin_expect(!!(expr), 1)
+#define unlikely(expr)  __builtin_expect(!!(expr), 0)
+#else
+
+static inline size_t fft_clz(size_t n) {
+  size_t count = 1;
+  size_t half = INTBITS(size_t) / 2;
+  do {
+    while (!(n >> half))
+      half >>= 1;
+    n >>= half;
+    count += half;
+  } while (half >>= 1);
+  return INTBITS(size_t) - count;
+}
+
+
+#define likely(expr)    (expr)
+#define unlikely(expr)  (expr)
+#endif
+
+static inline size_t next_reversed_n(size_t reversed_n, size_t shift) {
+  reversed_n <<= shift;
+  size_t count_leading_ones = fft_clz(~reversed_n);
+  reversed_n <<= count_leading_ones;  /* remove leading ones */
+  reversed_n |= (size_t)1 << (INTBITS(size_t) - 1);
+  reversed_n >>= (shift + count_leading_ones);
+  return reversed_n;
+}
+
+static inline void rader(const fft_complex_t *restrict array, fft_complex_t *restrict target, size_t logsize) {
+  size_t size = (size_t)1 << logsize;
+  /* how many bits should be shift to move the number to the most significant bit */
+  size_t shift = INTBITS(size_t) - logsize;
+  for (size_t n = 0, reversed_n = 0; n < size; ++n) {
+    FFT_COMPLEX_COPY(target[reversed_n], array[n]);
+
+    /* get next reversed_n */
+    reversed_n = next_reversed_n(reversed_n, shift);
+  }
+}
+
+static inline void rader_inplace(fft_complex_t *array, size_t logsize) {
+  size_t size = (size_t)1 << logsize;
+  size_t shift = INTBITS(size_t) - logsize;
+  /* nothing should be done for 0 and 0b111...11(size - 1). */
+  for (size_t n = 1, reversed_n = size >> 1; n < size - 1; ++n) {
+    if (n < reversed_n)
+      FFT_COMPLEX_SWAP(array[n], array[reversed_n]);
+
+    /* get next reversed_n */
+    reversed_n = next_reversed_n(reversed_n, shift);
+  }
+}
+
+#define DO_BUTTERFLY(begin, end, step) do {                       \
+  fft_complex_t unit;                                             \
+  FFT_COMPLEX_UNITROOT_RECIP(unit, step);                         \
+  const size_t half = (step) / 2;                                 \
+  for (fft_complex_t *p = (begin); p != (end); p += (step)) {     \
+    /* i == 0, j == half */                                       \
+    fft_complex_t t, u;                                           \
+    FFT_COMPLEX_COPY(t, p[half]);                                 \
+    FFT_COMPLEX_COPY(u, p[0]);                                    \
+    FFT_COMPLEX_ADD(p[0], u, t);                                  \
+    FFT_COMPLEX_SUB(p[half], u, t);                               \
+    if (half <= 1) continue;                                      \
+    /* i == 1, j == half + 1 */                                   \
+    fft_complex_t root;                                           \
+    FFT_COMPLEX_COPY(root, unit);                                 \
+    FFT_COMPLEX_MUL(t, root, p[half + 1]);                        \
+    FFT_COMPLEX_COPY(u, p[1]);                                    \
+    FFT_COMPLEX_ADD(p[1], u, t);                                  \
+    FFT_COMPLEX_SUB(p[half + 1], u, t);                           \
+    for (size_t i = 2, j = half + 2; i < half; ++i, ++j) {        \
+      FFT_COMPLEX_SELFMUL(root, unit);                            \
+      fft_complex_t t, u;                                         \
+      FFT_COMPLEX_MUL(t, root, p[j]);                             \
+      FFT_COMPLEX_COPY(u, p[i]);                                  \
+      FFT_COMPLEX_ADD(p[i], u, t);                                \
+      FFT_COMPLEX_SUB(p[j], u, t);                                \
+    }                                                             \
+  }                                                               \
+} while (0)
+
+static void fft_raw(fft_complex_t *x, size_t logsize) {
+  if (unlikely(logsize == 0))
+    return;
+
+  fft_complex_t *begin = x;
+  fft_complex_t *end = begin + ((size_t)1 << logsize);
+
+  DO_BUTTERFLY(begin, end, 2);
+
+  if (unlikely(logsize == 1)) /* size == 2 ? */
+    return;
+
+  DO_BUTTERFLY(begin, end, 4);
+
+  if (unlikely(logsize == 2)) /* size == 4 ? */
+    return;
+
+  /* do generic butterfly in a loop */
+  for (size_t step = 8; step <= (size_t)1 << logsize; step *= 2)
+    DO_BUTTERFLY(begin, end, step);
+
+}
+
+void fft(const fft_complex_t *restrict x, fft_complex_t *restrict X, size_t logsize) {
+  rader(x, X, logsize);
+  fft_raw(X, logsize);
+}
+
+void fft_inplace(fft_complex_t *x, size_t logsize) {
+  rader_inplace(x, logsize);
+  fft_raw(x, logsize);
+}
+
+
+# C source
+/* Verbatim excerpt of c/fft.c: the integer helpers. The front end undefines __GNUC__, so
+ * the portable (#else) definition of fft_clz is the one CRUST-bench's C uses there; it is
+ * copied here (the GNU branch is a _Generic over __builtin_clz*, same meaning for n != 0).
+ * Excluded: rader, rader_inplace, fft_raw, fft, fft_inplace and the FFT_COMPLEX_* macros
+ * (struct fft_complex has float fields; cos/sin). Only //@ requires are added. */
+
+#define INTBITS(t)  (sizeof (t) * CHAR_BIT)
+
+//@ requires n != 0
+static inline size_t fft_clz(size_t n) {
+  size_t count = 1;
+  size_t half = INTBITS(size_t) / 2;
+  do {
+    while (!(n >> half))
+      half >>= 1;
+    n >>= half;
+    count += half;
+  } while (half >>= 1);
+  return INTBITS(size_t) - count;
+}
+
+static inline size_t next_reversed_n(size_t reversed_n, size_t shift) {
+  reversed_n <<= shift;
+  size_t count_leading_ones = fft_clz(~reversed_n);
+  reversed_n <<= count_leading_ones;  /* remove leading ones */
+  reversed_n |= (size_t)1 << (INTBITS(size_t) - 1);
+  reversed_n >>= (shift + count_leading_ones);
+  return reversed_n;
+}
+#ifndef _FFT_H_
+#define _FFT_H_
+
+#include <stddef.h>
+#define USE_MATH_DEFINES 1
+#include <math.h>
+
+struct fft_complex {
+  float real;
+  float imag;
+};
+
+/* replace 'struct fft_complex' with your type */
+typedef struct fft_complex fft_complex_t;
+
+#define FFT_COMPLEX_ADD(result, a, b) do {                    \
+  (result).real = (a).real + (b).real;                        \
+  (result).imag = (a).imag + (b).imag;                        \
+} while (0)
+
+#define FFT_COMPLEX_SUB(result, a, b) do {                    \
+  (result).real = (a).real - (b).real;                        \
+  (result).imag = (a).imag - (b).imag;                        \
+} while (0)
+
+#define FFT_COMPLEX_MUL(result, a, b) do {                    \
+  (result).real = (a).real * (b).real - (a).imag * (b).imag;  \
+  (result).imag = (a).real * (b).imag + (a).imag * (b).real;  \
+} while (0)
+
+#define FFT_COMPLEX_SELFMUL(self, z) do {                     \
+  float r = (self).real * (z).real - (self).imag * (z).imag;  \
+  float i = (self).real * (z).imag + (self).imag * (z).real;  \
+  (self).real = r;                                            \
+  (self).imag = i;                                            \
+} while (0)
+
+#define FFT_COMPLEX_COPY(a, b) do { \
+  a = b;                            \
+} while (0)
+
+#define FFT_COMPLEX_SWAP(a, b) do { \
+  fft_complex_t tmp = a;            \
+  a = b;                            \
+  b = tmp;                          \
+} while (0)
+
+#define FFT_COMPLEX_SETONE(result) do { \
+  (result).real = 1.0;                  \
+  (result).imag = 0.0;                  \
+} while (0)
+
+/* set 'result' to the reciprocal of unit root of equation: z ^ N = 1, or e ^ (-i * 2 * pi / N) */
+#define FFT_COMPLEX_UNITROOT_RECIP(result, N) do {  \
+  (result).real = cos(2 * M_PI / (N));              \
+  (result).imag = -sin(2 * M_PI / (N));             \
+} while (0)
+
+
+
+void fft(const fft_complex_t *restrict x, fft_complex_t *restrict X, size_t logsize);
+void fft_inplace(fft_complex_t *x, size_t logsize);
+
+#endif
+
+# Slots to type
+fft_clz(n: size_t) -> size_t
+  locals: count: size_t, half: size_t
+next_reversed_n(reversed_n: size_t, shift: size_t) -> size_t
+  locals: count_leading_ones: size_t
+fft(x: const struct fft_complex*, X: struct fft_complex*, logsize: size_t) -> void  [public, declared only]
+fft_inplace(x: struct fft_complex*, logsize: size_t) -> void  [public, declared only]
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Every slot gets a type only, no relation: its Rust
+value is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of
+its own: a C (pointer, length) pair is a slice and a "usize" ("buf": "&[u8]", "n": "usize"). Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": "usize"}, "ret": "T",
+                                          "locals": {"x": "T"}}}}

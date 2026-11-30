@@ -1,0 +1,659 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/fleur.c
+#include <stdio.h>
+#include <math.h>
+#include <stdlib.h>
+#include <fnv.h>
+#include <string.h>
+#include "fleur.h"
+
+// fleur_destroy_filter frees the memory used by 
+// a bloom filter.
+void fleur_destroy_filter(BloomFilter * bf){
+    free(bf->v);
+}
+
+// fleur_bloom_filter_to_file serializes a bloom filter to a file
+// it receives a file descriptor, return 1 on success, 0 on error
+int fleur_bloom_filter_to_file(BloomFilter * bf, FILE* of){
+    bf->version = (uint64_t) 1;
+    uint64_t ret = 1;
+    ret = fwrite(&bf->version, sizeof(uint64_t), 1, of);
+    ret = fwrite(&bf->h.n, sizeof(uint64_t), 1, of);
+    ret = fwrite(&bf->h.p, sizeof(double), 1, of);
+    ret = fwrite(&bf->h.k, sizeof(uint64_t), 1, of);
+    ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);
+    ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);
+    ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);
+    // Data can be empty
+    fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);
+    if (ret == 0) {
+        fprintf(stderr, "[ERROR] writing filter file.\n");
+        return 0;
+    }else{
+        return 1;
+    }
+}
+
+// fleur_set_data sets the data field of the bloom filter
+void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){
+    free(bf->Data);
+    bf->Data = calloc(buf_size, sizeof(unsigned char));
+    bf->datasize = buf_size;
+    memcpy(bf->Data, buf, buf_size);
+}
+
+// fleur_bloom_filter_from_file returns a pointer to a BloomFilter from a 
+// file descriptor.
+struct BloomFilter fleur_bloom_filter_from_file(FILE* f){
+    BloomFilter bf;
+    header h;
+
+    size_t elements_read = fread(&h, sizeof(header), 1, f);
+    if(elements_read == 0){
+        fprintf(stderr, "[ERROR] reading filter file.\n");
+        bf.error = 1;
+        return bf;
+    }
+
+    if (fleur_check_header(&h) != 1){
+        fprintf(stderr, "[ERROR] Incoherent header.\n");
+        bf.error = 1;
+        return bf;
+    }
+
+    bf.M = ceil(h.m / 64.0);
+
+    // Get data size
+    int err = fseek(f, 0, SEEK_END);
+    if(err!=0){
+        fprintf(stderr, "[ERROR] Cannot seek in binary file.\n");
+        bf.error = 1;
+        return bf;
+    }
+    long size = ftell(f);
+    fseek(f, 48, SEEK_SET);
+
+    if (bf.M <= (size - 48)){
+
+        bf.datasize = size - ceil((bf.M*64)/8) - 48;
+        
+        // Load bitarray
+        bf.v = calloc(bf.M, sizeof(uint64_t));
+        elements_read = fread(bf.v, sizeof(uint64_t), bf.M, f);
+        if(elements_read == 0){
+            fprintf(stderr, "[ERROR] Cannot load bitarray.\n");
+            bf.error = 1;
+            return bf;
+        }
+
+        // Load remaining data
+        if (bf.datasize > 0) {
+            // keep one for adding the nullbyte
+            bf.Data = calloc(bf.datasize + 1, sizeof(unsigned char));
+            elements_read = fread(bf.Data, sizeof(char), bf.datasize, f);
+            if(elements_read == 0){
+                fprintf(stderr, "[ERROR] Cannot load bloom filter metadata.\n");
+                bf.error = 1;
+                return bf;
+            }
+            bf.Data[bf.datasize] = '\0';
+        }
+        if (bf.datasize == 0){
+            bf.Data = calloc(1, sizeof(unsigned char));
+            bf.Data[bf.datasize] = '\0';
+        }
+    }
+
+    bf.modified = 0;
+    bf.error = 0;
+
+    bf.h = h;
+
+    return bf;
+}
+
+// fleur_fingerprint returns the fingerprint of a given value, as an array of index
+// values.
+void fleur_fingerprint(BloomFilter * bf, char *buf, size_t buf_size,  uint64_t **fingerprint) {
+    uint64_t* tmp = calloc(bf->h.k, sizeof(uint64_t));
+    uint64_t h = fnv1(buf, buf_size);
+    uint64_t hn = h % m;
+    for (uint64_t i = 0; i < bf->h.k; i++){
+        hn = (hn * g) % m;
+        tmp[i] = (uint64_t)hn % bf->h.m;
+    }
+
+    free(*fingerprint);
+    *fingerprint = tmp;
+}
+
+// fleur_add adds a byte array element to the Bloom filter.
+// return 0 when the value is likely already present in the filter
+// and -1 when the filter is full 
+int fleur_add(BloomFilter * bf, char *buf, size_t buf_size) {
+    if ((bf->h.N+1) <= bf->h.n){
+        uint64_t k, l;
+        int newValue = 0; 
+        uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));
+        fleur_fingerprint(bf, buf, buf_size, &fp);
+        for (uint64_t i = 0; i < bf->h.k; i++) {
+            k = fp[i] / 64;
+            l = fp[i] % 64;
+            uint64_t v = (uint64_t)1 << l;
+            if ((bf->v[k] & v) == 0) {
+                newValue = 1;
+            }
+            bf->v[k] |= v;
+        }
+        if (newValue == 1) {
+            bf->h.N++;
+            bf->modified = 1;
+            free(fp);
+            return 1;
+        }else{
+            free(fp);
+            return 0;
+        }
+    }else{
+        return -1;
+    }
+}
+
+// fleur_check returns 1 if the given value may be in the Bloom filter, 0 if it
+// is definitely not in it.
+int fleur_check(BloomFilter * bf, char *buf, size_t buf_size) {
+    uint64_t k, l;
+    uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));
+    fleur_fingerprint(bf, buf, buf_size, &fp);
+    for (uint64_t i = 0; i < bf->h.k; i++){
+        k = fp[i] / 64;
+        l = fp[i] % 64;
+        uint64_t v = (uint64_t)1 << l;
+        if ((bf->v[k] & v) == 0){
+            free(fp);
+            return 0;
+        }
+    }
+    free(fp);
+    return 1;
+}
+
+// fleur_join adds item of filter src in filter dst
+// filter, must have the same characteristics. 
+// dst's number of element will be incremented by src's
+// number of elemets. Hence is dst and src are not disjoint,
+// dst number of element won't be accurate anymore and 
+// constitute an upper bound. return -1 if the filter is full,
+// 0 on error, 1 on success.
+int fleur_join(BloomFilter* src, BloomFilter* dst){
+    uint64_t i;
+    if (src->h.n != dst->h.n) {
+        fprintf(stderr, "[ERROR] Filters characteristics mismatch - cannot join.\n");
+        return 0;
+    }
+    if (src->h.p != dst->h.p) {
+        fprintf(stderr, "[ERROR] Filters characteristics mismatch - cannot join.\n");
+        return 0;
+    }
+    if (src->h.k != dst->h.k) {
+        fprintf(stderr, "[ERROR] Filters characteristics mismatch - cannot join.\n");
+        return 0;
+    }
+    if (src->h.m != dst->h.m) {
+        fprintf(stderr, "[ERROR] Filters characteristics mismatch - cannot join.\n");
+        return 0;
+    }
+    if (src->M != dst->M) {
+        fprintf(stderr, "[ERROR] Filters characteristics mismatch - cannot join.\n");
+        return 0;
+    }
+    if ((dst->h.N + src->h.N) > dst->h.n) {
+        fprintf(stderr, "[ERROR] Destination Filter is full.\n");
+        return -1;
+	}
+    for (uint64_t i; i < dst->M; i++){
+        dst->v[i] |= src->v[i];
+    }
+	dst->h.N += src->h.N;
+
+	return 1;
+}
+
+// fleur_initialize creates a an empty Bloom filter with the given capacity (n)
+// and FP probability (p).
+struct BloomFilter fleur_initialize(uint64_t n, double p, char *buf){
+    BloomFilter bf;
+
+    uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));
+    uint64_t k = ceil(log(2) * m / n );
+
+	bf.Data = (unsigned char*)buf; 
+
+    bf.M = ceil(m / 64.0);
+
+    bf.v = calloc(bf.M, sizeof(uint64_t));
+
+    header h = {1, n, p, k, m, 0};
+
+    bf.h = h;
+
+    bf.modified = 0;
+    return bf;
+}
+
+// fleur_print_header prints a BloomFilter's header
+void fleur_print_header(header * h){
+    printf("Header details:\n version: %lu\n n: %lu \n p: %f\n k: %lu \n m: %lu \n N: %lu \n",
+        h->version,
+        h->n,
+        h->p,
+        h->k,
+        h->m,
+        h->N);
+}
+
+// fleur_check_printer check a BloomFilter's header for inconsistencies
+int fleur_check_header(header * h){
+    if (h->version != 1){
+        fprintf(stderr, "[ERROR] Current filter version not supported.\n");
+        return 0;
+    }
+    // 0111111111111111111111111111111111111111111111111111111111111111b
+    uint64_t maxint = 9223372036854775807;
+    if (h->k >= maxint){
+        fprintf(stderr, "[ERROR] value of k (number of hash functions) is too high.\n");
+        return 0;
+    }
+    if (h->p <= __DBL_EPSILON__){
+        fprintf(stderr, "[ERROR] p is too small.\n");
+        return 0;
+    }
+    if (h->p > 1){
+        fprintf(stderr, "[ERROR] p is more than one.\n");
+        return 0;
+    }
+    if (h->N > h->n){
+        fprintf(stderr, "[ERROR] incoherent filter.\n");
+        return 0;
+    }
+    uint64_t tmp_m = fabs(ceil((double)(h->n) * log(h->p) / pow(log(2.0), 2.0)));
+    if (tmp_m != h->m){
+        fprintf(stderr, "[ERROR] incoherent filter.\n");
+        return 0;
+    }
+    uint64_t tmp_k = ceil(log(2) * h->m / h->n );
+    if (tmp_k != h->k){
+        fprintf(stderr, "[ERROR] incoherent filter values.\n");
+        return 0;
+    }
+    return 1;
+}
+
+// fleur_printer_filter prints a BloomFilter's details
+void fleur_print_filter(BloomFilter * bf){
+    printf("Filter details:\n n: %lu \n p: %f\n k: %lu \n m: %lu \n N: %lu \n M: %lu\n Data: %s.\n",
+    bf->h.n,
+    bf->h.p,
+    bf->h.k,
+    bf->h.m,
+    bf->h.N,
+    bf->M,
+    bf->Data);
+}
+
+// ---- c/fnv.c
+#include <inttypes.h>
+#include <stdio.h>
+#include "fnv.h"
+
+uint64_t fnv1(char *buf, size_t buf_size) {
+   uint64_t h = FNV_OFFSET;
+   for (size_t i = 0; i < buf_size; i++) {
+      h *= FNV_PRIME;
+      h ^= buf[i];
+   }
+   return h;
+}
+
+
+void getDigest(fnvhash * fh, char * str){
+  sprintf(str, "%.2x%.2x%.2x%.2x%.2x%.2x%.2x%.2x",
+        fh->hexrepr[7],
+        fh->hexrepr[6],
+        fh->hexrepr[5],
+        fh->hexrepr[4],
+        fh->hexrepr[3],
+        fh->hexrepr[2],
+        fh->hexrepr[1],
+        fh->hexrepr[0]
+        );
+}
+
+// ---- c/myutils.c
+#include <stdint.h>
+#include "myutils.h"
+
+char* print_bin(uint64_t n)
+{
+    // mind the nullbyte
+    static char str[65];
+    uint64_t i = (uint64_t)1 << 63;
+    int j = 0;
+    for (; i > 0; i = i / 2){
+        if (n & i){
+            str[j] = '1';
+        }else{
+            str[j] = '0';
+        }
+        j++;
+    }
+    return str;
+}
+
+
+# C source
+/* Verbatim excerpt of c/fnv.c / c/fnv.h: the FNV-1 hash (fnv1) and the macros it uses.
+ * Excluded: getDigest (sprintf into a string, union fnvhash), print_bin (static char buffer,
+ * returns a string), and all of fleur.c (BloomFilter/header contain a `double p`; FILE* I/O;
+ * fleur_fingerprint takes a uint64_t ** out-parameter; fleur_initialize uses log/pow/ceil).
+ * Only //@ requires annotations are added. */
+#define FNV_PRIME ((uint64_t)1099511628211)
+#define FNV_OFFSET ((uint64_t)14695981039346656037UL)
+
+//@ requires valid(buf, buf_size)
+uint64_t fnv1(char *buf, size_t buf_size) {
+   uint64_t h = FNV_OFFSET;
+   for (size_t i = 0; i < buf_size; i++) {
+      h *= FNV_PRIME;
+      h ^= buf[i];
+   }
+   return h;
+}
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+typedef struct header {
+    uint64_t version;
+	//desired maximum number of elements
+    uint64_t n;
+	//desired false positive probability
+    double p;
+	//number of hash functions
+    uint64_t k;
+	//number of bits
+    uint64_t m;
+	//number of elements
+    uint64_t N;
+} header;
+
+typedef struct BloomFilter {
+    // version, needed for serialization 
+    uint64_t version;
+    // datasize, needed for serialization 
+    uint64_t datasize;
+
+    // bloom filter file header
+    header h;
+
+    //number of 64-bit integers (generated automatically)
+    uint64_t M;
+
+	// bit array - on the heap
+    uint64_t *v;
+
+	// arbitrary data that we can attach to the filter - on the stack
+	unsigned char *Data;
+
+    // has the bloom filter been modified?
+    int modified;
+    // error on instanciation
+    int error;
+
+} BloomFilter;
+
+static const uint64_t m = 18446744073709551557LLU;
+static const uint64_t g = 18446744073709550147LLU;
+
+struct BloomFilter fleur_initialize(uint64_t n, double p, char *buf);
+struct BloomFilter fleur_bloom_filter_from_file(FILE* f);
+
+int fleur_add(BloomFilter * bf, char *buf, size_t buf_size);
+int fleur_check(BloomFilter * bf, char *buf, size_t buf_size);
+int fleur_join(BloomFilter * src, BloomFilter* dst);
+int fleur_bloom_filter_to_file(BloomFilter * bf, FILE* of);
+void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size );
+void fleur_fingerprint(BloomFilter * bf, char *buf, size_t buf_size, uint64_t **fingerprint);
+
+void fleur_destroy_filter(BloomFilter * bf);
+
+void fleur_print_header(header * h);
+void fleur_print_filter(BloomFilter * bf);
+int fleur_check_header(header * h);
+#include <stdint.h>
+
+// Same values as in flor / bloom
+#define FNV_PRIME ((uint64_t)1099511628211)
+#define FNV_OFFSET ((uint64_t)14695981039346656037UL)
+
+typedef union {
+    uint64_t h;
+    unsigned char hexrepr[8];
+}fnvhash;
+
+uint64_t fnv1(char *buf, size_t buf_size);
+void getDigest(fnvhash * fh, char * str);
+#include <stdint.h>
+
+char* print_bin(uint64_t n);
+
+# Slots to type
+fnv1(buf: char*, buf_size: size_t) -> size_t  [public]
+  locals: h: size_t, i: size_t
+fleur_initialize(n: size_t, p: double, buf: char*) -> struct BloomFilter  [public, declared only]
+fleur_bloom_filter_from_file(f: void*) -> struct BloomFilter  [public, declared only]
+fleur_add(bf: struct BloomFilter*, buf: char*, buf_size: size_t) -> int  [public, declared only]
+fleur_check(bf: struct BloomFilter*, buf: char*, buf_size: size_t) -> int  [public, declared only]
+fleur_join(src: struct BloomFilter*, dst: struct BloomFilter*) -> int  [public, declared only]
+fleur_bloom_filter_to_file(bf: struct BloomFilter*, of: void*) -> int  [public, declared only]
+fleur_set_data(bf: struct BloomFilter*, buf: char*, buf_size: size_t) -> void  [public, declared only]
+fleur_fingerprint(bf: struct BloomFilter*, buf: char*, buf_size: size_t, fingerprint: size_t**) -> void  [public, declared only]
+fleur_destroy_filter(bf: struct BloomFilter*) -> void  [public, declared only]
+fleur_print_header(h: struct header*) -> void  [public, declared only]
+fleur_print_filter(bf: struct BloomFilter*) -> void  [public, declared only]
+fleur_check_header(h: struct header*) -> int  [public, declared only]
+getDigest(fh: fnvhash*, str: char*) -> void  [public, declared only]
+print_bin(n: size_t) -> char*  [public, declared only]
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Every slot gets a type only, no relation: its Rust
+value is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of
+its own: a C (pointer, length) pair is a slice and a "usize" ("buf": "&[u8]", "n": "usize"). Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": "usize"}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
+
+# Checker feedback on your previous answer
+
+Your proposal is invalid; fix each of these errors:
+  - structs: fnvhash is not a C struct of the program
+
+Previous proposal:
+{
+  "structs": {
+    "header": {
+      "rust": "Header",
+      "fields": {
+        "version": "usize",
+        "n": "usize",
+        "p": "f64",
+        "k": "usize",
+        "m": "usize",
+        "N": "usize"
+      }
+    },
+    "BloomFilter": {
+      "rust": "BloomFilter",
+      "fields": {
+        "version": "usize",
+        "datasize": "usize",
+        "h": "Header",
+        "M": "usize",
+        "v": "Vec<usize>",
+        "Data": "Vec<u8>",
+        "modified": "i32",
+        "error": "i32"
+      }
+    },
+    "fnvhash": {
+      "rust": "FnvHash",
+      "fields": {
+        "h": "usize",
+        "hexrepr": "[u8; 8]"
+      }
+    }
+  },
+  "functions": {
+    "fnv1": {
+      "params": {
+        "buf": "&[u8]",
+        "buf_size": "usize"
+      },
+      "ret": "usize",
+      "locals": {
+        "h": "usize",
+        "i": "usize"
+      }
+    },
+    "fleur_initialize": {
+      "params": {
+        "n": "usize",
+        "p": "f64",
+        "buf": "Vec<u8>"
+      },
+      "ret": "BloomFilter"
+    },
+    "fleur_bloom_filter_from_file": {
+      "params": {
+        "f": "&mut std::fs::File"
+      },
+      "ret": "BloomFilter"
+    },
+    "fleur_add": {
+      "params": {
+        "bf": "&mut BloomFilter",
+        "buf": "&[u8]",
+        "buf_size": "usize"
+      },
+      "ret": "i32"
+    },
+    "fleur_check": {
+      "params": {
+        "bf": "&BloomFilter",
+        "buf": "&[u8]",
+        "buf_size": "usize"
+      },
+      "ret": "i32"
+    },
+    "fleur_join": {
+      "params": {
+        "src": "&BloomFilter",
+        "dst": "&mut BloomFilter"
+      },
+      "ret": "i32"
+    },
+    "fleur_bloom_filter_to_file": {
+      "params": {
+        "bf": "&mut BloomFilter",
+        "of": "&mut std::fs::File"
+      },
+      "ret": "i32"
+    },
+    "fleur_set_data": {
+      "params": {
+        "bf": "&mut BloomFilter",
+        "buf": "&[u8]",
+        "buf_size": "usize"
+      },
+      "ret": "()"
+    },
+    "fleur_fingerprint": {
+      "params": {
+        "bf": "&BloomFilter",
+        "buf": "&[u8]",
+        "buf_size": "usize",
+        "fingerprint": "&mut Vec<usize>"
+      },
+      "ret": "()"
+    },
+    "fleur_destroy_filter": {
+      "params": {
+        "bf": "&mut BloomFilter"
+      },
+      "ret": "()"
+    },
+    "fleur_print_header": {
+      "params": {
+        "h": "&Header"
+      },
+      "ret": "()"
+    },
+    "fleur_print_filter": {
+      "params": {
+        "bf": "&BloomFilter"
+      },
+      "ret": "()"
+    },
+    "fleur_check_header": {
+      "params": {
+        "h": "&Header"
+      },
+      "ret": "i32"
+    },
+    "getDigest": {
+      "params": {
+        "fh": "&FnvHash",
+        "str": "&mut [u8]"
+      },
+      "ret": "()"
+    },
+    "print_bin": {
+      "params": {
+        "n": "usize"
+      },
+      "ret": "String"
+    }
+  }
+}
+
+Answer with the full corrected proposal (same JSON format).
+# Your previous proposals (oldest first)
+
+Each round: the checker's verdict and findings, and the slots you changed from the round
+before. If you are undoing an earlier change, the two conflicts pull one value two ways:
+change a slot that both of them involve instead.
+
+Round 1: INVALID
+  checker (1):
+    structs: fnvhash is not a C struct of the program

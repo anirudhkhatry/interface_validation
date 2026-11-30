@@ -96,15 +96,6 @@ def test_round2_accepted():
     assert js["rustc"] == []
 
 
-def test_non_positional_call_is_unchecked():
-    fs = lower_source(load_source(EX / "point"))
-    doc = json.loads((EX / "point" / "proposal.json").read_text())
-    doc["functions"]["iabs"]["ret"] = "i32"
-    text, js, res, pr, gen = check_proposal(fs, doc)
-    assert res.status == "accepted"
-    assert any(c.rule == "Call'" and c.func == "dist" for c in gen.hard)
-    assert any("not positional" in u["why"] for u in js["unchecked"])
-    assert "fn norm1(x: i32, y: i32) -> i32" in js["signatures"]
 
 
 def test_independent_conflicts_reported_together():
@@ -206,7 +197,7 @@ def test_libm17_rounds():
     # `in[i] << 8` on a u8 (C shifts an int), `v1 - v2` after an early return in q_abs_diff, and
     # sub16's subtraction (the overflow checks see the operand types only, no value ranges)
     assert bad == ["CRC_M17", "q_abs_diff", "sub16"]
-    assert "fn CRC_M17(r#in: &[u8]) -> u16" in js2["signatures"][-1]
+    assert "fn CRC_M17(r#in: &[u8], len: usize) -> u16" in js2["signatures"][-1]
 
 
 def test_literal_branch_takes_the_other_branch_type():
@@ -311,11 +302,11 @@ def test_array_elements_are_checked_across_calls():
     src = "int sum(const int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }\n" \
           "int use(const int *b, int n) { return sum(b, n); }"
     ok = {"functions": {
-        "sum": {"params": {"a": "&[i32]", "n": {"len_of": "a"}}, "ret": "i32", "locals": {"s": "i32", "i": "usize"}},
-        "use": {"params": {"b": "&[i32]", "n": {"len_of": "b"}}, "ret": "i32"}}}
+        "sum": {"params": {"a": "&[i32]", "n": "usize"}, "ret": "i32", "locals": {"s": "i32", "i": "usize"}},
+        "use": {"params": {"b": "&[i32]", "n": "usize"}, "ret": "i32"}}}
     res, js, gen = _check(src, ok)
     assert res.status == "accepted"
-    assert "fn sum(a: &[i32]) -> i32" in js["signatures"]
+    assert "fn sum(a: &[i32], n: usize) -> i32" in js["signatures"]
     bad = json.loads(json.dumps(ok))
     bad["functions"]["sum"]["params"]["a"] = "&[u32]"          # elements of a C int array may be negative
     res, js, gen = _check(src, bad)
@@ -325,7 +316,7 @@ def test_array_elements_are_checked_across_calls():
 
 def test_writes_need_a_mutable_reference_and_are_lost_by_value():
     src = "void fill(int *a, int n) { for (int i = 0; i < n; i++) a[i] = 0; }"
-    base = {"functions": {"fill": {"params": {"a": "&mut [i32]", "n": {"len_of": "a"}}, "locals": {"i": "usize"}}}}
+    base = {"functions": {"fill": {"params": {"a": "&mut [i32]", "n": "usize"}, "locals": {"i": "usize"}}}}
     assert _check(src, base)[0].status == "accepted"
     for t, why in (("&[i32]", "cannot be written through"), ("Vec<i32>", "lost to the caller")):
         base["functions"]["fill"]["params"]["a"] = t
@@ -392,7 +383,7 @@ def test_element_address_is_decided_by_its_use():
            "int both(const struct card *h, const int *v) { int c = cmp(&h[0], &h[1]); int t = sum(&v[2], 2); return c + t; }")
     doc = {"structs": {"card": {"rust": "Card", "fields": {"rank": "i32"}}},
            "functions": {"cmp": {"params": {"a": "&Card", "b": "&Card"}, "ret": "i32"},
-                         "sum": {"params": {"a": "&[i32]", "n": {"len_of": "a"}}, "ret": "i32", "locals": {"s": "i32", "i": "usize"}},
+                         "sum": {"params": {"a": "&[i32]", "n": "usize"}, "ret": "i32", "locals": {"s": "i32", "i": "usize"}},
                          "both": {"params": {"h": "&[Card]", "v": "&[i32]"}, "ret": "i32", "locals": {"c": "i32", "t": "i32"}}}}
     res, js, gen = _check(src, doc)
     assert res.status == "accepted"          # &h[0] is a &Card, &v[2] a sub-slice
@@ -444,7 +435,7 @@ def test_indexing_a_single_value_and_a_str():
 
 def test_writes_through_a_by_value_structs_vec_field_are_lost():
     src = "struct bs { unsigned *words; int n; };\nvoid clear(struct bs b) { for (int i = 0; i < b.n; i++) b.words[i] = 0; }"
-    doc = {"structs": {"bs": {"rust": "BitSet", "fields": {"words": "Vec<u32>", "n": {"len_of": "words"}}}},
+    doc = {"structs": {"bs": {"rust": "BitSet", "fields": {"words": "Vec<u32>", "n": "usize"}}},
            "functions": {"clear": {"params": {"b": "BitSet"}, "locals": {"i": "usize"}}}}
     res, js, gen = _check(src, doc)
     assert res.status == "rejected" and any("lost" in m for c in js["cores"] for m in c["messages"])
@@ -636,17 +627,6 @@ int total(int *a, int n) { return sum(a, n); }
 """
 
 
-def test_signature_with_a_sequence_is_invalid():
-    # a Vec component of a "signature" is opaque and its calls are unchecked (rule Call'): it used to
-    # accept `Vec<u8>` for C `int *` (docs/mtypes_notes/design-sequences.md §2.5)
-    fs = lower_source(SUM)
-    for rel in ("true", "n >= 0"):
-        doc = {"functions": {
-            "sum": {"signature": {"type": "(v: Vec<u8>)", "relation": rel}, "ret": "i32",
-                    "locals": {"a": "&[i32]", "s": "i32", "i": "usize"}},
-            "total": {"params": {"a": "&[i32]", "n": "usize"}, "ret": "i32"}}}
-        _, _, res, pr, _ = check_proposal(fs, doc)
-        assert res.status == "invalid" and any("len_of" in e for e in pr.errors), pr.errors
 
 
 def test_relations_are_read_when_the_proposal_is_loaded():
@@ -666,7 +646,7 @@ int fill(char *dest, unsigned long dest_sz) {
     return 1;
 }
 """
-    doc = {"functions": {"fill": {"params": {"dest": "Option<&mut [u8]>", "dest_sz": {"len_of": "dest"}},
+    doc = {"functions": {"fill": {"params": {"dest": "Option<&mut [u8]>", "dest_sz": "usize"},
                                   "ret": "i32"}}}
     _, _, res, pr, _ = check_proposal(lower_source(src), doc)
     assert not pr.errors and res.status == "accepted", pr.errors
@@ -709,16 +689,6 @@ def test_generic_struct_mapping_and_array_decay():
     assert compat(parse_rtype("[u8; 4]"), parse_rtype("&[u8; 8]")).reason is not None
 
 
-def test_invalid_feedback_quotes_the_relation_grammar():
-    from semadapt.mtypes.report import invalid_prompt
-    src = "int f(int x) { return x; }"
-    # a method call is not in the relation syntax (C casts are, since the type layer reads them too)
-    bad = {"functions": {"f": {"params": {"x": {"type": "i64", "relation": "x'.abs() == x"}}, "ret": "i32"}}}
-    _, _, res, pr, _ = check_proposal(lower_source(src), bad)
-    assert res.status == "invalid" and "Relation syntax" in invalid_prompt(pr, bad)
-    other = {"functions": {"f": {"params": {}, "ret": "i32"}}}
-    _, _, res, pr, _ = check_proposal(lower_source(src), other)
-    assert res.status == "invalid" and "Relation syntax" not in invalid_prompt(pr, other)
 
 
 def test_pinned_all_fixes_locals_too():
@@ -732,28 +702,8 @@ def test_pinned_all_fixes_locals_too():
     assert Slot("f", "local", "k") not in parse_proposal(doc, fs).fixed
 
 
-def test_field_relation_in_the_refinement_syntax():
-    # `Option<fn(..)>` for a nullable C callback field, with the None/Some sugar (cfsm, bostree)
-    src = """
-struct ctx { void (*on_event)(struct ctx *); int state; };
-void fire(struct ctx *c) { if (c->on_event) c->on_event(c); }
-"""
-    doc = {"structs": {"ctx": {"rust": "Ctx", "fields": {
-               "on_event": {"type": "Option<fn(&mut Ctx)>",
-                            "relation": "on_event' == (on_event == NULL ? None : Some(on_event))"},
-               "state": "i32"}}},
-           "functions": {"fire": {"params": {"c": "&mut Ctx"}, "ret": "()"}}}
-    _, _, res, pr, _ = check_proposal(lower_source(src), doc)
-    assert not pr.errors, pr.errors
 
 
-def test_group_member_used_in_the_body_is_left_to_the_refinement_layer():
-    # used to crash the solver: `n` of the group (a, n) has no type-layer slot (clog)
-    src = "int sum(int *a, int n) { int s = 0; int m = n; for (int i = 0; i < m; i++) s += a[i]; return s; }"
-    doc = {"functions": {"sum": {"params": {"(a, n)": {"type": "&[i32]", "name": "v", "relation": "len(v') == n + 0"}},
-                                 "ret": "i32", "locals": {"s": "i32", "i": "usize", "m": "usize"}}}}
-    _, _, res, _, _ = check_proposal(lower_source(src), doc)
-    assert res.status in ("accepted", "rejected")
 
 
 def test_explicit_identity_relation_is_identity():
@@ -778,7 +728,7 @@ void go(int *a) { sort(a, 2, less); }
 def callbacks_doc(cmp="fn(i32, i32) -> i32", less_ret="i32", better_ret="i32"):
     return {"structs": {"heap": {"rust": "Heap", "fields": {"cmp": cmp, "top": "i32"}}},
             "functions": {"less": {"params": {"a": "i32", "b": "i32"}, "ret": less_ret},
-                          "sort": {"params": {"a": "&mut [i32]", "n": {"len_of": "a"}, "cmp": "fn(i32, i32) -> i32"},
+                          "sort": {"params": {"a": "&mut [i32]", "n": "usize", "cmp": "fn(i32, i32) -> i32"},
                                    "ret": "()"},
                           "init": {"params": {"h": "&mut Heap"}, "ret": "()"},
                           "better": {"params": {"h": "&Heap", "x": "i32"}, "ret": better_ret},
@@ -815,17 +765,18 @@ def test_function_values_and_indirect_calls_are_checked():
     assert res.status == "rejected" and any("h->cmp(x, h->top)" in m for c in js["cores"] for m in c["messages"])
 
 
-def test_fn_type_slices_absorb_lengths_and_c_aliases_are_scalars():
+def test_fn_types_match_one_for_one_and_c_aliases_are_scalars():
     from semadapt.mtypes.c_to_rust.rtypes import parse_rtype
     from semadapt.mtypes.c_to_rust.rules import _fn_mismatch, fn_align
     from semadapt.types import CFunPtr
     fs = lower_source("void h(void (*f)(char *, unsigned long, unsigned *)) {}")
     cf = fs["h"].params[0][1]
     assert isinstance(cf, CFunPtr)
-    # avalanche: (char *, size_t) is one slice
-    assert fn_align(cf, parse_rtype("fn(&mut [u8], &mut [u32])")) == [(0, 0), (1, None), (2, 1)]
-    assert _fn_mismatch(cf, parse_rtype("fn(&mut [u8], &mut [u32])")) is None
-    assert _fn_mismatch(cf, parse_rtype("fn(&mut [u8])")) is not None
+    # avalanche: (char *, size_t) is a slice and a usize (a length is never absorbed into the slice)
+    assert fn_align(cf, parse_rtype("fn(&mut [u8], usize, &mut [u32])")) == [(0, 0), (1, 1), (2, 2)]
+    assert _fn_mismatch(cf, parse_rtype("fn(&mut [u8], usize, &mut [u32])")) is None
+    assert fn_align(cf, parse_rtype("fn(&mut [u8], &mut [u32])")) is None
+    assert _fn_mismatch(cf, parse_rtype("fn(&mut [u8], &mut [u32])")) is not None
     # cfsm: core::ffi::c_int is an i32
     fs = lower_source("void h(void (*f)(int)) {}")
     assert _fn_mismatch(fs["h"].params[0][1], parse_rtype("fn(core::ffi::c_int)")) is None
@@ -961,26 +912,13 @@ def test_implicit_conversion_to_char_takes_the_destination_byte_type():
     # 42-Kocaeli: `writechar(arr[i], ..)` with an int array and a u8 parameter is `arr[i] as u8`
     src = "void put(char c) { }\nvoid go(int *arr, int n) { if (n > 0) put(arr[0]); }"
     doc = {"functions": {"put": {"params": {"c": "u8"}, "ret": "()"},
-                         "go": {"params": {"arr": "&[i32]", "n": {"len_of": "arr"}}, "ret": "()"}}}
+                         "go": {"params": {"arr": "&[i32]", "n": "usize"}, "ret": "()"}}}
     _, js, res, _, _ = check_proposal(lower_source(src), doc)
     assert res.status == "accepted", js.get("cores")
 
 
-def test_views_and_indexing_are_left_to_the_relation():
-    from semadapt.mtypes.c_to_rust import _uses_refinements
-    assert _uses_refinements({"functions": {"f": {"params": {"t": {"type": "&[u32]", "relation": "t' == t[0..n]"}}}}})
-    from semadapt.mtypes.c_to_rust.relations import type_layer_doc
-    out, _ = type_layer_doc({"functions": {"f": {"params": {"t": {"type": "u8", "relation": "t' == buf[0]"}}}}})
-    assert out["functions"]["f"]["params"]["t"] == "u8"
 
 
-def test_unreadable_relation_is_reported_once_without_python_hints():
-    src = "int f(int x) { return x; }"
-    doc = {"functions": {"f": {"params": {"x": {"type": "Option<i32>", "relation": "x' == (int64_t) x ? None : Some(x)"}},
-                               "ret": "i32"}}}
-    _, _, res, pr, _ = check_proposal(lower_source(src), doc)
-    assert res.status == "invalid" and len(pr.errors) == 1, pr.errors
-    assert "forgot a comma" not in pr.errors[0]
 
 
 def test_elision_core_names_every_borrowed_parameter():
@@ -1155,12 +1093,12 @@ int use_u32(unsigned *xs, size_t n) { sort(xs, n, sizeof(unsigned), cmp_u32); re
 
 def _sort_doc(**over):
     doc = {"functions": {
-        "sort": {"generics": ["T"], "params": {"base": "&mut [T]", "length": {"len_of": "base"},
+        "sort": {"generics": ["T"], "params": {"base": "&mut [T]", "length": "usize",
                                                "width": {"size_of": "T"}, "cmp": "fn(&T, &T) -> i32"},
                  "ret": "()", "locals": {"i": "usize", "j": "usize", "left": "&mut T", "right": "&mut T"}},
         "cmp_u32": {"params": {"a": "&u32", "b": "&u32"}, "ret": "i32"},
         "cmp_i64": {"params": {"a": "&i64", "b": "&i64"}, "ret": "i32"},
-        "use_u32": {"params": {"xs": "&mut [u32]", "n": {"len_of": "xs"}}, "ret": "i32"}}}
+        "use_u32": {"params": {"xs": "&mut [u32]", "n": "usize"}, "ret": "i32"}}}
     for f, e in over.items():
         doc["functions"][f].update(e)
     return doc
@@ -1172,7 +1110,7 @@ def test_generic_function_is_instantiated_per_call():
     _, js, res, pr, _ = check_proposal(lower_source(SORT_C), _sort_doc())
     assert res.status == "accepted", js.get("cores")
     assert any("sort<T = u32>" in s.why for s in res.soft)
-    assert "fn sort<T>(base: &mut [T], cmp: fn(&T, &T) -> i32)" in js["signatures"]
+    assert "fn sort<T>(base: &mut [T], length: usize, cmp: fn(&T, &T) -> i32)" in js["signatures"]
     # the comparator over i64 does not fit T = u32
     src = SORT_C.replace("sort(xs, n, sizeof(unsigned), cmp_u32)", "sort(xs, n, sizeof(unsigned), cmp_i64)")
     _, js, res, _, _ = check_proposal(lower_source(src), _sort_doc())
@@ -1240,23 +1178,8 @@ def _stack_doc(top="top' == top - pool", inv="top - pool >= 0 && top - pool <= c
                           "at": {"params": {"st": "&Stack", "k": "usize"}, "ret": "i32"}}}
 
 
-def test_pointer_into_an_array_as_an_index():
-    """chtrie's stack top: a pointer into `pool` represented by its offset (`top' == top - pool`): the
-    type layer reads `*--top` through the index and leaves the relation's flows unchecked."""
-    _, js, res, _, _ = check_proposal(lower_source(STACK_C), _stack_doc())
-    assert res.status == "accepted", js.get("cores")
 
 
-def test_pointer_index_relation_spellings_and_field_invariant():
-    """`top == pool + top'` means `top' == top - pool`; both, and a relation or invariant written in
-    the field's own entry (naming other fields), are read as the struct's."""
-    for rel in ("top' == top - pool", "top == pool + top'", "top == top' + pool"):
-        doc = _stack_doc(top=rel)
-        assert check_proposal(lower_source(STACK_C), doc)[2].status == "accepted", rel
-    doc = _stack_doc()
-    st = doc["structs"]["stack"]
-    st["fields"]["top"] = {"type": "usize", "relation": st["relations"].pop("top"), "invariant": st.pop("invariant")}
-    assert check_proposal(lower_source(STACK_C), doc)[2].status == "accepted"
 
 
 def test_constant_tables_are_read_as_their_element_type():
@@ -1305,12 +1228,6 @@ def test_unsized_coercion_to_dyn_any_only():
     assert not ok("Dict", "dyn Any")                    # not behind a pointer
 
 
-def test_relation_syntax_casts_address_of_and_pointer_difference():
-    from semadapt.mtypes.c_to_rust.relations import parse, show
-    assert show(parse("ch' == (unsigned char)ch")) == "(ch' == (unsigned char)ch)"
-    assert show(parse("p' == &a[i]")) == "(p' == &(a[i]))"
-    assert show(parse("top' == top - pool")) == "(top' == (top - pool))"
-    assert show(parse("(x)")) == "x"                     # a parenthesised name is not a cast
 
 
 def test_array_argument_for_one_element_is_its_first_element():

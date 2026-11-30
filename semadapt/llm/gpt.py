@@ -1,4 +1,4 @@
-"""The OpenAI model both pipeline stages call (eval/mtypes_llm/run.py, counterfactual_tests/run.py),
+"""The OpenAI model both pipeline stages call (semadapt/mtypes/c_to_rust/run.py, counterfactual_tests/run.py),
 its price, and the API key from /nas/secrets.env."""
 from __future__ import annotations
 

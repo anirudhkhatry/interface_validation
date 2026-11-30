@@ -68,8 +68,6 @@ def declarations(doc: dict, derive: str = "") -> tuple:
         fields = []
         for f, t in (st.get("fields") or {}).items():
             if isinstance(t, dict):
-                if "len_of" in t:
-                    continue                     # the length of a Vec field: no field of its own
                 t = t.get("type")
             if t:
                 fields.append(f"    pub {_ident(f)}: {t},\n")
@@ -77,10 +75,36 @@ def declarations(doc: dict, derive: str = "") -> tuple:
     return "".join(out), dups
 
 
-def _stub(name: str, indent: str = "", derive: str = "") -> str:
+def _arity(source: str, name: str) -> tuple:
+    """(lifetimes, type parameters) the source uses `name` with: `MaxHeap<'a, T>` -> (1, 1)."""
+    m = re.search(r"\b" + re.escape(name) + r"\s*<", source)
+    if not m:
+        return 0, 0
+    depth, i, args, cur = 1, m.end(), [], ""
+    while i < len(source) and depth:
+        ch = source[i]
+        depth += (ch == "<") - (ch == ">")
+        if depth == 1 and ch == ",":
+            args.append(cur.strip())
+            cur = ""
+        elif depth:
+            cur += ch
+        i += 1
+    args.append(cur.strip())
+    args = [a for a in args if a]
+    lts = sum(1 for a in args if a.startswith("'"))
+    return lts, len(args) - lts
+
+
+def _stub(name: str, indent: str = "", derive: str = "", source: str = "") -> str:
     # braced, not `struct X;`: a unit struct is also a value, and a parameter `x: *mut x` would then be
-    # read as a pattern of that value
-    return f"{indent}{derive}pub struct {name} {{ _opaque: () }}\n"
+    # read as a pattern of that value; with the parameters the interface uses it with (`MaxHeap<'a, T>`)
+    lts, tys = _arity(source, name)
+    if not lts and not tys:
+        return f"{indent}{derive}pub struct {name} {{ _opaque: () }}\n"
+    ps = [f"'l{i}" for i in range(lts)] + [f"T{i}" for i in range(tys)]
+    phantom = ", ".join([f"&'l{i} ()" for i in range(lts)] + [f"T{i}" for i in range(tys)])
+    return f"{indent}{derive}pub struct {name}<{', '.join(ps)}> {{ _opaque: core::marker::PhantomData<({phantom},)> }}\n"
 
 
 def cargo_check(crate: Path, tests: bool = False) -> list:
@@ -127,8 +151,9 @@ def build(doc: dict, signatures: list, crate: Path, name: str = "interface", der
     body = "\n".join(f"pub {s} {{ unimplemented!() }}" for s in signatures) + "\n"
     top, mods = set(), {}
     for _ in range(10):
-        stubs = "".join(_stub(x, "", derive) for x in sorted(top)) + "".join(
-            f"pub mod {m} {{\n" + "".join(_stub(x, "    ", derive) for x in sorted(xs)) + "}\n"
+        used = decls + body
+        stubs = "".join(_stub(x, "", derive, used) for x in sorted(top)) + "".join(
+            f"pub mod {m} {{\n" + "".join(_stub(x, "    ", derive, used) for x in sorted(xs)) + "}\n"
             for m, xs in sorted(mods.items()))
         source = HEADER + stubs + decls + body + tests
         write_crate(crate, name, source)

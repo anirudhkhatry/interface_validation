@@ -53,7 +53,42 @@ def test_fields():
 
 
 def test_len_of():
-    run("11_len_of", "u32", "rejected")
+    """A length absorbed into its slice ({"len_of": ...}) is invalid (nothing checks it is the slice's
+    length); with the lengths as their own parameters the functions are checked (b: &[u32] into sum's
+    &[i32] conflicts)."""
+    res, pr, _ = run("11_len_of", "u32", "invalid")
+    assert any("len_of" in e and "not supported" in e for e in pr.errors)
+    src = load(EX / "11_len_of" / "src.c")
+    funcs = lower_source(src)
+    doc = json.loads((EX / "11_len_of" / "u32.json").read_text())
+    doc["functions"]["sum"]["params"]["n"] = doc["functions"]["total"]["params"]["m"] = "usize"
+    assert check_proposal(funcs, doc, source=src)[2].status == "rejected"
+    doc["functions"]["total"]["params"]["b"] = "&[i32]"
+    assert check_proposal(funcs, doc, source=src)[2].status == "accepted"
+
+
+def test_relations_are_invalid():
+    """A relation other than identity, a parameter group, and a "signature" make a proposal invalid;
+    the propose prompt offers identity types only."""
+    from semadapt.mtypes.c_to_rust.report import propose_prompt
+    src = load(EX / "11_len_of" / "src.c")
+    funcs = lower_source(src)
+    doc = {"functions": {"sum": {"params": {"a": "&[i32]", "n": "usize"}, "ret": {"type": "i32", "relation": "ret' == ret"},
+                                 "locals": {"s": "i32", "i": "usize"}},
+                         "total": {"params": {"b": "&[i32]", "m": "usize"}, "ret": "i32"}}}
+    assert check_proposal(funcs, doc, source=src)[2].status == "accepted"           # identity is allowed
+    for f, k, v in (("sum", "n", {"type": "usize", "relation": "n' == len(a')"}),
+                    ("sum", "(a, n)", {"type": "&[i32]", "name": "v", "relation": "v' == a[0..n]"})):
+        bad = json.loads(json.dumps(doc))
+        bad["functions"][f]["params"][k] = v
+        if k.startswith("("):
+            del bad["functions"][f]["params"]["a"], bad["functions"][f]["params"]["n"]
+        _, _, res, pr, _ = check_proposal(funcs, bad, source=src)
+        assert res.status == "invalid" and any("not supported" in e for e in pr.errors), pr.errors
+    p = propose_prompt(funcs, src.text)
+    assert '"relation"' not in p and "len_of" not in p and '"signature"' not in p
+
+
 
 
 def test_lifetimes():
@@ -83,10 +118,6 @@ def test_wf():
     assert any("Option is a pointer's nullability" in e for e in pr.errors)
 
 
-def test_relations_are_not_checked():
-    # a slot whose relation is in the relation syntax: its flows are not checked, counted as opaque
-    _, _, gen = run("24_sentinel", "wrong", "accepted")
-    assert any("relations off" in s.reason for _, s in gen.opaque)
 
 
 def test_generics():
@@ -140,3 +171,4 @@ def test_overflow_checks_see_the_types_only():
     # no value ranges: `a - b` under `a >= b` and `(x >> 4) + 200` are judged by their types (soft)
     res, _, _ = run("43_ranges", "u8", "accepted")
     assert sum(not s.ok for s in res.soft) == 2
+

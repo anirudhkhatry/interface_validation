@@ -1,0 +1,2212 @@
+# C source
+/* Included first by the CBMC harness: c/mvptree.h uses FILE without including <stdio.h>
+   (c/mvptree.c includes stdio.h before the header). */
+#include <stdio.h>
+/*
+ *  MVPTree c library
+ *  Copyright (C) 2008-2009 by D. Grant Starkweather.
+ *  All rights reserved.
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ *  D Grant Starkweather - starkd88@gmail.com
+ */
+
+#ifndef _MVPTREE_H
+#define _MVPTREE_H
+
+/*data type for a datapoint - refers to the bitwidth of each element */
+typedef enum mvp_datatype_t { 
+    BYTEARRAY = 1, 
+    UINT16ARRAY = 2, 
+    UINT32ARRAY = 4, 
+    UINT64ARRAY = 8 
+} MVPDataType;
+
+typedef enum nodetype_t { 
+    INTERNAL_NODE = 1, 
+    LEAF_NODE 
+} NodeType;
+
+/* error codes */
+typedef enum mvp_error_t {
+    MVP_SUCCESS,            /* no error */
+    MVP_ARGERR,             /* argument error */
+    MVP_NODISTANCEFUNC,     /* no distance function found */
+    MVP_MEMALLOC,           /* mem alloc error */
+    MVP_NOLEAF,             /* could not alloc leaf node */
+    MVP_NOINTERNAL,         /* could not alloc internal node */
+    MVP_PATHALLOC,          /* path alloc error */
+    MVP_VPNOSELECT,         /* could not select vantage points */
+    MVP_NOSV1RANGE,         /* could not calculate range of points from sv1 */
+    MVP_NOSV2RANGE,         /* could not calculate range of points from sv2 */
+    MVP_NOSPACE,            /* points too close to one another, too compact */
+    MVP_NOSORT,             /* unable to sort points */
+    MVP_FILEOPEN,           /* trouble opening file */
+    MVP_FILECLOSE,          /* trouble closing file */
+    MVP_MEMMAP,             /* mem map trouble */
+    MVP_MUNMAP,             /* mem unmap trouble */
+    MVP_NOWRITE,            /* could not write to file */
+    MVP_FILETRUNCATE,       /* could not extend file */
+    MVP_MREMAPFAIL,         /* unable to map/unmap file */
+    MVP_TYPEMISMATCH,       /* trying to add datapoints of one datatype */
+                            /* to tree that already contains another type */
+    MVP_KNEARESTCAP,        /* number results found reaches knearest limit */
+    MVP_EMPTYTREE,
+    MVP_NOSPLITS,           /* unable to calculate split points */
+    MVP_BADDISTVAL,         /* val from distance function either NaN or less than 0 */
+    MVP_FILENOTFOUND,       /* file not found */
+    MVP_UNRECOGNIZED,       /* unrecognized node */
+} MVPError;
+
+typedef struct mvp_datapoint_t {
+    char *id;               /* null-terminated id string */
+    void *data;             /* data for this data point */
+    float *path;            /* path of distances of data point from all vantage points down tree*/
+    unsigned int datalen;   /* length of data in the type designated */    
+    MVPDataType type;       /* type of data (the bitwidth of each data element) */
+} MVPDP;
+
+/* call back function for mvp tree functions - to performa distance calc.'s*/
+typedef float (*CmpFunc)(MVPDP *pointA, MVPDP *pointB);
+
+/* Callback function to pass to mvp_clear() to free id and data members of the datapoints, */
+/* since the id and data arrays are allocated by user, not by dp_alloc() function. */
+typedef void (*MVPFreeFunc)(void *ptr);
+
+typedef struct node_internal_t {
+    NodeType type;
+    MVPDP *sv1, *sv2;
+    float *M1, *M2;
+    void **child_nodes;
+} InternalNode;
+
+typedef struct node_leaf_t {
+    NodeType type;
+    MVPDP *sv1, *sv2;
+    MVPDP **points;
+    float *d1, *d2;
+    unsigned int nbpoints;
+} LeafNode;
+   
+
+typedef union node_t {
+    LeafNode leaf;
+    InternalNode internal;
+} Node;
+
+
+typedef struct mvptree_t {
+    int branchfactor;      /* branch factor of tree, e.g. 2                           */
+    int pathlength;        /* number distances stored for a datapoint's distance      */
+                           /* from each vantage point going down the tree.            */
+                           /* Refers to the array of float's stored in each datapoint.*/
+    int leafcap;           /* capacity of leaf nodes  (number datapoints)             */
+    int fd;                /* internal use                                            */
+    int k;                 /* internal use for retrieve function (knearest)           */
+    MVPDataType datatype;  /* internal use                                            */  
+    off_t pos;             /* internal use for mvp_read() and mvp_write()             */
+    off_t size;            /* internal use for mvp_read() and mvp_write()             */
+    off_t pgsize;          /* system page size (interal use)                          */
+    char *buf;             /* internal use                                            */
+    Node *node;            /* reference to top of tree                                */
+    CmpFunc dist;          /* distance function - e.g. L1 or L2                       */
+} MVPTree;
+
+
+/*   DP* dp_alloc
+ *
+ *   DESCRIPTION:
+ *
+ *   allocate a datapoint on the heap
+ *
+ *   ARGUMENTS:
+ *
+ *   type - DataType value to indicate the type of data the datapoint represents.
+ *
+ *   RETURN:
+ *   
+ *   pointer to DP structure, NULL for error.    
+ *
+ */
+MVPDP* dp_alloc(MVPDataType type);
+
+/*   dp_free
+ *
+ *   DESCRIPTION:
+ *
+ *   free a datapoint
+ *
+ *   ARGUMENTS:
+ *
+ *   dp - pointer to datapoint to be free'd.
+ *
+ *   free_func - callback function that will be used to free the id and data parts of a DP 
+ *
+ *   RETURN: 
+ *
+ *   void
+ */
+void dp_free(MVPDP *dp, MVPFreeFunc free_func);
+
+/*   mvptree_alloc
+ * 
+ *   DESCRIPTION:
+ *
+ *   ARGUMENTS:
+ *
+ *   tree - ptr to MVPTree to initialize (NULL to allocate one on the heap 
+ *
+ *   distance - callback function (the distance function to use in the mvp tree
+ *   
+ *    bf - int value for the tree branch factor - e.g. 2
+ *
+ *    p  - int value for the path length to use for each data point
+ *
+ *    k  - int value for leaf capacity of each leaf node - maximum number of datapoints 
+ *
+ *   RETURN:
+ *
+ *   MVPTree* ptr, NULL for error
+ *    
+ */
+MVPTree* mvptree_alloc(MVPTree *tree,CmpFunc distance,
+                                       unsigned int bf,unsigned int p,unsigned int k);
+
+/*
+ *  mvptree_clear
+ *  
+ *  DESCRIPTION:
+ *
+ *  Clear out the tree. All the datapoints that have been added to the tree
+ *  are also free'd with dp_free(). You can specify a free function to free
+ *  the portions of the DP struct which are user allocated (e.g. the id and 
+ *  data fields).
+ *
+ *  ARGUMENTS:
+ *
+ *  tree - ptr to tree to clear out
+ *
+ *  free_func - ptr to function to free the datapoint's id and data fields
+ *
+ *  RETURN 
+ *
+ *  void
+ */
+void mvptree_clear(MVPTree *tree, MVPFreeFunc free_func);
+
+/*
+ *   mvptree_add
+ *
+ *   DESCRIPTION:
+ *
+ *   Add a list of datapoints to a tree. Note: the datapoints are subsequently
+ *   owned by the tree, and a call to mvptree_clear() will invoke dp_free() on
+ *   all its datapoints. (See mvptree_clear()). However, it does not own the array
+ *   containing the pointers to the datapoints.  This must still be free'd by the user.
+ *
+ *   ARGUMENTS:
+ *
+ *   tree - ptr to MVPTree a previously allocated tree.
+ *
+ *   points - array of DP ptrs to add to the tree
+ *
+ *   nbpoints - unsigned int for the number of datapoint ptrs in points array
+ *
+ *   RETURN 
+ *
+ *   MVPError error code
+ */
+MVPError mvptree_add(MVPTree *tree, MVPDP **points, unsigned int nbpoints);
+
+/*
+ *   mvptree_retrieve
+ *  
+ *   DESCRIPTION:
+ *   
+ *   retrieve knearest neighbors from the tree
+ *
+ *   ARGUMENTS:
+ *
+ *   tree - ptr to the MVPTree
+ *
+ *   target - target datapoint
+ *
+ *   knearest - maximum number of datapoints to return
+ *
+ *   radius   -  distance from the target to include in returned list.
+ *
+ *   nbresults - ptr to int to contain the number of results returned to user.
+ *
+ *   error - ptr to error value to return error to user
+ *
+ *   RETURN:
+ *
+ *   MVPDP** array of ptrs to datapoints. (The user must free the array, but not the datapoints
+ *           They are still owned by the tree.)
+ *
+ */
+MVPDP** mvptree_retrieve(MVPTree *tree, MVPDP *target, unsigned int knearest, float radius,
+                                       unsigned int *nbresults, MVPError *error);
+
+/*
+ *   mvptree_write
+ *
+ *   DESCRIPTION:
+ *
+ *   write out a tree to a file
+ *
+ *   ARGUMENTS:
+ *
+ *   tree - ptr to MVPTree struct
+ *
+ *   filename - null-terminated char array
+ *
+ *   mode - int value for mode for file open.
+ *
+ *   RETURN
+ *
+ *   MVPError code
+ *
+ */
+MVPError mvptree_write(MVPTree *tree, const char *filename, int mode);
+
+/*   mvptree_read
+ *
+ *   DESCRIPTION:
+ *
+ *   read a tree from a previously written file into MVPTree struct
+ *
+ *   ARGUMENTS:
+ *
+ *   filename - null-terminated char array
+ *
+ *   fnc - callback function for distance function to use 
+ *
+ *   error - pointer to MVPError code enum
+ *
+ *   RETURN
+ *
+ *   MVPTree ptr, or NULL on error (and error is set to error code)
+ *
+ */
+MVPTree* mvptree_read(const char *filename, CmpFunc fnc, int branchfactor, int pathlength,\
+                                                  int leafcapacity, MVPError *error);
+
+/*   mvptree_print
+ *
+ *   DESCRIPTION:
+ *
+ *   print out a tree
+ *
+ *   ARGUMENT:
+ *
+ *   stream - pointer to FILE stream to which to print.
+ *
+ *   tree   - ptr to the MVPTree struct to print.
+ *
+ *   RETURN:
+ *
+ *   MVPERror code
+ *
+ */
+MVPError mvptree_print(FILE *stream, MVPTree *tree);
+
+/*   mvp_error
+ *
+ *   DESCRIPTION:
+ *
+ *   convenience function to return human readable string of error code
+ *
+ *   ARGUMENTS:
+ *
+ *   err - MVPError code
+ *
+ *   RETURN:
+ *
+ *   string value for error
+ *
+ */
+
+const char* mvp_errstr(MVPError err);
+
+#endif /* _MVPTREE_H */
+/*
+ *  MVPTree c library
+ *  Copyright (C) 2008-2009 by D. Grant Starkweather.
+ *  All rights reserved.
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ *  D Grant Starkweather - starkd88@gmail.com
+ */
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+
+#define HEADER_SIZE 32
+#define _FILE_OFFSET_BITS 64
+#define _LARGEFILE64_SOURCE
+
+const char *tag = "phashmvp2010";
+const int version = 0x01000000;
+
+const char *error_msgs[] = {
+    "no error",
+    "bad argument",
+    "no distance function found",
+    "mem alloc error",
+    "no leaf node created",
+    "no internal node created",
+    "no path array alloc'd",
+    "could not select vantage points",
+    "could not calculate range from an sv1",
+    "could not calculate range from an sv2",
+    "points too compact",
+    "could not sort points",
+    "could not open file",
+    "could not close file",
+    "mmap error",
+    "unmap eror",
+    "no write",
+    "could not extend file",
+    "could not remap file",
+    "datatypes in conflict",
+    "no. retrieved exceeds k",
+    "empty tree",
+    "distance value either NaN or less than zero",
+    "could not open file",
+    "unrecognized node" };
+
+
+const char* mvp_errstr(MVPError err) {
+    return error_msgs[(int) err];
+}
+
+MVPDP* dp_alloc(MVPDataType type) {
+    MVPDP *newdp = (MVPDP*) malloc(sizeof(MVPDP));
+    newdp->id = NULL;
+    newdp->data = NULL;
+    newdp->datalen = 0;
+    newdp->type = type;
+    newdp->path = NULL;
+    return newdp;
+}
+
+void dp_free(MVPDP *dp, MVPFreeFunc free_func) {
+    if (dp) {
+        if (dp->path) { free(dp->path); }
+        if (free_func) {
+            if (dp->id)    free_func(dp->id);
+            if (dp->data) free_func(dp->data);
+        }
+        free(dp);
+    }
+}
+
+MVPTree* mvptree_alloc(MVPTree *tree, CmpFunc distance, unsigned int bf, unsigned int p,
+                                                           unsigned int k) {
+    if (distance == NULL) {
+        return NULL;
+    }
+
+    MVPTree *retTree;
+    if (tree == NULL) {
+        retTree = (MVPTree*) malloc(sizeof(MVPTree));
+        if (retTree  == NULL) { return NULL; }
+    } else {
+        retTree = tree;
+    }
+
+    retTree->branchfactor = bf;
+    retTree->pathlength   = p;
+    retTree->leafcap      = k;
+    retTree->dist         = distance;
+    retTree->datatype     = 0;
+    retTree->node         = NULL;
+    retTree->fd           = 0;
+    retTree->k            = 0;
+    retTree->size         = 0;
+    retTree->pos          = 0;
+    retTree->buf          = NULL;
+    retTree->pgsize       = sysconf(_SC_PAGESIZE);
+
+    return retTree;
+}
+
+/* custom isnan function */
+static int is_nan(float x) {
+    float var = x;
+    return (var != var) ? 1 : 0;
+}
+
+static Node* create_leaf(unsigned int leafcap) {
+    Node *node = (Node*) malloc(sizeof(Node));
+    node->leaf.sv1 = NULL;
+    node->leaf.sv2 = NULL;
+    node->leaf.points = (MVPDP**) calloc(leafcap, sizeof(MVPDP*));
+    node->leaf.d1 = (float*) calloc(leafcap,sizeof(float));
+    node->leaf.d2 = (float*) calloc(leafcap,sizeof(float));
+    node->leaf.nbpoints = 0;
+    node->leaf.type = LEAF_NODE;
+
+    return node;
+}
+
+static Node* create_internal(unsigned int bf) {
+    Node *node = (Node*) malloc(sizeof(Node));
+    node->internal.sv1 = NULL;
+    node->internal.sv2 = NULL;
+    node->internal.M1 = (float*) calloc(bf-1, sizeof(float));
+    node->internal.M2 = (float*) calloc(bf, sizeof(float));
+    node->internal.child_nodes = calloc(bf*bf, sizeof(Node*));
+    node->internal.type = INTERNAL_NODE;
+
+    return node;
+}
+
+static void free_node(Node *node) {
+    if (node) {
+        if (node->leaf.type == LEAF_NODE) {
+            free(node->leaf.points);
+            free(node->leaf.d1);
+            free(node->leaf.d2);
+        } else if (node->internal.type == INTERNAL_NODE) {
+            free(node->internal.M1);
+            free(node->internal.M2);
+            free(node->internal.child_nodes);
+        }
+        free(node);
+    }
+}
+
+static void _mvptree_clear(MVPTree *tree, Node *node, MVPFreeFunc free_func, int lvl) {
+    if (!node) { return; }
+
+    int i;
+    if (node->internal.type == INTERNAL_NODE) {
+        int fanout = tree->branchfactor*tree->branchfactor;
+        for (i = 0; i < fanout; i++) {
+            _mvptree_clear(tree, node->internal.child_nodes[i], free_func, lvl+1);
+        }
+        dp_free(node->internal.sv1, free_func);
+        dp_free(node->internal.sv2, free_func);
+    } else {
+        dp_free(node->leaf.sv1, free_func);
+        dp_free(node->leaf.sv2, free_func);
+
+        for (i=0; i< node->leaf.nbpoints; i++) {
+            dp_free(node->leaf.points[i], free_func);
+        }
+    }
+    free_node(node);
+}
+
+void mvptree_clear(MVPTree *tree, MVPFreeFunc free_func) {
+    if (!tree || !tree->node) { return; }
+    _mvptree_clear(tree, tree->node, free_func, 0);
+}
+
+/*
+   Select the two points at maximum distance from each other using the dist metric.
+   Return the positions in list of points in sv1_pos and sv2_pos
+*/
+
+static int select_vantage_points(MVPDP **points, unsigned int nb,int *sv1_pos, int *sv2_pos,
+                                                      CmpFunc dist) {
+    if (!points || !sv1_pos || !sv2_pos || !dist || nb == 0) { return -1; }
+
+    *sv1_pos = (nb >= 1) ? 0 : -1;
+    *sv2_pos = -1;
+
+    float max_dist = 0.0f, d;
+    int i, j;
+    for (i = 0; i < nb; i++) {
+        for (j = i+1; j < nb; j++) {
+            d = dist(points[i], points[j]);
+            if (is_nan(d) || d < 0.0f) {
+                return -2;
+            }
+
+            if (d > max_dist) {
+                max_dist = d;
+                *sv1_pos = i;
+                *sv2_pos = j;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+static int find_splits(MVPDP **points, unsigned int nb, MVPDP *vp, MVPTree *tree,
+                                                     float *M, unsigned int lengthM) {
+    if (!points || nb == 0 || !M || lengthM == 0) return -1;
+
+    CmpFunc distfunc = tree->dist;
+    float *dist = (float*) malloc(nb*sizeof(float));
+
+    int i, j;
+    for (i = 0; i < nb; i++) {
+        dist[i] = distfunc(points[i], vp);
+        if (is_nan(dist[i]) || dist[i] < 0.0f) {
+            free(dist);
+            return -2;
+        }
+    }
+
+    int min_pos;
+    for (i = 0;i < nb-1;i++) {
+        min_pos = i;
+        for (j = i+1; j < nb; j++) {
+            if (dist[j] < dist[min_pos]) {
+                min_pos = j;
+            }
+        }
+
+        if (min_pos != i) {
+            float tmp = dist[min_pos];
+            dist[min_pos] = dist[i];
+            dist[i] = tmp;
+        }
+    }
+
+    for (i = 0; i < lengthM; i++) {
+        int index = (i+1)*nb/(lengthM+1);
+        if (index <= 0) { index = 0; }
+        if (index >= nb) { index = nb-1; }
+        M[i] = dist[index];
+    }
+
+    free(dist);
+    return 0;
+}
+
+/* Sort points into bins by distance(points[i], dp) for each i in list, skipping
+ * points[sv1_pos] and points[sv2_pos]. Use pivot[LengthM1] array as pivot points
+ * to determine which bins. */
+static MVPDP*** sort_points(MVPDP **points, unsigned int nbpoints, int sv1_pos, int sv2_pos,
+                         MVPDP *vp, MVPTree *tree, int **counts, float *pivots) {
+    if (!points || !vp || !tree || !counts || !pivots || nbpoints == 0) { return NULL; }
+
+    CmpFunc distfunc = tree->dist;
+    int bf = tree->branchfactor;
+    int lengthM1 = bf-1;
+
+    MVPDP*** bins = (MVPDP***) malloc(bf*sizeof(MVPDP**));
+    if (!bins) return NULL;
+
+    *counts = (int*) calloc(bf, sizeof(int));
+    if (!counts) {
+        free(bins);
+        return NULL;
+    }
+
+    int i, k;
+    for (i=0; i < bf; i++) {
+        bins[i] = (MVPDP**) malloc(nbpoints*sizeof(MVPDP*));
+        if (!bins[i]) { return NULL; }
+    }
+
+    for (i=0;i<nbpoints;i++) {
+        if (i == sv1_pos || i == sv2_pos) { continue; }
+
+        float d = distfunc(vp, points[i]);
+        if (is_nan(d) || d < 0.0f) {
+            free(counts);
+            free(bins);
+            return NULL;
+        }
+
+        for (k = 0; k < lengthM1; k++) {
+            if (d <= pivots[k]) {
+                bins[k][(*counts)[k]] = points[i];
+                (*counts)[k]++;
+                break;
+            }
+        }
+
+        if (d > pivots[lengthM1-1]) {
+            bins[lengthM1][(*counts)[lengthM1]] = points[i];
+            (*counts)[lengthM1]++;
+        }
+    }
+
+    return bins;
+}
+
+/* Calculate distances for all points from given vantage point, vp, and
+   assign that distance into each points path using the lvl parameter. */
+static int find_distance_range_for_vp(MVPDP **points, unsigned int nbpoints, MVPDP *vp,
+                                      MVPTree *tree, int lvl) {
+    if (!points || nbpoints == 0 || !vp || !tree || !tree->dist) {
+        return -1;
+    }
+
+    CmpFunc func = tree->dist;
+    int i, error = 0;
+    for (i = 0; i < nbpoints; i++) {
+        float d = func(vp, points[i]);
+        if (is_nan(d) || d < 0.0f) {
+            return -2;
+        }
+        if (lvl < tree->pathlength) {
+            points[i]->path[lvl] = d;
+        }
+    }
+
+    return error;
+}
+
+static Node* _mvptree_add(MVPTree *tree, Node *node, MVPDP **points, unsigned int nbpoints,
+                                                               MVPError *error, int lvl) {
+    Node *new_node = node;
+    if (nbpoints == 0) { return new_node; }
+    if (!tree || lvl < 0 || !points) {
+        *error = MVP_ARGERR;
+        return NULL;
+    }
+
+    CmpFunc dist_fnc = tree->dist;
+    int bf = tree->branchfactor, lengthM1 = bf-1;
+
+    if (new_node == NULL) { /* create new node */
+        int sv1_pos, sv2_pos;
+        if (nbpoints <= tree->leafcap + 2) {
+            /* create leaf node */
+            new_node = create_leaf(tree->leafcap);
+            if (!new_node) {
+                *error = MVP_NOLEAF;
+                return NULL;
+            }
+
+            if (select_vantage_points(points, nbpoints, &sv1_pos, &sv2_pos, tree->dist) < 0) {
+                *error = MVP_VPNOSELECT;
+                free_node(new_node);
+                return NULL;
+            }
+
+            new_node->leaf.sv1 = (sv1_pos >= 0) ? points[sv1_pos] : NULL;
+            new_node->leaf.sv2 = (sv2_pos >= 0) ? points[sv2_pos] : NULL;
+
+            if (find_distance_range_for_vp(points, nbpoints, new_node->leaf.sv1,tree,lvl) < 0) {
+                *error = MVP_NOSV1RANGE;
+                free_node(new_node);
+                return NULL;
+            }
+
+            if (new_node->leaf.sv2) {
+                if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv2,tree,lvl+1) < 0) {
+                    *error = MVP_NOSV2RANGE;
+                    free_node(new_node);
+                    return NULL;
+                }
+            }
+
+            /* add remaining points to leaf */
+            int i, count = 0;
+            for (i=0; i < nbpoints; i++) {
+                if (i == sv1_pos || i == sv2_pos) { continue; }
+                new_node->leaf.d1[count] = dist_fnc(points[i], new_node->leaf.sv1);
+                new_node->leaf.d2[count] = dist_fnc(points[i], new_node->leaf.sv2);
+                new_node->leaf.points[count++] = points[i];
+            }
+            new_node->leaf.nbpoints = count;
+        } else { /* create internal node */
+            new_node = create_internal(tree->branchfactor);
+            if (!new_node) {
+                *error = MVP_NOINTERNAL;
+                return NULL;
+            }
+
+            if (select_vantage_points(points, nbpoints, &sv1_pos, &sv2_pos, tree->dist) < 0) {
+                *error = MVP_VPNOSELECT;
+                free_node(new_node);
+                return NULL;
+            }
+
+            new_node->internal.sv1 = points[sv1_pos];
+            new_node->internal.sv2 = points[sv2_pos];
+
+            if (find_distance_range_for_vp(points,nbpoints,new_node->internal.sv1,tree,lvl) < 0) {
+                *error = MVP_NOSV1RANGE;
+                free_node(new_node);
+                return NULL;
+            }
+
+            if (find_splits(points, nbpoints, new_node->internal.sv1, tree,
+                    new_node->internal.M1,lengthM1) < 0) {
+                *error = MVP_NOSPLITS;
+                free_node(new_node);
+                return NULL;
+            }
+
+            int i, j;
+            int *binlengths = NULL;
+            MVPDP ***bins = sort_points(points, nbpoints, sv1_pos, sv2_pos,
+                                     new_node->internal.sv1, tree, &binlengths, new_node->internal.M1);
+            if (!bins) {
+                *error = MVP_NOSORT;
+                free_node(new_node);
+                return NULL;
+            }
+
+            for (i=0; i < tree->branchfactor; i++) {
+                /* for each bin */
+                if (find_distance_range_for_vp(bins[i], binlengths[i], new_node->internal.sv2,
+                                   tree, lvl+1) < 0) {
+                    *error = MVP_NOSV2RANGE;
+                    free_node(new_node);
+                    for (j=0; j < tree->branchfactor; j++) { free(bins[j]); }
+                    free(bins);
+                    return NULL;
+                }
+
+                if (find_splits(bins[i], binlengths[i], new_node->internal.sv2, tree,
+                        new_node->internal.M2 + i*lengthM1,lengthM1) < 0) {
+                    *error = MVP_NOSPLITS;
+                    free_node(new_node);
+                    for (j=0; j < tree->branchfactor; j++) { free(bins[j]); }
+                    free(bins);
+                    return NULL;
+                }
+
+                int *bin2lengths = NULL;
+                MVPDP ***bins2 = sort_points(bins[i], binlengths[i], -1, -1, new_node->internal.sv2,
+                                              tree, &bin2lengths, new_node->internal.M2 + i*lengthM1);
+
+                if (!bins2) {
+                    *error = MVP_NOSORT;
+                    for (j=0; j < tree->branchfactor; j++) { free(bins[j]); }
+                    free(bins);
+                    free_node(new_node);
+                    return NULL;
+                }
+
+                int j;
+                for (j=0; j < tree->branchfactor; j++) {
+                    /* for each row of 2nd tier bins
+                     * index into child node = i*branchfactor + j */
+                    Node *child = _mvptree_add(tree, NULL, bins2[j], bin2lengths[j], error, lvl+2);
+                    new_node->internal.child_nodes[i*tree->branchfactor+j] = child;
+                }
+
+                free(bin2lengths);
+                for (j = 0; j < tree->branchfactor; j++) { free(bins2[j]); }
+                free(bins2);
+            }
+
+            free(binlengths);
+            for (i=0; i < tree->branchfactor; i++) { free(bins[i]); }
+            free(bins);
+        }
+    } else { /* node already exists */
+        if (new_node->leaf.type == LEAF_NODE) {
+            if (new_node->leaf.nbpoints + nbpoints <= tree->leafcap) {
+                /* add points into leaf - plenty of room */
+                if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv1,tree,lvl) < 0) {
+                    *error = MVP_NOSV1RANGE;
+                    return new_node;
+                }
+
+                int pos = 0;
+                if (new_node->leaf.sv2 == NULL) {
+                    new_node->leaf.sv2 = points[0];
+                    pos = 1;
+                }
+
+                if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv2,tree,lvl+1) < 0) {
+                    *error = MVP_NOSV2RANGE;
+                    return new_node;
+                }
+
+                int count = new_node->leaf.nbpoints;
+                for (; pos < nbpoints;pos++) {
+                    new_node->leaf.d1[count] = tree->dist(points[pos], new_node->leaf.sv1);
+                    new_node->leaf.d2[count] = tree->dist(points[pos], new_node->leaf.sv2);
+                    new_node->leaf.points[count++] = points[pos];
+                }
+                new_node->leaf.nbpoints = count;
+            } else {
+                /* not enough room in current leaf - create new node */
+                unsigned int new_nb = new_node->leaf.nbpoints + nbpoints;
+                if (new_node->leaf.sv1) { new_nb++; }
+                if (new_node->leaf.sv2) { new_nb++; }
+
+                MVPDP **tmp_pts = (MVPDP**) malloc(new_nb*sizeof(MVPDP*));
+                if (!tmp_pts) {
+                    *error = MVP_MEMALLOC;
+                    return new_node;
+                }
+
+                int i, index = 0;
+                if (new_node->leaf.sv1) { tmp_pts[index++] = new_node->leaf.sv1; }
+                if (new_node->leaf.sv2) { tmp_pts[index++] = new_node->leaf.sv2; }
+                for (i=0; i < new_node->leaf.nbpoints; i++) {
+                    tmp_pts[index++] = new_node->leaf.points[i];
+                }
+                for (i=0; i < nbpoints; i++) {
+                    tmp_pts[index++] = points[i];
+                }
+                Node *old_node = new_node;
+                free_node(old_node);
+                new_node = _mvptree_add(tree, NULL, tmp_pts, new_nb, error, lvl);
+
+                free(tmp_pts);
+            }
+        } else { /* node is internal - must recurse on subnodes */
+            if (find_distance_range_for_vp(points, nbpoints, new_node->internal.sv1,tree,lvl) < 0) {
+                *error = MVP_NOSV1RANGE;
+                return new_node;
+            }
+
+            int *binlengths = NULL;
+            MVPDP ***bins = sort_points(points, nbpoints, -1, -1, new_node->internal.sv1,
+                                                      tree, &binlengths, new_node->internal.M1);
+            int i;
+            if (!bins) {
+                *error = MVP_NOSORT;
+                return new_node;
+            }
+
+            for (i=0; i < tree->branchfactor; i++) {
+                /* for each bin */
+                if (binlengths[i] <= 0) {
+                    continue;
+                }
+                int j;
+                if (find_distance_range_for_vp(bins[i], binlengths[i],
+                                                new_node->internal.sv2, tree, lvl+1) < 0) {
+                    *error = MVP_NOSV2RANGE;
+                    for (j=0; j < tree->branchfactor; j++) { free(bins[j]); }
+                    free(bins);
+                    return new_node;
+                }
+
+                int *bin2lengths = NULL;
+                MVPDP ***bins2 = sort_points(bins[i], binlengths[i], -1, -1,new_node->internal.sv2,\
+                           tree, &bin2lengths, new_node->internal.M2 + i*lengthM1);
+
+                if (!bins2) {
+                    *error = MVP_NOSORT;
+                    for (j=0; j < tree->branchfactor; j++) { free(bins[j]); }
+                    free(bins);
+                    return new_node;
+                }
+                for (j=0; j < tree->branchfactor; j++) {
+                    /* for each row of 2nd tier bins */
+                    /* index into child node = i*branchfactor + j      */
+                    Node *child;
+                    child = _mvptree_add(tree,
+                                          new_node->internal.child_nodes[i*tree->branchfactor + j],
+                                          bins2[j],  bin2lengths[j],error, lvl+2);
+                    new_node->internal.child_nodes[i*tree->branchfactor+j] = child;
+                    if (*error != MVP_SUCCESS) { break; }
+                }
+
+                free(bin2lengths);
+                for (j=0; j <tree->branchfactor;j++) { free(bins2[j]); }
+                free(bins2);
+            }
+
+            free(binlengths);
+            for (i=0;i<tree->branchfactor;i++) { free(bins[i]); }
+            free(bins);
+        }
+    }
+    return new_node;
+}
+
+MVPError mvptree_add(MVPTree *tree, MVPDP **points, unsigned int nbpoints) {
+    MVPError err = MVP_SUCCESS;
+    if (nbpoints == 0) { return err; }
+
+    if (tree && points) {
+        if (tree->datatype == 0) {
+            tree->datatype = points[0]->type;
+        }
+        if (tree->datatype != points[0]->type) {
+            return MVP_TYPEMISMATCH;
+        }
+
+        unsigned int i;
+        for (i=0; i < nbpoints; i++) {
+            points[i]->path = (float*) malloc(tree->pathlength*sizeof(float));
+            if (points[i]->path == NULL) {
+                return MVP_PATHALLOC;
+            }
+            memset(points[i]->path, 0, tree->pathlength*sizeof(float));
+        }
+        tree->node = _mvptree_add(tree, tree->node, points, nbpoints, &err, 0);
+    } else {
+        err = MVP_ARGERR;
+    }
+    return err;
+}
+
+
+static
+MVPError _mvptree_retrieve(MVPTree *tree,Node *node,MVPDP *target, float radius, MVPDP** results,
+                                                          unsigned int *nbresults, int lvl) {
+    MVPError err = MVP_SUCCESS;
+    int bf = tree->branchfactor;
+    int lengthM1 = bf - 1;
+    float d1, d2;
+    if (node == NULL) return err;
+
+    CmpFunc distance = tree->dist;
+    unsigned int i, j;
+
+    if (node->leaf.type == LEAF_NODE) {
+        d1 = distance(target, node->leaf.sv1);
+        if (is_nan(d1) || d1 < 0.0f) {
+            return MVP_BADDISTVAL;
+        }
+
+        if (lvl < tree->pathlength) { target->path[lvl] = d1; }
+        if (d1 <= radius) {
+            results[(*nbresults)++] = node->leaf.sv1;
+            if (*nbresults >= tree->k) { return MVP_KNEARESTCAP; }
+        }
+        if (tree->node->leaf.sv2) {
+            d2 = distance(target, node->leaf.sv2);
+
+            if (is_nan(d2) || d2 < 0.0f) {
+                return MVP_BADDISTVAL;
+            }
+            if (d2 <= radius) {
+                results[(*nbresults)++] = node->leaf.sv2;
+                if (*nbresults >= tree->k) { return MVP_KNEARESTCAP; }
+            }
+            if (lvl+1 < tree->pathlength) { target->path[lvl+1] = d2; }
+
+            for (i=0; i < node->leaf.nbpoints; i++) {
+                /* check all points
+                float d = distance(target,node->leaf.points[i]);
+                fprintf(stdout, "pnt%d distance(Q,%s)=%f\n",i,node->leaf.points[i]->id, d);
+                if (d <= radius) {
+                    results[(*nbresults)++] = node->leaf.points[i];
+                    if (*nbresults >= tree->k) {
+                        return MVP_KNEARESTCAP;
+                    }
+                }
+                */
+
+                /* filter points before checking */
+                if (d1 - radius <= node->leaf.d1[i] && d1 + radius >= node->leaf.d1[i]) {
+                    if (d2 - radius <= node->leaf.d2[i] && d2 + radius >= node->leaf.d2[i]) {
+                        int endpath = (lvl+1 < tree->pathlength) ? lvl+1 : tree->pathlength;
+                        int skip = 0;
+                        for (j=0; j < endpath; j++) {
+                            if (target->path[j] - radius <= node->leaf.points[i]->path[j] &&
+                                target->path[j] + radius >= node->leaf.points[i]->path[j]) {
+                                continue;
+                            } else {
+                                skip = 1;
+                                break;
+                            }
+                        }
+
+                        if (!skip) {
+                            float d = distance(target, node->leaf.points[i]);
+                            if (is_nan(d) || d < 0.0) {
+                                return MVP_BADDISTVAL;
+                            }
+                            if (d <= radius) {
+                                results[(*nbresults)++] = node->leaf.points[i];
+                                if (*nbresults >= tree->k) {
+                                    return MVP_KNEARESTCAP;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (node->internal.type == INTERNAL_NODE) {
+        d1 = distance(target, node->internal.sv1);
+        if (is_nan(d1) || d1 < 0.0f) {
+            return MVP_BADDISTVAL;
+        }
+        if (d1 <= radius) {
+            results[(*nbresults)++] = node->internal.sv1;
+            if (*nbresults >= tree->k) return MVP_KNEARESTCAP;
+        }
+        if (lvl < tree->pathlength) target->path[lvl] = d1;
+        d2 = distance(target, node->internal.sv2);
+        if (is_nan(d2) || d2 < 0.0f) {
+            return MVP_BADDISTVAL;
+        }
+        if (d2 <= radius) {
+            results[(*nbresults)++] = node->internal.sv2;
+            if (*nbresults >= tree->k) { return MVP_KNEARESTCAP; }
+        }
+        if (lvl+1 < tree->pathlength) { target->path[lvl+1] = d2; }
+
+        /* check <= each 1st level bins */
+        for (i=0; i < lengthM1; i++) {
+            if (d1 - radius <= node->internal.M1[i]) {
+                /* check <= each 2nd level bins */
+                for (j=0; j < lengthM1; j++) {
+                    if (d2 - radius <= node->internal.M2[i*lengthM1+j]) {
+
+                        err = _mvptree_retrieve(tree,node->internal.child_nodes[i*bf+j],target,
+                                                                        radius, results, nbresults, lvl+2);
+
+                        if (err != MVP_SUCCESS) { return err; }
+                    }
+                }
+                /* check >= last 2nd level bin  */
+                if (d2 + radius >= node->internal.M2[i*lengthM1+lengthM1-1]) {
+
+                    err = _mvptree_retrieve(tree,node->internal.child_nodes[i*bf+lengthM1],
+                                                target, radius, results, nbresults, lvl+2);
+                    if (err != MVP_SUCCESS) { return err; }
+                }
+            }
+        }
+
+        /* check >= last 1st level bin */
+        if (d1 + radius >= node->internal.M1[lengthM1-1]) {
+            /* check <= each 2nd level bins */
+            for (j=0; j < lengthM1; j++) {
+                if (d2 - radius <= node->internal.M2[lengthM1*lengthM1+j]) {
+                    err = _mvptree_retrieve(tree,node->internal.child_nodes[bf*lengthM1+j],
+                                                    target, radius, results, nbresults, lvl+2);
+                    if (err != MVP_SUCCESS) { return err; }
+                }
+            }
+            /* check >= last 2nd level bin  */
+
+            if (d2 + radius >= node->internal.M2[lengthM1*lengthM1+lengthM1-1]) {
+
+                err = _mvptree_retrieve(tree,node->internal.child_nodes[bf*lengthM1+lengthM1],
+                                                 target, radius, results, nbresults, lvl+2);
+                if (err != MVP_SUCCESS) { return err; }
+            }
+        }
+    } else {
+        err = MVP_UNRECOGNIZED;
+    }
+
+    return err;
+}
+
+MVPDP** mvptree_retrieve(MVPTree *tree, MVPDP *target, unsigned int knearest, float radius,
+                                                 unsigned int *nbresults,MVPError *error) {
+    if (!tree || !target || !nbresults || knearest == 0 || radius < 0) {
+        *error = MVP_ARGERR;
+        return NULL;
+    }
+
+    if (!tree->dist) {
+        *error = MVP_NODISTANCEFUNC;
+        return NULL;
+    }
+
+    *nbresults = 0;
+    *error = MVP_SUCCESS;
+
+    if (!tree->node) {
+        *error = MVP_EMPTYTREE;
+        return NULL;
+    }
+
+    MVPDP **results = (MVPDP**) malloc(knearest*sizeof(MVPDP*));
+    if (!results) {
+        *error = MVP_MEMALLOC;
+        return NULL;
+    }
+
+    target->path = (float*) malloc(tree->pathlength*sizeof(float));
+    if (target->path == NULL) {
+        *error = MVP_MEMALLOC;
+        free(results);
+        return NULL;
+    }
+    tree->k = knearest;
+
+    *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);
+
+    free(target->path);
+    target->path = NULL;
+
+    return results;
+}
+
+static off_t write_datapoint(MVPDP *dp, MVPTree *tree) {
+    off_t start = tree->pos;
+    off_t pos = tree->pos;
+    uint8_t active = 0;
+    uint32_t bytelength = 0;
+    char *buf = tree->buf;
+
+    if (dp == NULL) {
+        memcpy(&buf[pos++], &active, 1);
+        memcpy(&buf[pos], &bytelength, sizeof(uint32_t));
+        pos += sizeof(uint32_t);
+        tree->pos = pos;
+        return start;
+    }
+    active = 1;
+    uint8_t idlen = strlen(dp->id);
+    uint32_t datalength = dp->datalen;
+    uint8_t type = dp->type;
+    bytelength = sizeof(uint8_t) + idlen + sizeof(uint32_t) +
+                            datalength*type + (tree->pathlength)*sizeof(float);
+
+    memcpy(&buf[pos++], &active    , 1);
+    memcpy(&buf[pos]  , &bytelength, sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+    memcpy(&buf[pos++], &idlen     , 1);
+    memcpy(&buf[pos]  , dp->id     , idlen);
+    pos += idlen;
+    memcpy(&buf[pos]  , &datalength, sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+    memcpy(&buf[pos]  , dp->data   , datalength*type);
+    pos += datalength*type;
+    memcpy(&buf[pos]  , dp->path   , (tree->pathlength)*sizeof(float));
+    pos += (tree->pathlength)*sizeof(float);
+
+    tree->pos = pos;
+    return start;
+}
+
+static int extend_mvpfile(MVPTree *tree) {
+    if (munmap(tree->buf, tree->size) < 0) {
+        return -1;
+    }
+    if (ftruncate(tree->fd, tree->size + tree->pgsize) < 0) {
+        return -2;
+    }
+
+    tree->size += tree->pgsize;
+    char *buf = (char*) mmap(NULL, tree->size, PROT_READ|PROT_WRITE, MAP_SHARED, tree->fd, 0);
+    if (buf == NULL) {
+        return -3;
+    }
+    tree->buf = buf;
+
+    return 0;
+}
+
+static off_t _mvptree_write(MVPTree *tree,Node *node,MVPError *error,int lvl) {
+    off_t start_pos = tree->pos;
+    if (node == NULL) { return 0; }
+
+    uint8_t node_type = (uint8_t) node->leaf.type;
+    if (node->leaf.type == LEAF_NODE) {
+        uint32_t nbpoints = node->leaf.nbpoints;
+        if (tree->pos >= tree->size - tree->pgsize/2) {
+            if (extend_mvpfile(tree) < 0) {
+                *error = MVP_FILETRUNCATE;
+                return start_pos;
+            }
+        }
+
+        /* save node */
+        memcpy(&tree->buf[tree->pos++], &node_type, 1);
+        write_datapoint(node->leaf.sv1, tree);
+        write_datapoint(node->leaf.sv2, tree);
+        memcpy(&tree->buf[tree->pos], &nbpoints, sizeof(uint32_t));
+        tree->pos += sizeof(uint32_t);
+
+        /* write points */
+        int i;
+        off_t saved_pos = tree->pos;
+        tree->pos += (tree->leafcap)*(2*sizeof(float)+sizeof(off_t));
+        for (i=0; i < nbpoints; i++) {
+            if (tree->pos >= tree->size - tree->pgsize/2) {
+                if (extend_mvpfile(tree) < 0) {
+                    *error = MVP_FILETRUNCATE;
+                    break;
+                }
+            }
+
+            memcpy(&tree->buf[saved_pos], &(node->leaf.d1[i]), sizeof(float));
+            saved_pos += sizeof(float);
+            memcpy(&tree->buf[saved_pos], &(node->leaf.d2[i]), sizeof(float));
+            saved_pos += sizeof(float);
+
+            off_t offset = write_datapoint(node->leaf.points[i], tree);
+            memcpy(&tree->buf[saved_pos], &offset, sizeof(off_t));
+            saved_pos += sizeof(off_t);
+        }
+    } else if (node->internal.type == INTERNAL_NODE) {
+        const uint8_t fileno = 0;
+        int bf = tree->branchfactor;
+        int lengthM1 = bf - 1;
+        int lengthM2 = (bf - 1)*bf;
+        int fanout   = bf*bf;
+
+        memcpy(&tree->buf[tree->pos++], &node_type, 1);
+        write_datapoint(node->internal.sv1, tree);
+        write_datapoint(node->internal.sv2, tree);
+        memcpy(&tree->buf[tree->pos], node->internal.M1, lengthM1*sizeof(float));
+        tree->pos += lengthM1*sizeof(float);
+        memcpy(&tree->buf[tree->pos], node->internal.M2, lengthM2*sizeof(float));
+        tree->pos += lengthM2*sizeof(float);
+
+        off_t saved_pos = tree->pos;
+        tree->pos += fanout*(sizeof(uint8_t) + sizeof(off_t));
+        int i;
+        for (i=0; i < fanout; i++) {
+            if (tree->pos >= tree->size - tree->pgsize/2) {
+                if (extend_mvpfile(tree) < 0) {
+                    *error = MVP_FILETRUNCATE;
+                    break;
+                }
+            }
+            off_t offset = _mvptree_write(tree, node->internal.child_nodes[i], error, lvl+2);
+            memcpy(&tree->buf[saved_pos++], &fileno, 1);
+            memcpy(&tree->buf[saved_pos]  , &offset, sizeof(off_t));
+            saved_pos += sizeof(off_t);
+        }
+    } else {
+        *error = MVP_UNRECOGNIZED;
+    }
+
+    /*    msync(tree->buf, tree->size, MS_ASYNC);   */
+
+    return start_pos;
+}
+
+MVPError mvptree_write(MVPTree *tree, const char *filename, int mode) {
+    if (!tree || !tree->dist || !tree->node || !filename) {
+        return MVP_ARGERR;
+    }
+
+    tree->fd = open(filename, O_CREAT|O_RDWR|O_TRUNC, mode);
+    if (tree->fd < 0) {
+        return MVP_FILEOPEN;
+    }
+    tree->pgsize = sysconf(_SC_PAGESIZE);
+    if (ftruncate(tree->fd, tree->pgsize) < 0) {
+        close(tree->fd);
+        return MVP_FILETRUNCATE;
+    }
+    tree->size = tree->pgsize;
+    char *buf  = (char*) mmap(NULL, tree->size, PROT_READ|PROT_WRITE, MAP_SHARED, tree->fd, 0);
+    if (buf == NULL) {
+        close(tree->fd);
+        return MVP_MEMMAP;
+    }
+    off_t pos = 0;
+
+    uint8_t bf = tree->branchfactor;
+    uint8_t pl = tree->pathlength;
+    uint8_t lc = tree->leafcap;
+    uint8_t ht = (uint8_t) tree->node->internal.sv1->type;
+
+    /* write header */
+    memcpy(&buf[pos], tag, strlen(tag)+1);
+    pos += strlen(tag)+1;
+    memcpy(&buf[pos], &version, sizeof(version));
+    pos += sizeof(version);
+    memcpy(&buf[pos++], &bf, 1);
+    memcpy(&buf[pos++], &pl, 1);
+    memcpy(&buf[pos++], &lc, 1);
+    memcpy(&buf[pos++], &ht, 1);
+
+    tree->buf = buf;
+    pos = HEADER_SIZE;
+    tree->pos = pos;
+
+    /* write nodes */
+    MVPError error = MVP_SUCCESS;
+    _mvptree_write(tree, tree->node, &error, 0);
+
+    /* cleanup */
+    if (msync(tree->buf, tree->size, MS_SYNC) < 0) {
+        error = MVP_MEMMAP;
+    }
+
+    if (munmap(tree->buf, tree->size) < 0) {
+        error = MVP_MUNMAP;
+    }
+    tree->buf = NULL;
+
+    if (close(tree->fd) < 0) {
+        error = MVP_FILECLOSE;
+    }
+
+    return error;
+}
+
+static MVPDP* read_datapoint(MVPTree *tree) {
+    uint8_t active, idlen;
+    uint32_t bytelength, datalength;
+
+    memcpy(&active, &tree->buf[tree->pos], sizeof(active));
+    tree->pos += sizeof(active);
+    memcpy(&bytelength, &tree->buf[tree->pos], sizeof(bytelength));
+    tree->pos += sizeof(bytelength);
+
+    if (active == 0 && bytelength == 0) return NULL;
+
+    MVPDP *dp = dp_alloc(tree->datatype);
+    if (!dp) { return NULL; }
+
+    dp->path = (float*) malloc(tree->pathlength*sizeof(float));
+    if (!dp->path) { return NULL; }
+
+    memcpy(&idlen, &tree->buf[tree->pos], sizeof(uint8_t));
+    tree->pos += sizeof(uint8_t);
+    dp->id = malloc(idlen+1);
+    memcpy(dp->id, &tree->buf[tree->pos], idlen);
+    tree->pos += idlen;
+    dp->id[idlen] = '\0';
+    memcpy(&datalength, &tree->buf[tree->pos], sizeof(uint32_t));
+    tree->pos += sizeof(uint32_t);
+
+    dp->datalen = datalength;
+    dp->data = malloc(datalength*tree->datatype);
+    memcpy(dp->data, &tree->buf[tree->pos], datalength*tree->datatype);
+    tree->pos += datalength*tree->datatype;
+    memcpy(dp->path, &tree->buf[tree->pos], tree->pathlength*sizeof(float));
+    tree->pos += tree->pathlength*sizeof(float);
+
+    return dp;
+}
+
+static Node* _mvptree_read_node(MVPTree *tree, MVPError *error, int lvl) {
+    uint8_t node_type;
+    Node *node = NULL;
+    memcpy(&node_type, &tree->buf[tree->pos++], sizeof(uint8_t));
+
+    if (node_type == LEAF_NODE) {
+        uint32_t nbpoints;
+        node = create_leaf(tree->leafcap);
+        if (!node) {
+            *error = MVP_NOLEAF;
+            return node;
+        }
+        node->leaf.sv1 = read_datapoint(tree);
+        node->leaf.sv2 = read_datapoint(tree);
+
+        memcpy(&nbpoints,&tree->buf[tree->pos], sizeof(uint32_t));
+        tree->pos += sizeof(uint32_t);
+        node->leaf.nbpoints = nbpoints;
+
+        off_t saved_pos = tree->pos;
+        int i;
+        off_t offset;
+        for (i = 0; i < nbpoints; i++) {
+            memcpy(&(node->leaf.d1[i]), &tree->buf[saved_pos], sizeof(float));
+            saved_pos += sizeof(float);
+            memcpy(&(node->leaf.d2[i]), &tree->buf[saved_pos], sizeof(float));
+            saved_pos += sizeof(float);
+            memcpy(&offset, &tree->buf[saved_pos], sizeof(off_t));
+            saved_pos += sizeof(off_t);
+
+            tree->pos = offset;
+            node->leaf.points[i] = read_datapoint(tree);
+        }
+    } else if (node_type == INTERNAL_NODE) {
+        int bf = tree->branchfactor;
+        int lengthM1 = bf - 1;
+        int lengthM2 = (bf - 1)*bf;
+        int fanout   = bf*bf;
+        uint8_t fileno;
+
+        node = create_internal(bf);
+        if (node == NULL) {
+            *error = MVP_NOINTERNAL;
+            return node;
+        }
+        node->internal.sv1 = read_datapoint(tree);
+        node->internal.sv2 = read_datapoint(tree);
+
+        memcpy(node->internal.M1, &tree->buf[tree->pos], lengthM1*sizeof(float));
+        tree->pos += lengthM1*sizeof(float);
+        memcpy(node->internal.M2, &tree->buf[tree->pos], lengthM2*sizeof(float));
+        tree->pos += lengthM2*sizeof(float);
+
+        int i;
+        off_t offset, saved_pos = tree->pos;
+        for (i = 0;i < fanout; i++) {
+            memcpy(&fileno, &tree->buf[saved_pos], sizeof(fileno));
+            saved_pos += sizeof(fileno);
+            memcpy(&offset, &tree->buf[saved_pos], sizeof(offset));
+            saved_pos += sizeof(offset);
+
+            tree->pos = offset;
+            node->internal.child_nodes[i] = _mvptree_read_node(tree, error, lvl+2);
+            if (*error != MVP_SUCCESS) { break; }
+        }
+    } else {
+        *error = MVP_UNRECOGNIZED;
+    }
+    return node;
+}
+
+MVPTree* mvptree_read(const char *filename, CmpFunc fnc, int branchfactor, int pathlength,
+                               int leafcapacity,MVPError *error) {
+    if (!error) { return NULL; }
+    *error = MVP_SUCCESS;
+    if (!filename || !fnc) {
+        *error = MVP_ARGERR;
+        return NULL;
+    }
+    MVPTree *tree = NULL;
+
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0) {
+        /* file not found return empty tree */
+        tree = mvptree_alloc(NULL, fnc, branchfactor, pathlength, leafcapacity);
+        *error = MVP_FILENOTFOUND;
+        return tree;
+    }
+
+    struct stat file_info;
+    if (fstat(fd, &file_info) < 0) {
+        *error = MVP_FILEOPEN;
+        return NULL;
+    }
+    off_t size = file_info.st_size;
+
+    char *buf = (char*) mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (buf == NULL) {
+        *error = MVP_MEMMAP;
+        close(fd);
+        return NULL;
+    }
+    off_t pos = 0;
+    char line[16];
+    int v;
+    uint8_t bf, pl, lc, ht;
+
+    memcpy(line, &buf[pos], strlen(tag)+1);
+    pos += strlen(tag)+1;
+    memcpy(&v, &buf[pos], sizeof(int));
+    pos += sizeof(int);
+    memcpy(&bf, &buf[pos++], 1);
+    memcpy(&pl, &buf[pos++], 1);
+    memcpy(&lc, &buf[pos++], 1);
+    memcpy(&ht, &buf[pos++], 1);
+
+    tree = mvptree_alloc(NULL, fnc, bf, pl, lc);
+    if (!tree) {
+        *error = MVP_MEMALLOC;
+        return NULL;
+    }
+    tree->pgsize = sysconf(_SC_PAGESIZE);
+    tree->size = size;
+    tree->buf = buf;
+    tree->pos = HEADER_SIZE;
+    tree->fd = fd;
+    tree->datatype = (MVPDataType) ht;
+    tree->dist = fnc;
+    tree->node = _mvptree_read_node(tree, error, 0);
+
+    if (munmap(buf, size) < 0) {
+        *error = MVP_MUNMAP;
+    }
+    tree->buf = NULL;
+
+    if (close(fd) < 0) {
+        *error = MVP_FILECLOSE;
+    }
+    tree->buf = NULL;
+    tree->pos = 0;
+    tree->fd  = 0;
+
+    return tree;
+}
+
+static MVPError _mvptree_print(FILE *stream, MVPTree *tree, Node *node, int lvl) {
+    MVPError error = MVP_SUCCESS;
+    Node *next_node = node;
+    int bf = tree->branchfactor, lengthM1 = bf-1, lengthM2 = bf, fanout = bf*bf;
+
+    if (next_node) {
+        if (next_node->leaf.type == LEAF_NODE) {
+            fprintf(stream, "LEAF%d  (%d points)\n", lvl, next_node->leaf.nbpoints);
+            if (next_node->leaf.sv1) {
+                fprintf(stream, "    sv1: %s\n", next_node->leaf.sv1->id);
+            }
+            if (next_node->leaf.sv2) {
+                fprintf(stream, "    sv2: %s\n", next_node->leaf.sv2->id);
+            }
+
+            int i;
+            for (i = 0; i < next_node->leaf.nbpoints; i++) {
+                fprintf(stream, "        point[%d]: %s\n", i, next_node->leaf.points[i]->id);
+            }
+        } else if (next_node->internal.type == INTERNAL_NODE) {
+            fprintf(stream, "INTERNAL%d\n", lvl);
+            fprintf(stream, "  sv1: %s\n", next_node->internal.sv1->id);
+            fprintf(stream, "  sv2: %s\n", next_node->internal.sv2->id);
+
+            int i;
+            for (i=0; i < lengthM1; i++) {
+                fprintf(stream, "  M1[%d] = %.4f;", i, next_node->internal.M1[i]);
+            }
+            for (i=0; i < lengthM2; i++) {
+                fprintf(stream, "  M2[%d] = %.4f;", i, next_node->internal.M2[i]);
+            }
+            fprintf(stream, "\n");
+
+            for (i=0; i < fanout; i++) {
+                error = _mvptree_print(stream, tree, node->internal.child_nodes[i], lvl+2);
+                if (error != MVP_SUCCESS) { break; }
+            }
+        } else {
+            error = MVP_UNRECOGNIZED;
+        }
+    } else {
+        fprintf(stream, "NULL%d\n", lvl);
+    }
+
+    return error;
+}
+
+MVPError mvptree_print(FILE *stream, MVPTree *tree) {
+    if (stream == NULL || tree == NULL) {
+        return MVP_ARGERR;
+    }
+
+    MVPError err = _mvptree_print(stream, tree, tree->node, 0);
+    if (err != MVP_SUCCESS) {
+        fprintf(stream, "malformed tree: %s\n", mvp_errstr(err));
+    }
+
+    return err;
+}
+
+# Slots to type
+mvp_errstr(err: int) -> const char*  [public]
+dp_alloc(type: int) -> struct mvp_datapoint_t*  [public]
+  locals: newdp: struct mvp_datapoint_t*
+dp_free(dp: struct mvp_datapoint_t*, free_func: void(*)(void*)) -> void  [public]
+mvptree_alloc(tree: struct mvptree_t*, distance: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), bf: unsigned, p: unsigned, k: unsigned) -> struct mvptree_t*  [public]
+  locals: retTree: struct mvptree_t*
+is_nan(x: float) -> int
+create_leaf(leafcap: unsigned) -> union node_t*
+  locals: node: union node_t*
+create_internal(bf: unsigned) -> union node_t*
+  locals: node: union node_t*
+free_node(node: union node_t*) -> void
+_mvptree_clear(tree: struct mvptree_t*, node: union node_t*, free_func: void(*)(void*), lvl: int) -> void
+mvptree_clear(tree: struct mvptree_t*, free_func: void(*)(void*)) -> void  [public]
+select_vantage_points(points: struct mvp_datapoint_t**, nb: unsigned, sv1_pos: int*, sv2_pos: int*, dist: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*)) -> int
+  locals: d: float, i: int, j: int
+find_splits(points: struct mvp_datapoint_t**, nb: unsigned, vp: struct mvp_datapoint_t*, tree: struct mvptree_t*, M: float*, lengthM: unsigned) -> int
+  locals: dist: float*, distfunc: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), i: int, index: int, j: int, min_pos: int, tmp: float
+sort_points(points: struct mvp_datapoint_t**, nbpoints: unsigned, sv1_pos: int, sv2_pos: int, vp: struct mvp_datapoint_t*, tree: struct mvptree_t*, counts: int**, pivots: float*) -> struct mvp_datapoint_t***
+  locals: bf: int, bins: struct mvp_datapoint_t***, d: float, distfunc: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), i: int, k: int, lengthM1: int
+find_distance_range_for_vp(points: struct mvp_datapoint_t**, nbpoints: unsigned, vp: struct mvp_datapoint_t*, tree: struct mvptree_t*, lvl: int) -> int
+  locals: d: float, error: int, func: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), i: int
+_mvptree_add(tree: struct mvptree_t*, node: union node_t*, points: struct mvp_datapoint_t**, nbpoints: unsigned, error: int*, lvl: int) -> union node_t*
+  locals: bf: int, bin2lengths: int*, bin2lengths_2: int*, binlengths: int*, binlengths_2: int*, bins: struct mvp_datapoint_t***, bins2: struct mvp_datapoint_t***, bins2_2: struct mvp_datapoint_t***, bins_2: struct mvp_datapoint_t***, dist_fnc: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), i: int, i_2: int, i_3: int, i_4: int, index: int, j: int, j_2: int, j_3: int, lengthM1: int, new_nb: unsigned, new_node: union node_t*, old_node: union node_t*, pos: int, sv1_pos: int, sv2_pos: int, tmp_pts: struct mvp_datapoint_t**
+mvptree_add(tree: struct mvptree_t*, points: struct mvp_datapoint_t**, nbpoints: unsigned) -> int  [public]
+  locals: err: int, i: unsigned
+_mvptree_retrieve(tree: struct mvptree_t*, node: union node_t*, target: struct mvp_datapoint_t*, radius: float, results: struct mvp_datapoint_t**, nbresults: unsigned*, lvl: int) -> int
+  locals: d: float, d1: float, d2: float, distance: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), err: int
+mvptree_retrieve(tree: struct mvptree_t*, target: struct mvp_datapoint_t*, knearest: unsigned, radius: float, nbresults: unsigned*, error: int*) -> struct mvp_datapoint_t**  [public]
+  locals: results: struct mvp_datapoint_t**
+write_datapoint(dp: struct mvp_datapoint_t*, tree: struct mvptree_t*) -> long
+  locals: datalength: unsigned, idlen: unsigned char, pos: long, start: long, type: unsigned char
+extend_mvpfile(tree: struct mvptree_t*) -> int
+  locals: buf: char*
+_mvptree_write(tree: struct mvptree_t*, node: union node_t*, error: int*, lvl: int) -> long
+  locals: bf: int, fanout: int, lengthM1: int, lengthM2: int, start_pos: long
+mvptree_write(tree: struct mvptree_t*, filename: const char*, mode: int) -> int  [public]
+  locals: buf: char*, error: int, pos: long
+read_datapoint(tree: struct mvptree_t*) -> struct mvp_datapoint_t*
+  locals: datalength: unsigned, dp: struct mvp_datapoint_t*, idlen: unsigned char
+_mvptree_read_node(tree: struct mvptree_t*, error: int*, lvl: int) -> union node_t*
+  locals: bf: int, lengthM1: int, lengthM2: int, node: union node_t*, offset: long, offset_2: long
+mvptree_read(filename: const char*, fnc: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*), branchfactor: int, pathlength: int, leafcapacity: int, error: int*) -> struct mvptree_t*  [public]
+  locals: bf: unsigned char, buf: char*, fd: int, ht: unsigned char, lc: unsigned char, pl: unsigned char, size: long, tree: struct mvptree_t*
+_mvptree_print(stream: void*, tree: struct mvptree_t*, node: union node_t*, lvl: int) -> int
+  locals: error: int
+mvptree_print(stream: void*, tree: struct mvptree_t*) -> int  [public]
+  locals: err: int
+
+# C structs whose fields the functions use (fields to type marked *)
+struct mvp_datapoint_t { *id: char*, *data: void*, *path: float*, *datalen: unsigned, *type: int }
+struct mvptree_t { *branchfactor: int, *pathlength: int, *leafcap: int, *fd: int, *k: int, *datatype: int, *pos: long, *size: long, *pgsize: long, *buf: char*, *node: union node_t*, *dist: float(*)(struct mvp_datapoint_t*, struct mvp_datapoint_t*) }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Every slot gets a type only, no relation: its Rust
+value is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of
+its own: a C (pointer, length) pair is a slice and a "usize" ("buf": "&[u8]", "n": "usize"). Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": "usize"}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
+
+# Checker feedback on your previous answer
+
+Your proposal is inconsistent. Each conflict names the constraints and the proposed
+types that cannot hold together; change at least one proposed type in each.
+
+Conflict 1:
+  In sort_points, `free(counts)` is inconsistent: `free(counts)` frees counts, but counts is &mut Option<Vec<i32>>, which does not own its value (free needs Box, Vec, String, … — Rust drops it).
+
+Previous proposal:
+{
+  "structs": {
+    "mvp_datapoint_t": {
+      "rust": "MVPDP",
+      "fields": {
+        "id": "Option<Vec<u8>>",
+        "data": "Option<Vec<u8>>",
+        "path": "Option<Vec<f32>>",
+        "datalen": "u32",
+        "type": "i32"
+      }
+    },
+    "mvptree_t": {
+      "rust": "MVPTree",
+      "fields": {
+        "branchfactor": "i32",
+        "pathlength": "i32",
+        "leafcap": "i32",
+        "fd": "i32",
+        "k": "i32",
+        "datatype": "i32",
+        "pos": "i64",
+        "size": "i64",
+        "pgsize": "i64",
+        "buf": "Option<Vec<u8>>",
+        "node": "Option<Box<Node>>",
+        "dist": "Option<fn(&MVPDP, &MVPDP) -> f32>"
+      }
+    },
+    "node_internal_t": {
+      "rust": "InternalNode",
+      "fields": {
+        "type": "i32",
+        "sv1": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "sv2": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "M1": "Vec<f32>",
+        "M2": "Vec<f32>",
+        "child_nodes": "Vec<Option<Box<Node>>>"
+      }
+    },
+    "node_leaf_t": {
+      "rust": "LeafNode",
+      "fields": {
+        "type": "i32",
+        "sv1": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "sv2": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "points": "Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "d1": "Vec<f32>",
+        "d2": "Vec<f32>",
+        "nbpoints": "usize"
+      }
+    }
+  },
+  "functions": {
+    "mvp_errstr": {
+      "params": {
+        "err": "i32"
+      },
+      "ret": "&'static str",
+      "locals": {}
+    },
+    "dp_alloc": {
+      "params": {
+        "type": "i32"
+      },
+      "ret": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+      "locals": {
+        "newdp": "std::rc::Rc<std::cell::RefCell<MVPDP>>"
+      }
+    },
+    "dp_free": {
+      "params": {
+        "dp": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "free_func": "Option<fn(Vec<u8>)>"
+      },
+      "ret": "()",
+      "locals": {}
+    },
+    "mvptree_alloc": {
+      "params": {
+        "tree": "Option<Box<MVPTree>>",
+        "distance": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "bf": "usize",
+        "p": "usize",
+        "k": "usize"
+      },
+      "ret": "Option<Box<MVPTree>>",
+      "locals": {
+        "retTree": "Box<MVPTree>"
+      }
+    },
+    "is_nan": {
+      "params": {
+        "x": "f32"
+      },
+      "ret": "i32",
+      "locals": {}
+    },
+    "create_leaf": {
+      "params": {
+        "leafcap": "usize"
+      },
+      "ret": "Option<Box<Node>>",
+      "locals": {
+        "node": "Box<Node>"
+      }
+    },
+    "create_internal": {
+      "params": {
+        "bf": "usize"
+      },
+      "ret": "Option<Box<Node>>",
+      "locals": {
+        "node": "Box<Node>"
+      }
+    },
+    "free_node": {
+      "params": {
+        "node": "Option<Box<Node>>"
+      },
+      "ret": "()",
+      "locals": {}
+    },
+    "_mvptree_clear": {
+      "params": {
+        "tree": "&MVPTree",
+        "node": "Option<Box<Node>>",
+        "free_func": "Option<fn(Vec<u8>)>",
+        "lvl": "usize"
+      },
+      "ret": "()",
+      "locals": {}
+    },
+    "mvptree_clear": {
+      "params": {
+        "tree": "Option<&mut MVPTree>",
+        "free_func": "Option<fn(Vec<u8>)>"
+      },
+      "ret": "()",
+      "locals": {}
+    },
+    "select_vantage_points": {
+      "params": {
+        "points": "Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>",
+        "nb": "usize",
+        "sv1_pos": "Option<&mut i32>",
+        "sv2_pos": "Option<&mut i32>",
+        "dist": "Option<fn(&MVPDP, &MVPDP) -> f32>"
+      },
+      "ret": "i32",
+      "locals": {
+        "d": "f32",
+        "i": "i32",
+        "j": "i32"
+      }
+    },
+    "find_splits": {
+      "params": {
+        "points": "Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>",
+        "nb": "usize",
+        "vp": "&MVPDP",
+        "tree": "&MVPTree",
+        "M": "Option<&mut [f32]>",
+        "lengthM": "usize"
+      },
+      "ret": "i32",
+      "locals": {
+        "dist": "Vec<f32>",
+        "distfunc": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "i": "usize",
+        "index": "usize",
+        "j": "usize",
+        "min_pos": "usize",
+        "tmp": "f32"
+      }
+    },
+    "sort_points": {
+      "params": {
+        "points": "Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>",
+        "nbpoints": "usize",
+        "sv1_pos": "i32",
+        "sv2_pos": "i32",
+        "vp": "Option<&MVPDP>",
+        "tree": "Option<&MVPTree>",
+        "counts": "&mut Option<Vec<i32>>",
+        "pivots": "Option<&[f32]>"
+      },
+      "ret": "Option<Vec<Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>>>",
+      "locals": {
+        "bf": "i32",
+        "bins": "Vec<Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>>",
+        "d": "f32",
+        "distfunc": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "i": "i32",
+        "k": "usize",
+        "lengthM1": "i32"
+      }
+    },
+    "find_distance_range_for_vp": {
+      "params": {
+        "points": "Option<&mut [std::rc::Rc<std::cell::RefCell<MVPDP>>]>",
+        "nbpoints": "usize",
+        "vp": "Option<&MVPDP>",
+        "tree": "Option<&MVPTree>",
+        "lvl": "i32"
+      },
+      "ret": "i32",
+      "locals": {
+        "d": "f32",
+        "error": "i32",
+        "func": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "i": "usize"
+      }
+    },
+    "_mvptree_add": {
+      "params": {
+        "tree": "Option<&mut MVPTree>",
+        "node": "Option<Box<Node>>",
+        "points": "Option<&mut [std::rc::Rc<std::cell::RefCell<MVPDP>>]>",
+        "nbpoints": "usize",
+        "error": "&mut i32",
+        "lvl": "i32"
+      },
+      "ret": "Option<Box<Node>>",
+      "locals": {
+        "bf": "i32",
+        "bin2lengths": "Option<Vec<i32>>",
+        "bin2lengths_2": "Option<Vec<i32>>",
+        "binlengths": "Option<Vec<i32>>",
+        "binlengths_2": "Option<Vec<i32>>",
+        "bins": "Option<Vec<Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>>>",
+        "bins2": "Option<Vec<Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>>>",
+        "bins2_2": "Option<Vec<Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>>>",
+        "bins_2": "Option<Vec<Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>>>",
+        "dist_fnc": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "i": "usize",
+        "i_2": "i32",
+        "i_3": "usize",
+        "i_4": "usize",
+        "index": "usize",
+        "j": "usize",
+        "j_2": "usize",
+        "j_3": "usize",
+        "lengthM1": "i32",
+        "new_nb": "usize",
+        "new_node": "Option<Box<Node>>",
+        "old_node": "Box<Node>",
+        "pos": "usize",
+        "sv1_pos": "i32",
+        "sv2_pos": "i32",
+        "tmp_pts": "Vec<std::rc::Rc<std::cell::RefCell<MVPDP>>>"
+      }
+    },
+    "mvptree_add": {
+      "params": {
+        "tree": "Option<&mut MVPTree>",
+        "points": "Option<&mut [std::rc::Rc<std::cell::RefCell<MVPDP>>]>",
+        "nbpoints": "usize"
+      },
+      "ret": "i32",
+      "locals": {
+        "err": "i32",
+        "i": "usize"
+      }
+    },
+    "_mvptree_retrieve": {
+      "params": {
+        "tree": "&MVPTree",
+        "node": "Option<&Node>",
+        "target": "&mut MVPDP",
+        "radius": "f32",
+        "results": "&mut [Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>]",
+        "nbresults": "&mut usize",
+        "lvl": "i32"
+      },
+      "ret": "i32",
+      "locals": {
+        "d": "f32",
+        "d1": "f32",
+        "d2": "f32",
+        "distance": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "err": "i32"
+      }
+    },
+    "mvptree_retrieve": {
+      "params": {
+        "tree": "Option<&mut MVPTree>",
+        "target": "Option<&mut MVPDP>",
+        "knearest": "usize",
+        "radius": "f32",
+        "nbresults": "Option<&mut usize>",
+        "error": "&mut i32"
+      },
+      "ret": "Option<Vec<Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>>>",
+      "locals": {
+        "results": "Vec<Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>>"
+      }
+    },
+    "write_datapoint": {
+      "params": {
+        "dp": "Option<&MVPDP>",
+        "tree": "&mut MVPTree"
+      },
+      "ret": "i64",
+      "locals": {
+        "datalength": "u32",
+        "idlen": "u8",
+        "pos": "i64",
+        "start": "i64",
+        "type": "u8"
+      }
+    },
+    "extend_mvpfile": {
+      "params": {
+        "tree": "&mut MVPTree"
+      },
+      "ret": "i32",
+      "locals": {
+        "buf": "Vec<u8>"
+      }
+    },
+    "_mvptree_write": {
+      "params": {
+        "tree": "&mut MVPTree",
+        "node": "Option<&Node>",
+        "error": "&mut i32",
+        "lvl": "i32"
+      },
+      "ret": "i64",
+      "locals": {
+        "bf": "i32",
+        "fanout": "i32",
+        "lengthM1": "i32",
+        "lengthM2": "i32",
+        "start_pos": "i64"
+      }
+    },
+    "mvptree_write": {
+      "params": {
+        "tree": "Option<&mut MVPTree>",
+        "filename": "Option<&str>",
+        "mode": "i32"
+      },
+      "ret": "i32",
+      "locals": {
+        "buf": "Vec<u8>",
+        "error": "i32",
+        "pos": "i64"
+      }
+    },
+    "read_datapoint": {
+      "params": {
+        "tree": "&mut MVPTree"
+      },
+      "ret": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+      "locals": {
+        "datalength": "i32",
+        "dp": "Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>",
+        "idlen": "u8"
+      }
+    },
+    "_mvptree_read_node": {
+      "params": {
+        "tree": "&mut MVPTree",
+        "error": "&mut i32",
+        "lvl": "i32"
+      },
+      "ret": "Option<Box<Node>>",
+      "locals": {
+        "bf": "i32",
+        "lengthM1": "i32",
+        "lengthM2": "i32",
+        "node": "Option<Box<Node>>",
+        "offset": "i64",
+        "offset_2": "i64"
+      }
+    },
+    "mvptree_read": {
+      "params": {
+        "filename": "Option<&str>",
+        "fnc": "Option<fn(&MVPDP, &MVPDP) -> f32>",
+        "branchfactor": "i32",
+        "pathlength": "i32",
+        "leafcapacity": "i32",
+        "error": "Option<&mut i32>"
+      },
+      "ret": "Option<Box<MVPTree>>",
+      "locals": {
+        "bf": "u8",
+        "buf": "Vec<u8>",
+        "fd": "i32",
+        "ht": "u8",
+        "lc": "u8",
+        "pl": "u8",
+        "size": "i64",
+        "tree": "Option<Box<MVPTree>>"
+      }
+    },
+    "_mvptree_print": {
+      "params": {
+        "stream": "&mut dyn std::io::Write",
+        "tree": "&MVPTree",
+        "node": "Option<&Node>",
+        "lvl": "usize"
+      },
+      "ret": "i32",
+      "locals": {
+        "error": "i32"
+      }
+    },
+    "mvptree_print": {
+      "params": {
+        "stream": "Option<&mut dyn std::io::Write>",
+        "tree": "Option<&MVPTree>"
+      },
+      "ret": "i32",
+      "locals": {
+        "err": "i32"
+      }
+    }
+  }
+}
+
+Answer with the full corrected proposal (same JSON format).
+
+Only these parts may change; everything else is fixed and any change to it is discarded:
+  functions: _mvptree_add, sort_points
+  structs: (none)
+# Your previous proposals (oldest first)
+
+Each round: the checker's verdict and findings, and the slots you changed from the round
+before. If you are undoing an earlier change, the two conflicts pull one value two ways:
+change a slot that both of them involve instead.
+
+Round 1: INVALID
+  checker (1):
+    structs: node_t is not a C struct of the program
+
+Round 2: REJECTED
+  changed (3):
+    struct node_t rust: "Node" -> (none)
+    struct node_t.internal: "InternalNode" -> (none)
+    struct node_t.leaf: "LeafNode" -> (none)
+  checker (30):
+    In sort_points, `free(counts)` is inconsistent: `free(counts)` frees counts, but counts is Option<&mut Option<Vec<i32>>>, which does not own its value (free needs Box, Vec, String, … — Rust drops it).
+    In find_distance_range_for_vp, `points[i]->path[lvl] = d` is inconsistent: points[i]->path is reached through points, which is Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>: the write needs a mutable reference all the way.
+    In mvptree_add, `points[i]->path = (float *) malloc(tree->pathlength * (sizeof(float)))` is inconsistent: points[i] is reached through points, which is Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>: the write needs a mutable reference all the way.
+    In read_datapoint, `dp_alloc(tree->datatype)` is inconsistent: dp_alloc's result is a Option<std::rc::Rc<std::cell::RefCell<MVPDP>>>, but dp is a std::rc::Rc<std::cell::RefCell<MVPDP>>. (Option<Rc<RefCell<MVPDP>>> may be None (NULL), but Rc<RefCell<MVPDP>> cannot)
+    In find_splits, `tree->dist` is inconsistent: field MVPTree.dist is a Option<fn(&MVPDP, &MVPDP) -> f32>, but distfunc is a fn(&MVPDP, &MVPDP) -> f32. (Option<fn(&MVPDP, &MVPDP) -> f32> may be None (NULL), but fn(&MVPDP, &MVPDP) -> f32 cannot)
+    In sort_points, `tree->dist` is inconsistent: field MVPTree.dist is a Option<fn(&MVPDP, &MVPDP) -> f32>, but distfunc is a fn(&MVPDP, &MVPDP) -> f32. (Option<fn(&MVPDP, &MVPDP) -> f32> may be None (NULL), but fn(&MVPDP, &MVPDP) -> f32 cannot)
+    In find_distance_range_for_vp, `tree->dist` is inconsistent: field MVPTree.dist is a Option<fn(&MVPDP, &MVPDP) -> f32>, but func is a fn(&MVPDP, &MVPDP) -> f32. (Option<fn(&MVPDP, &MVPDP) -> f32> may be None (NULL), but fn(&MVPDP, &MVPDP) -> f32 cannot)
+    In _mvptree_add, `tree->dist` is inconsistent: field MVPTree.dist is a Option<fn(&MVPDP, &MVPDP) -> f32>, but dist_fnc is a fn(&MVPDP, &MVPDP) -> f32. (Option<fn(&MVPDP, &MVPDP) -> f32> may be None (NULL), but fn(&MVPDP, &MVPDP) -> f32 cannot)
+    ... and 22 more
+
+Round 3: REJECTED
+  changed (45):
+    _mvptree_add.locals.bf: "usize" -> "i32"
+    _mvptree_add.locals.dist_fnc: "fn(&MVPDP, &MVPDP) -> f32" -> "Option<fn(&MVPDP, &MVPDP) -> f32>"
+    _mvptree_add.locals.lengthM1: "usize" -> "i32"
+    _mvptree_add.params.points: "Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>" -> "Option<&mut [std::rc::Rc<std::cell::RefCell<MVPDP>>]>"
+    _mvptree_read_node.locals.bf: "usize" -> "i32"
+    _mvptree_read_node.locals.lengthM1: "usize" -> "i32"
+    _mvptree_read_node.locals.lengthM2: "usize" -> "i32"
+    _mvptree_read_node.locals.offset: "usize" -> "i64"
+    _mvptree_read_node.locals.offset_2: "usize" -> "i64"
+    _mvptree_read_node.params.lvl: "usize" -> "i32"
+    _mvptree_retrieve.locals.distance: "fn(&MVPDP, &MVPDP) -> f32" -> "Option<fn(&MVPDP, &MVPDP) -> f32>"
+    _mvptree_retrieve.params.lvl: "usize" -> "i32"
+    _mvptree_write.locals.bf: "usize" -> "i32"
+    _mvptree_write.locals.fanout: "usize" -> "i32"
+    _mvptree_write.locals.lengthM1: "usize" -> "i32"
+    _mvptree_write.locals.lengthM2: "usize" -> "i32"
+    _mvptree_write.locals.start_pos: "usize" -> "i64"
+    _mvptree_write.params.lvl: "usize" -> "i32"
+    _mvptree_write.ret: "usize" -> "i64"
+    dp_alloc.params.type: "i32" -> "u32"
+    find_distance_range_for_vp.locals.func: "fn(&MVPDP, &MVPDP) -> f32" -> "Option<fn(&MVPDP, &MVPDP) -> f32>"
+    find_distance_range_for_vp.params.lvl: "usize" -> "i32"
+    find_distance_range_for_vp.params.points: "Option<&[std::rc::Rc<std::cell::RefCell<MVPDP>>]>" -> "Option<&mut [std::rc::Rc<std::cell::RefCell<MVPDP>>]>"
+    find_splits.locals.distfunc: "fn(&MVPDP, &MVPDP) -> f32" -> "Option<fn(&MVPDP, &MVPDP) -> f32>"
+    ... and 21 more
+  checker (6):
+    In sort_points, `(*counts)[k]++` is inconsistent: *counts is reached through counts, which is Option<Box<Option<Vec<i32>>>> (passed by value: writes are lost): the write needs a mutable reference all the way.
+    In _mvptree_add, the call `sort_points(points, nbpoints, sv1_pos, sv2_pos, new_node->internal.sv1, tree, &binlengths, new_node->internal.M1)` is inconsistent: &(binlengths) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<Option<Vec<i32>>> are incompatible)
+    In _mvptree_add, the call `sort_points(bins[i], binlengths[i], -1, -1, new_node->internal.sv2, tree, &bin2lengths, new_node->internal.M2 + (i * lengthM1))` is inconsistent: &(bin2lengths) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<Option<Vec<i32>>> are incompatible)
+    In _mvptree_add, the call `sort_points(points, nbpoints, -1, -1, new_node->internal.sv1, tree, &binlengths, new_node->internal.M1)` is inconsistent: &(binlengths_2) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<Option<Vec<i32>>> are incompatible)
+    In _mvptree_add, the call `sort_points(bins[i], binlengths[i], -1, -1, new_node->internal.sv2, tree, &bin2lengths, new_node->internal.M2 + (i * lengthM1))` is inconsistent: &(bin2lengths_2) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<Option<Vec<i32>>> are incompatible)
+    In mvptree_read, `tree->datatype = (MVPDataType) ht` is inconsistent: `(MVPDataType) ht` is an i32, but field MVPTree.datatype is a u32. For instance `(MVPDataType) ht` = -1: the C type allows it and i32 holds it, but u32 does not.
+
+Round 4: REJECTED
+  changed (2):
+    sort_points.params.counts: "Option<Box<Option<Vec<i32>>>>" -> "Option<&mut Option<Vec<i32>>>"
+    struct mvptree_t.datatype: "u32" -> "i32"
+  checker (3):
+    In sort_points, `free(counts)` is inconsistent: `free(counts)` frees counts, but counts is Option<&mut Option<Vec<i32>>>, which does not own its value (free needs Box, Vec, String, … — Rust drops it).
+    In read_datapoint, `tree->pos += datalength * tree->datatype` is inconsistent: `datalength * tree->datatype` is `*` on (u32, i32), which Rust does not have, so the value stored to tree->pos has no type to check.
+    In read_datapoint, the call `dp_alloc(tree->datatype)` is inconsistent: field MVPTree.datatype is an i32, but dp_alloc's parameter type is a u32. For instance datatype = -1: the C type allows it and i32 holds it, but u32 does not.
+
+Round 5: REJECTED
+  changed (4):
+    dp_alloc.params.type: "u32" -> "i32"
+    read_datapoint.locals.datalength: "u32" -> "i32"
+    sort_points.params.counts: "Option<&mut Option<Vec<i32>>>" -> "Option<Box<&mut Option<Vec<i32>>>>"
+    struct mvp_datapoint_t.type: "u32" -> "i32"
+  checker (6):
+    In sort_points, `(*counts)[k]` is inconsistent: *counts is &mut Option<Vec<i32>>, a single value, but `*counts[k]` indexes it: it needs a slice.
+    In sort_points, `(*counts)[k]++` is inconsistent: *counts is reached through counts, which is Option<Box<&mut Option<Vec<i32>>>> (passed by value: writes are lost): the write needs a mutable reference all the way.
+    In _mvptree_add, the call `sort_points(points, nbpoints, sv1_pos, sv2_pos, new_node->internal.sv1, tree, &binlengths, new_node->internal.M1)` is inconsistent: &(binlengths) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<&mut Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<&mut Option<Vec<i32>>> are incompatible)
+    In _mvptree_add, the call `sort_points(bins[i], binlengths[i], -1, -1, new_node->internal.sv2, tree, &bin2lengths, new_node->internal.M2 + (i * lengthM1))` is inconsistent: &(bin2lengths) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<&mut Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<&mut Option<Vec<i32>>> are incompatible)
+    In _mvptree_add, the call `sort_points(points, nbpoints, -1, -1, new_node->internal.sv1, tree, &binlengths, new_node->internal.M1)` is inconsistent: &(binlengths_2) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<&mut Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<&mut Option<Vec<i32>>> are incompatible)
+    In _mvptree_add, the call `sort_points(bins[i], binlengths[i], -1, -1, new_node->internal.sv2, tree, &bin2lengths, new_node->internal.M2 + (i * lengthM1))` is inconsistent: &(bin2lengths_2) is &mut Option<Vec<i32>>, but sort_points's parameter counts is a Option<Box<&mut Option<Vec<i32>>>>. (&mut Option<Vec<i32>> and Box<&mut Option<Vec<i32>>> are incompatible)
+
+Round 6: REJECTED
+  changed (1):
+    sort_points.params.counts: "Option<Box<&mut Option<Vec<i32>>>>" -> "&mut Option<Vec<i32>>"
+  checker (1):
+    In sort_points, `free(counts)` is inconsistent: `free(counts)` frees counts, but counts is &mut Option<Vec<i32>>, which does not own its value (free needs Box, Vec, String, … — Rust drops it).

@@ -1,0 +1,204 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/ulidgen.c
+/*
+ * ulidgen - generate or tag lines with ULID
+ * (Universally Unique Lexicographically Sortable Identifier)
+ *
+ * Usage: ulidgen [-n N | -t]
+ *    -n N   generate N ULID (default: 1)
+ *    -t     print each line of standard input prefixed with an ULID
+ *
+ * To the extent possible under law, Leah Neukirchen <leah@vuxu.org>
+ * has waived all copyright and related or neighboring rights to this work.
+ * http://creativecommons.org/publicdomain/zero/1.0/
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include "ulid.h"
+
+int
+main(int argc, char *argv[])
+{
+	char ulid[27] = { 0 };
+
+	int c;
+	long n = 1;
+	int tflag = 0;
+        while ((c = getopt(argc, argv, "n:t")) != -1)
+	        switch (c) {
+	        case 'n': n = atol(optarg); break;
+	        case 't': tflag = 1; break;
+	        }
+
+	if (tflag) {
+		char *line = 0;
+		size_t linelen = 0;
+
+		setvbuf(stdout, 0, _IOLBF, 0);
+
+		while (getdelim(&line, &linelen, '\n', stdin) != -1) {
+			ulidgen_r(ulid);
+			printf("%s %s", ulid, line);
+		}
+	} else {
+		for (long i = 0; i < n; i++) {
+			ulidgen_r(ulid);
+			puts(ulid);
+		}
+	}
+
+	fflush(0);
+	exit(!!ferror(stdout));
+}
+
+
+# C source
+/* Environment model for ulidgen_r (datasets/ulidgen/NOTES.md, "CBMC back end (wave 3)"); not part of
+   the project. CBMC has no bodies for clock_gettime / getentropy / nanosleep (a body-less call makes
+   every check inconclusive). The model: the clock returns an arbitrary realistic time (0 <= tv_sec <
+   2^40, 0 <= tv_nsec < 10^9), getentropy fills the buffer with arbitrary bytes and succeeds, nanosleep
+   cuts the execution (see below). Listed first in migration.json `sources`. */
+#ifndef SA_ENV_MODEL_H
+#define SA_ENV_MODEL_H
+#ifdef __GNUC__          /* gcc, goto-cc, cbmc; cfront preprocesses with -U__GNUC__ */
+#include <time.h>
+#include <unistd.h>
+#include <stddef.h>
+#else                    /* cfront strips #include lines */
+typedef unsigned long size_t;
+typedef long time_t;
+typedef int clockid_t;
+struct timespec { time_t tv_sec; long tv_nsec; };
+#define CLOCK_REALTIME 0
+#endif
+
+int clock_gettime(clockid_t clk, struct timespec *tp)
+{
+    time_t s;
+    long ns;
+    __CPROVER_assume(s >= 0 && s < ((time_t) 1 << 40));
+    __CPROVER_assume(ns >= 0 && ns < 1000000000L);
+    tp->tv_sec = s;
+    tp->tv_nsec = ns;
+    return 0;
+}
+
+int getentropy(void *buf, size_t len)
+{
+    __CPROVER_havoc_object(buf);
+    return 0;
+}
+
+/* nanosleep is reached only when the 80-bit random part overflowed within one millisecond (all 16
+   characters 'Z'); ulidgen_r then sleeps and calls itself. The model cuts these executions
+   (probability 2^-80 per call): unrolling the recursion to CBMC's unwind depth (N + 3 = 30 calls)
+   exhausts memory. Checks therefore cover every execution except the overflow-and-retry path. */
+int nanosleep(const struct timespec *req, struct timespec *rem)
+{
+    __CPROVER_assume(0);
+    return 0;
+}
+#endif
+/*
+ * ulidgen_r - generate ULID
+ * (Universally Unique Lexicographically Sortable Identifier)
+ *
+ * To the extent possible under law, Leah Neukirchen <leah@vuxu.org>
+ * has waived all copyright and related or neighboring rights to this work.
+ * http://creativecommons.org/publicdomain/zero/1.0/
+ */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+void
+ulidgen_r(char ulid[27])
+{
+	static const char *b32alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+	char *buf = ulid + 10;
+	int same = 1;
+
+	ulid[26] = 0;
+
+	struct timespec tv;
+	clock_gettime(CLOCK_REALTIME, &tv);
+	uint64_t t = tv.tv_sec*1000 + tv.tv_nsec/1000000;
+
+	for (int i = 9; i >= 0; i--, t /= 32)
+		if (ulid[i] != b32alphabet[t % 32])
+			ulid[i] = b32alphabet[t % 32], same = 0;
+
+	if (same) {             /* increment random part in place */
+		int i = 15;
+		while (i >= 0 && buf[i] == 'Z')
+			buf[i--] = '0';
+
+		if (i < 0) {
+                        /* restart 1ms + a bit later */
+			nanosleep(&(struct timespec) { 0, 1234567 }, 0);
+			ulidgen_r(ulid);
+			return;
+		}
+
+		char *s = strchr(b32alphabet, buf[i]);
+		if (s) {
+			buf[i] = *(s+1);
+			return;
+		}
+		/* else randomize again when we found invalid chars */
+	}
+
+	unsigned char rnd[16];  /* use 16 bytes for easier encoding */
+	if (getentropy(rnd, sizeof rnd) < 0)
+		abort();
+
+	for (int i = 0; i < 16; i++)
+		buf[i] = b32alphabet[rnd[i] % 32];
+}
+void ulidgen_r(char[27]);
+
+# Slots to type
+clock_gettime(clk: int, tp: struct timespec*) -> int  [public]
+  locals: ns: long, s: long
+getentropy(buf: void*, len: size_t) -> int  [public]
+nanosleep(req: const struct timespec*, rem: struct timespec*) -> int  [public]
+ulidgen_r(ulid: char*) -> void  [public]
+  locals: b32alphabet: const char*, buf: char*, i: int, i_2: int, i_3: int, rnd: unsigned char*, s: char*, t: size_t, tv: struct timespec
+
+# C structs whose fields the functions use (fields to type marked *)
+struct timespec { *tv_sec: long, *tv_nsec: long }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Every slot gets a type only, no relation: its Rust
+value is its C value (a C int flag stays an integer type). Every C parameter has a Rust parameter of
+its own: a C (pointer, length) pair is a slice and a "usize" ("buf": "&[u8]", "n": "usize"). Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": "usize"}, "ret": "T",
+                                          "locals": {"x": "T"}}}}

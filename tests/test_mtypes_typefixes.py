@@ -30,11 +30,6 @@ def test_casts_in_a_scalar_relation():
     assert holds("item' == (item) - 1", env, x == 3, y == 2)                 # a parenthesised name: no cast
 
 
-def test_casts_in_a_slot_relation(tmp_path):
-    src = "unsigned long tok(void *p) { return (unsigned long) p; }\n"
-    doc = {"functions": {"tok": {"params": {"p": {"type": "usize", "relation": "p' == (uintptr_t) p"}},
-                                 "ret": "usize"}}}
-    assert check(tmp_path, src, doc)[2].status != "invalid"
 
 
 def test_int_to_float_operand_is_a_conversion(tmp_path):

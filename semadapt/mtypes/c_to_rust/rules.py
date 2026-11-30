@@ -1,8 +1,8 @@
 """Steps 2–3: a proposal (Σ, Γ) and the typing rules of the note (§2) that turn every lowered body
 into hard and soft subtyping constraints.
 
-Proposal JSON (one entry per function; a type is a Rust type string, or
-{"type": ..., "relation": ...} for a non-identity relation):
+Proposal JSON (one entry per function; a type is a Rust type string; its relation to the C value is
+identity: a proposal with any other relation is invalid, see c_to_rust.check_proposal):
 
     {"functions": {
        "next":  {"params": {"pos": "usize"}, "ret": "usize", "locals": {"k": "usize"}},
@@ -11,9 +11,9 @@ Proposal JSON (one entry per function; a type is a Rust type string, or
 
 `params` makes f positional (one type per C parameter, in any order); `signature` makes it
 non-positional (one type over the whole parameter tuple; C parameters that are relevant then need
-their own types under `locals`, rule Fun). A parameter entry {"len_of": "a"} says the C parameter
-is the length of the slice parameter `a` and has no Rust parameter of its own (C's (pointer,
-length) pair becomes one `&[T]`); inside the body it is a `usize`.
+their own types under `locals`, rule Fun). Every C parameter has a Rust parameter of its own: C's
+(pointer, length) pair is a slice and a `usize` (`{"len_of": ...}`, a length the slice absorbs, is
+invalid: nothing would check that it is the slice's length).
 
 C structs are mapped once, program-wide (docs/mtypes_notes/design-pointers.md):
 
@@ -100,11 +100,10 @@ def _entry(src: tuple, v) -> MigType:
     raise MTypeError(f"bad type entry {v!r}: a Rust type or {{\"type\": ..., \"relation\": ...}}")
 
 
-def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: dict | None = None) -> Proposal:
+def parse_proposal(doc: dict, funcs: dict, groups: dict | None = None) -> Proposal:
     """`funcs`: name -> LFunction. Every relevant slot of every function in the proposal must be
     typed; missing or unknown names are reported as errors."""
     pr = Proposal({}, {}, {})
-    pr.refined = set(refined or ())
     pr.groups = dict(groups or {})
     structs = getattr(funcs, "structs", {})
     for key, entry in doc.get("structs", {}).items():
@@ -121,11 +120,10 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 pr.errors.append(f"structs: struct {key} has no field {fname}")
                 continue
             if isinstance(v, dict) and "len_of" in v:
-                # the field is the length of a sequence field (`n_words` of `words: Vec<u32>`): it has
-                # no Rust field of its own; inside C it is a usize
-                pr.field_len[(st.name, fname)] = v["len_of"]
-                v = "usize"
-            elif isinstance(v, dict) and "size_of" in v:
+                pr.errors.append(f"structs: {key}.{fname}: {{\"len_of\": ...}} is not supported (nothing checks "
+                                 f"that it is the length of {v['len_of']!r}): give the field its own Rust type (usize)")
+                continue
+            if isinstance(v, dict) and "size_of" in v:
                 # the element size of the struct's type parameter (a generic queue's `width`)
                 pr.field_size_of[(st.name, fname)] = str(v["size_of"])
                 v = "usize"
@@ -176,26 +174,23 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 if _sequence(parse_rtype(c.text)):
                     # nothing would check it: a component of a signature is opaque, and calls are
                     # not checked (rule Call') (docs/mtypes_notes/design-sequences.md §2.5)
-                    _wf(pr).append(f"{f}: τin({f}): {c.text} in a \"signature\" is not checked; a "
-                                     f"(pointer, length) pair is a parameter with {{\"len_of\": ...}}, or a "
-                                     f"group \"(a, n)\": {{\"type\": \"{c.text}\", \"relation\": \"v' == a[0..n]\"}}")
+                    _wf(pr).append(f"{f}: τin({f}): {c.text} in a \"signature\" is not checked; give {f} "
+                                     f"\"params\" (a (pointer, length) pair is a slice and a usize)")
         else:
             pr.positional[f] = True
             params = entry.get("params", {})
             for n, t in lf.params:
                 if n in pr.groups.get(f, {}):
-                    continue                 # part of a group: one Rust value, given by a relation
+                    continue                 # part of a group (invalid, reported once by check_proposal)
                 if n not in params:
                     pr.errors.append(f"{f}: no type for parameter {n} (a positional signature types every parameter)")
                     continue
                 v = params[n]
                 if isinstance(v, dict) and "len_of" in v:
-                    if v["len_of"] not in ptypes or isinstance(params.get(v["len_of"]), dict) and "len_of" in params[v["len_of"]]:
-                        _wf(pr).append(f"{f}: {n} is the length of {v['len_of']!r}, which is not a slice parameter of {f}")
-                        continue
-                    pr.absorbed.setdefault(f, {})[n] = v["len_of"]
-                    v = "usize"
-                elif isinstance(v, dict) and "size_of" in v:
+                    pr.errors.append(f"{f}: {n}: {{\"len_of\": ...}} is not supported (nothing checks that {n} is "
+                                     f"the length of {v['len_of']!r}): give {n} its own Rust parameter (usize)")
+                    continue
+                if isinstance(v, dict) and "size_of" in v:
                     # the element size of a type parameter (C's `size_t width` beside a `void *`): Rust
                     # knows `size_of::<T>()`, so it has no parameter of its own; inside C it is a usize
                     if v["size_of"] not in pr.generics.get(f, ()):
@@ -239,15 +234,6 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 pr.warnings.append(f"{f}: {n} is not relevant (never reaches a return or a call argument); its type is ignored")
                 continue
             put(Slot(f, SK.LOCAL, n), ((n, lf.ctypes[n]),), v)
-    for f, absorbed in pr.absorbed.items():
-        for n, a in absorbed.items():
-            t = pr.types.get(Slot(f, SK.PARAM, a))
-            # a nullable buffer `Option<&mut [T]>` is a slice too: C's (NULL, n) is None
-            seq = t.tree.inner if t is not None and t.structural and t.tree.kind == TK.OPT else \
-                (t.tree if t is not None and t.structural else None)
-            if t is not None and not (seq is not None and seq.kind in (TK.REF, TK.VEC) and
-                                      (seq.kind == TK.VEC or seq.inner.kind in (TK.SLICE, TK.STR))):
-                _wf(pr).append(f"{f}: {n} is the length of {a}, but {a} is {t.tgt_text}, not a slice")
     for slot, t in pr.types.items():
         # floats inside a structured type (`&[f32]` for a `double *`) are compared by name on flows,
         # so their fit to the C data is checked here
@@ -260,10 +246,9 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                     if not value_set_within(full, value_set(ctype, comp)):
                         _wf(pr).append(f"{slot.label}: {t.tgt_text}: the C {ctype} values do not all fit "
                                          f"{named.name} (precision is lost)")
-        if t.structural and t.tree.kind == TK.OPT and not isinstance(t.src[0][1], (CPtr, CFunPtr)) \
-                and slot not in (refined or set()):
+        if t.structural and t.tree.kind == TK.OPT and not isinstance(t.src[0][1], (CPtr, CFunPtr)):
             _wf(pr).append(f"{slot.label}: {t.tgt_text} for a C {t.src[0][1]}: Option is a pointer's "
-                             f"nullability; for an integer, say which value is None with a relation")
+                             f"nullability; an integer keeps an integer type")
         if isinstance(t.src[0][1], CFunPtr) and len(t.src) == 1 and len(t.tgt) == 1 and t.identity:
             ft = t.tree if t.structural else T(TK.SCALAR, name=t.tgt[0][1].text)
             ft = ft.inner if ft.kind == TK.OPT else ft
@@ -294,11 +279,9 @@ def _wf(pr) -> list:
 
 def _signature_types(f: str, lf, pr) -> list:
     """[(Rust parameter name, type text)] of f's proposed positional signature (a group is one
-    parameter; a `len_of` length has none)."""
+    parameter)."""
     out, seen = [], set()
     for n, _ in lf.params:
-        if n in pr.absorbed.get(f, {}):
-            continue
         if n in pr.groups.get(f, {}):
             gname, gtype = pr.groups[f][n]
             if gname not in seen:
@@ -329,7 +312,7 @@ def _borrow_source(f, y, r, via, sig, pr, struct_lts, nm) -> tuple:
             if isinstance(rt, Slot) and rt.kind == SK.PARAM and rt.func == f:
                 src = rt.name
                 break
-    if src is None or src in pr.absorbed.get(f, {}):
+    if src is None:
         return None, None                        # not from a parameter (a global, a literal, an allocation)
     types = dict(sig)
     if src not in types:
@@ -372,7 +355,7 @@ def _fun_value(name: str, f: str, pr, funcs, g):
     proposed signature as a fn type (`fn(i32, i32) -> i32`), so the Copy / Call rules compare it with
     the slot it flows into. None if the function has no positional proposal with plain types."""
     lf = funcs.get(name)
-    if lf is None or not pr.positional.get(name) or pr.absorbed.get(name) or pr.groups.get(name):
+    if lf is None or not pr.positional.get(name) or pr.groups.get(name):
         return None
     params = []
     for n, _ in lf.params:
@@ -405,8 +388,6 @@ def _fn_mismatch(cf: CFunPtr, ft: T) -> str | None:
     if align is None:
         return f"C passes {len(cf.params)} argument(s), {ft} takes {len(ft.items)}"
     for ci, ri in align:
-        if ri is None:
-            continue                      # the length of the slice before it
         why = _value_fit(cf.params[ci], ft.items[ri], into_rust=True)
         if why:
             return f"parameter {ri + 1}: {why}"
@@ -425,19 +406,7 @@ def fn_align(cf: CFunPtr, ft: T) -> list | None:
     they cannot be matched. A C pointer without its parameters (`f()`) matches any Rust fn."""
     if not cf.params:
         return [(i, i) for i in range(len(ft.items))]
-    out, ci = [], 0
-    for ri, rp in enumerate(ft.items):
-        if ci >= len(cf.params):
-            return None
-        out.append((ci, ri))
-        ci += 1
-        seq = rp.inner if rp.kind in (TK.REF, TK.OPT) and rp.inner is not None else rp
-        seq = seq.inner if seq.kind == TK.REF and seq.inner is not None else seq
-        if seq.kind in (TK.SLICE, TK.STR, TK.VEC) and ci < len(cf.params) and isinstance(cf.params[ci], CInt) \
-                and len(cf.params) - ci > len(ft.items) - ri - 1:
-            out.append((ci, None))
-            ci += 1
-    return out if ci == len(cf.params) else None
+    return [(i, i) for i in range(len(cf.params))] if len(cf.params) == len(ft.items) else None
 
 
 # Rust's C-compatible aliases (core::ffi / libc / std::os::raw) are the scalars they stand for
@@ -1123,10 +1092,6 @@ class _FunctionRules:
                     if ci >= len(s.args):
                         break
                     a = s.args[ci]
-                    if ri is None:
-                        self.note(f"argument {ci + 1} ({self.nm(a)}) must be the length of argument {ci}: "
-                                  f"the call through {self.nm(s.fp)} takes the slice only", **base)
-                        continue
                     cp = cf.params[ci] if ci < len(cf.params) else self.lf.ctypes.get(getattr(a, "name", ""))
                     ra = self.flow(a, **base)
                     if ra is None or cp is None:
@@ -1166,12 +1131,6 @@ class _FunctionRules:
                             self.check_size(a, tv, i, s, **base)   # size_of::<T>(): no Rust argument
                             continue
                         p = inst.get(p, p)
-                        slice_of = self.pr.absorbed.get(s.f, {}).get(p.name)
-                        if slice_of is not None:
-                            k = self.pr.param_order[s.f].index(slice_of)
-                            self.note(f"argument {i + 1} ({a}) must be the length of argument {k + 1} "
-                                      f"({s.args[k] if k < len(s.args) else '?'}): {s.f} takes the slice only", **base)
-                            continue
                         if r is None and isinstance(a, Var) and a.name in self.ill:
                             self.ill_flow(a, f"argument {i + 1} of {s.f}", **base)
                             continue
@@ -1184,9 +1143,6 @@ class _FunctionRules:
                             continue
                         self.add(Constraint("", True, "Call", lhs=r, rhs=p,
                                             what=f"argument {i + 1} of {s.f}", **base))
-                elif self.pr.positional[s.f]:
-                    self.g.unchecked.append(Unchecked(self.f, s.line, s.text,
-                                                      f"{s.f} takes a (pointer, length) pair (len_of off: rule Call')"))
                 else:
                     self.g.unchecked.append(Unchecked(self.f, s.line, s.text,
                                                       f"{s.f} is not positional (rule Call'): its arguments are not checked"))
@@ -1320,15 +1276,7 @@ class _FunctionRules:
                     ctype = _place_ctype(s, self.lf)
                 target, notes, err, through = self.nav(br, s.step, s.field, s.ctag, ctype, self.nm(s.base),
                                                        s.index)
-                bt = self.mt(br)
-                if err is not None and root_of(br) in self.pr.refined and s.step in ("[]", "*") \
-                        and bt is not None and len(bt.tgt) == 1 and bt.tgt[0][1].scalar and _is_int(bt.tgt[0][1]):
-                    # a C pointer the proposal represents by an integer index with a relation
-                    # (`top' == top - pool`): the relation check decides which element `*top` is
-                    self.note(f"`{s.text}`: {self.nm(s.base)} is an index (a relation); the relation check "
-                              f"follows it", **base)
-                    err = None
-                elif err is not None:
+                if err is not None:
                     self.add(Constraint("", True, "Use", lhs=root_of(br), const=False, why=err, **base))
                 for n_ in notes:
                     if n_.violation:
@@ -1496,7 +1444,7 @@ class _FunctionRules:
         if (self.lf.public or self.f not in self.called) and self.pr.positional.get(self.f):
             for n, ct in self.lf.params:
                 t = self.pr.types.get(Slot(self.f, SK.PARAM, n))
-                if t is None or n in self.pr.absorbed.get(self.f, {}):
+                if t is None:
                     continue
                 for leaf_c, comp, where in _scalar_positions(t, ct):
                     full = ceil(RComp(default_rust(leaf_c)), leaf_c, n)
@@ -1522,12 +1470,6 @@ class _Rules:
         self.counter = {"H": 0, "S": 0}
 
     def add(self, c: Constraint):
-        if c.hard and c.rule in ("Copy", "Call", "Return", "Call'") and (
-                root_of(c.lhs) in self.pr.refined or root_of(c.rhs) in self.pr.refined):
-            # a relation decides this flow, and relations are not checked: not generated, and the
-            # statement is counted as opaque (the reason text is the one of the 99/100 run's reports)
-            self.g.opaque.append((c.func, Opaque(None, f"{c.rule} (relations off)", line=c.line, text=c.text)))
-            return
         if isinstance(c.lhs, ElemAddr):
             c.lhs = _resolve(c.lhs, type_of_ref(c.rhs, self.pr, self.g), self.pr, self.g)
             if c.lhs is None:
@@ -1544,7 +1486,8 @@ class _Rules:
                 # a C integer constant into an enum / Result / struct value: which value it stands
                 # for is a relation (note 08), not something identity can check
                 self.add(Constraint("", False, "Note", why=f"the constant {c.lhs.value} must denote a value "
-                                    f"of {t.tgt_text} (give a relation)", func=c.func, stmt=c.stmt, text=c.text, line=c.line))
+                                    f"of {t.tgt_text}: nothing checks which (keep a C integer type)",
+                                    func=c.func, stmt=c.stmt, text=c.text, line=c.line))
                 return
         if c.hard and isinstance(c.lhs, NullRef):
             if t is not None and t.structural and t.tree.kind in (TK.VEC, TK.STRING):

@@ -211,7 +211,7 @@ _CAST = re.compile(r"\(\s*((?:[A-Za-z_]\w*\s+)*[A-Za-z_]\w*)\s*((?:\*\s*)*)\)\s*
 
 
 def _casts_out(text: str, casts: list) -> str:
-    """C casts `(T) e` (the relation syntax, relations.py) written as `__castK__ ** e`:
+    """C casts `(T) e` (in a relation) written as `__castK__ ** e`:
     Python's `**` binds like a C cast (tighter than `*` and unary `-` on its left, looser than
     postfix on its right), and K indexes `casts`, the C type of each."""
 
@@ -260,9 +260,9 @@ def _top(s: str):
 
 
 def _logic_ops(s: str) -> str:
-    """`=>` and `<=>` (the relation grammar; relations.py parses them too) as C operators the type
+    """`=>` and `<=>` (in a relation) as C operators the type
     layer reads: A => B is `!(A) || (B)` (right-associative), A <=> B is `!(A) == !(B)` (left-
-    associative); both bind looser than `||` and tighter than `? :`, as in relations.py."""
+    associative); both bind looser than `||` and tighter than `? :`."""
     top = list(_top(s))
     q = next((i for i in top if s[i] == "?"), None)
     if q is not None:                                   # c ? a : b — the loosest: split it first

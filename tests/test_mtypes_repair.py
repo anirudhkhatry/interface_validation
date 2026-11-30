@@ -1,13 +1,9 @@
 """Repair feedback: one value given two representations (cJSON's strdup), and the free set of a
 pinned repair, which must include the other users of what the conflict lets change."""
-import sys
-from pathlib import Path
-
 from semadapt.mtypes.c_to_rust import check_proposal, lower_source
 from semadapt.mtypes.report import repair_prompt, representation_groups
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval" / "mtypes_llm"))
-from run import blamed  # noqa: E402
+from semadapt.mtypes.c_to_rust.run import blamed
 
 SRC = r"""
 struct item { char *name; };

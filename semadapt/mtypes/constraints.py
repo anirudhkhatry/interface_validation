@@ -127,13 +127,10 @@ class Proposal:
     warnings: list = field(default_factory=list)
     struct_rust: dict = field(default_factory=dict)   # source struct key -> target struct name
     fixed: set = field(default_factory=set)           # slots of pinned (externally fixed) signatures
-    refined: set = field(default_factory=set)         # slots with a relation: their flows are not checked (opaque)
     groups: dict = field(default_factory=dict)        # func -> {source param: (group name, target type)} (not checked)
     unsafe: list = field(default_factory=list)        # slots whose target type is not allowed (e.g. unsafe Rust)
     unsafe_free: list = field(default_factory=list)   # those the proposal may change (not pinned)
-    field_len: dict = field(default_factory=dict)     # (struct, field) -> the sequence field it is the length of
     struct_lts: dict = field(default_factory=dict)    # source struct tag -> lifetimes its target mapping declares
-    absorbed: dict = field(default_factory=dict)      # func -> {source param: sequence param it is the length of}
     generics: dict = field(default_factory=dict)      # func -> its type parameters ("generics": ["T"])
     struct_generics: dict = field(default_factory=dict)  # source struct tag -> type parameters of its mapping
     size_of: dict = field(default_factory=dict)       # func -> {source param: type parameter it is the size of}

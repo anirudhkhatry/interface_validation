@@ -188,63 +188,80 @@ def lower_source(source: str | Source, names: list | None = None) -> dict:
     return funcs
 
 
-def _uses_refinements(doc: dict) -> bool:
-    """Whether a proposal has representation relations in the relation syntax (relations.py): parameter
-    groups, struct relations / invariants, function requires, or slot relations in its syntax."""
-    if doc.get("enums"):
-        return True
-    for st in (doc.get("structs") or {}).values():
-        if isinstance(st, dict) and (st.get("relations") or st.get("invariant") or st.get("elements")):
-            return True
-        for v in ((st.get("fields") or {}).values() if isinstance(st, dict) else ()):
-            if isinstance(v, dict) and ("elements" in v or "relation" in v):
-                return True
-    for e in (doc.get("functions") or {}).values():
-        if e.get("requires") or any(group_members(k) is not None for k in (e.get("params") or {})):
-            return True
-        entries = list((e.get("params") or {}).values()) + list((e.get("locals") or {}).values()) + [e.get("ret")]
-        for v in entries:
-            if isinstance(v, dict) and ("elements" in v or "relation" in v and
-                                        re.search(r"<=>|=>|\b(none|some|is_some|is_ok|is_err|ok|err|len|cap|variant)\(|\?|None|Some|\[", v["relation"])):
-                return True
-    return False
+def _relations_used(doc: dict) -> list:
+    """An error per relation of the proposal other than identity (`x' == x`): nothing checks a relation,
+    so a slot's Rust value must be its C value."""
+    from .rules import _identity_relation
+    why = ("relations are not supported (nothing checks them): give a type only, one whose values are the C "
+           "values (a C int flag stays an integer type, a pointer is a reference / Box / Option)")
+    out = []
 
-
-def _refined_slots(doc: dict, funcs: dict) -> set:
-    """Slots whose Option-on-an-integer type is explained by a relation (the type layer must not
-    reject them, and their flows are not checked: rules._Rules.add counts them as opaque)."""
-    from ..constraints import SK, Slot
-    out = set()
+    def slot(where, name, v):
+        if isinstance(v, dict) and v.get("relation") is not None \
+                and not _identity_relation(((name, None),), v["relation"]):
+            out.append(f"{where}: relation `{v['relation']}`: {why}")
     for f, e in (doc.get("functions") or {}).items():
         for n, v in (e.get("params") or {}).items():
-            if isinstance(v, dict) and "relation" in v:
-                out.add(Slot(f, SK.PARAM, n))
-        if isinstance(e.get("ret"), dict) and "relation" in e["ret"]:
-            out.add(Slot(f, SK.RET))
+            slot(f"{f}.{n}", n, v)
+        slot(f"{f}.ret", "ret", e.get("ret"))
         for n, v in (e.get("locals") or {}).items():
-            if isinstance(v, dict) and "relation" in v:
-                out.add(Slot(f, SK.LOCAL, n))
-    structs = getattr(funcs, "structs", {})
+            slot(f"{f}.{n}", n, v)
+        if "signature" in e:
+            out.append(f"{f}: \"signature\": {why}; give \"params\"")
+        for k in (e.get("params") or {}):
+            if group_members(k) is not None:
+                out.append(f"{f}: the parameter group {k} is not supported (nothing checks its relation): give "
+                           f"each C parameter its own Rust parameter (a (pointer, length) pair is a slice and a usize)")
+        if e.get("requires"):
+            out.append(f"{f}: \"requires\": {why}")
     for key, st in (doc.get("structs") or {}).items():
-        tag = structs[key].name if key in structs else key
-        for fname in (st.get("relations") or {}):
-            out.add(Slot(tag, SK.FIELD, fname))
-        for fname, v in (st.get("fields") or {}).items():
-            if isinstance(v, dict) and "relation" in v:
-                out.add(Slot(tag, SK.FIELD, fname))
+        if not isinstance(st, dict):
+            continue
+        for k in ("relations", "invariant", "context", "elements"):
+            if st.get(k):
+                out.append(f"struct {key}: \"{k}\": {why}")
+        for n, v in (st.get("fields") or {}).items():
+            slot(f"struct {key}.{n}", n, v)
+    if doc.get("enums"):
+        out.append(f"\"enums\": {why}")
     return out
 
 
+def _types_only(doc: dict) -> dict:
+    """The proposal with every relation and parameter group removed (each slot keeps its type)."""
+    import copy
+    doc = copy.deepcopy(doc)
+
+    def t(v):
+        return v["type"] if isinstance(v, dict) and "relation" in v and "type" in v else v
+    for e in (doc.get("functions") or {}).values():
+        for part in ("params", "locals"):
+            if isinstance(e.get(part), dict):
+                e[part] = {n: t(v) for n, v in e[part].items()}
+        if isinstance(e.get("params"), dict):
+            e["params"] = {n: v for n, v in e["params"].items() if group_members(n) is None}
+        if "ret" in e:
+            e["ret"] = t(e["ret"])
+        e.pop("requires", None)
+    for st in (doc.get("structs") or {}).values():
+        if isinstance(st, dict):
+            for k in ("relations", "invariant", "context", "elements"):
+                st.pop(k, None)
+            if isinstance(st.get("fields"), dict):
+                st["fields"] = {n: t(v) for n, v in st["fields"].items()}
+    doc.pop("enums", None)
+    return doc
+
+
 def _groups(doc: dict) -> dict:
-    """{function: {C param: (Rust name, Rust type)}} for parameter groups `"(a, b)": {...}`, except
-    (pointer, length) groups with a slice view: the type layer sees those as `len_of` parameters
-    (`relations.view_len_of`) and checks them positionally."""
-    from .relations import view_len_of
+    """{function: {C param: (Rust name, Rust type)}} for parameter groups `"(a, b)": {...}` (several C
+    parameters as one Rust value: only a relation would say how, so a group makes a proposal invalid;
+    its members are not reported again as untyped)."""
     out = {}
     for f, e in (doc.get("functions") or {}).items():
         for k, v in (e.get("params") or {}).items():
             members = group_members(k)
-            if members is not None and isinstance(v, dict) and view_len_of(k, v) is None:
+            if members is not None and isinstance(v, dict):
                 for m in members:
                     out.setdefault(f, {})[m] = (v.get("name", members[0]), v.get("type", "?"))
     return out
@@ -312,15 +329,16 @@ def _fieldwise_identity(doc: dict, funcs: dict) -> tuple:
 def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None):
     """(text report, JSON report, CheckResult, Proposal, Generated) of one proposal. `safe` (default):
     types that are not safe Rust (raw pointers, c_void, libc types) make the proposal invalid;
-    `safe=False` only lists them. Relations in the relation syntax (relations.py) are stripped to their
-    types for the type layer (`type_layer_doc`); the flows of the slots they explain are not checked."""
+    `safe=False` only lists them. A relation other than identity, `len_of` and a parameter group make
+    a proposal invalid (nothing checks them); the rest of it is still checked for its other errors."""
     doc, fieldwise = _fieldwise_identity(doc, funcs)
-    tdoc = doc
-    if _uses_refinements(doc):
-        from .relations import type_layer_doc
-        tdoc, _ = type_layer_doc(doc)
-    pr = parse_proposal(tdoc, funcs, _refined_slots(doc, funcs), _groups(doc))
+    off = _relations_used(doc)
+    groups = _groups(doc)
+    if off:
+        doc = _types_only(doc)
+    pr = parse_proposal(doc, funcs, groups)
     pr.warnings += fieldwise
+    pr.errors += off
     if safe:
         # raw pointers, c_void and libc types make a proposal invalid (safe Rust is the target); a
         # pinned signature is a given, so its unsafe types are only listed

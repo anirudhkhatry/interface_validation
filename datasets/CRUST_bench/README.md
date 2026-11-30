@@ -1,7 +1,7 @@
 # CRUST-bench projects
 
 The 100 CRUST-bench projects (`CBench` C sources) that the migration-types repair loop reads
-(`eval/mtypes_llm/run.py`, `semadapt.mtypes.load`). Each `datasets/CRUST_bench/<project>/` has what the pipeline uses:
+(`semadapt/mtypes/c_to_rust/run.py`, `semadapt.mtypes.load`). Each `datasets/CRUST_bench/<project>/` has what the pipeline uses:
 
 - `c/`: the project's C sources and headers. With no `migration.json`, these are the checked sources;
   they are always given to the LLM as read-only context.

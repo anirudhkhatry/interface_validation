@@ -1,4 +1,4 @@
-"""The structured record of one check (`round<k>.check.json` of eval/mtypes_llm/run.py): what was
+"""The structured record of one check (`round<k>.check.json` of semadapt/mtypes/c_to_rust/run.py): what was
 proposed, every constraint the source generated with its verdict, the cores, and the checker version — the text report as data.
 
     check_record(funcs, doc, res, pr, gen) -> dict

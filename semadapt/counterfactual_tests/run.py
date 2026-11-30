@@ -5,9 +5,10 @@ drivers.
     PYTHONPATH=. python3 -m semadapt.counterfactual_tests.run --all [--mutants 10] [--out DIR]
         [--interfaces RUN_DIR] [--cache-dir DIR] [--cache-only [--replay-normalized]]
 
-Interfaces (`--interfaces`): a run directory of eval/mtypes_llm/run.py, whose `state.json` names the
-accepted round of each project and `<project>/round<k>.json` is that proposal; default the 99/100 run
-eval/mtypes_types_null_rules_full. The older v4 run (eval/mtypes_llm_v4) has the same layout plus
+Interfaces (`--interfaces`): a run directory of semadapt/mtypes/c_to_rust/run.py, whose `state.json` names the
+accepted round of each project and `<project>/round<k>.json` is that proposal; default the 98/100 run
+eval/mtypes_types_no_relations. (A run whose proposals have relations or `len_of`, as the older
+eval/mtypes_llm_v4, needs the checker of its time: today's makes those proposals invalid.) The older v4 run (eval/mtypes_llm_v4) has the same layout plus
 `summary_check.json`; when that file exists `--all` takes only the projects whose interface compiles
 there (as the original stage-2 run did), otherwise every accepted project.
 
@@ -56,7 +57,7 @@ from .driver_llm import try_kill
 from .transport import Untransportable, render_test
 
 ROOT = Path(__file__).resolve().parents[2]
-INTERFACES = ROOT / "eval" / "mtypes_types_null_rules_full"
+INTERFACES = ROOT / "eval" / "mtypes_types_no_relations"
 OUT = ROOT / "eval" / "counterfactual_tests_runs" / "default"
 lock = threading.Lock()
 setup_lock = threading.Lock()        # z3 (used by check_proposal) is not thread-safe: one project set up at a time
@@ -333,7 +334,7 @@ def main(argv=None) -> int:
     ap.add_argument("--projects", help="comma-separated projects")
     ap.add_argument("--all", action="store_true", help="every project with an accepted interface")
     ap.add_argument("--interfaces", default=str(INTERFACES),
-                    help="run directory of eval/mtypes_llm/run.py (state.json + <project>/round<k>.json)")
+                    help="run directory of semadapt/mtypes/c_to_rust/run.py (state.json + <project>/round<k>.json)")
     ap.add_argument("--mutants", type=int, default=10, help="mutants sampled per project")
     ap.add_argument("--attempts", type=int, default=3, help="LLM drivers per mutant")
     ap.add_argument("--seed", type=int, default=0, help="seed of the mutant sample")
