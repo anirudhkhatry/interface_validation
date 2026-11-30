@@ -35,8 +35,6 @@ def main(argv=None) -> int:
                     help="data model: C long / size_t and Rust usize are 64-bit (lp64) or 32-bit (ilp32)")
     ap.add_argument("--allow-unsafe", action="store_true",
                     help="raw pointers / c_void / libc types are only listed (default: they make a proposal invalid)")
-    ap.add_argument("--pin", action="store_true",
-                    help="pin the signatures of the project's rust_interface/ (fixed facts; cores blame only free slots)")
     a = ap.parse_args(argv)
     from .core import set_target
     set_target(a.target)
@@ -48,28 +46,13 @@ def main(argv=None) -> int:
     if a.command == "lower":
         print(lowered_text(funcs))
         return 0
-    entries = {}
-    if a.pin:
-        from .pinned import pinned_entries
-        entries, notes = pinned_entries(a.source, funcs)
-        for n in notes:
-            print(f"note: {n}", file=sys.stderr)
     if a.command == "prompt":
         print(propose_prompt(funcs, source.text, source.skipped))
-        if entries:
-            print("\n# Fixed Rust interface (these signatures are given; type everything else consistently)")
-            for c, e in entries.items():
-                print(f"{c}: {e['rust']}   = {json.dumps({k: v for k, v in e.items() if k != 'rust'})}")
         return 0
     if not a.proposal:
         ap.error("check needs a PROPOSAL.json")
     doc = json.loads(Path(a.proposal).read_text())
     doc.pop("expect", None), doc.pop("why", None)
-    if entries:
-        from .pinned import pin
-        doc, msgs = pin(doc, entries)
-        for m_ in msgs:
-            print(f"pinned: {m_}")
     text, js, res, pr, gen = check_proposal(funcs, doc, rustc=a.rustc, safe=not a.allow_unsafe, source=source)
     if a.command == "stubs":
         from .stubs import build

@@ -1,5 +1,17 @@
 # mtypes checker: changes
 
+## Branch `mtypes-ablation`: only the checker of the 99/100 run (eval/mtypes_types_null_rules_full)
+
+The branch keeps only what that run used: the type layer with every addition of the rules deck, rule
+Null-Live (dead constant stores) and rule If-Let (NULL narrowing of variables and fields). Removed: the
+refinement layer (`refine.py`, `refine_logic.py`: relations as VCs, path facts), value ranges, the
+condition switches (`config.py`, `run.py --config`), `--feedback minset`, `--batch`, `--fake`,
+`--no-pin`, the full-checker comparison (`status_all_on`), and the CLI's `--pin` (`pinned.py`,
+`fixed.py`). Relations are still read by the type layer: `relations.py` holds the relation parser and
+`type_layer_doc` (which relations leave their slot's flows unchecked: counted as opaque, reason
+`relations off` as in the run's reports); core.relation_formula reads a scalar slot's relation.
+Replaying the run's 199 committed replies through the minimal run.py rebuilds all 199 prompts exactly.
+
 ## Branch `mtypes-generics-relations`, part 5: read-only constant tables (`cfront.py`, `lower.py`, `rules.py`, `refine.py`)
 
 * `cfront`: a file-scope `static const T t[n1][n2]... = {..}` of integers (N ≥ 2 dimensions) is

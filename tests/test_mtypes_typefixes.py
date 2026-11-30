@@ -4,14 +4,13 @@ as a `Conv` obligation, and writes through a parameter the function frees on eve
 import z3
 
 from semadapt.mtypes import check_proposal, load, lower_source
-from semadapt.mtypes.config import CheckerConfig
 from semadapt.mtypes.core import relation_formula
 
 
-def check(tmp_path, src, doc, config=None):
+def check(tmp_path, src, doc):
     (tmp_path / "a.c").write_text(src)
     s = load(str(tmp_path))
-    return check_proposal(lower_source(s, config=config), doc, source=s, config=config)
+    return check_proposal(lower_source(s), doc, source=s)
 
 
 def holds(rel, env, *facts):
@@ -31,13 +30,11 @@ def test_casts_in_a_scalar_relation():
     assert holds("item' == (item) - 1", env, x == 3, y == 2)                 # a parenthesised name: no cast
 
 
-def test_casts_follow_array_pointers(tmp_path):
+def test_casts_in_a_slot_relation(tmp_path):
     src = "unsigned long tok(void *p) { return (unsigned long) p; }\n"
     doc = {"functions": {"tok": {"params": {"p": {"type": "usize", "relation": "p' == (uintptr_t) p"}},
                                  "ret": "usize"}}}
     assert check(tmp_path, src, doc)[2].status != "invalid"
-    off = CheckerConfig().replace(array_pointers=False)
-    assert check(tmp_path, src, doc, off)[2].status == "invalid"             # before 6177375: no casts
 
 
 def test_int_to_float_operand_is_a_conversion(tmp_path):
@@ -46,8 +43,6 @@ def test_int_to_float_operand_is_a_conversion(tmp_path):
     text, _, res, _, _ = check(tmp_path, src, doc)
     assert res.status == "accepted", text
     assert "as f64" in text                                                 # the Rust code owes the cast
-    draft_conv = CheckerConfig().replace(conv=False)
-    assert check(tmp_path, src, doc, draft_conv)[2].status == "rejected"    # no Rust `/` on (f64, usize)
 
 
 DESTROY = """
@@ -72,7 +67,7 @@ def test_writes_before_an_unconditional_free_are_not_lost(tmp_path):
 
 def test_implication_and_equivalence_in_the_type_layer():
     # the relation grammar has `=>` (right-associative) and `<=>` (left-associative), looser than `||`
-    # and tighter than `? :`, as refine_logic reads them; the type layer used to reject both
+    # and tighter than `? :`, as relations.py reads them; the type layer used to reject both
     a, b, c = z3.Ints("a b c")
     env = {"a": a, "b": b, "c": c}
     assert holds("a == 1 => b == 2", env, a == 0, b == 5)                   # false premise
@@ -92,13 +87,10 @@ def test_relation_errors_quote_the_relation_as_written():
         relation_formula("t == 0 => x'.0 == x", {"t": z3.Int("t"), "x": z3.Int("x")})
 
 
-def test_types_with_null_live(tmp_path):
-    # rule Null-Live (Rust's deferred `let p;`): the type layer plus dead constant stores, nothing else
-    cfg = CheckerConfig.types_with_null_live()
-    assert set(cfg.off()) == {"relations", "null_narrow_vars", "null_narrow_fields", "value_ranges", "path_facts"}
+def test_null_live(tmp_path):
+    # rule Null-Live (Rust's deferred `let p;`): a NULL no read sees constrains no type
     src = ("#include <stdlib.h>\nint get(int *buf) {\n  int *p = NULL;\n  p = buf;\n  return *p;\n}\n")
     doc = {"functions": {"get": {"params": {"buf": "&i32"}, "ret": "i32", "locals": {"p": "&i32"}}}}
-    text, _, res, _, _ = check(tmp_path, src, doc, cfg)
+    text, _, res, _, _ = check(tmp_path, src, doc)
     assert res.status == "accepted" and "rule Null-Live" in text, text
-    assert check(tmp_path, src, doc, CheckerConfig.no_static_analysis())[2].status == "rejected"
 

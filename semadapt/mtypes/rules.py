@@ -30,7 +30,6 @@ from .core import (_RINTS, TK, MigType, MTypeError, RComp, T, c_bits, ceil, defa
                    make, mutable, nominals, nullable, parse_rtype, pointer_bits, rint_bits, rust_struct_name,
                    same_struct, value_set, value_set_within)
 from . import lifetimes
-from .config import current as _config
 from .generics import declared as generic_params
 from .generics import instance_binding, malformed, mentions, substitute, type_params, unify
 from .lower import (AddrOf, Assign, Call, Cast, Free, FunRef, ICall, If, LFunction, Lit, Load, Null, Opaque,
@@ -197,8 +196,8 @@ class Proposal:
     warnings: list = field(default_factory=list)
     struct_rust: dict = field(default_factory=dict)   # C struct key -> Rust struct name
     fixed: set = field(default_factory=set)           # slots of pinned (externally fixed) signatures
-    refined: set = field(default_factory=set)         # slots with a relation: flows checked by the refinement layer
-    groups: dict = field(default_factory=dict)        # func -> {C param: (group name, Rust type)} (refinement layer)
+    refined: set = field(default_factory=set)         # slots with a relation: their flows are not checked (opaque)
+    groups: dict = field(default_factory=dict)        # func -> {C param: (group name, Rust type)} (not checked)
     unsafe: list = field(default_factory=list)        # slots whose type is not safe Rust (raw pointers, c_void)
     unsafe_free: list = field(default_factory=list)   # those the proposal may change (not pinned)
     field_len: dict = field(default_factory=dict)     # (struct, field) -> the sequence field it is the length of
@@ -214,7 +213,7 @@ class Proposal:
             return None
         n = self.param_order[f][i]
         if n in self.groups.get(f, {}):
-            return None                     # a group member: the refinement layer checks this argument
+            return None                     # a group member: the group's relation, not checked
         return Slot(f, SK.PARAM, n)
 
     def tau_out(self, f: str) -> Slot | None:
@@ -265,7 +264,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 # no Rust field of its own; inside C it is a usize
                 pr.field_len[(st.name, fname)] = v["len_of"]
                 v = "usize"
-            elif isinstance(v, dict) and "size_of" in v and _config().generics:
+            elif isinstance(v, dict) and "size_of" in v:
                 # the element size of the struct's type parameter (a generic queue's `width`)
                 pr.field_size_of[(st.name, fname)] = str(v["size_of"])
                 v = "usize"
@@ -280,7 +279,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
     known = {rust_struct_name(r).split("<")[0].strip() for r in pr.struct_rust.values()}
     for key, entry in doc.get("structs", {}).items():
         st = structs.get(key)
-        if isinstance(st, CStruct) and _config().generics:
+        if isinstance(st, CStruct):
             tps = type_params(entry.get("generics")) or generic_params(pr.struct_rust[st.name], known)
             if tps:
                 pr.struct_generics[st.name] = tps
@@ -291,7 +290,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
         lf = funcs[f]
         pr.param_order[f] = [n for n, _ in lf.params]
         ptypes = dict(lf.params)
-        if entry.get("generics") and _config().generics:
+        if entry.get("generics"):
             tps = type_params(entry["generics"])
             bad = malformed(entry["generics"])
             if bad:
@@ -324,7 +323,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
             params = entry.get("params", {})
             for n, t in lf.params:
                 if n in pr.groups.get(f, {}):
-                    continue                 # part of a group: one Rust value, checked by the refinement layer
+                    continue                 # part of a group: one Rust value, given by a relation
                 if n not in params:
                     pr.errors.append(f"{f}: no type for parameter {n} (a positional signature types every parameter)")
                     continue
@@ -335,7 +334,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                         continue
                     pr.absorbed.setdefault(f, {})[n] = v["len_of"]
                     v = "usize"
-                elif isinstance(v, dict) and "size_of" in v and _config().generics:
+                elif isinstance(v, dict) and "size_of" in v:
                     # the element size of a type parameter (C's `size_t width` beside a `void *`): Rust
                     # knows `size_of::<T>()`, so it has no parameter of its own; inside C it is a usize
                     if v["size_of"] not in pr.generics.get(f, ()):
@@ -404,7 +403,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 and slot not in (refined or set()):
             _wf(pr).append(f"{slot.label}: {t.tgt_text} for a C {t.src[0][1]}: Option is a pointer's "
                              f"nullability; for an integer, say which value is None with a relation")
-        if isinstance(t.src[0][1], CFunPtr) and len(t.src) == 1 and len(t.tgt) == 1 and t.identity and _config().icall:
+        if isinstance(t.src[0][1], CFunPtr) and len(t.src) == 1 and len(t.tgt) == 1 and t.identity:
             ft = t.tree if t.structural else T(TK.SCALAR, name=t.tgt[0][1].text)
             ft = ft.inner if ft.kind == TK.OPT else ft
             why = _fn_mismatch(t.src[0][1], ft)
@@ -428,9 +427,8 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
 
 
 def _wf(pr) -> list:
-    """Where a well-formedness error on a type that parses goes: the errors (condition `wf`, the
-    default), or the warnings (the draft solves such a proposal)."""
-    return pr.errors if _config().wf else pr.warnings
+    """Where a well-formedness error on a type that parses goes: the errors."""
+    return pr.errors
 
 
 def _signature_types(f: str, lf, pr) -> list:
@@ -513,7 +511,7 @@ def _fun_value(name: str, f: str, pr, funcs, g):
     proposed signature as a fn type (`fn(i32, i32) -> i32`), so the Copy / Call rules compare it with
     the slot it flows into. None if the function has no positional proposal with plain types."""
     lf = funcs.get(name)
-    if lf is None or not pr.positional.get(name) or pr.absorbed.get(name) or pr.groups.get(name) or not _config().icall:
+    if lf is None or not pr.positional.get(name) or pr.absorbed.get(name) or pr.groups.get(name):
         return None
     params = []
     for n, _ in lf.params:
@@ -779,10 +777,8 @@ class _FunctionRules:
         self.gamma: dict = {}               # temporaries -> Slot | Derived | None (aliases and derived types)
         self.dead = dead_constant_stores(lf)  # `x := NULL` no path reads: constrains no type
         self.conv_temps: set = set()        # temporaries holding an implicit `as` conversion
-        self.tested = _null_tested(lf) if _config().null_narrow_vars else set()   # variables tested against
-        #                                    NULL (their Some value flows; condition null_narrow_vars)
-        # flow-sensitive NULL facts on fields (condition null_narrow_fields; ported from the main tree,
-        # 2026-11-23): the places `b->f` / `b.f` (b a named variable) known non-NULL at the current
+        self.tested = _null_tested(lf)      # variables tested against NULL (their Some value flows)
+        # flow-sensitive NULL facts on fields (rule If-Let; ported from the main tree, 2026-11-23): the places `b->f` / `b.f` (b a named variable) known non-NULL at the current
         # statement (a test on the path, or a test that returned when NULL), and the place each
         # temporary was loaded from; a later load of such a place flows as its Some value
         # (`if (dp->id) free_func(dp->id);`)
@@ -797,8 +793,6 @@ class _FunctionRules:
         # each allows writes, so a later store through t (`t[i] := v`) needs them all writable
         self.via: dict = {}
         self.defs: dict = {}                # variable -> its latest Prim definition (for conditions)
-        self.ranges: dict = {}              # temporary -> a value range tighter than its type (`x >> 4`, `x & 0xF`)
-        self.facts: list = []               # enclosing conditions: (Prim, holds), the immediately enclosing ones only
         # temporaries left untyped by an operator Rust does not have (`i64 + u8`): why, and the operand
         # types it depends on; a hard flow out of one is a hard conflict (rule Op), not a skipped check
         self.ill: dict = {}
@@ -830,7 +824,7 @@ class _FunctionRules:
             return None if isinstance(r, Lit) else r     # a shifted literal has no value to check
         if self.pr.positional[self.f] and n in self.pr.param_order[self.f]:
             s = Slot(self.f, SK.PARAM, n)
-            # a member of a parameter group has no type here: the refinement layer checks it
+            # a member of a parameter group has no type here (the group's relation)
             return s if s in self.pr.types else None
         s = Slot(self.f, SK.LOCAL, n)
         return s if s in self.pr.types else None
@@ -979,9 +973,8 @@ class _FunctionRules:
         return self.loaded.get(a.name) if isinstance(a, Var) else None
 
     def _cond_places(self, cond) -> tuple:
-        """(places non-NULL when `cond` holds, places non-NULL when it does not); none when the
-        condition null_narrow_fields is off."""
-        if not isinstance(cond, Var) or not _config().null_narrow_fields:
+        """(places non-NULL when `cond` holds, places non-NULL when it does not)."""
+        if not isinstance(cond, Var):
             return set(), set()
         k = self._place(cond)
         if k is not None and isinstance(self.lf.ctypes.get(cond.name), CPtr):
@@ -1194,7 +1187,7 @@ class _FunctionRules:
                     self.note(f"`{s.text}`: {self.nm(name)} is `as {b.text}` (lossless: {a.text} values fit)", **base)
                     fy, fz = (b, fz) if a is fy else (fy, b)
                     break
-                if (_config().conv and isinstance(a, RComp) and isinstance(b, RComp) and b.float and _is_int(a)
+                if (isinstance(a, RComp) and isinstance(b, RComp) and b.float and _is_int(a)
                         and isinstance(s.ctype, CFloat)):
                     # C converts an integer operand of a float operation to the float type (usual arithmetic
                     # conversions), rounding to nearest when the integer has more bits than the mantissa;
@@ -1232,26 +1225,19 @@ class _FunctionRules:
                                         f"`{s.text}`: {self.nm(s.cond)} is {t.tgt_text}, never NULL in Rust "
                                         f"(make it an Option, or drop the test)", **base))
             if isinstance(s, (If, While)):
-                cond = self.defs.get(s.cond.name) if isinstance(s.cond, Var) else None
                 pos, neg = self._cond_places(s.cond)
                 before = set(self.nonnull)
                 if isinstance(s, While):
                     entry = self._survivors(s.body)      # facts the body (any iteration) keeps
                     self.nonnull = entry | pos
-                    self.facts.append((cond, True))
                     self.walk(s.body)
-                    self.facts.pop()
                     self.nonnull = entry                 # the loop may run zero times
                     continue
                 self.nonnull = before | pos
-                self.facts.append((cond, True))
                 self.walk(s.then)
-                self.facts.pop()
                 out_then = None if _exits(s.then) else self.nonnull
                 self.nonnull = before | neg
-                self.facts.append((cond, False))
                 self.walk(s.els)
-                self.facts.pop()
                 out_els = None if _exits(s.els) else self.nonnull
                 # after the if: what holds on every branch that falls through (`if (!b->f) return;`)
                 outs = [o for o in (out_then, out_els) if o is not None]
@@ -1292,10 +1278,6 @@ class _FunctionRules:
                     self.add(Constraint("", True, "Copy", lhs=src, rhs=dst, what=f"the assignment to {s.x}", **base))
                 elif dst is not None:
                     self.ill_flow(s.y, f"the value assigned to {s.x}", **base)
-            elif isinstance(s, ICall) and not _config().icall:
-                self.g.unchecked.append(Unchecked(self.f, s.line, s.text, "call through a function pointer (icall off)"))
-                if s.x in self.lf.temps:
-                    self.define_temp(s.x, None)
             elif isinstance(s, ICall):
                 r = self.ref(s.fp)
                 t = self.mt(r)
@@ -1346,7 +1328,7 @@ class _FunctionRules:
                         self.define_temp(s.x, None)
                     continue
                 inst = {}
-                if self.pr.positional[s.f] and (_config().len_of or not self.pr.absorbed.get(s.f)):
+                if self.pr.positional[s.f]:
                     rs = [self.flow(a, **base) for a in s.args]
                     inst = self.instantiate(s, rs, **base)
                     for i, a in enumerate(s.args):
@@ -1368,7 +1350,7 @@ class _FunctionRules:
                         if r is None and isinstance(a, Var) and a.name in self.ill:
                             self.ill_flow(a, f"argument {i + 1} of {s.f}", **base)
                             continue
-                        if r is not None and _config().generics:
+                        if r is not None:
                             r = self.first_element(r, a, p, s.f, i, **base)
                         if r is None:
                             if not (isinstance(a, Var) and a.name in self.conv_temps):   # `a as T`: by construction
@@ -1437,15 +1419,9 @@ class _FunctionRules:
                         self.gamma[s.x] = Lit(0, s.ctype)
                     continue
                 lifted = ceil(res, s.ctype, s.x) if res is not None else None
-                vr_ = _value_range(s, self.ranges.get(s.y.name, fy) if isinstance(s.y, Var) else fy, fz) \
-                    if _config().value_ranges else None
-                if vr_ is not None:
-                    self.ranges[s.x] = vr_
                 for msg in _float_risks(s, res):
                     self.add(Constraint("", False, "Overflow", const=False, why=msg, **base))
-                vr_on = _config().value_ranges          # off: the overflow checks see the types only
-                for msg in _prim_risks(s, fy, fz, res, self.lf, self.facts[-1:] if vr_on else (),
-                                       self.ranges if vr_on else {}):
+                for msg in _prim_risks(s, fy, fz, res, self.lf):
                     self.add(Constraint("", False, "Overflow", const=False, why=msg, **base))
                 # comparing with a constant the Rust type cannot hold: the test is never (or always) true
                 for var, lit, fv in ((s.y, s.z, fy), (s.z, s.y, fz)):
@@ -1480,14 +1456,6 @@ class _FunctionRules:
                     continue
                 self.add(Constraint("", False, "Prim", tyop=(s.op, fy, fz, res), result=lifted,
                                     rhs=self.target_of(s.x), **base))
-            elif isinstance(s, Cast) and s.implicit and not _config().conv:
-                src = self.ref(s.y) if s.x in self.lf.temps else self.flow(s.y)
-                if s.x in self.lf.temps:
-                    self.define_temp(s.x, src)
-                    continue
-                dst = self.ref(Var(s.x))
-                if dst is not None and src is not None:
-                    self.add(Constraint("", True, "Copy", lhs=src, rhs=dst, what=f"the assignment to {s.x}", **base))
             elif isinstance(s, Cast):
                 for msg in _conversion_notes(s, self.lf.ctypes.get(s.y.name) if isinstance(s.y, Var)
                                              else getattr(s.y, "ctype", None), self.nm(s.y)):
@@ -1515,10 +1483,6 @@ class _FunctionRules:
                         self.add(Constraint("", False, rule, tyop=tyinfo, result=lifted, **base))
                     continue
                 self.add(Constraint("", False, rule, tyop=tyinfo, result=lifted, rhs=self.target_of(s.x), **base))
-            elif isinstance(s, (Load, Store)) and s.step in ("->", ".") and not _config().fields:
-                self.g.opaque.append((self.f, Opaque(getattr(s, "x", None), "field access (fields off)", line=s.line, text=s.text)))
-                if isinstance(s, Load) and s.x in self.lf.temps:
-                    self.define_temp(s.x, None)
             elif isinstance(s, (Load, Store)):
                 if isinstance(s, Load) and not s.addr and (s.ctag, s.field) in self.pr.field_size_of:
                     self.sized[s.x] = self.pr.field_size_of[(s.ctag, s.field)]
@@ -1532,7 +1496,7 @@ class _FunctionRules:
                 target, notes, err, through = self.nav(br, s.step, s.field, s.ctag, ctype, self.nm(s.base),
                                                        s.index)
                 bt = self.mt(br)
-                if err is not None and _config().array_pointers and root_of(br) in self.pr.refined and s.step in ("[]", "*") \
+                if err is not None and root_of(br) in self.pr.refined and s.step in ("[]", "*") \
                         and bt is not None and len(bt.tgt) == 1 and bt.tgt[0][1].scalar and _is_int(bt.tgt[0][1]):
                     # a C pointer the proposal represents by an integer index with a relation
                     # (`top' == top - pool`): the relation check decides which element `*top` is
@@ -1619,9 +1583,7 @@ class _FunctionRules:
                 for fname, v in s.fields.items():
                     fs_ = Slot(s.ctag, SK.FIELD, fname)
                     vr = self.flow(v, **base)
-                    if fs_ in self.pr.types and vr is not None and not _config().fields:
-                        self.g.opaque.append((self.f, Opaque(None, "field access (fields off)", line=s.line, text=s.text)))
-                    elif fs_ in self.pr.types and vr is not None:
+                    if fs_ in self.pr.types and vr is not None:
                         self.add(Constraint("", True, "Copy", lhs=vr, rhs=fs_, what=f"field {fname} of the literal", **base))
                 d = None
                 if rust is not None and st is not None:
@@ -1680,8 +1642,6 @@ class _FunctionRules:
                 if isinstance(ct, CInt):
                     d = Derived(self.f, s.x, s.text)
                     self.g.derived[d] = ceil(RComp(default_rust(ct)), ct, s.x)
-                    if _config().value_ranges:
-                        self.ranges[s.x] = (s.lo, s.hi)
                     if s.x in self.lf.temps and self.define_temp(s.x, d):
                         continue
                     dst = self.ref(Var(s.x))
@@ -1708,7 +1668,7 @@ class _FunctionRules:
     def external_params(self):
         """Rule External: a function callers outside the project can reach takes any C value of its
         parameters' types."""
-        if (self.lf.public or self.f not in self.called) and self.pr.positional.get(self.f) and _config().external:
+        if (self.lf.public or self.f not in self.called) and self.pr.positional.get(self.f):
             for n, ct in self.lf.params:
                 t = self.pr.types.get(Slot(self.f, SK.PARAM, n))
                 if t is None or n in self.pr.absorbed.get(self.f, {}):
@@ -1727,10 +1687,6 @@ class _FunctionRules:
                                             func=self.f, stmt=f"param {n}", text=f"{self.f}({n})", line=0))
 
 
-# rules that belong wholly to one condition (config.py): not generated when it is off
-_CONDITION = {"Own": "free", "Lifetime": "lifetimes", "Nullable": "null"}
-
-
 class _Rules:
     """The program-wide part of constraint generation: the constraints found so far (`g`) and their
     labels H1.., S1.. (`add` filters, rewrites and numbers each new constraint)."""
@@ -1740,19 +1696,13 @@ class _Rules:
         self.g = Generated([], [], {}, [], [])
         self.counter = {"H": 0, "S": 0}
 
-    def drop(self, c: Constraint, flag: str):
-        """A constraint of a condition that is off (config.py): not generated, and its statement is
-        counted as opaque (the draft has no rule for it)."""
-        self.g.opaque.append((c.func, Opaque(None, f"{c.rule} ({flag} off)", line=c.line, text=c.text)))
-
     def add(self, c: Constraint):
-        if c.rule in _CONDITION and not getattr(_config(), _CONDITION[c.rule]):
-            return self.drop(c, _CONDITION[c.rule])
         if c.hard and c.rule in ("Copy", "Call", "Return", "Call'") and (
                 root_of(c.lhs) in self.pr.refined or root_of(c.rhs) in self.pr.refined):
-            if not _config().relations:
-                self.drop(c, "relations")
-            return                                   # a relation decides this flow (refinement layer, VC2/VC5)
+            # a relation decides this flow, and relations are not checked: not generated, and the
+            # statement is counted as opaque (the reason text is the one of the 99/100 run's reports)
+            self.g.opaque.append((c.func, Opaque(None, f"{c.rule} (relations off)", line=c.line, text=c.text)))
+            return
         if isinstance(c.lhs, ElemAddr):
             c.lhs = _resolve(c.lhs, type_of_ref(c.rhs, self.pr, self.g), self.pr, self.g)
             if c.lhs is None:
@@ -1771,10 +1721,6 @@ class _Rules:
                 self.add(Constraint("", False, "Note", why=f"the constant {c.lhs.value} must denote a value "
                                     f"of {t.tgt_text} (give a relation)", func=c.func, stmt=c.stmt, text=c.text, line=c.line))
                 return
-        if c.hard and isinstance(c.lhs, LitRef) and not _config().lit:
-            return self.drop(c, "lit")
-        if c.hard and isinstance(c.lhs, NullRef) and not _config().null:
-            return self.drop(c, "null")
         if c.hard and isinstance(c.lhs, NullRef):
             if t is not None and t.structural and t.tree.kind in (TK.VEC, TK.STRING):
                 self.add(Constraint("", False, "Note", why=f"NULL as an empty {t.tgt_text}", func=c.func,
@@ -1853,36 +1799,7 @@ def _range(a):
     return None
 
 
-def _ordered(facts, y, z) -> bool:
-    """Whether an enclosing condition says y >= z (so y - z cannot go below 0)."""
-    for cond, holds in facts:
-        if cond is None or cond.z is None:
-            continue
-        a, b, op = cond.y, cond.z, cond.op
-        if not holds:
-            op = {"<": ">=", "<=": ">", ">": "<=", ">=": "<"}.get(op, op)
-        if (a, b) == (y, z) and op in (">", ">=") or (a, b) == (z, y) and op in ("<", "<="):
-            return True
-    return False
-
-
-def _value_range(s, fy, fz):
-    """A tighter range for `y op z` than its type's, for shifts, masks and remainders by a constant."""
-    ry = getattr(fy, "bounds", None) if isinstance(fy, RComp) else (fy.value, fy.value) if isinstance(fy, Lit) else None
-    if isinstance(fy, tuple):
-        ry = fy
-    if s.op == ">>" and isinstance(s.z, Lit) and ry is not None and ry[0] >= 0:
-        return ry[0] >> s.z.value, ry[1] >> s.z.value
-    if s.op == "&" and isinstance(s.z, Lit) and s.z.value >= 0:
-        return 0, s.z.value
-    if s.op == "&" and isinstance(s.y, Lit) and s.y.value >= 0:
-        return 0, s.y.value
-    if s.op == "%" and isinstance(s.z, Lit) and s.z.value > 0 and ry is not None and ry[0] >= 0:
-        return 0, s.z.value - 1
-    return None
-
-
-def _prim_risks(s, fy, fz, res, lf, facts=(), ranges=None) -> list:
+def _prim_risks(s, fy, fz, res, lf) -> list:
     """Where C and Rust compute `y op z` differently although Rust accepts the types (soft):
     C promotes narrow operands to int, Rust computes in the operand type; shifts by the type's width
     or more; signedness changing `>>`, `/`, `%`; C's logical `!` on a Rust integer."""
@@ -1897,9 +1814,7 @@ def _prim_risks(s, fy, fz, res, lf, facts=(), ranges=None) -> list:
         out.append(f"`{s.text}`: shifting a {res.text} by {s.z.value} overflows in Rust (C computes in {s.ctype})")
     if (s.op in ("+", "-", "*", "<<") and isinstance(s.ctype, CInt) and bits is not None
             and c_bits(s.ctype) > bits and s.z is not None):
-        ranges = ranges or {}
-        ry = ranges.get(s.y.name) if isinstance(s.y, Var) and s.y.name in ranges else _range(fy)
-        rz = ranges.get(s.z.name) if isinstance(s.z, Var) and s.z.name in ranges else _range(fz)
+        ry, rz = _range(fy), _range(fz)
         if ry is not None and rz is not None:
             import itertools
             if s.op == "<<":
@@ -1907,8 +1822,6 @@ def _prim_risks(s, fy, fz, res, lf, facts=(), ranges=None) -> list:
             else:
                 f_ = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b}[s.op]
                 cand = [f_(a, b) for a, b in itertools.product(ry, rz)]
-            if s.op == "-" and _ordered(facts, s.y, s.z):
-                cand = [max(c, 0) for c in cand]       # guarded by `y >= z` (the enclosing condition)
             if min(cand) < lo or max(cand) > hi:
                 bad = min(cand) if min(cand) < lo else max(cand)
                 if s.ctype.signed:

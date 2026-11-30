@@ -1,23 +1,20 @@
-"""Propose → check → repair with a real LLM, one round at a time (synchronous calls in parallel, or
-one provider batch per round with --batch).
+"""Propose → check → repair with a real LLM, one round at a time (synchronous calls in parallel).
 
-    PYTHONPATH=. python3 eval/mtypes_llm/run.py [--rounds 4] [--batch] [--fake]
+    PYTHONPATH=. python3 eval/mtypes_llm/run.py --rounds 11 --history --jobs 40 --projects a,b --out DIR
 
 Round 1 asks for a proposal for every project; each later round sends the checker's feedback (the
-unsat cores and refinement conflicts of `report.repair_prompt`, or the list of errors of an invalid
-proposal) to the projects not yet accepted. With --batch a round's handle is saved in `state.json`
-before waiting, so a restarted run resumes the batch instead of paying twice (completed responses
-are also in the llm cache). Results: `<project>/round<k>.{prompt.txt, reply.txt, json, report.txt,
+unsat cores of `report.repair_prompt`, or the list of errors of an invalid proposal) to the projects
+not yet accepted. A round's handle is saved in `state.json` before waiting (completed responses are
+also in the llm cache). Results: `<project>/round<k>.{prompt.txt, reply.txt, json, report.txt,
 check.json}`, `<project>/lowered.txt` and `summary.json`; `check.json` is the report as data (every
-constraint with its verdict, the cores, the refinement VCs, the checker version: artifacts.py), and
-`state.json` lists the checker version of every start of the run.
+constraint with its verdict, the cores, the checker version: artifacts.py), and `state.json` lists
+the checker version of every start of the run.
 
 The key is read from /nas/secrets.env ("openai-key") into this process's environment only.
-`--fake` replays a canned reply through a simulated batch (no network) to test the loop.
 
-Pinning (default; `--no-pin` turns it off): after a rejected round only the functions and structs
-the conflicts name (both ends of each conflicting flow) may change; the rest is restored from the
-previous proposal and marked pinned, so the checker treats it as fixed facts.
+Pinning: after a rejected round only the functions and structs the conflicts name (both ends of each
+conflicting flow) may change; the rest is restored from the previous proposal and marked pinned, so
+the checker treats it as fixed facts.
 """
 from __future__ import annotations
 
@@ -34,8 +31,7 @@ import copy
 import re
 
 from semadapt.mtypes.artifacts import check_record, checker_version
-from semadapt.mtypes.config import CheckerConfig, using
-from semadapt.mtypes.report import invalid_prompt, lowered_text, minset_prompt, propose_prompt, repair_prompt
+from semadapt.mtypes.report import invalid_prompt, lowered_text, propose_prompt, repair_prompt
 
 ROOT = Path(__file__).resolve().parent
 PROJECTS = ["leftpad", "coroutine", "hydra", "LTRE", "fft", "libbase122", "ljmm", "libwecan",
@@ -69,8 +65,8 @@ def feedback(res, pr, gen, doc) -> str | None:
 
 def blamed(res, pr, doc: dict, gen=None) -> tuple:
     """(functions, structs) of the proposal that the conflicts / errors name: only these may change
-    in the next round. Core facts and the functions of the core constraints, refinement conflicts
-    and the relations they cite, and any function / struct named in an error.
+    in the next round. Core facts and the functions of the core constraints, and any function /
+    struct named in an error.
 
     With `gen`, also the other users of what may change, so that changing it does not break a
     pinned part (which a core never names): every function with a constraint on a blamed signature
@@ -112,13 +108,6 @@ def blamed(res, pr, doc: dict, gen=None) -> tuple:
             for ms in fam.values():
                 for m in ms:
                     (ss if m.kind == "field" else fs).add(m.func)
-    rf = getattr(res, "refine", None)
-    for c in (rf.conflicts if rf is not None else []):
-        fs.add(c.function)
-        for _, owner, _ in c.relations:
-            m = re.search(r"of struct (\w+)$", owner) or re.search(r"of (\w+)$", owner)
-            if m:
-                (ss if "struct" in owner else fs).add(m.group(1))
     for e in pr.errors:
         words = set(re.findall(r"\w+", e))
         fs |= words & names_f
@@ -209,8 +198,6 @@ def trail_entry(k: int, res, pr, js: dict, changed: list) -> dict:
         said = list(dict.fromkeys(pr.errors))
     else:
         said = list(dict.fromkeys(c["messages"][0] for c in js.get("cores", []) if c.get("messages")))
-        rf = getattr(res, "refine", None)
-        said += [c.message for c in (rf.conflicts if rf else [])]
     return {"round": k, "status": res.status, "said": said, "changed": changed}
 
 
@@ -268,11 +255,9 @@ def parse_reply(text: str):
     return d
 
 
-def submit(client, reqs, batch: bool):
-    """A round: one provider batch, or every request as its own synchronous call in parallel (the
-    responses are merged into one handle with every request done)."""
-    if batch:
-        return client.submit(reqs)
+def submit(client, reqs):
+    """A round: every request as its own synchronous call in parallel (the responses are merged into
+    one handle with every request done)."""
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(len(reqs), 16)) as ex:     # within the rate limits
         hs = list(ex.map(lambda r: client.submit([r]), reqs))
@@ -283,43 +268,32 @@ def submit(client, reqs, batch: bool):
     return h
 
 
-_G: dict = {}        # set by main before each round's pool: funcs, sources, config, a (inherited by fork)
+_G: dict = {}        # set by main before each round's pool: funcs, sources, a (inherited by fork)
 
 
 def _check_job(job):
-    """One project's checking for a round, in a worker: the verdict, the report and record, the full
-    checker's verdict for comparison, and the feedback with the free set (plain data only)."""
+    """One project's checking for a round, in a worker: the verdict, the report and record, and the
+    feedback with the free set (plain data only)."""
     p, doc, k, changed = job
-    funcs, sources, config, a = _G["funcs"], _G["sources"], _G["config"], _G["a"]
+    funcs, sources, a = _G["funcs"], _G["sources"], _G["a"]
     try:
-        text, js, res, pr, gen = check_proposal(funcs[p], doc, source=sources[p], config=config)
+        text, js, res, pr, gen = check_proposal(funcs[p], doc, source=sources[p])
     except Exception as e:  # noqa: BLE001 — record, never lose the round
         return {"status": "checker error", "error": f"{type(e).__name__}: {e}"}
-    o = {"text": text, "status": res.status, "cores": len(res.cores), "errors": len(pr.errors),
-         "refine_conflicts": len(res.refine.conflicts) if getattr(res, "refine", None) else 0}
+    o = {"text": text, "status": res.status, "cores": len(res.cores), "errors": len(pr.errors)}
     try:
-        with using(config):
-            rec = check_record(funcs[p], doc, res, pr, gen, source=sources[p])
+        rec = check_record(funcs[p], doc, res, pr, gen, source=sources[p])
         o.update(rec=json.dumps(rec, indent=1, default=str, ensure_ascii=False), rec_hash=rec["checker"]["hash"],
                  hard_violated=rec["summary"]["hard_violated"])
     except Exception as e:  # noqa: BLE001 — the record is extra; never lose the round over it
         o["record_error"] = f"{type(e).__name__}: {e}"
     if a.history:
         o["trail"] = trail_entry(k, res, pr, js, changed)
-    if config is not None:          # the same proposal under the full checker, for comparison
-        try:
-            o["status_all_on"] = check_proposal(lower_source(sources[p]), unpinned(doc), source=sources[p])[2].status
-        except Exception as e:  # noqa: BLE001
-            o["status_all_on"] = f"error: {type(e).__name__}"
-    with using(config):
-        fb = feedback(res, pr, gen, unpinned(doc))
-        if a.feedback == "minset" and res.status == "rejected":
-            fb = minset_prompt(res, pr, gen, unpinned(doc))
+    fb = feedback(res, pr, gen, unpinned(doc))
     # pin only after a checked (rejected) proposal: all of it outside the cores holds; an invalid one
     # was never checked, so nothing of it is known to be right
-    if fb is not None and not a.no_pin and res.status == "rejected":
-        with using(config):
-            free_f, free_s = blamed(res, pr, doc, gen)
+    if fb is not None and res.status == "rejected":
+        free_f, free_s = blamed(res, pr, doc, gen)
         if free_f or free_s:
             o["free"] = [sorted(free_f), sorted(free_s)]
             fb += ("\n\nOnly these parts may change; everything else is fixed and any change to it is "
@@ -332,40 +306,21 @@ def _check_job(job):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=4, help="1 propose + (rounds - 1) repairs")
-    ap.add_argument("--fake", action="store_true")
-    ap.add_argument("--batch", action="store_true", help="OpenAI Batch API (half price, slower)")
-    ap.add_argument("--no-pin", action="store_true", help="let a repair change any slot")
     ap.add_argument("--all", action="store_true", help="every project under datasets/ (not just PROJECTS)")
     ap.add_argument("--projects", help="comma-separated projects (instead of PROJECTS / --all)")
     ap.add_argument("--out", default=str(ROOT))
-    ap.add_argument("--config", choices=["all", "no-static-analysis", "types-null-live", "types-null-rules", "draft"], default="all",
-                    help="checker conditions (semadapt/mtypes/config.py): all on, types only (no static analyses, "
-                         "no refinement layer), or the draft")
     ap.add_argument("--cache-dir", help="LLM response cache (default: llm_cache/ of the tree; a fresh "
                     "directory makes every call new)")
-    ap.add_argument("--feedback", choices=["cores", "minset"], default="cores",
-                    help="after a rejected round: every core (cores), or the fewest slots that meet every "
-                         "core, each with one conflict (minset: report.minset_prompt)")
     ap.add_argument("--jobs", type=int, default=32, help="projects checked in parallel per round")
     ap.add_argument("--history", action="store_true",
                     help="repair prompts also show every previous round (verdict, findings, changed slots)")
     a = ap.parse_args(argv)
-    config = {"all": None, "no-static-analysis": CheckerConfig.no_static_analysis(),
-              "types-null-live": CheckerConfig.types_with_null_live(),
-              "types-null-rules": CheckerConfig.types_with_null_live().replace(null_narrow_vars=True,
-                                                                             null_narrow_fields=True),
-              "draft": CheckerConfig.draft()}[a.config]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    if a.fake:
-        cfg = LLMConfig("fake", "fake", "", batch=True, poll_interval=0, cache_dir=str(out / "cache"), record=False)
-        canned = json.dumps({"functions": {"leftpad": {"params": {}, "ret": "i32"}}})
-        client = make_client(cfg, fn=lambda req: canned, fake_batch=True, sleep=lambda s: None)
-    else:
-        key_from_secrets()
-        cfg = LLMConfig("openai", MODEL, "OPENAI_API_KEY", batch=a.batch, poll_interval=60, max_wait=86400,
-                        cache_dir=a.cache_dir or str(Path(__file__).resolve().parents[2] / "llm_cache"))
-        client = make_client(cfg)
+    key_from_secrets()
+    cfg = LLMConfig("openai", MODEL, "OPENAI_API_KEY", batch=False, poll_interval=60, max_wait=86400,
+                    cache_dir=a.cache_dir or str(Path(__file__).resolve().parents[2] / "llm_cache"))
+    client = make_client(cfg)
 
     sp = out / "state.json"
     st = json.loads(sp.read_text()) if sp.exists() else {"round": 0, "handle": None, "projects": {}, "spent": 0.0}
@@ -374,13 +329,12 @@ def main(argv=None) -> int:
         if a.all else a.projects.split(",") if a.projects else PROJECTS
     for p in projects:
         sources[p] = load(f"datasets/{p}")
-        funcs[p] = lower_source(sources[p], config=config)
+        funcs[p] = lower_source(sources[p])
         base[p] = full_context(p, sources[p]) + propose_prompt(funcs[p], sources[p].text, sources[p].skipped)
         st["projects"].setdefault(p, {"status": "pending", "next": base[p], "history": []})
         (out / p).mkdir(exist_ok=True)
         (out / p / "lowered.txt").write_text(lowered_text(funcs[p]) + "\n")
-    st.setdefault("checker", []).append({"started": time.strftime("%Y-%m-%d %H:%M:%S"), **checker_version(),
-                                         "config_off": config.off() if config else [], "feedback": a.feedback})
+    st.setdefault("checker", []).append({"started": time.strftime("%Y-%m-%d %H:%M:%S"), **checker_version()})
 
     def save():
         sp.write_text(json.dumps(st, indent=1))
@@ -402,7 +356,7 @@ def main(argv=None) -> int:
                 d = out / p
                 d.mkdir(exist_ok=True)
                 (d / f"round{st['round']}.prompt.txt").write_text(st["projects"][p]["next"])
-            h = submit(client, reqs, a.batch or a.fake)
+            h = submit(client, reqs)
             failed = [d.get("error") for d in h.done.values() if str(d.get("error", "")).startswith("batch submission failed")]
             if failed:
                 st["round"] -= 1          # nothing was sent: do not use up a round
@@ -456,9 +410,9 @@ def main(argv=None) -> int:
                 entry["changed_slots"], entry["total_slots"] = churn(s["last_doc"], unpinned(doc))
             s["last_doc"] = unpinned(doc)
             jobs.append((p, doc, entry, changed))
-        # checking is the slow part (and the comparison under the full checker): one process per
-        # project, forked so that the workers share the lowered programs; results applied in order
-        _G.update(funcs=funcs, sources=sources, config=config, a=a)
+        # checking is the slow part: one process per project, forked so that the workers share the
+        # lowered programs; results applied in order
+        _G.update(funcs=funcs, sources=sources, a=a)
         if jobs:
             import multiprocessing as mp
             from concurrent.futures import ProcessPoolExecutor
@@ -481,9 +435,7 @@ def main(argv=None) -> int:
                 entry["record_error"] = o["record_error"]
             if a.history:
                 s.setdefault("trail", []).append(o["trail"])
-            if "status_all_on" in o:
-                entry["status_all_on"] = o["status_all_on"]
-            entry.update(status=o["status"], cores=o["cores"], errors=o["errors"], refine_conflicts=o["refine_conflicts"])
+            entry.update(status=o["status"], cores=o["cores"], errors=o["errors"])
             s["status"] = o["status"]
             s["history"].append(entry)
             fb = o["fb"]
@@ -503,7 +455,7 @@ def main(argv=None) -> int:
                    "trace": [e["status"] for e in s["history"]], "cost": round(sum(e["cost"] for e in s["history"]), 4)}
                for p, s in st["projects"].items()}
     summary["_total"] = {"spent": round(st["spent"], 4), "accepted": sum(1 for p in projects if st["projects"][p]["status"] == "accepted"),
-                         "projects": len(projects), "price_per_1M": PRICE, "model": MODEL if not a.fake else "fake"}
+                         "projects": len(projects), "price_per_1M": PRICE, "model": MODEL}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
     return 0

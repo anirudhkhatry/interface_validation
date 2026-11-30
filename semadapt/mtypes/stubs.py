@@ -16,7 +16,6 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -154,8 +153,3 @@ def build(doc: dict, signatures: list, crate: Path, name: str = "interface", der
             break
     external = sorted(top) + sorted(f"{m}::{x}" for m, xs in mods.items() for x in xs)
     return Build(not errs, source, [{"code": c, "message": m, "line": l} for c, m, l in errs], external, dups)
-
-
-def build_temp(doc: dict, signatures: list, name: str = "interface") -> Build:
-    with tempfile.TemporaryDirectory() as d:
-        return build(doc, signatures, Path(d), name)

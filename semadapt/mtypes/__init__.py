@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..cfront import parse_c
-from .config import CheckerConfig, using
 from .core import group_members
 from .lower import lower_program
 from .rules import Generated, generate, parse_proposal
@@ -173,14 +172,12 @@ def load_source(path: str | Path) -> str:
     return load(path).text
 
 
-def lower_source(source: str | Source, names: list | None = None, config: CheckerConfig | None = None) -> dict:
+def lower_source(source: str | Source, names: list | None = None) -> dict:
     """Lower every function defined or declared in `source`; with a `Source`, functions declared
-    (non-static) in a header are marked public. `config` (config.py): the conditions the lowering
-    reads (None: the current configuration, by default all on)."""
+    (non-static) in a header are marked public."""
     text = source.text if isinstance(source, Source) else source
     prog = parse_c(text, lenient=True)
-    with using(config):
-        funcs = lower_program(prog, names)
+    funcs = lower_program(prog, names)
     if isinstance(source, Source):
         for n, lf in funcs.items():
             decls = [d for d in (prog.functions.get(n), prog.prototypes.get(n)) if d is not None]
@@ -189,7 +186,7 @@ def lower_source(source: str | Source, names: list | None = None, config: Checke
 
 
 def _uses_refinements(doc: dict) -> bool:
-    """Whether a proposal has representation relations for the refinement layer (note 10): parameter
+    """Whether a proposal has representation relations in the relation syntax (relations.py): parameter
     groups, struct relations / invariants, function requires, or slot relations in its syntax."""
     if doc.get("enums"):
         return True
@@ -212,7 +209,7 @@ def _uses_refinements(doc: dict) -> bool:
 
 def _refined_slots(doc: dict, funcs: dict) -> set:
     """Slots whose Option-on-an-integer type is explained by a relation (the type layer must not
-    reject them; the refinement layer checks them)."""
+    reject them, and their flows are not checked: rules._Rules.add counts them as opaque)."""
     from .rules import SK, Slot
     out = set()
     for f, e in (doc.get("functions") or {}).items():
@@ -238,8 +235,8 @@ def _refined_slots(doc: dict, funcs: dict) -> set:
 def _groups(doc: dict) -> dict:
     """{function: {C param: (Rust name, Rust type)}} for parameter groups `"(a, b)": {...}`, except
     (pointer, length) groups with a slice view: the type layer sees those as `len_of` parameters
-    (`refine.view_len_of`) and checks them positionally."""
-    from .refine import view_len_of
+    (`relations.view_len_of`) and checks them positionally."""
+    from .relations import view_len_of
     out = {}
     for f, e in (doc.get("functions") or {}).items():
         for k, v in (e.get("params") or {}).items():
@@ -247,32 +244,6 @@ def _groups(doc: dict) -> dict:
             if members is not None and isinstance(v, dict) and view_len_of(k, v) is None:
                 for m in members:
                     out.setdefault(f, {})[m] = (v.get("name", members[0]), v.get("type", "?"))
-    return out
-
-
-def _unparsable_relations(doc: dict) -> list:
-    """[(relation text, error)] of the relations the refinement logic cannot read: the proposal is
-    invalid (a relation that is not checked must not let its slot through — the type layer leaves
-    those flows to the relation)."""
-    from .refine_logic import parse
-    texts = []
-    for f, e in (doc.get("functions") or {}).items():
-        for where, v in [(f"{f} parameter {k}", v) for k, v in (e.get("params") or {}).items()] + \
-                        [(f"{f} local {k}", v) for k, v in (e.get("locals") or {}).items()] + [(f"{f} result", e.get("ret"))]:
-            if isinstance(v, dict) and v.get("relation"):
-                texts.append((where, v["relation"]))
-        texts += [(f"{f} requires", r) for r in (e.get("requires") or [])]
-    for key, st in (doc.get("structs") or {}).items():
-        texts += [(f"struct {key} field {k}", r) for k, r in (st.get("relations") or {}).items()]
-        if st.get("invariant"):
-            texts.append((f"struct {key} invariant", st["invariant"]))
-    out = []
-    for where, t in texts:
-        try:
-            parse(t)
-        except Exception as e:                      # RefineError and anything the parser raises
-            out.append((t, f"{where}: the relation `{t}` is not in the relation syntax ({e}); write it as "
-                           f"e.g. `(none(x') <=> x == SENTINEL) && (is_some(x') => some(x') == x)`"))
     return out
 
 
@@ -303,7 +274,7 @@ def _fieldwise_identity(doc: dict, funcs: dict) -> tuple:
     mapping"; when fields are left out the default is stronger, so checking it is conservative.
     Only a relation every conjunct of which has this form (`x' == x` itself, or the same chain of
     fields on both sides: `x'.key.size == x->key.size`), over the slot itself and fields of its C
-    struct, is read so; anything else is left to the relation checker. -> (doc, notes)."""
+    struct, is read so; anything else is left to the relation (not checked). -> (doc, notes)."""
     from ..types import CPtr, CStruct
     out, notes = None, []
     for f, e in (doc.get("functions") or {}).items():
@@ -335,35 +306,18 @@ def _fieldwise_identity(doc: dict, funcs: dict) -> tuple:
     return (out if out is not None else doc), notes
 
 
-def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None,
-                   config: CheckerConfig | None = None):
-    """(text report, JSON report, CheckResult, Proposal, Generated) of one proposal under `config`
-    (config.py: which of the checker's additions to the draft are on; None: all, the checker as it
-    is). See `_check_proposal` for `safe` and the two layers."""
-    with using(config):
-        return _check_proposal(funcs, doc, rustc, safe and (config is None or config.safe), source,
-                               config is None or config.relations)
-
-
-def _check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None,
-                    relations: bool = True):
-    """check_proposal under the current configuration (`relations` False: the refinement layer is
-    not run, condition `relations` off). `safe` (default):
+def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None):
+    """(text report, JSON report, CheckResult, Proposal, Generated) of one proposal. `safe` (default):
     types that are not safe Rust (raw pointers, c_void, libc types) make the proposal invalid;
-    `safe=False` only lists them. A proposal with
-    representation relations is checked by both layers: the type layer on its types (relations
-    stripped) and the refinement layer on its relations; it is rejected if either finds a conflict."""
-    refine = None
+    `safe=False` only lists them. Relations in the relation syntax (relations.py) are stripped to their
+    types for the type layer (`type_layer_doc`); the flows of the slots they explain are not checked."""
     doc, fieldwise = _fieldwise_identity(doc, funcs)
     tdoc = doc
     if _uses_refinements(doc):
-        from .refine import check_relations, type_layer_doc
+        from .relations import type_layer_doc
         tdoc, _ = type_layer_doc(doc)
     pr = parse_proposal(tdoc, funcs, _refined_slots(doc, funcs), _groups(doc))
     pr.warnings += fieldwise
-    if tdoc is not doc and relations:
-        # a relation neither layer can read is reported once (the type layer's message names the slot)
-        pr.errors += [e for t, e in _unparsable_relations(doc) if not any(t in x for x in pr.errors)]
     if safe:
         # raw pointers, c_void and libc types make a proposal invalid (safe Rust is the target); a
         # pinned signature is a given, so its unsafe types are only listed
@@ -371,10 +325,5 @@ def _check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = Tr
                       f"Vec or an owned type): {u}" for u in pr.unsafe_free]
     gen = generate(funcs, pr) if not pr.errors else Generated([], [], {}, [], [])
     res = check(pr, gen)
-    if tdoc is not doc and not pr.errors and relations:
-        refine = check_relations(funcs, doc, consts=getattr(funcs, "consts", {}), source=source)
-        if refine.conflicts and res.status in ("accepted", "unknown"):
-            res.status = "rejected"
-    res.refine = refine
     text, js = report(funcs, pr, gen, res, rustc, source)
     return text, js, res, pr, gen

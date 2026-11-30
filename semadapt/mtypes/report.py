@@ -143,11 +143,18 @@ def _root(r):
     return root_of(r)
 
 
+def source_loc(source, line: int) -> str:
+    """`file:line` of a line of a `Source` (the concatenated project text)."""
+    if not 0 < line <= len(source.origins):
+        return ""
+    f = source.origins[line - 1]
+    return f"{os.path.basename(f)}:{sum(1 for o in source.origins[:line] if o == f)}"
+
+
 def _place(func, line, source=None) -> str:
     """`func (file.c:12)` — the line in its own file (the checked text concatenates headers and
     sources, so its line numbers are not the file's); `func:line` without a source."""
     if source is not None and getattr(source, "origins", None) and 0 < line <= len(source.origins):
-        from .refine import source_loc
         return f"{func} ({source_loc(source, line)})"
     return f"{func}:{line}"
 
@@ -497,66 +504,6 @@ def repair_prompt(res: CheckResult, pr: Proposal, gen, proposal_doc: dict) -> st
     rep = representation_text(representation_groups(res, pr, gen), pr, gen)
     if rep:
         out += [""] + rep
-    rf = getattr(res, "refine", None)
-    if rf is not None and rf.conflicts:
-        out.append("")
-        out.append("Representation relations that do not hold (each with a C state that shows it):")
-        for c in rf.conflicts:
-            cx = "; ".join(f"{k}: {v}" for k, v in c.counterexample.items())
-            out.append(f"  {c.message}" + (f" ({cx})" if cx else ""))
-    if rf is not None and _relation_syntax_error(rf.unsupported):
-        out += ["", RELATION_GRAMMAR]
-    out += ["", "Previous proposal:", json.dumps(proposal_doc, indent=2), "",
-            "Answer with the full corrected proposal (same JSON format)."]
-    return "\n".join(out)
-
-
-def minimal_slots(res: CheckResult) -> tuple[list, list]:
-    """The fewest proposed slots that meet every core (a minimum hitting set, z3 Optimize), and the
-    cores with no slot that may change (every slot fact pinned): those must still be reported."""
-    import z3
-    sets, stuck = [], []
-    for core in res.cores:
-        free = {f for f in core.facts if isinstance(f, Slot) and f not in core.pinned}
-        (sets.append(free) if free else stuck.append(core))
-    universe = sorted(set().union(*sets), key=lambda r: (r.func, r.kind, r.name)) if sets else []
-    if not universe:                    # every core is among pinned types only
-        return [], stuck
-    x = {r: z3.Bool(f"s{i}") for i, r in enumerate(universe)}
-    opt = z3.Optimize()
-    for st in sets:
-        opt.add(z3.Or([x[r] for r in st]))
-    opt.minimize(z3.Sum([z3.If(v, 1, 0) for v in x.values()]))
-    chosen = []
-    if universe and opt.check() == z3.sat:
-        m = opt.model()
-        chosen = [r for r in universe if z3.is_true(m.eval(x[r], model_completion=True))]
-    return chosen, stuck
-
-
-def minset_prompt(res: CheckResult, pr: Proposal, gen, proposal_doc: dict) -> str:
-    """repair_prompt with the conflicts replaced by the smallest set of slots whose change can meet
-    every core, each with one conflict it is part of (the smallest such core) as the reason."""
-    chosen, stuck = minimal_slots(res)
-    out = [f"Your proposal is inconsistent: the checker found {len(res.cores)} conflict(s). Changing the types of",
-           f"the {len(chosen)} slot(s) below is the smallest change that can resolve all of them (each conflict",
-           "involves at least one of these slots). Each comes with one conflict it is part of; choose its",
-           "new type so that this and the other uses of the slot are consistent.", ""]
-
-    def msgs(core):
-        return [explain(c, pr, gen, core.witnesses.get(c.label)) for c in core.constraints]
-    for i, r in enumerate(chosen, 1):
-        mine = [c for c in res.cores if r in c.facts]
-        core = min(mine, key=lambda c: (len(c.facts), len(c.constraints)))
-        out.append(f"{i}. {slot_name(r, pr)}, now {_ty(type_of(r, pr, gen))}")
-        out.append(f"   in {len(mine)} conflict(s); for example:")
-        out += ["     " + m for m in msgs(core)]
-    if stuck:
-        out += ["", "Conflicts among fixed (pinned) types only, to resolve by changing the other side:"]
-        out += ["  " + m for core in stuck for m in msgs(core)]
-    rep = representation_text(representation_groups(res, pr, gen), pr, gen)
-    if rep:
-        out += [""] + rep
     out += ["", "Previous proposal:", json.dumps(proposal_doc, indent=2), "",
             "Answer with the full corrected proposal (same JSON format)."]
     return "\n".join(out)
@@ -598,20 +545,6 @@ def report(funcs: dict, pr: Proposal, gen, res: CheckResult, rustc: bool = False
         js["cores"].append({"constraints": [c.label for c in core.constraints],
                             "facts": _fact_labels(core, pr),
                             "messages": [explain(c, pr, gen, core.witnesses.get(c.label)) for c in core.constraints]})
-    rf = getattr(res, "refine", None)
-    if rf is not None:
-        out.append(f"Refinement relations ({len(rf.relations)}): {len(rf.conflicts)} conflicts"
-                   + (f", {len(rf.unsupported)} unsupported" if rf.unsupported else ""))
-        for c in rf.conflicts:
-            out.append(f"  {c.label} [{c.vc}] {c.loc or c.function}: {c.message}")
-            for k, v in c.counterexample.items():
-                out.append(f"      {k}: {v}")
-        for u in rf.unsupported:
-            out.append(f"  unsupported: {u}")
-        for n in rf.notes:
-            out.append(f"  note: {n}")
-        out.append("  Limitations of the relation check: " + "; ".join(rf.limitations))
-        js["refinement"] = rf.to_json()
     repeats = sum(n - 1 for n in seen_msgs.values())
     if repeats:
         out.append(f"({repeats} more conflicts repeat a message above)")

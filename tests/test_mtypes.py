@@ -203,9 +203,9 @@ def test_libm17_rounds():
     assert res2.status == "accepted"
     assert any("checksum is `as u32`" in s["why"] for s in js2["soft"])     # golay24_encode
     bad = sorted({s["func"] for s in js2["soft"] if not s["ok"]})
-    # `in[i] << 8` on a u8 (C shifts an int), and `v1 - v2` after an early return in q_abs_diff (only
-    # the enclosing condition is used as a fact: a documented limitation)
-    assert bad == ["CRC_M17", "q_abs_diff"]
+    # `in[i] << 8` on a u8 (C shifts an int), `v1 - v2` after an early return in q_abs_diff, and
+    # sub16's subtraction (the overflow checks see the operand types only, no value ranges)
+    assert bad == ["CRC_M17", "q_abs_diff", "sub16"]
     assert "fn CRC_M17(r#in: &[u8]) -> u16" in js2["signatures"][-1]
 
 
@@ -417,7 +417,7 @@ def test_promotion_shift_and_logical_not_are_reported():
     res, js, gen = _check(src, doc)
     msgs = {s.constraint.func: s.why for s in res.soft if not s.ok and s.constraint.rule == "Overflow"}
     assert "underflows" in msgs["diff"] and "shifting a u32 by 32" in msgs["hi"]
-    assert "guarded" not in msgs             # the enclosing `a >= b` is used as a fact
+    assert "underflows" in msgs["guarded"]   # the overflow checks see the types only (no path facts)
 
 
 def test_struct_literals_are_typed():
@@ -963,10 +963,10 @@ def test_implicit_conversion_to_char_takes_the_destination_byte_type():
     assert res.status == "accepted", js.get("cores")
 
 
-def test_views_and_indexing_go_to_the_refinement_layer():
+def test_views_and_indexing_are_left_to_the_relation():
     from semadapt.mtypes import _uses_refinements
     assert _uses_refinements({"functions": {"f": {"params": {"t": {"type": "&[u32]", "relation": "t' == t[0..n]"}}}}})
-    from semadapt.mtypes.refine import type_layer_doc
+    from semadapt.mtypes.relations import type_layer_doc
     out, _ = type_layer_doc({"functions": {"f": {"params": {"t": {"type": "u8", "relation": "t' == buf[0]"}}}}})
     assert out["functions"]["f"]["params"]["t"] == "u8"
 
@@ -1238,24 +1238,10 @@ def _stack_doc(top="top' == top - pool", inv="top - pool >= 0 && top - pool <= c
 
 
 def test_pointer_into_an_array_as_an_index():
-    """chtrie's stack top: a pointer into `pool` represented by its offset (`top' == top - pool`).
-    `top - pool`, `top == pool` and `*--top` (element top' - 1 of pool') are then determined."""
+    """chtrie's stack top: a pointer into `pool` represented by its offset (`top' == top - pool`): the
+    type layer reads `*--top` through the index and leaves the relation's flows unchecked."""
     _, js, res, _, _ = check_proposal(lower_source(STACK_C), _stack_doc())
-    assert res.status == "accepted", (js.get("cores"), [c.message for c in res.refine.conflicts])
-
-
-@pytest.mark.parametrize("c, doc, why", [
-    # pop without the emptiness check: top - 1 may be before pool, no usize
-    (STACK_C.replace("if (st->top != st->pool) return *--st->top; return -1;", "return *--st->top;"),
-     _stack_doc(), "has no Rust value"),
-    # a relation that does not declare an index: *--top is not an element of pool'
-    (STACK_C, _stack_doc(top="top' == top - pool + 1"), "not determined"),
-    # an invariant that allows top before pool: the usize relation is not total
-    (STACK_C, _stack_doc(inv="top - pool <= cap"), "not total"),
-])
-def test_pointer_index_relations_still_reject(c, doc, why):
-    _, _, res, _, _ = check_proposal(lower_source(c), doc)
-    assert res.status == "rejected" and any(why in x.message for x in res.refine.conflicts)
+    assert res.status == "accepted", js.get("cores")
 
 
 def test_pointer_index_relation_spellings_and_field_invariant():
@@ -1268,10 +1254,6 @@ def test_pointer_index_relation_spellings_and_field_invariant():
     st = doc["structs"]["stack"]
     st["fields"]["top"] = {"type": "usize", "relation": st["relations"].pop("top"), "invariant": st.pop("invariant")}
     assert check_proposal(lower_source(STACK_C), doc)[2].status == "accepted"
-    # the field's invariant is read: a too weak one (top may lie before pool) makes the offset not total
-    st["fields"]["top"]["invariant"] = "top - pool <= cap"
-    _, _, res, _, _ = check_proposal(lower_source(STACK_C), doc)
-    assert res.status == "rejected" and any("not total" in c.message for c in res.refine.conflicts)
 
 
 def test_constant_tables_are_read_as_their_element_type():
@@ -1321,7 +1303,7 @@ def test_unsized_coercion_to_dyn_any_only():
 
 
 def test_relation_syntax_casts_address_of_and_pointer_difference():
-    from semadapt.mtypes.refine_logic import parse, show
+    from semadapt.mtypes.relations import parse, show
     assert show(parse("ch' == (unsigned char)ch")) == "(ch' == (unsigned char)ch)"
     assert show(parse("p' == &a[i]")) == "(p' == &(a[i]))"
     assert show(parse("top' == top - pool")) == "(top' == (top - pool))"

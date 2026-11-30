@@ -21,7 +21,6 @@ from enum import StrEnum
 import z3
 
 from ..types import CFloat, CInt, CPtr, CStruct, Type, leaf_paths
-from .config import current as _config
 
 
 class MTypeError(Exception):
@@ -412,18 +411,29 @@ def _as_bool(e):
     return e if z3.is_bool(e) else e != 0
 
 
+# C integer types a relation may cast to: (bits, signed)
+CAST_INT = {"char": (8, True), "signed char": (8, True), "unsigned char": (8, False), "int8_t": (8, True),
+            "uint8_t": (8, False), "short": (16, True), "unsigned short": (16, False), "int16_t": (16, True),
+            "uint16_t": (16, False), "int": (32, True), "signed": (32, True), "unsigned": (32, False),
+            "unsigned int": (32, False), "int32_t": (32, True), "uint32_t": (32, False), "long": (64, True),
+            "long long": (64, True), "unsigned long": (64, False), "unsigned long long": (64, False),
+            "int64_t": (64, True), "uint64_t": (64, False), "size_t": (64, False), "ssize_t": (64, True),
+            "ptrdiff_t": (64, True), "intptr_t": (64, True), "uintptr_t": (64, False), "bool": (1, False),
+            "_Bool": (1, False)}
+TYPE_WORDS = {"unsigned", "signed", "char", "short", "int", "long", "float", "double", "_Bool", "bool",
+              "void", "const", "struct"}
+
 _CAST = re.compile(r"\(\s*((?:[A-Za-z_]\w*\s+)*[A-Za-z_]\w*)\s*((?:\*\s*)*)\)\s*(?=[\w(!-])")
 
 
 def _casts_out(text: str, casts: list) -> str:
-    """C casts `(T) e` (the refinement layer's syntax, refine_logic.cast_type) written as `__castK__ ** e`:
+    """C casts `(T) e` (the relation syntax, relations.py) written as `__castK__ ** e`:
     Python's `**` binds like a C cast (tighter than `*` and unary `-` on its left, looser than
     postfix on its right), and K indexes `casts`, the C type of each."""
-    from .refine_logic import _TYPE_WORDS
 
     def one(m):
         words = m.group(1).split()
-        if words[0] in ("struct", "const") and len(words) >= 2 or all(w in _TYPE_WORDS or w.endswith("_t") for w in words):
+        if words[0] in ("struct", "const") and len(words) >= 2 or all(w in TYPE_WORDS or w.endswith("_t") for w in words):
             casts.append((" ".join(w for w in words if w != "const"), bool(m.group(2).strip())))
             return f" __cast{len(casts) - 1}__ ** "
         return m.group(0)
@@ -433,16 +443,15 @@ def _casts_out(text: str, casts: list) -> str:
 def _cast(cast: tuple, v, text: str):
     """The value of `(T) v` in C: to a pointer type, the same value; to an integer type, wrapped to
     T's range (to bool, `!= 0`); to a float type, rounded to it."""
-    from .refine_logic import _CAST_INT
     ty, ptr = cast
     if ptr:
         return v
     if ty in ("float", "double", "long double"):
         srt = {"float": z3.Float32(), "double": z3.Float64(), "long double": z3.FPSort(15, 64)}[ty]
         return _to_fp(v, srt)
-    if ty not in _CAST_INT:
+    if ty not in CAST_INT:
         raise MTypeError(f"relation `{text}`: a cast to {ty} (only C integer, float and pointer types)")
-    bits, signed = _CAST_INT[ty]
+    bits, signed = CAST_INT[ty]
     if z3.is_fp(v):                              # C: float -> integer truncates toward zero
         r = z3.fpToReal(v)
         v = z3.If(r >= 0, z3.ToInt(r), -z3.ToInt(-r))
@@ -467,9 +476,9 @@ def _top(s: str):
 
 
 def _logic_ops(s: str) -> str:
-    """`=>` and `<=>` (the relation grammar; refine_logic parses them too) as C operators the type
+    """`=>` and `<=>` (the relation grammar; relations.py parses them too) as C operators the type
     layer reads: A => B is `!(A) || (B)` (right-associative), A <=> B is `!(A) == !(B)` (left-
-    associative); both bind looser than `||` and tighter than `? :`, as in refine_logic."""
+    associative); both bind looser than `||` and tighter than `? :`, as in relations.py."""
     top = list(_top(s))
     q = next((i for i in top if s[i] == "?"), None)
     if q is not None:                                   # c ? a : b — the loosest: split it first
@@ -525,10 +534,7 @@ def relation_formula(text: str, env: dict):
         return "V_" + word + ("__prime" if prime else "")
     src = _logic_ops(text) if "=>" in text else text   # what is parsed; messages quote `text`, as written
     casts: list = []
-    if _config().array_pointers and "**" not in src:
-        text_c = _casts_out(src, casts)
-    else:
-        text_c = src
+    text_c = _casts_out(src, casts) if "**" not in src else src
     py = re.sub(r"(?<![\w.])([A-Za-z_]\w*)(')?", mangle, text_c)
     py = re.sub(r"\.([A-Za-z_]\w*)(')?", lambda m: ".F_" + m.group(1) + ("__prime" if m.group(2) else ""), py)
     py = py.replace("&&", " and ").replace("||", " or ")
@@ -686,7 +692,7 @@ class Side:
                 else:
                     parts += [y == _to_fp(x, y.sort()), z3.fpIsNormal(y) | z3.fpIsZero(y) | z3.fpIsSubnormal(y),
                               z3.fpToReal(y) == z3.ToReal(x)]
-            elif comp.scalar and _bytes(ctype, comp) and _config().byte:
+            elif comp.scalar and _bytes(ctype, comp):
                 # C `char` data are bytes (signedness is implementation-defined): an 8-bit Rust
                 # integer holds the same byte, `c as u8`
                 lo, hi = comp.bounds
@@ -702,7 +708,7 @@ class Side:
                 env[_primed(n)] = y              # a Rust component is always `n'`, and `n` too
                 env.setdefault(n, y)             # unless that is a C name (then `n` is the C value)
             if names == ["ret"] and len(self.ys) == 1:
-                # a result may also be called `result` / `result'` (as in the refinement layer)
+                # a result may also be called `result` / `result'` (as in the relation syntax)
                 env.setdefault("result", self.xs[0])
                 env.setdefault("result'", self.ys[0])
             parts.append(relation_formula(self.mt.rel, env))
@@ -944,9 +950,6 @@ class T:
         return "(" + ", ".join(map(str, self.items)) + ")"
 
 
-_POINTERS = (TK.REF, TK.BOX, TK.RAW, TK.SLICE, TK.VEC, TK.ARRAY, TK.STR, TK.STRING)
-
-
 @functools.lru_cache(maxsize=None)
 def same_struct(mapped: str, named: str) -> bool:
     """Whether a Rust type name at a C struct position is the struct's mapping: the same name, or an
@@ -1176,13 +1179,13 @@ class Compat:
 
 def compat(a: T, b: T) -> Compat:
     """Memoised: see `_compat` (the result's lists are fresh copies, so callers may extend them)."""
-    c = _compat_cached(a, b, _config().mut_invariance, _config().dyn_any)
+    c = _compat_cached(a, b)
     return Compat(c.reason, list(c.pairs), list(c.notes))
 
 
 @functools.lru_cache(maxsize=None)
-def _compat_cached(a: T, b: T, mut_invariance: bool = True, dyn_any: bool = True) -> Compat:
-    return _compat(a, b, mut_invariance, dyn_any)
+def _compat_cached(a: T, b: T) -> Compat:
+    return _compat(a, b)
 
 
 def _is_dyn_any(t: T) -> bool:
@@ -1193,15 +1196,14 @@ def _is_dyn_any(t: T) -> bool:
     return bool(words) and words[0] == "dyn" and "Any" in words and not ({"Fn", "FnMut", "FnOnce"} & set(words))
 
 
-def _compat(a: T, b: T, mut_invariance: bool = True, dyn_any: bool = True) -> Compat:
+def _compat(a: T, b: T) -> Compat:
     """Structural subtyping of type trees (design-pointers.md): conflicts, paired scalar leaves
-    and the local conversions used. `mut_invariance` False (condition off): the draft's covariant
-    reading of `&mut`, values compared one way only; `dyn_any` False: no unsized coercion to dyn Any."""
+    and the local conversions used."""
     pairs, notes = [], []
 
     def go(x: T, y: T, px: tuple, py: tuple, inv: bool) -> str | None:
         kx, ky = x.kind, y.kind
-        if dyn_any and ky == TK.OTHER and _is_dyn_any(y) and py and py[-1] in ("&", "box") and not _is_dyn_any(x) \
+        if ky == TK.OTHER and _is_dyn_any(y) and py and py[-1] in ("&", "box") and not _is_dyn_any(x) \
                 and kx not in (TK.OTHER, TK.STR, TK.SLICE):
             # an unsized coercion: behind a pointer any sized 'static type is a `dyn Any`
             # (`Box<Dict>` as `Box<dyn Any>`, C's `void *` taking any object); other traits are not
@@ -1209,9 +1211,6 @@ def _compat(a: T, b: T, mut_invariance: bool = True, dyn_any: bool = True) -> Co
             notes.append(f"unsized coercion: {x} → {y}")
             return None
         if kx == TK.SCALAR and ky == TK.SCALAR:
-            if inv and not mut_invariance:
-                pairs.append((px, py, False))
-                return None
             if x.name != y.name and inv:
                 # behind `&mut` the value is written back into the same memory: no conversion
                 return f"{x} and {y} differ behind a mutable reference (it needs the same type)"

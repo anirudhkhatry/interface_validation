@@ -1,6 +1,5 @@
 """The structured record of one check (`round<k>.check.json` of eval/mtypes_llm/run.py): what was
-proposed, every constraint the C generated with its verdict, the cores, the refinement layer's
-verification conditions, and the checker version — the text report as data.
+proposed, every constraint the C generated with its verdict, the cores, and the checker version — the text report as data.
 
     check_record(funcs, doc, res, pr, gen) -> dict
     checker_version() -> {"commit", "dirty", "hash"}
@@ -11,7 +10,7 @@ import hashlib
 import subprocess
 from pathlib import Path
 
-from .report import _side, _ty, explain, label, representation_groups, slot_name
+from .report import _side, _ty, explain, label, representation_groups, slot_name, source_loc
 from .rules import Derived, LitRef, NullRef, Slot, root_of
 from .smt import constraint_verdicts, type_of, witness
 
@@ -57,7 +56,6 @@ def check_record(funcs: dict, doc: dict, res, pr, gen, verdicts: bool = True, so
         """file:line in the original sources (`line` is in the checked text, headers and sources
         concatenated)."""
         if source is not None and getattr(source, "origins", None) and 0 < line <= len(source.origins):
-            from .refine import source_loc
             return source_loc(source, line)
         return None
     in_core = {c.label: i for i, core in enumerate(res.cores, 1) for c in core.constraints}
@@ -94,14 +92,6 @@ def check_record(funcs: dict, doc: dict, res, pr, gen, verdicts: bool = True, so
              for i, core in enumerate(res.cores, 1)]
     rep = [{fam: [slot_name(m, pr) for m in ms] for fam, ms in g.items()}
            for g in representation_groups(res, pr, gen)] if res.cores else []
-    rf = res.refine
-    refinement = None if rf is None else {
-        "relations": [{"label": l, "owner": o, "relation": t} for l, o, t in rf.relations],
-        "vcs": rf.stats,
-        "conflicts": [{"label": c.label, "vc": c.vc, "function": c.function, "line": c.line, "loc": c.loc,
-                       "c": c.text, "relations": [l for l, _, _ in c.relations], "message": c.message,
-                       "counterexample": c.counterexample} for c in rf.conflicts],
-        "unsupported": list(rf.unsupported), "notes": list(rf.notes)}
     n_hard = len(gen.hard)
     return {
         "checker": checker_version(),
@@ -110,15 +100,13 @@ def check_record(funcs: dict, doc: dict, res, pr, gen, verdicts: bool = True, so
                     "hard_violated": sum(1 for c in constraints if c["hard"] and c["status"] in ("violated", "in_core")),
                     "hard_in_core": len(in_core), "cores": len(res.cores),
                     "soft_violated": sum(1 for c in constraints if not c["hard"] and c["status"] == "violated"),
-                    "errors": len(pr.errors), "unchecked": len(gen.unchecked), "opaque": len(gen.opaque),
-                    "refinement_conflicts": len(rf.conflicts) if rf is not None else 0},
+                    "errors": len(pr.errors), "unchecked": len(gen.unchecked), "opaque": len(gen.opaque)},
         "errors": list(pr.errors),
         "unsafe": list(pr.unsafe),
         "proposal": proposal,
         "constraints": constraints,
         "cores": cores,
         "representation_groups": rep,
-        "refinement": refinement,
         "unchecked": [{"function": u.func, "loc": loc(u.line), "line": u.line, "c": u.text, "why": u.why} for u in gen.unchecked],
         "opaque": [{"function": f, "line": getattr(s, "line", 0), "c": getattr(s, "text", str(s))}
                    for f, s in gen.opaque],
