@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import tempfile
@@ -45,6 +44,7 @@ from pathlib import Path
 
 from semadapt.llm import LLMConfig, Request, Response, make_client
 from semadapt.llm.core import Backend, Cache, Client
+from semadapt.llm.gpt import MODEL, cost, key_from_secrets
 from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
 from semadapt.mtypes.c_to_rust.report import rust_signature
 
@@ -56,18 +56,12 @@ from .driver_llm import try_kill
 from .transport import Untransportable, render_test
 
 ROOT = Path(__file__).resolve().parents[2]
-MODEL = "gpt-6.1-sol"
-PRICE = (2.0, 10.0)
 INTERFACES = ROOT / "eval" / "mtypes_types_null_rules_full"
 OUT = ROOT / "eval" / "counterfactual_tests_runs" / "default"
 lock = threading.Lock()
 setup_lock = threading.Lock()        # z3 (used by check_proposal) is not thread-safe: one project set up at a time
 spent = [0.0]
 misses: list = []
-
-
-def cost(usage: dict) -> float:
-    return (usage.get("prompt_tokens", 0) * PRICE[0] + usage.get("completion_tokens", 0) * PRICE[1]) / 1e6
 
 
 def accepted_doc(interfaces: Path, p: str):
@@ -332,13 +326,6 @@ def run_project(client, interfaces: Path, p: str, out_root: Path, k: int, attemp
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     proj.close()
     return summary
-
-
-def key_from_secrets():
-    if os.environ.get("OPENAI_API_KEY"):
-        return
-    d = json.loads(Path("/nas/secrets.env").read_text())
-    os.environ["OPENAI_API_KEY"] = d["openai-key"]
 
 
 def main(argv=None) -> int:

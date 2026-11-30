@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
 from semadapt.llm import LLMConfig, Request, make_client
+from semadapt.llm.gpt import MODEL, PRICE, cost, key_from_secrets
 from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
 import copy
 import re
@@ -38,23 +38,10 @@ ROOT = Path(__file__).resolve().parent
 DATASETS = "datasets/CRUST_bench"          # the projects, relative to the repository root
 PROJECTS = ["leftpad", "coroutine", "hydra", "LTRE", "fft", "libbase122", "ljmm", "libwecan",
             "kairoCompiler", "merkle-tree-c"]
-MODEL = "gpt-6.1-sol"
-PRICE = (2.0, 10.0)          # $ per 1M input / output tokens (standard API; prompts < 272K)
 BUDGET = 45.0                # stop before a round could take the total past this (worst case: every
                              # call at MAX_TOKENS of output)
 MAX_TOKENS = 32768
 SYSTEM = "You migrate C code to safe, idiomatic Rust. You propose Rust types for C functions."
-
-
-def key_from_secrets():
-    if os.environ.get("OPENAI_API_KEY"):
-        return
-    d = json.loads(Path("/nas/secrets.env").read_text())
-    os.environ["OPENAI_API_KEY"] = d["openai-key"]
-
-
-def cost(usage: dict) -> float:
-    return (usage.get("prompt_tokens", 0) * PRICE[0] + usage.get("completion_tokens", 0) * PRICE[1]) / 1e6
 
 
 def feedback(res, pr, gen, doc) -> str | None:
