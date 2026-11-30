@@ -43,6 +43,7 @@ from .core import c_bounds, c_convert, default_rust, group_members, rust_struct_
 from .lower import (AddrOf, Assign, Call, Cast, Free, If, Lit, Load, Null, Opaque, Prim, PtrArith,
                     Return, Store, Str, TableRead, Var, While, dead_constant_stores)
 from . import refine_logic as RL
+from .config import current as _config
 from .refine_logic import NULL, PADD, PBASE, POFF, PTR, RDesc, RefineError, padd_facts
 
 LIMITATIONS = [
@@ -221,7 +222,8 @@ class Spec:
             # object's fields as well: `"idxptr": {.., "invariant": "idxptr - idxpool >= 0"}`)
             invs = [entry["invariant"]] if entry.get("invariant") else []
             invs += [v["invariant"] for v in (entry.get("fields") or {}).values()
-                     if isinstance(v, dict) and isinstance(v.get("invariant"), str) and v["invariant"].strip()]
+                     if isinstance(v, dict) and isinstance(v.get("invariant"), str) and v["invariant"].strip()
+                     and _config().array_pointers]
             if invs:
                 text = invs[0] if len(invs) == 1 else " && ".join(f"({x})" for x in invs)
                 r = self._rel(f"invariant of struct {key}", text, "invariant")
@@ -539,6 +541,8 @@ class Enc:
                 return self.t(p[1])
             else:
                 a = self.padd(self.t(p[1]), self.int(p[2]))     # &a[i]: a + i, the same in every state
+                if not _config().array_pointers:                  # (off: one function per state)
+                    a = z3.Function(f"&[]@{self.k}", PTR, z3.IntSort(), PTR)(self.t(p[1]), self.int(p[2]))
             self.side.append(a != NULL)
             return a
         if k == "op":
@@ -547,6 +551,8 @@ class Enc:
             frm = fc.ctype(term[1])
             x = self.int(term[1])
             return c_convert(x, frm, term[2]) if isinstance(frm, CInt) else x
+        if k == "ptradd" and not _config().array_pointers:
+            return z3.Function(f"ptradd@{self.k}", PTR, z3.IntSort(), PTR)(self.t(term[1]), self.int(term[2]))
         if k == "ptradd":
             return self.padd(self.t(term[1]), self.int(term[2]))
         if k == "ctx":
@@ -601,15 +607,17 @@ class Enc:
                 x, y = c_convert(x, ta, common), c_convert(y, tb, common)
             if x.sort() != y.sort():
                 raise Unsup(f"comparison of a pointer with an integer: {text_of(term)}")
-            if x.sort() == PTR:
+            if x.sort() == PTR and _config().array_pointers:
                 # two pointers in one allocation at one offset are the same pointer (true of all pointers)
                 self.side.append(z3.Implies(z3.And(PBASE(x) == PBASE(y), POFF(x) == POFF(y)), x == y))
             if op in ("==", "!="):
                 return (x == y) if op == "==" else (x != y)
+            if x.sort() == PTR and not _config().array_pointers:
+                return z3.Function(f"ptr{op}", PTR, PTR, z3.BoolSort())(x, y)
             if x.sort() == PTR:
                 x, y = POFF(x), POFF(y)                # C orders pointers into one array by offset
             return {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y}[op]
-        if op == "-" and b is not None:
+        if op == "-" and b is not None and _config().array_pointers:
             x, y = self.t(a), self.t(b)
             if x.sort() == PTR and y.sort() == PTR:
                 return POFF(x) - POFF(y)               # pointer difference: elements between them
@@ -1131,7 +1139,7 @@ class FnCheck:
             el = self.view_elem_inst(t)
             if el is not None:
                 return el, True
-        if k == "deref":
+        if k == "deref" and _config().array_pointers:
             el = self.index_elem_inst(t)
             if el is not None:
                 return el, True
@@ -1755,17 +1763,18 @@ class Checker:
 
     def walk(self, fc: FnCheck, body, conds, dirty):
         alive = list(conds)
+        pf = _config().path_facts            # off: no straight-line or enclosing-condition facts
         for s in body:
             if isinstance(s, If):
                 c = fc.atom(s.cond) if s.cond is not None and not s.text.startswith("switch") else None
                 if c is not None:
                     self.vc_cond(fc, s, c, alive, dirty)
                 d1, d2 = set(dirty), set(dirty)
-                self.walk(fc, s.then, alive + ([(c, True)] if c is not None else []), d1)
-                self.walk(fc, s.els, alive + ([(c, False)] if c is not None else []), d2)
+                self.walk(fc, s.then, alive + ([(c, True)] if c is not None and pf else []), d1)
+                self.walk(fc, s.els, alive + ([(c, False)] if c is not None and pf else []), d2)
                 dirty |= d1 | d2
                 alive = [x for x in alive if not any(self.kills(fc, y, x[0]) for y in fc.lf.walk(s.then + s.els))]
-                if c is not None and not s.text.startswith("switch"):
+                if c is not None and not s.text.startswith("switch") and pf:
                     # `if (c) return ...;` in this block: !c holds for the rest of the block
                     if self._returns(s.then) and not self._returns(s.els):
                         if not s.els:
@@ -1779,7 +1788,7 @@ class Checker:
                 if c is not None:
                     self.vc_cond(fc, s, c, [x for x in alive if not any(self.kills(fc, y, x[0]) for y in fc.lf.walk(s.body))], inner)
                 body_alive = [x for x in alive if not any(self.kills(fc, y, x[0]) for y in fc.lf.walk(s.body))]
-                self.walk(fc, s.body, body_alive + ([(c, True)] if c is not None else []), inner)
+                self.walk(fc, s.body, body_alive + ([(c, True)] if c is not None and pf else []), inner)
                 dirty |= inner
                 alive = body_alive
                 continue
@@ -1792,7 +1801,7 @@ class Checker:
                 self.unsup(fc.f, s.line, s.text, f"z3: {e}")
             except Exception as e:                 # never drop a statement silently
                 self.unsup(fc.f, s.line, s.text, f"internal error: {type(e).__name__}: {e}")
-            new = self.stmt_facts(fc, s) if self.straight_line else []
+            new = self.stmt_facts(fc, s) if self.straight_line and pf else []
             x = getattr(s, "x", None)
             if x is not None and x in fc.lf.temps:
                 fc.temp_epoch[x] = fc.epoch
@@ -2364,6 +2373,8 @@ def view_len_of(key: str, v) -> tuple | None:
 def _ptr_index_hint(r) -> str:
     """For a relation relating a pointer to its offset in another array (`p' == p - B`, `p == B + p'`):
     why it can fail to be total, and what states it."""
+    if not _config().array_pointers:
+        return ""
     try:
         pointerish = any(isinstance(n, RL.Bin) and n.op in ("-", "+") and isinstance(n.a, RL.Name)
                          and isinstance(n.b, RL.Name) and n.a.primed != n.b.primed or
@@ -2395,7 +2406,7 @@ def type_layer_doc(doc: dict) -> tuple:
             # indexing, slice views (`a[k]`, `v' == a[0..n]`), address-of and casts (`&a[i]`,
             # `(unsigned char) c`) exist only in the refinement logic
             if any(isinstance(n, (RL.App, RL.Path, RL.View, RL.Index)) or isinstance(n, RL.Un)
-                   and (n.op == "&" or n.op.startswith("(")) for n in RL.nodes(ast)) or "<=>" in v["relation"] \
+                   and (n.op == "&" or n.op.startswith("(")) and _config().array_pointers for n in RL.nodes(ast)) or "<=>" in v["relation"] \
                     or "=>" in v["relation"]:
                 notes.append(f"{where}: relation left to the refinement layer")
                 return v["type"]
@@ -2428,7 +2439,7 @@ def type_layer_doc(doc: dict) -> tuple:
             # (a tuple with named components, `(x: i32, y: i32)`, is the type layer's own relation form:
             # it needs its relation there and keeps it)
             if isinstance(v, dict) and isinstance(v.get("relation"), str) and isinstance(v.get("type"), str) \
-                    and not v["type"].strip().startswith("("):
+                    and not v["type"].strip().startswith("(") and _config().array_pointers:
                 # a field relation that names other fields of the struct (`idxptr' == idxptr - idxpool`):
                 # in the refinement layer every field of the object is in scope, as in "relations"
                 try:

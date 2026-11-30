@@ -34,7 +34,8 @@ import copy
 import re
 
 from semadapt.mtypes.artifacts import check_record, checker_version
-from semadapt.mtypes.report import invalid_prompt, lowered_text, propose_prompt, repair_prompt
+from semadapt.mtypes.config import CheckerConfig, using
+from semadapt.mtypes.report import invalid_prompt, lowered_text, minset_prompt, propose_prompt, repair_prompt
 
 ROOT = Path(__file__).resolve().parent
 PROJECTS = ["leftpad", "coroutine", "hydra", "LTRE", "fft", "libbase122", "ljmm", "libwecan",
@@ -282,6 +283,52 @@ def submit(client, reqs, batch: bool):
     return h
 
 
+_G: dict = {}        # set by main before each round's pool: funcs, sources, config, a (inherited by fork)
+
+
+def _check_job(job):
+    """One project's checking for a round, in a worker: the verdict, the report and record, the full
+    checker's verdict for comparison, and the feedback with the free set (plain data only)."""
+    p, doc, k, changed = job
+    funcs, sources, config, a = _G["funcs"], _G["sources"], _G["config"], _G["a"]
+    try:
+        text, js, res, pr, gen = check_proposal(funcs[p], doc, source=sources[p], config=config)
+    except Exception as e:  # noqa: BLE001 — record, never lose the round
+        return {"status": "checker error", "error": f"{type(e).__name__}: {e}"}
+    o = {"text": text, "status": res.status, "cores": len(res.cores), "errors": len(pr.errors),
+         "refine_conflicts": len(res.refine.conflicts) if getattr(res, "refine", None) else 0}
+    try:
+        with using(config):
+            rec = check_record(funcs[p], doc, res, pr, gen, source=sources[p])
+        o.update(rec=json.dumps(rec, indent=1, default=str, ensure_ascii=False), rec_hash=rec["checker"]["hash"],
+                 hard_violated=rec["summary"]["hard_violated"])
+    except Exception as e:  # noqa: BLE001 — the record is extra; never lose the round over it
+        o["record_error"] = f"{type(e).__name__}: {e}"
+    if a.history:
+        o["trail"] = trail_entry(k, res, pr, js, changed)
+    if config is not None:          # the same proposal under the full checker, for comparison
+        try:
+            o["status_all_on"] = check_proposal(lower_source(sources[p]), unpinned(doc), source=sources[p])[2].status
+        except Exception as e:  # noqa: BLE001
+            o["status_all_on"] = f"error: {type(e).__name__}"
+    with using(config):
+        fb = feedback(res, pr, gen, unpinned(doc))
+        if a.feedback == "minset" and res.status == "rejected":
+            fb = minset_prompt(res, pr, gen, unpinned(doc))
+    # pin only after a checked (rejected) proposal: all of it outside the cores holds; an invalid one
+    # was never checked, so nothing of it is known to be right
+    if fb is not None and not a.no_pin and res.status == "rejected":
+        with using(config):
+            free_f, free_s = blamed(res, pr, doc, gen)
+        if free_f or free_s:
+            o["free"] = [sorted(free_f), sorted(free_s)]
+            fb += ("\n\nOnly these parts may change; everything else is fixed and any change to it is "
+                   "discarded:\n  functions: " + (", ".join(sorted(free_f)) or "(none)") +
+                   "\n  structs: " + (", ".join(sorted(free_s)) or "(none)"))
+    o["fb"] = fb
+    return o
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=4, help="1 propose + (rounds - 1) repairs")
@@ -291,9 +338,23 @@ def main(argv=None) -> int:
     ap.add_argument("--all", action="store_true", help="every project under datasets/ (not just PROJECTS)")
     ap.add_argument("--projects", help="comma-separated projects (instead of PROJECTS / --all)")
     ap.add_argument("--out", default=str(ROOT))
+    ap.add_argument("--config", choices=["all", "no-static-analysis", "types-null-live", "types-null-rules", "draft"], default="all",
+                    help="checker conditions (semadapt/mtypes/config.py): all on, types only (no static analyses, "
+                         "no refinement layer), or the draft")
+    ap.add_argument("--cache-dir", help="LLM response cache (default: llm_cache/ of the tree; a fresh "
+                    "directory makes every call new)")
+    ap.add_argument("--feedback", choices=["cores", "minset"], default="cores",
+                    help="after a rejected round: every core (cores), or the fewest slots that meet every "
+                         "core, each with one conflict (minset: report.minset_prompt)")
+    ap.add_argument("--jobs", type=int, default=32, help="projects checked in parallel per round")
     ap.add_argument("--history", action="store_true",
                     help="repair prompts also show every previous round (verdict, findings, changed slots)")
     a = ap.parse_args(argv)
+    config = {"all": None, "no-static-analysis": CheckerConfig.no_static_analysis(),
+              "types-null-live": CheckerConfig.types_with_null_live(),
+              "types-null-rules": CheckerConfig.types_with_null_live().replace(null_narrow_vars=True,
+                                                                             null_narrow_fields=True),
+              "draft": CheckerConfig.draft()}[a.config]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.fake:
@@ -303,7 +364,7 @@ def main(argv=None) -> int:
     else:
         key_from_secrets()
         cfg = LLMConfig("openai", MODEL, "OPENAI_API_KEY", batch=a.batch, poll_interval=60, max_wait=86400,
-                        cache_dir=str(Path(__file__).resolve().parents[2] / "llm_cache"))
+                        cache_dir=a.cache_dir or str(Path(__file__).resolve().parents[2] / "llm_cache"))
         client = make_client(cfg)
 
     sp = out / "state.json"
@@ -313,12 +374,13 @@ def main(argv=None) -> int:
         if a.all else a.projects.split(",") if a.projects else PROJECTS
     for p in projects:
         sources[p] = load(f"datasets/{p}")
-        funcs[p] = lower_source(sources[p])
+        funcs[p] = lower_source(sources[p], config=config)
         base[p] = full_context(p, sources[p]) + propose_prompt(funcs[p], sources[p].text, sources[p].skipped)
         st["projects"].setdefault(p, {"status": "pending", "next": base[p], "history": []})
         (out / p).mkdir(exist_ok=True)
         (out / p / "lowered.txt").write_text(lowered_text(funcs[p]) + "\n")
-    st.setdefault("checker", []).append({"started": time.strftime("%Y-%m-%d %H:%M:%S"), **checker_version()})
+    st.setdefault("checker", []).append({"started": time.strftime("%Y-%m-%d %H:%M:%S"), **checker_version(),
+                                         "config_off": config.off() if config else [], "feedback": a.feedback})
 
     def save():
         sp.write_text(json.dumps(st, indent=1))
@@ -365,6 +427,7 @@ def main(argv=None) -> int:
             save()
             print(f"round {k}: every request failed ({err}); stopping", flush=True)
             return 5
+        jobs = []
         for rid, resp in res_all.items():
             p = rid.split(":")[1]
             s, d = st["projects"][p], out / p
@@ -392,39 +455,42 @@ def main(argv=None) -> int:
                 # the slots of the conflicts)
                 entry["changed_slots"], entry["total_slots"] = churn(s["last_doc"], unpinned(doc))
             s["last_doc"] = unpinned(doc)
-            try:
-                text, js, res, pr, gen = check_proposal(funcs[p], doc, source=sources[p])
-            except Exception as e:  # noqa: BLE001 — record, never lose the round
-                entry.update(status="checker error", error=f"{type(e).__name__}: {e}")
+            jobs.append((p, doc, entry, changed))
+        # checking is the slow part (and the comparison under the full checker): one process per
+        # project, forked so that the workers share the lowered programs; results applied in order
+        _G.update(funcs=funcs, sources=sources, config=config, a=a)
+        if jobs:
+            import multiprocessing as mp
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=min(len(jobs), a.jobs), mp_context=mp.get_context("fork")) as ex:
+                outs = list(ex.map(_check_job, [(p, doc, k, ch) for p, doc, _, ch in jobs]))
+        else:
+            outs = []
+        for (p, doc, entry, changed), o in zip(jobs, outs):
+            s, d = st["projects"][p], out / p
+            if o["status"] == "checker error":
+                entry.update(status="checker error", error=o["error"])
                 s["history"].append(entry)
                 s["next"] = None
                 continue
-            (d / f"round{k}.report.txt").write_text(text)
-            try:
-                rec = check_record(funcs[p], doc, res, pr, gen, source=sources[p])
-                (d / f"round{k}.check.json").write_text(json.dumps(rec, indent=1, default=str, ensure_ascii=False))
-                entry["checker"] = rec["checker"]["hash"]
-                entry["hard_violated"] = rec["summary"]["hard_violated"]
-            except Exception as e:  # noqa: BLE001 — the record is extra; never lose the round over it
-                entry["record_error"] = f"{type(e).__name__}: {e}"
+            (d / f"round{k}.report.txt").write_text(o["text"])
+            if o.get("rec") is not None:
+                (d / f"round{k}.check.json").write_text(o["rec"])
+                entry["checker"], entry["hard_violated"] = o["rec_hash"], o["hard_violated"]
+            else:
+                entry["record_error"] = o["record_error"]
             if a.history:
-                s.setdefault("trail", []).append(trail_entry(k, res, pr, js, changed))
-            entry.update(status=res.status, cores=len(res.cores), errors=len(pr.errors),
-                         refine_conflicts=len(res.refine.conflicts) if getattr(res, "refine", None) else 0)
-            s["status"] = res.status
+                s.setdefault("trail", []).append(o["trail"])
+            if "status_all_on" in o:
+                entry["status_all_on"] = o["status_all_on"]
+            entry.update(status=o["status"], cores=o["cores"], errors=o["errors"], refine_conflicts=o["refine_conflicts"])
+            s["status"] = o["status"]
             s["history"].append(entry)
-            fb = feedback(res, pr, gen, unpinned(doc))
+            fb = o["fb"]
             s["free"] = None
-            # pin only after a checked (rejected) proposal: all of it outside the cores holds; an
-            # invalid one was never checked, so nothing of it is known to be right
-            if fb is not None and not a.no_pin and res.status == "rejected":
-                free_f, free_s = blamed(res, pr, doc, gen)
-                if free_f or free_s:
-                    s["free"] = [sorted(free_f), sorted(free_s)]
-                    fb += ("\n\nOnly these parts may change; everything else is fixed and any change to it is "
-                           "discarded:\n  functions: " + (", ".join(sorted(free_f)) or "(none)") +
-                           "\n  structs: " + (", ".join(sorted(free_s)) or "(none)"))
-                    entry["free"] = s["free"]
+            if o.get("free") is not None:
+                s["free"] = o["free"]
+                entry["free"] = s["free"]
             s["next"] = None if fb is None else base[p] + "\n\n# Checker feedback on your previous answer\n\n" + fb \
                 + (history_text(s.get("trail", [])) if a.history else "")
         st["handle"] = None

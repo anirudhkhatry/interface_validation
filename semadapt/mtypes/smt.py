@@ -19,6 +19,7 @@ from .core import (MigType, Side, c_convert, compat, concrete_bounds, counterexa
                    shape_mismatch, src_leaves, subtype_formula, subtype_verdict)
 from .rules import (Addr, Constraint, Derived, ElemAddr, Generated, LitRef, Proj, Proposal, Slot,
                     root_of, type_of_ref)
+from .config import current as _config
 
 
 @dataclass
@@ -223,11 +224,11 @@ def check(pr: Proposal, gen: Generated, timeout_ms: int = 20000) -> CheckResult:
         status = "rejected"
         drop = {l for l in labels if isinstance(track[l], Constraint)}
         active = [l for l in active if l not in drop]
-        if not cons:
+        if not cons or not _config().all_cores:
             break
     res = CheckResult(status, cores)
     res.soft = check_soft(pr, gen)
-    for c in gen.hard:
+    for c in (gen.hard if _config().as_obligation else ()):
         if c.rule == "Op":
             continue                     # names operand types, not a flow between them
         ta, tb = type_of(c.lhs, pr, gen), type_of(c.rhs, pr, gen)

@@ -1,0 +1,1860 @@
+# C source
+/* Environment model of the few OpenSSL entry points reached by the checked functions
+   (datasets/c-blind-rsa-signatures/NOTES.md, "CBMC back end (wave 3)"). Not part of the project:
+   listed first in migration.json `sources`, so both the cfront declaration pass and CBMC see it.
+
+   * EVP_MD handles: OpenSSL keeps the digest descriptors opaque; the model gives each of the three
+     digests used by BRSA one static descriptor carrying its identity (BRSAHashFunction order) and its
+     output size (EVP_MD_get_size: SHA-256 32, SHA-384 48, SHA-512 64 bytes, as in OpenSSL).
+   * OPENSSL_malloc / OPENSSL_free / OPENSSL_clear_free expand to CRYPTO_malloc / CRYPTO_free /
+     CRYPTO_clear_free: modelled as malloc / free / (zero, free), OpenSSL's default allocator. */
+#ifndef SA_OPENSSL_MODEL_H
+#define SA_OPENSSL_MODEL_H
+#ifdef __GNUC__   /* gcc, goto-cc, cbmc; cfront preprocesses with -U__GNUC__ */
+#include <stdlib.h>
+#include <string.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#else
+/* cfront strips #include lines: the OpenSSL type names the project uses */
+typedef unsigned long size_t;
+typedef struct evp_md_st EVP_MD;
+typedef struct evp_md_ctx_st EVP_MD_CTX;
+typedef struct evp_pkey_st EVP_PKEY;
+typedef struct bignum_st BIGNUM;
+typedef struct bignum_ctx BN_CTX;
+typedef struct bn_mont_ctx_st BN_MONT_CTX;
+typedef struct rsa_st RSA;
+typedef struct X509_algor_st X509_ALGOR;
+typedef struct asn1_string_st ASN1_STRING;
+typedef struct { unsigned int sa_opaque[28]; } SHA256_CTX;
+void *malloc(size_t n);
+void free(void *p);
+void *memset(void *p, int c, size_t n);
+#define ASN1_ITEM_rptr(ref) 0   /* OpenSSL macro taking a type name */
+#endif
+
+struct evp_md_st {
+    int sa_md_id;      /* 0 SHA-256, 1 SHA-384, 2 SHA-512 (BRSAHashFunction order) */
+    int sa_size;       /* digest size in bytes */
+};
+
+/* function-local statics: a file-scope `static const struct` would count as a mutable global for
+   the CBMC back end (cfront only treats integer constants as read-only) */
+const EVP_MD *EVP_sha256(void) { static const struct evp_md_st m = { 0, 32 }; return &m; }
+const EVP_MD *EVP_sha384(void) { static const struct evp_md_st m = { 1, 48 }; return &m; }
+const EVP_MD *EVP_sha512(void) { static const struct evp_md_st m = { 2, 64 }; return &m; }
+int EVP_MD_get_size(const EVP_MD *md) { return md->sa_size; }
+
+void *CRYPTO_malloc(size_t num, const char *file, int line) { return malloc(num); }
+void CRYPTO_free(void *ptr, const char *file, int line) { free(ptr); }
+void CRYPTO_clear_free(void *ptr, size_t num, const char *file, int line)
+{
+    if (ptr == 0)
+        return;
+    if (num)
+        memset(ptr, 0, num);
+    free(ptr);
+}
+#endif
+#ifndef blind_rsa_H
+#define blind_rsa_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+
+#define BRSA_DEFAULT_SALT_LENGTH ((size_t) -1)
+
+// Hash functions
+typedef enum BRSAHashFunction {
+    BRSA_SHA256,
+    BRSA_SHA384,
+    BRSA_SHA512,
+} BRSAHashFunction;
+
+// Context
+typedef struct BRSAContext {
+    const EVP_MD *evp_md;
+    size_t        salt_len;
+} BRSAContext;
+
+// Blind message to be signed
+typedef struct BRSABlindMessage {
+    uint8_t *blind_message;
+    size_t   blind_message_len;
+} BRSABlindMessage;
+
+// Secret blinding factor
+typedef struct BRSABlindingSecret {
+    uint8_t *secret;
+    size_t   secret_len;
+} BRSABlindingSecret;
+
+// RSA blind signature
+typedef struct BRSABlindSignature {
+    uint8_t *blind_sig;
+    size_t   blind_sig_len;
+} BRSABlindSignature;
+
+// RSA signature of an unblinded message
+typedef struct BRSASignature {
+    uint8_t *sig;
+    size_t   sig_len;
+} BRSASignature;
+
+// An RSA public key
+typedef struct BRSAPublicKey {
+    EVP_PKEY    *evp_pkey;
+    BN_MONT_CTX *mont_ctx;
+} BRSAPublicKey;
+
+// An RSA secret key
+typedef struct BRSASecretKey {
+    EVP_PKEY *evp_pkey;
+} BRSASecretKey;
+
+// A serialized representation of a key
+typedef struct BRSASerializedKey {
+    uint8_t *bytes;
+    size_t   bytes_len;
+} BRSASerializedKey;
+
+// A message randomizer ("noise" added before the message to be signed)
+typedef struct BRSAMessageRandomizer {
+    uint8_t noise[32];
+} BRSAMessageRandomizer;
+
+// Initialize a standard context for probabilistic padding (recommended for most applications)
+void brsa_context_init_default(BRSAContext *context) __attribute__((nonnull));
+
+// Initialize a context for deterministic padding
+void brsa_context_init_deterministic(BRSAContext *context) __attribute__((nonnull));
+
+// Initialize a context with custom parameters.
+// The salt length can be set to BRSA_DEFAULT_SALT_LENGTH to match the hash function output size
+int brsa_context_init_custom(BRSAContext *context, BRSAHashFunction hash_function, size_t salt_len)
+    __attribute__((nonnull));
+
+// Generate a new key pair, and put the key pair into `sk` and a key with the public information
+// only into `pk`
+int brsa_keypair_generate(BRSASecretKey *sk, BRSAPublicKey *pk, int modulus_bits)
+    __attribute__((nonnull(1)));
+
+// Import a DER-serialized secret key into `sk`
+int brsa_secretkey_import(BRSASecretKey *sk, const uint8_t *der, const size_t der_len)
+    __attribute__((nonnull));
+
+// Export a secret key into a DER representation and put the result into `serialized`
+int brsa_secretkey_export(BRSASerializedKey *serialized, const BRSASecretKey *sk)
+    __attribute__((nonnull));
+
+// Import a DER-serialized public key into `pk`
+int brsa_publickey_import(BRSAPublicKey *pk, const uint8_t *der, const size_t der_len)
+    __attribute__((nonnull));
+
+// Export a public key into a DER representation, and put the result into `serialized`
+int brsa_publickey_export(BRSASerializedKey *serialized, const BRSAPublicKey *pk)
+    __attribute__((nonnull));
+
+// Recover a public key from a secret key
+int brsa_publickey_recover(BRSAPublicKey *pk, const BRSASecretKey *sk) __attribute__((nonnull));
+
+// Put the SubjectPublicKeyInfo for the public key into `spki`
+int brsa_publickey_export_spki(const BRSAContext *context, BRSASerializedKey *spki,
+                               const BRSAPublicKey *pk) __attribute__((nonnull));
+
+// Import a public key encoded as SPKI.
+int brsa_publickey_import_spki(const BRSAContext *context, BRSAPublicKey *pk, const uint8_t *spki,
+                               const size_t spki_len) __attribute__((nonnull));
+
+// Return an identifier for a public key.
+// Up to `id_len` bytes will be stored into `id`.
+int brsa_publickey_id(const BRSAContext *context, uint8_t *id, size_t id_len,
+                      const BRSAPublicKey *pk) __attribute__((nonnull));
+
+// Free the internal structures of a secret key
+void brsa_secretkey_deinit(BRSASecretKey *sk);
+
+// Free the internal structures of a public key
+void brsa_publickey_deinit(BRSAPublicKey *pk);
+
+// Free thel internal structures of a serialized key
+void brsa_serializedkey_deinit(BRSASerializedKey *serialized);
+
+// Free the internal structures of a blind message
+void brsa_blind_message_deinit(BRSABlindMessage *blind_message);
+
+// Free the internal structures of a secret blinding factor
+void brsa_blinding_secret_deinit(BRSABlindingSecret *secret);
+
+// Free the internal structures of a blind signature
+void brsa_blind_signature_deinit(BRSABlindSignature *blind_sig);
+
+// Free the internal structures of a signature
+void brsa_signature_deinit(BRSASignature *blind_sig);
+
+// Generate a random message of length `msg_len`, blind it using the public
+// key `pk` and put the serialized blind message into `blind_message`, as well as
+// the secret blinding factor into `secret`
+int brsa_blind_message_generate(const BRSAContext *context, BRSABlindMessage *blind_message,
+                                uint8_t *msg, size_t msg_len, BRSABlindingSecret *secret,
+                                BRSAPublicKey *pk) __attribute__((nonnull));
+
+// Blind a message `msg` of length `msg_len` bytes, using the public RSA key
+// `pk`, and put the serialized blind message into `blind_message`, as well as
+// the secret blinding factor into `secret`
+int brsa_blind(const BRSAContext *context, BRSABlindMessage *blind_message,
+               BRSABlindingSecret *secret, BRSAMessageRandomizer *msg_randomizer, BRSAPublicKey *pk,
+               const uint8_t *msg, size_t msg_len) __attribute__((nonnull(1, 2, 3, 5, 6)));
+
+// Compute a signature for a blind message `blind_message` of
+// length `blind_message_len` bytes using a key pair `sk`, and put the
+// serialized signature into `blind_sig`
+int brsa_blind_sign(const BRSAContext *context, BRSABlindSignature *blind_sig, BRSASecretKey *sk,
+                    const BRSABlindMessage *blind_message) __attribute__((nonnull));
+
+// Compute a signature for a message `msg` given the signature `blind(msg, secret)`.
+// The signature of `msg` is put into `sig`. Note that before returning, the function
+// automatically verifies that the new signature is valid for the given public key.
+int brsa_finalize(const BRSAContext *context, BRSASignature *sig,
+                  const BRSABlindSignature *blind_sig, const BRSABlindingSecret *secret_,
+                  const BRSAMessageRandomizer *msg_randomizer, BRSAPublicKey *pk,
+                  const uint8_t *msg, size_t msg_len) __attribute__((nonnull(1, 2, 3, 4, 6, 7)));
+
+// Verify a non-blind signature `sig` for a message `msg` of length `msg_len` using the public key
+// `pk`. The function returns `0` if the signature if valid, and `-1` on error.
+int brsa_verify(const BRSAContext *context, const BRSASignature *sig, BRSAPublicKey *pk,
+                const BRSAMessageRandomizer *msg_randomizer, const uint8_t *msg, size_t msg_len)
+    __attribute__((nonnull(1, 2, 3, 5))) __attribute__((warn_unused_result));
+
+#ifdef __cplusplus
+}
+#endif
+#endif
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef OPENSSL_API_COMPAT
+#    define OPENSSL_API_COMPAT 10100
+#endif
+
+#include <openssl/bn.h>
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
+
+
+
+#ifndef OPENSSL_IS_BORINGSSL
+#    define BN_bn2bin_padded(OUT, LEN, IN) (BN_bn2binpad((IN), (OUT), (LEN)) == (size_t) (LEN))
+#endif
+
+#define MIN_MODULUS_BITS      2048
+#define MAX_MODULUS_BITS      4096
+#define MAX_SERIALIZED_PK_LEN 1000
+
+#define MAX_HASH_DIGEST_LENGTH EVP_MAX_MD_SIZE
+
+static int
+_rsa_bits(const EVP_PKEY *evp_pkey)
+{
+#if OPENSSL_VERSION_MAJOR >= 3
+    return EVP_PKEY_get_bits(evp_pkey);
+#else
+    return RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));
+#endif
+}
+
+static size_t
+_rsa_size(const EVP_PKEY *evp_pkey)
+{
+#if OPENSSL_VERSION_MAJOR >= 3
+    return EVP_PKEY_get_size(evp_pkey);
+#else
+    return (size_t) RSA_size(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));
+#endif
+}
+
+static BIGNUM *
+_rsa_n(const EVP_PKEY *evp_pkey)
+{
+#if OPENSSL_VERSION_MAJOR >= 3
+    BIGNUM *bn = NULL;
+    EVP_PKEY_get_bn_param(evp_pkey, "n", &bn);
+    return bn;
+#else
+    return BN_dup(RSA_get0_n(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));
+#endif
+}
+
+static BIGNUM *
+_rsa_e(const EVP_PKEY *evp_pkey)
+{
+#if OPENSSL_VERSION_MAJOR >= 3
+    BIGNUM *bn = NULL;
+    EVP_PKEY_get_bn_param(evp_pkey, "e", &bn);
+    return bn;
+#else
+    return BN_dup(RSA_get0_e(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));
+#endif
+}
+
+static BN_MONT_CTX *
+new_mont_domain(const BIGNUM *n)
+{
+    BN_MONT_CTX *mont_ctx = BN_MONT_CTX_new();
+    if (mont_ctx == NULL) {
+        return NULL;
+    }
+    BN_CTX *bn_ctx = BN_CTX_new();
+    if (bn_ctx == NULL) {
+        return NULL;
+    }
+    BN_CTX_start(bn_ctx);
+    const int ret = BN_MONT_CTX_set(mont_ctx, n, bn_ctx);
+    if (ret != ERR_LIB_NONE) {
+        mont_ctx = NULL;
+    }
+    BN_CTX_end(bn_ctx);
+    BN_CTX_free(bn_ctx);
+
+    return mont_ctx;
+}
+
+void
+brsa_context_init_default(BRSAContext *context)
+{
+    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);
+}
+
+void
+brsa_context_init_deterministic(BRSAContext *context)
+{
+    brsa_context_init_custom(context, BRSA_SHA384, 0);
+}
+
+int
+brsa_context_init_custom(BRSAContext *context, BRSAHashFunction hash_function, size_t salt_len)
+{
+    const EVP_MD *evp_md;
+
+    switch (hash_function) {
+    case BRSA_SHA256:
+        evp_md = EVP_sha256();
+        break;
+    case BRSA_SHA384:
+        evp_md = EVP_sha384();
+        break;
+    case BRSA_SHA512:
+        evp_md = EVP_sha512();
+        break;
+    default:
+        return -1;
+    }
+    context->evp_md = evp_md;
+    if (salt_len == BRSA_DEFAULT_SALT_LENGTH) {
+        context->salt_len = (size_t) EVP_MD_size(evp_md);
+    } else {
+        context->salt_len = salt_len;
+    }
+    return 0;
+}
+
+int
+brsa_publickey_recover(BRSAPublicKey *pk, const BRSASecretKey *sk)
+{
+    BRSASerializedKey serialized = { .bytes = NULL, .bytes_len = 0 };
+
+    int ret = i2d_PublicKey(sk->evp_pkey, &serialized.bytes);
+    if (ret <= 0) {
+        return -1;
+    }
+    serialized.bytes_len = (size_t) ret;
+
+    ret = brsa_publickey_import(pk, serialized.bytes, serialized.bytes_len);
+    brsa_serializedkey_deinit(&serialized);
+
+    return ret;
+}
+
+int
+brsa_keypair_generate(BRSASecretKey *sk, BRSAPublicKey *pk, int modulus_bits)
+{
+    sk->evp_pkey = NULL;
+
+    if (pk != NULL) {
+        pk->evp_pkey = NULL;
+        pk->mont_ctx = NULL;
+    }
+
+    RSA *rsa = RSA_new();
+    if (rsa == NULL) {
+        return -1;
+    }
+
+    BIGNUM *e = BN_new();
+    if (e == NULL) {
+        RSA_free(rsa);
+        return -1;
+    }
+    BN_set_word(e, RSA_F4);
+    if (RSA_generate_key_ex(rsa, modulus_bits, e, NULL) != ERR_LIB_NONE) {
+        RSA_free(rsa);
+        BN_free(e);
+        return -1;
+    }
+    BN_free(e);
+
+    if ((sk->evp_pkey = EVP_PKEY_new()) == NULL) {
+        RSA_free(rsa);
+        return -1;
+    }
+    EVP_PKEY_assign(sk->evp_pkey, EVP_PKEY_RSA, rsa);
+
+    if (pk != NULL) {
+        return brsa_publickey_recover(pk, sk);
+    }
+    return 0;
+}
+
+int
+brsa_secretkey_import(BRSASecretKey *sk, const uint8_t *der, const size_t der_len)
+{
+    const uint8_t *der_ = der;
+
+    sk->evp_pkey = NULL;
+    if (der_len > LONG_MAX) {
+        return -1;
+    }
+    if (d2i_PrivateKey(EVP_PKEY_RSA, &sk->evp_pkey, &der_, (long) der_len) == NULL) {
+        return -1;
+    }
+    return 0;
+}
+
+int
+brsa_secretkey_export(BRSASerializedKey *serialized, const BRSASecretKey *sk)
+{
+    serialized->bytes = NULL;
+
+    const int ret = i2d_PrivateKey(sk->evp_pkey, &serialized->bytes);
+    if (ret <= 0) {
+        return -1;
+    }
+    serialized->bytes_len = (size_t) ret;
+
+    return 0;
+}
+
+static int
+_rsa_parameters_check(const EVP_PKEY *evp_pkey)
+{
+    const int modulus_bits = _rsa_bits(evp_pkey);
+
+    if (modulus_bits < MIN_MODULUS_BITS) {
+        ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DIGEST_TOO_BIG_FOR_RSA_KEY, __FILE__, __LINE__);
+        return -1;
+    }
+    if (modulus_bits > MAX_MODULUS_BITS) {
+        ERR_put_error(ERR_LIB_RSA, 0, RSA_R_MODULUS_TOO_LARGE, __FILE__, __LINE__);
+        return -1;
+    }
+
+    BIGNUM *e3 = BN_new();
+    if (e3 == NULL) {
+        return -1;
+    }
+    BIGNUM *ef4 = BN_new();
+    if (ef4 == NULL) {
+        BN_free(e3);
+        return -1;
+    }
+    BN_set_word(e3, RSA_3);
+    BN_set_word(ef4, RSA_F4);
+    int ret = -1;
+
+    BIGNUM *e = _rsa_e(evp_pkey);
+    if (e != NULL && (BN_cmp(e, e3) == 0 || BN_cmp(e, ef4) == 0)) {
+        ret = 0;
+    }
+    BN_free(e);
+    BN_free(ef4);
+    BN_free(e3);
+
+    return ret;
+}
+
+int
+brsa_publickey_import(BRSAPublicKey *pk, const uint8_t *der, const size_t der_len)
+{
+    const uint8_t *der_ = der;
+
+    pk->evp_pkey = NULL;
+    pk->mont_ctx = NULL;
+    if (der_len > MAX_SERIALIZED_PK_LEN) {
+        return -1;
+    }
+    if (d2i_PublicKey(EVP_PKEY_RSA, &pk->evp_pkey, &der_, (long) der_len) == NULL) {
+        return -1;
+    }
+    pk->mont_ctx = NULL;
+    if (pk->evp_pkey == NULL) {
+        brsa_publickey_deinit(pk);
+        return -1;
+    }
+    if (_rsa_parameters_check(pk->evp_pkey) != 0) {
+        brsa_publickey_deinit(pk);
+        return -1;
+    }
+    BIGNUM *n = _rsa_n(pk->evp_pkey);
+    if (n == NULL) {
+        brsa_publickey_deinit(pk);
+        return -1;
+    }
+    pk->mont_ctx = new_mont_domain(n);
+    BN_free(n);
+    if (pk->mont_ctx == NULL) {
+        brsa_publickey_deinit(pk);
+        return -1;
+    }
+    return 0;
+}
+
+int
+brsa_publickey_export(BRSASerializedKey *serialized, const BRSAPublicKey *pk)
+{
+    serialized->bytes     = NULL;
+    serialized->bytes_len = 0;
+
+    const int ret = i2d_PublicKey(pk->evp_pkey, &serialized->bytes);
+    if (ret <= 0) {
+        return -1;
+    }
+    serialized->bytes_len = (size_t) ret;
+
+    return 0;
+}
+
+void
+brsa_secretkey_deinit(BRSASecretKey *sk)
+{
+    EVP_PKEY_free(sk->evp_pkey);
+    sk->evp_pkey = NULL;
+}
+
+void
+brsa_publickey_deinit(BRSAPublicKey *pk)
+{
+    EVP_PKEY_free(pk->evp_pkey);
+    pk->evp_pkey = NULL;
+    BN_MONT_CTX_free(pk->mont_ctx);
+    pk->mont_ctx = NULL;
+}
+
+void
+brsa_serializedkey_deinit(BRSASerializedKey *serialized)
+{
+    OPENSSL_clear_free(serialized->bytes, serialized->bytes_len);
+    serialized->bytes = NULL;
+}
+
+void
+brsa_blind_message_deinit(BRSABlindMessage *blind_message)
+{
+    OPENSSL_clear_free(blind_message->blind_message, blind_message->blind_message_len);
+    blind_message->blind_message = NULL;
+}
+
+static int
+brsa_blind_message_init(BRSABlindMessage *blind_message, size_t modulus_bytes)
+{
+    blind_message->blind_message_len = modulus_bytes;
+    if ((blind_message->blind_message = OPENSSL_malloc(blind_message->blind_message_len)) == NULL) {
+        brsa_blind_message_deinit(blind_message);
+        return -1;
+    }
+    return 0;
+}
+
+void
+brsa_blinding_secret_deinit(BRSABlindingSecret *secret)
+{
+    OPENSSL_clear_free(secret->secret, secret->secret_len);
+    secret->secret = NULL;
+}
+
+static int
+brsa_blinding_secret_init(BRSABlindingSecret *secret, size_t modulus_bytes)
+{
+    secret->secret_len = modulus_bytes;
+    if ((secret->secret = OPENSSL_malloc(secret->secret_len)) == NULL) {
+        brsa_blinding_secret_deinit(secret);
+        return -1;
+    }
+    return 0;
+}
+
+void
+brsa_blind_signature_deinit(BRSABlindSignature *blind_sig)
+{
+    OPENSSL_free(blind_sig->blind_sig);
+    blind_sig->blind_sig = NULL;
+}
+
+static int
+brsa_blind_signature_init(BRSABlindSignature *blind_sig, size_t blind_sig_len)
+{
+    blind_sig->blind_sig_len = blind_sig_len;
+    if ((blind_sig->blind_sig = OPENSSL_malloc(blind_sig->blind_sig_len)) == NULL) {
+        brsa_blind_signature_deinit(blind_sig);
+        return -1;
+    }
+    return 0;
+}
+
+void
+brsa_signature_deinit(BRSASignature *sig)
+{
+    OPENSSL_free(sig->sig);
+    sig->sig = NULL;
+}
+
+static int
+brsa_signature_init(BRSASignature *sig, size_t sig_len)
+{
+    sig->sig_len = sig_len;
+    if ((sig->sig = OPENSSL_malloc(sig->sig_len)) == NULL) {
+        brsa_signature_deinit(sig);
+        return -1;
+    }
+    return 0;
+}
+
+static int
+_hash(const EVP_MD *evp_md, const BRSAMessageRandomizer *prefix, uint8_t *msg_hash,
+      const size_t msg_hash_len, const uint8_t *msg, const size_t msg_len)
+{
+    EVP_MD_CTX *hash_ctx;
+
+    if (msg_hash_len < (size_t) EVP_MD_size(evp_md)) {
+        return -1;
+    }
+    if ((hash_ctx = EVP_MD_CTX_new()) == NULL) {
+        return -1;
+    }
+    int ret = -1;
+    do {
+        if (EVP_DigestInit(hash_ctx, evp_md) != ERR_LIB_NONE) {
+            break;
+        }
+        if (prefix != NULL && EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE) {
+            break;
+        }
+        if (EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE ||
+            EVP_DigestFinal_ex(hash_ctx, msg_hash, NULL) != ERR_LIB_NONE) {
+            break;
+        }
+        ret = 0;
+    } while (0);
+    EVP_MD_CTX_free(hash_ctx);
+
+    return ret;
+}
+
+static int
+_blind(BRSABlindMessage *blind_message, BRSABlindingSecret *secret_, BRSAPublicKey *pk,
+       BN_CTX *bn_ctx, const uint8_t *padded, size_t padded_len)
+{
+    BIGNUM *m = BN_CTX_get(bn_ctx);
+    if (BN_bin2bn(padded, padded_len, m) == NULL) {
+        return -1;
+    }
+    BIGNUM *n = _rsa_n(pk->evp_pkey);
+    if (n == NULL) {
+        return -1;
+    }
+
+    // Check that gcd(m, n) == 1
+    BIGNUM *gcd = BN_CTX_get(bn_ctx);
+    if (gcd == NULL) {
+        BN_free(n);
+        return -1;
+    }
+    BN_gcd(gcd, m, n, bn_ctx);
+    if (BN_is_one(gcd) == 0) {
+        BN_free(n);
+        return -1;
+    }
+
+    // Compute a blind factor and its inverse
+
+    BIGNUM *secret_inv = BN_CTX_get(bn_ctx);
+    BIGNUM *secret     = BN_CTX_get(bn_ctx);
+    if (secret_inv == NULL || secret == NULL) {
+        BN_free(n);
+        return -1;
+    }
+    do {
+        if (BN_rand_range(secret_inv, n) != ERR_LIB_NONE) {
+            BN_free(n);
+            return -1;
+        }
+    } while (BN_is_one(secret_inv) || BN_mod_inverse(secret, secret_inv, n, bn_ctx) == NULL);
+
+    // Blind the message
+
+    BIGNUM *x       = BN_CTX_get(bn_ctx);
+    BIGNUM *blind_m = BN_CTX_get(bn_ctx);
+    if (x == NULL || blind_m == NULL) {
+        BN_free(n);
+        return -1;
+    }
+    BIGNUM *e = _rsa_e(pk->evp_pkey);
+    if (e == NULL) {
+        BN_free(n);
+        return -1;
+    }
+    if (BN_mod_exp_mont(x, secret_inv, e, n, bn_ctx, pk->mont_ctx) != ERR_LIB_NONE) {
+        BN_free(e);
+        BN_free(n);
+        return -1;
+    }
+    BN_free(e);
+    BN_clear(secret_inv);
+    if (BN_mod_mul(blind_m, m, x, n, bn_ctx) != ERR_LIB_NONE) {
+        BN_free(n);
+        return -1;
+    }
+    BN_free(n);
+
+    // Serialize the blind message
+
+    const size_t modulus_bytes = _rsa_size(pk->evp_pkey);
+    if (brsa_blind_message_init(blind_message, modulus_bytes) != 0) {
+        return -1;
+    }
+    if (brsa_blinding_secret_init(secret_, modulus_bytes) != 0) {
+        return -1;
+    }
+    if (BN_bn2bin_padded(blind_message->blind_message, (int) blind_message->blind_message_len,
+                         blind_m) != ERR_LIB_NONE) {
+        return -1;
+    }
+    if (BN_bn2bin_padded(secret_->secret, (int) secret_->secret_len, secret) != ERR_LIB_NONE) {
+        return -1;
+    }
+    return 0;
+}
+
+static int
+_check_canonical(const BRSASecretKey *sk, const BRSABlindMessage *blind_message)
+{
+    const EVP_PKEY *evp_pkey      = sk->evp_pkey;
+    const size_t    modulus_bytes = _rsa_size(evp_pkey);
+    if (blind_message->blind_message_len != modulus_bytes) {
+        ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);
+        return -1;
+    }
+
+    BIGNUM        *n;
+    unsigned char *n_s;
+    if ((n = _rsa_n(evp_pkey)) == NULL) {
+        return -1;
+    }
+    if ((n_s = OPENSSL_malloc(modulus_bytes)) == NULL) {
+        BN_free(n);
+        return -1;
+    }
+    if (BN_bn2bin_padded(n_s, (int) modulus_bytes, n) != ERR_LIB_NONE) {
+        OPENSSL_free(n_s);
+        BN_free(n);
+        return -1;
+    }
+    BN_free(n);
+    size_t i;
+    for (i = 0; i < modulus_bytes; i++) {
+        const uint8_t a = blind_message->blind_message[i];
+        const uint8_t b = n_s[i];
+        if (a < b) {
+            break;
+        }
+        if (a > b || i + 1 == modulus_bytes) {
+            OPENSSL_free(n_s);
+            ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);
+            return -1;
+        }
+    }
+    OPENSSL_free(n_s);
+    return 0;
+}
+
+int
+brsa_blind(const BRSAContext *context, BRSABlindMessage *blind_message, BRSABlindingSecret *secret,
+           BRSAMessageRandomizer *msg_randomizer, BRSAPublicKey *pk, const uint8_t *msg,
+           size_t msg_len)
+{
+    if (_rsa_parameters_check(pk->evp_pkey) != 0) {
+        return -1;
+    }
+    const size_t modulus_bytes = _rsa_size(pk->evp_pkey);
+
+    // Compute H(msg)
+
+    if (msg_randomizer != NULL) {
+        if (RAND_bytes(msg_randomizer->noise, sizeof msg_randomizer->noise) != ERR_LIB_NONE) {
+            return -1;
+        }
+    }
+
+    uint8_t msg_hash[MAX_HASH_DIGEST_LENGTH];
+    if (_hash(context->evp_md, msg_randomizer, msg_hash, sizeof msg_hash, msg, msg_len) != 0) {
+        return -1;
+    }
+
+    // PSS-MGF1 padding
+
+    const size_t padded_len = modulus_bytes;
+    uint8_t     *padded     = OPENSSL_malloc(padded_len);
+    if (padded == NULL) {
+        return -1;
+    }
+
+    const EVP_MD *evp_md = context->evp_md;
+    if (RSA_padding_add_PKCS1_PSS_mgf1((RSA *) EVP_PKEY_get0_RSA(pk->evp_pkey), padded, msg_hash,
+                                       evp_md, evp_md, context->salt_len) != ERR_LIB_NONE) {
+        return -1;
+    }
+    OPENSSL_cleanse(msg_hash, sizeof msg_hash);
+
+    // Blind the padded message
+
+    BN_CTX *bn_ctx = BN_CTX_new();
+    if (bn_ctx == NULL) {
+        return -1;
+    }
+    BN_CTX_start(bn_ctx);
+
+    const int ret = _blind(blind_message, secret, pk, bn_ctx, padded, padded_len);
+
+    BN_CTX_end(bn_ctx);
+    BN_CTX_free(bn_ctx);
+    OPENSSL_clear_free(padded, padded_len);
+
+    return ret;
+}
+
+int
+brsa_blind_message_generate(const BRSAContext *context, BRSABlindMessage *blind_message,
+                            uint8_t *msg, size_t msg_len, BRSABlindingSecret *secret,
+                            BRSAPublicKey *pk)
+{
+    if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {
+        return -1;
+    }
+    return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);
+}
+
+int
+brsa_blind_sign(const BRSAContext *context, BRSABlindSignature *blind_sig, BRSASecretKey *sk,
+                const BRSABlindMessage *blind_message)
+{
+    (void) context;
+
+    if (_rsa_parameters_check(sk->evp_pkey) != 0) {
+        return -1;
+    }
+    if (_check_canonical(sk, blind_message) != 0) {
+        return -1;
+    }
+
+    if (brsa_blind_signature_init(blind_sig, _rsa_size(sk->evp_pkey)) != 0) {
+        return -1;
+    }
+    if (RSA_private_encrypt(blind_sig->blind_sig_len, blind_message->blind_message,
+                            blind_sig->blind_sig, (RSA *) EVP_PKEY_get0_RSA(sk->evp_pkey),
+                            RSA_NO_PADDING) < 0) {
+        brsa_blind_signature_deinit(blind_sig);
+        return -1;
+    }
+    return 0;
+}
+
+static int
+rsassa_pss_verify(const BRSAContext *context, const BRSASignature *sig, BRSAPublicKey *pk,
+                  const BRSAMessageRandomizer *msg_randomizer, const uint8_t *msg,
+                  const size_t msg_len)
+{
+    const size_t modulus_bytes = _rsa_size(pk->evp_pkey);
+    if (sig->sig_len != modulus_bytes) {
+        ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);
+        return -1;
+    }
+
+    uint8_t msg_hash[MAX_HASH_DIGEST_LENGTH];
+    if (_hash(context->evp_md, msg_randomizer, msg_hash, sizeof msg_hash, msg, msg_len) != 0) {
+        return -1;
+    }
+
+    const size_t em_len = sig->sig_len;
+    uint8_t     *em     = OPENSSL_malloc(em_len);
+    if (em == NULL) {
+        return -1;
+    }
+
+    if (RSA_public_decrypt(sig->sig_len, sig->sig, em, (RSA *) EVP_PKEY_get0_RSA(pk->evp_pkey),
+                           RSA_NO_PADDING) < 0) {
+        OPENSSL_free(em);
+        return -1;
+    }
+
+    const EVP_MD *evp_md = context->evp_md;
+    if (RSA_verify_PKCS1_PSS_mgf1((RSA *) EVP_PKEY_get0_RSA(pk->evp_pkey), msg_hash, evp_md, evp_md,
+                                  em, context->salt_len) != ERR_LIB_NONE) {
+        OPENSSL_free(em);
+        return -1;
+    }
+    OPENSSL_free(em);
+    return 0;
+}
+
+static int
+_finalize(const BRSAContext *context, BRSASignature *sig, const BRSABlindSignature *blind_sig,
+          const BRSABlindingSecret *secret_, const BRSAMessageRandomizer *msg_randomizer,
+          BRSAPublicKey *pk, BN_CTX *bn_ctx, const uint8_t *msg, size_t msg_len)
+{
+    BIGNUM *secret  = BN_CTX_get(bn_ctx);
+    BIGNUM *blind_z = BN_CTX_get(bn_ctx);
+    BIGNUM *z       = BN_CTX_get(bn_ctx);
+    if (secret == NULL || blind_z == NULL || z == NULL) {
+        return -1;
+    }
+    if (BN_bin2bn(secret_->secret, secret_->secret_len, secret) == NULL) {
+        return -1;
+    }
+    if (BN_bin2bn(blind_sig->blind_sig, blind_sig->blind_sig_len, blind_z) == NULL) {
+        return -1;
+    }
+
+    BIGNUM *n = _rsa_n(pk->evp_pkey);
+    if (n == NULL) {
+        return -1;
+    }
+    if (BN_mod_mul(z, blind_z, secret, n, bn_ctx) != ERR_LIB_NONE) {
+        BN_free(n);
+        return -1;
+    }
+    BN_free(n);
+
+    if (brsa_signature_init(sig, _rsa_size(pk->evp_pkey)) != 0) {
+        return -1;
+    }
+    if (BN_bn2bin_padded(sig->sig, (int) sig->sig_len, z) != ERR_LIB_NONE) {
+        brsa_signature_deinit(sig);
+        return -1;
+    }
+    if (rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len) != 0) {
+        brsa_signature_deinit(sig);
+        return -1;
+    }
+    return 0;
+}
+
+int
+brsa_finalize(const BRSAContext *context, BRSASignature *sig, const BRSABlindSignature *blind_sig,
+              const BRSABlindingSecret *secret, const BRSAMessageRandomizer *msg_randomizer,
+              BRSAPublicKey *pk, const uint8_t *msg, size_t msg_len)
+{
+    if (_rsa_parameters_check(pk->evp_pkey) != 0) {
+        return -1;
+    }
+    const size_t modulus_bytes = _rsa_size(pk->evp_pkey);
+    if (blind_sig->blind_sig_len != modulus_bytes || secret->secret_len != modulus_bytes) {
+        ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);
+        return -1;
+    }
+
+    BN_CTX *bn_ctx = BN_CTX_new();
+    if (bn_ctx == NULL) {
+        return -1;
+    }
+    BN_CTX_start(bn_ctx);
+
+    const int ret =
+        _finalize(context, sig, blind_sig, secret, msg_randomizer, pk, bn_ctx, msg, msg_len);
+
+    BN_CTX_end(bn_ctx);
+    BN_CTX_free(bn_ctx);
+
+    return ret;
+}
+
+int
+brsa_verify(const BRSAContext *context, const BRSASignature *sig, BRSAPublicKey *pk,
+            const BRSAMessageRandomizer *msg_randomizer, const uint8_t *msg, size_t msg_len)
+{
+    return rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len);
+}
+
+static const unsigned char rsassa_pss_s_template[] = {
+// clang-format off
+        #define SEQ 0x30
+        #define EXT 0x80
+        #define CON 0xa0
+        #define INT 0x02
+        #define BIT 0x03
+        #define OBJ 0x06
+
+        SEQ, EXT | 2, 0, 0, // container length - offset 2
+            SEQ, 61, // Algorithm sequence
+                OBJ, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, // Signature algorithm (RSASSA-PSS)
+                SEQ, 48, // RSASSA-PSS parameters sequence
+                    CON | 0, 2 + 2 + 9,
+                    SEQ, 2 + 9, OBJ, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Hash function - offset 21
+
+                    CON | 1, 2 + 24,
+                    SEQ, 24, OBJ, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, // Padding function (MGF1) and parameters
+                        SEQ, 2 + 9, OBJ, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, // MGF1 hash function - offset 49
+
+                    CON | 2, 2 + 1, INT, 1, 0, // Salt length - offset 66
+            BIT, EXT | 2, 0, 0, // Public key length - Bit string - offset 69
+                0 // No partial bytes
+    }; // clang-format on
+
+int
+brsa_publickey_export_spki(const BRSAContext *context, BRSASerializedKey *spki,
+                           const BRSAPublicKey *pk)
+{
+    spki->bytes     = NULL;
+    spki->bytes_len = 0;
+
+    BRSASerializedKey spki_raw = {
+        .bytes     = NULL,
+        .bytes_len = 0,
+    };
+    int ret = i2d_PublicKey(pk->evp_pkey, &spki_raw.bytes);
+    if (ret <= 0) {
+        return -1;
+    }
+    spki_raw.bytes_len = (size_t) ret;
+
+    const size_t   template_len  = sizeof rsassa_pss_s_template;
+    const size_t   container_len = template_len - 4 + spki_raw.bytes_len;
+    unsigned char *spki_bytes    = OPENSSL_malloc(template_len + spki_raw.bytes_len);
+    if (spki_bytes == NULL) {
+        brsa_serializedkey_deinit(&spki_raw);
+        return -1;
+    }
+    memcpy(spki_bytes, rsassa_pss_s_template, template_len);
+    memcpy(&spki_bytes[template_len], spki_raw.bytes, spki_raw.bytes_len);
+    spki_bytes[2]  = (unsigned char) (container_len >> 8);
+    spki_bytes[3]  = (unsigned char) (container_len & 0xff);
+    spki_bytes[66] = (unsigned char) (context->salt_len & 0xff);
+    spki_bytes[69] = (unsigned char) ((1 + spki_raw.bytes_len) >> 8);
+    spki_bytes[70] = (unsigned char) ((1 + spki_raw.bytes_len) & 0xff);
+    brsa_serializedkey_deinit(&spki_raw);
+
+    X509_ALGOR *algor_mgf1 = X509_ALGOR_new();
+    if (algor_mgf1 == NULL) {
+        OPENSSL_free(spki_bytes);
+        return -1;
+    }
+    X509_ALGOR_set_md(algor_mgf1, context->evp_md);
+    ASN1_STRING *algor_mgf1_s = ASN1_STRING_new();
+    if (algor_mgf1_s == NULL) {
+        OPENSSL_free(spki_bytes);
+        X509_ALGOR_free(algor_mgf1);
+        return -1;
+    }
+    ASN1_item_pack(algor_mgf1, ASN1_ITEM_rptr(X509_ALGOR), &algor_mgf1_s);
+    X509_ALGOR_free(algor_mgf1);
+
+    unsigned char        mgf1_s_data[2 + 2 + 9];
+    const unsigned char *alg_data = ASN1_STRING_get0_data(algor_mgf1_s);
+    if (ASN1_STRING_length(algor_mgf1_s) == sizeof mgf1_s_data) {
+        memcpy(mgf1_s_data, alg_data, sizeof mgf1_s_data);
+    } else if (ASN1_STRING_length(algor_mgf1_s) == sizeof mgf1_s_data + 2) { // Trim NULL
+        if (alg_data[1] != sizeof mgf1_s_data || alg_data[3] != 9 ||
+            alg_data[sizeof mgf1_s_data] != 5 || alg_data[1 + sizeof mgf1_s_data] != 0) {
+            OPENSSL_free(spki_bytes);
+            ASN1_STRING_free(algor_mgf1_s);
+            return -1;
+        }
+        memcpy(mgf1_s_data, alg_data, sizeof mgf1_s_data);
+        mgf1_s_data[1] -= 2;
+    } else {
+        OPENSSL_free(spki_bytes);
+        ASN1_STRING_free(algor_mgf1_s);
+        return -1;
+    }
+    memcpy(&spki_bytes[21], mgf1_s_data, sizeof mgf1_s_data);
+    memcpy(&spki_bytes[49], mgf1_s_data, sizeof mgf1_s_data);
+    ASN1_STRING_free(algor_mgf1_s);
+
+    spki->bytes     = spki_bytes;
+    spki->bytes_len = template_len + spki_raw.bytes_len;
+
+    return 0;
+}
+
+int
+brsa_publickey_import_spki(const BRSAContext *context, BRSAPublicKey *pk, const uint8_t *spki,
+                           const size_t spki_len)
+{
+    (void) context;
+
+    const size_t template_len = sizeof rsassa_pss_s_template;
+    if (spki_len > MAX_SERIALIZED_PK_LEN || spki_len <= template_len) {
+        return -1;
+    }
+    if (memcmp(&rsassa_pss_s_template[6], &spki[6], 18 - 6) != 0) {
+        return -1;
+    }
+    const size_t alg_len = spki[5];
+    if (spki_len <= alg_len + 11) {
+        return -1;
+    }
+    return brsa_publickey_import(pk, &spki[alg_len + 11], spki_len - alg_len - 11);
+}
+
+int
+brsa_publickey_id(const BRSAContext *context, uint8_t *id, size_t id_len, const BRSAPublicKey *pk)
+{
+    BRSASerializedKey spki;
+
+    if (brsa_publickey_export_spki(context, &spki, pk) != 0) {
+        return -1;
+    }
+
+    uint8_t    h[SHA256_DIGEST_LENGTH];
+    SHA256_CTX hash_ctx;
+    if (SHA256_Init(&hash_ctx) != ERR_LIB_NONE ||
+        SHA256_Update(&hash_ctx, spki.bytes, spki.bytes_len) != ERR_LIB_NONE ||
+        SHA256_Final(h, &hash_ctx) != ERR_LIB_NONE) {
+        return -1;
+    }
+
+    brsa_serializedkey_deinit(&spki);
+
+    size_t out_len = id_len;
+    if (out_len > sizeof h) {
+        out_len = sizeof h;
+        memset(id + out_len, 0, id_len - out_len);
+    }
+    memcpy(id, h, out_len);
+
+    return 0;
+}
+
+# Slots to type
+EVP_sha256() -> const struct evp_md_st*  [public]
+  locals: m: struct evp_md_st
+EVP_sha384() -> const struct evp_md_st*  [public]
+  locals: m: struct evp_md_st
+EVP_sha512() -> const struct evp_md_st*  [public]
+  locals: m: struct evp_md_st
+EVP_MD_get_size(md: const struct evp_md_st*) -> int  [public]
+CRYPTO_malloc(num: size_t, file: const char*, line: int) -> void*  [public]
+CRYPTO_free(ptr: void*, file: const char*, line: int) -> void  [public]
+CRYPTO_clear_free(ptr: void*, num: size_t, file: const char*, line: int) -> void  [public]
+_rsa_bits(evp_pkey: const void*) -> int
+_rsa_size(evp_pkey: const void*) -> size_t
+_rsa_n(evp_pkey: const void*) -> void*
+_rsa_e(evp_pkey: const void*) -> void*
+new_mont_domain(n: const void*) -> void*
+  locals: mont_ctx: void*
+brsa_context_init_default(context: struct BRSAContext*) -> void  [public]
+brsa_context_init_deterministic(context: struct BRSAContext*) -> void  [public]
+brsa_context_init_custom(context: struct BRSAContext*, hash_function: int, salt_len: size_t) -> int  [public]
+  locals: evp_md: const struct evp_md_st*
+brsa_publickey_recover(pk: struct BRSAPublicKey*, sk: const struct BRSASecretKey*) -> int  [public]
+  locals: ret: int, serialized: struct BRSASerializedKey
+brsa_keypair_generate(sk: struct BRSASecretKey*, pk: struct BRSAPublicKey*, modulus_bits: int) -> int  [public]
+brsa_secretkey_import(sk: struct BRSASecretKey*, der: const unsigned char*, der_len: size_t) -> int  [public]
+brsa_secretkey_export(serialized: struct BRSASerializedKey*, sk: const struct BRSASecretKey*) -> int  [public]
+  locals: ret: int
+_rsa_parameters_check(evp_pkey: const void*) -> int
+  locals: ret: int
+brsa_publickey_import(pk: struct BRSAPublicKey*, der: const unsigned char*, der_len: size_t) -> int  [public]
+  locals: n: void*
+brsa_publickey_export(serialized: struct BRSASerializedKey*, pk: const struct BRSAPublicKey*) -> int  [public]
+  locals: ret: int
+brsa_secretkey_deinit(sk: struct BRSASecretKey*) -> void  [public]
+brsa_publickey_deinit(pk: struct BRSAPublicKey*) -> void  [public]
+brsa_serializedkey_deinit(serialized: struct BRSASerializedKey*) -> void  [public]
+brsa_blind_message_deinit(blind_message: struct BRSABlindMessage*) -> void  [public]
+brsa_blind_message_init(blind_message: struct BRSABlindMessage*, modulus_bytes: size_t) -> int
+brsa_blinding_secret_deinit(secret: struct BRSABlindingSecret*) -> void  [public]
+brsa_blinding_secret_init(secret: struct BRSABlindingSecret*, modulus_bytes: size_t) -> int
+brsa_blind_signature_deinit(blind_sig: struct BRSABlindSignature*) -> void  [public]
+brsa_blind_signature_init(blind_sig: struct BRSABlindSignature*, blind_sig_len: size_t) -> int
+brsa_signature_deinit(sig: struct BRSASignature*) -> void  [public]
+brsa_signature_init(sig: struct BRSASignature*, sig_len: size_t) -> int
+_hash(evp_md: const struct evp_md_st*, prefix: const struct BRSAMessageRandomizer*, msg_hash: unsigned char*, msg_hash_len: size_t, msg: const unsigned char*, msg_len: size_t) -> int
+  locals: ret: int
+_blind(blind_message: struct BRSABlindMessage*, secret_: struct BRSABlindingSecret*, pk: struct BRSAPublicKey*, bn_ctx: void*, padded: const unsigned char*, padded_len: size_t) -> int
+  locals: modulus_bytes: size_t
+_check_canonical(sk: const struct BRSASecretKey*, blind_message: const struct BRSABlindMessage*) -> int
+  locals: evp_pkey: const void*
+brsa_blind(context: const struct BRSAContext*, blind_message: struct BRSABlindMessage*, secret: struct BRSABlindingSecret*, msg_randomizer: struct BRSAMessageRandomizer*, pk: struct BRSAPublicKey*, msg: const unsigned char*, msg_len: size_t) -> int  [public]
+  locals: bn_ctx: void*, modulus_bytes: size_t, msg_hash: unsigned char*, padded: unsigned char*, padded_len: size_t, ret: int
+brsa_blind_message_generate(context: const struct BRSAContext*, blind_message: struct BRSABlindMessage*, msg: unsigned char*, msg_len: size_t, secret: struct BRSABlindingSecret*, pk: struct BRSAPublicKey*) -> int  [public]
+brsa_blind_sign(context: const struct BRSAContext*, blind_sig: struct BRSABlindSignature*, sk: struct BRSASecretKey*, blind_message: const struct BRSABlindMessage*) -> int  [public]
+rsassa_pss_verify(context: const struct BRSAContext*, sig: const struct BRSASignature*, pk: struct BRSAPublicKey*, msg_randomizer: const struct BRSAMessageRandomizer*, msg: const unsigned char*, msg_len: size_t) -> int
+  locals: msg_hash: unsigned char*
+_finalize(context: const struct BRSAContext*, sig: struct BRSASignature*, blind_sig: const struct BRSABlindSignature*, secret_: const struct BRSABlindingSecret*, msg_randomizer: const struct BRSAMessageRandomizer*, pk: struct BRSAPublicKey*, bn_ctx: void*, msg: const unsigned char*, msg_len: size_t) -> int
+brsa_finalize(context: const struct BRSAContext*, sig: struct BRSASignature*, blind_sig: const struct BRSABlindSignature*, secret: const struct BRSABlindingSecret*, msg_randomizer: const struct BRSAMessageRandomizer*, pk: struct BRSAPublicKey*, msg: const unsigned char*, msg_len: size_t) -> int  [public]
+  locals: bn_ctx: void*, ret: int
+brsa_verify(context: const struct BRSAContext*, sig: const struct BRSASignature*, pk: struct BRSAPublicKey*, msg_randomizer: const struct BRSAMessageRandomizer*, msg: const unsigned char*, msg_len: size_t) -> int  [public]
+brsa_publickey_export_spki(context: const struct BRSAContext*, spki: struct BRSASerializedKey*, pk: const struct BRSAPublicKey*) -> int  [public]
+  locals: container_len: size_t, mgf1_s_data: unsigned char*, ret: int, spki_bytes: unsigned char*, spki_raw: struct BRSASerializedKey, template_len: size_t
+brsa_publickey_import_spki(context: const struct BRSAContext*, pk: struct BRSAPublicKey*, spki: const unsigned char*, spki_len: size_t) -> int  [public]
+  locals: alg_len: size_t
+brsa_publickey_id(context: const struct BRSAContext*, id: unsigned char*, id_len: size_t, pk: const struct BRSAPublicKey*) -> int  [public]
+  locals: out_len: size_t, spki: struct BRSASerializedKey
+malloc(n: size_t) -> void*  [public, declared only]
+free(p: void*) -> void  [public, declared only]
+memset(p: void*, c: int, n: size_t) -> void*  [public, declared only]
+
+# C structs whose fields the functions use (fields to type marked *)
+struct BRSABlindMessage { *blind_message: unsigned char*, *blind_message_len: size_t }
+struct BRSABlindSignature { *blind_sig: unsigned char*, *blind_sig_len: size_t }
+struct BRSABlindingSecret { *secret: unsigned char*, *secret_len: size_t }
+struct BRSAContext { *evp_md: const struct evp_md_st*, *salt_len: size_t }
+struct BRSAMessageRandomizer { *noise: unsigned char* }
+struct BRSAPublicKey { *evp_pkey: void*, *mont_ctx: void* }
+struct BRSASecretKey { *evp_pkey: void* }
+struct BRSASerializedKey { *bytes: unsigned char*, *bytes_len: size_t }
+struct BRSASignature { *sig: unsigned char*, *sig_len: size_t }
+struct evp_md_st { sa_md_id: int, *sa_size: int }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
+
+# Checker feedback on your previous answer
+
+Your proposal is inconsistent. Each conflict names the constraints and the proposed
+types that cannot hold together; change at least one proposed type in each.
+
+Conflict 1:
+  In _rsa_parameters_check, the call `_rsa_bits(evp_pkey)` is inconsistent: evp_pkey is a Option<&EvpPkey>, but _rsa_bits's parameter evp_pkey is &EvpPkey. (Option<&EvpPkey> may be None (NULL), but &EvpPkey cannot)
+
+Previous proposal:
+{
+  "structs": {
+    "BRSABlindMessage": {
+      "rust": "BRSABlindMessage",
+      "fields": {
+        "blind_message": "Option<Vec<u8>>",
+        "blind_message_len": "usize"
+      }
+    },
+    "BRSABlindSignature": {
+      "rust": "BRSABlindSignature",
+      "fields": {
+        "blind_sig": "Option<Vec<u8>>",
+        "blind_sig_len": "usize"
+      }
+    },
+    "BRSABlindingSecret": {
+      "rust": "BRSABlindingSecret",
+      "fields": {
+        "secret": "Option<Vec<u8>>",
+        "secret_len": "usize"
+      }
+    },
+    "BRSAContext": {
+      "rust": "BRSAContext",
+      "fields": {
+        "evp_md": "&'static EvpMd",
+        "salt_len": "usize"
+      }
+    },
+    "BRSAMessageRandomizer": {
+      "rust": "BRSAMessageRandomizer",
+      "fields": {
+        "noise": "[u8; 32]"
+      }
+    },
+    "BRSAPublicKey": {
+      "rust": "BRSAPublicKey",
+      "fields": {
+        "evp_pkey": "Option<Box<EvpPkey>>",
+        "mont_ctx": "Option<Box<MontCtx>>"
+      }
+    },
+    "BRSASecretKey": {
+      "rust": "BRSASecretKey",
+      "fields": {
+        "evp_pkey": "Option<Box<EvpPkey>>"
+      }
+    },
+    "BRSASerializedKey": {
+      "rust": "BRSASerializedKey",
+      "fields": {
+        "bytes": "Option<Vec<u8>>",
+        "bytes_len": "usize"
+      }
+    },
+    "BRSASignature": {
+      "rust": "BRSASignature",
+      "fields": {
+        "sig": "Option<Vec<u8>>",
+        "sig_len": "usize"
+      }
+    },
+    "evp_md_st": {
+      "rust": "EvpMd",
+      "fields": {
+        "sa_md_id": "i32",
+        "sa_size": "i32"
+      }
+    }
+  },
+  "functions": {
+    "EVP_sha256": {
+      "params": {},
+      "ret": "&'static EvpMd",
+      "locals": {
+        "m": "EvpMd"
+      }
+    },
+    "EVP_sha384": {
+      "params": {},
+      "ret": "&'static EvpMd",
+      "locals": {
+        "m": "EvpMd"
+      }
+    },
+    "EVP_sha512": {
+      "params": {},
+      "ret": "&'static EvpMd",
+      "locals": {
+        "m": "EvpMd"
+      }
+    },
+    "EVP_MD_get_size": {
+      "params": {
+        "md": "&EvpMd"
+      },
+      "ret": "i32"
+    },
+    "CRYPTO_malloc": {
+      "params": {
+        "num": "usize",
+        "file": "Option<&std::ffi::CStr>",
+        "line": "i32"
+      },
+      "ret": "Option<Vec<u8>>"
+    },
+    "CRYPTO_free": {
+      "params": {
+        "ptr": "Option<Vec<u8>>",
+        "file": "Option<&std::ffi::CStr>",
+        "line": "i32"
+      },
+      "ret": "()"
+    },
+    "CRYPTO_clear_free": {
+      "params": {
+        "ptr": "Option<Vec<u8>>",
+        "num": "usize",
+        "file": "Option<&std::ffi::CStr>",
+        "line": "i32"
+      },
+      "ret": "()"
+    },
+    "_rsa_bits": {
+      "params": {
+        "evp_pkey": "&EvpPkey"
+      },
+      "ret": "i32"
+    },
+    "_rsa_size": {
+      "params": {
+        "evp_pkey": "Option<&EvpPkey>"
+      },
+      "ret": "usize"
+    },
+    "_rsa_n": {
+      "params": {
+        "evp_pkey": "Option<&EvpPkey>"
+      },
+      "ret": "Option<Box<BigNum>>"
+    },
+    "_rsa_e": {
+      "params": {
+        "evp_pkey": "Option<&EvpPkey>"
+      },
+      "ret": "Option<Box<BigNum>>"
+    },
+    "new_mont_domain": {
+      "params": {
+        "n": "&BigNum"
+      },
+      "ret": "Option<Box<MontCtx>>",
+      "locals": {
+        "mont_ctx": "Option<Box<MontCtx>>"
+      }
+    },
+    "brsa_context_init_default": {
+      "params": {
+        "context": "&mut BRSAContext"
+      },
+      "ret": "()"
+    },
+    "brsa_context_init_deterministic": {
+      "params": {
+        "context": "&mut BRSAContext"
+      },
+      "ret": "()"
+    },
+    "brsa_context_init_custom": {
+      "params": {
+        "context": "&mut BRSAContext",
+        "hash_function": "i32",
+        "salt_len": "usize"
+      },
+      "ret": "i32",
+      "locals": {
+        "evp_md": "&'static EvpMd"
+      }
+    },
+    "brsa_publickey_recover": {
+      "params": {
+        "pk": "&mut BRSAPublicKey",
+        "sk": "&BRSASecretKey"
+      },
+      "ret": "i32",
+      "locals": {
+        "ret": "i32",
+        "serialized": "BRSASerializedKey"
+      }
+    },
+    "brsa_keypair_generate": {
+      "params": {
+        "sk": "&mut BRSASecretKey",
+        "pk": "Option<&mut BRSAPublicKey>",
+        "modulus_bits": "i32"
+      },
+      "ret": "i32"
+    },
+    "brsa_secretkey_import": {
+      "params": {
+        "sk": "&mut BRSASecretKey",
+        "der": "&[u8]",
+        "der_len": {
+          "len_of": "der"
+        }
+      },
+      "ret": "i32"
+    },
+    "brsa_secretkey_export": {
+      "params": {
+        "serialized": "&mut BRSASerializedKey",
+        "sk": "&BRSASecretKey"
+      },
+      "ret": "i32",
+      "locals": {
+        "ret": "i32"
+      }
+    },
+    "_rsa_parameters_check": {
+      "params": {
+        "evp_pkey": "Option<&EvpPkey>"
+      },
+      "ret": "i32",
+      "locals": {
+        "ret": "i32"
+      }
+    },
+    "brsa_publickey_import": {
+      "params": {
+        "pk": "&mut BRSAPublicKey",
+        "der": "Option<&[u8]>",
+        "der_len": {
+          "len_of": "der"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "n": "Option<Box<BigNum>>"
+      }
+    },
+    "brsa_publickey_export": {
+      "params": {
+        "serialized": "&mut BRSASerializedKey",
+        "pk": "&BRSAPublicKey"
+      },
+      "ret": "i32",
+      "locals": {
+        "ret": "i32"
+      }
+    },
+    "brsa_secretkey_deinit": {
+      "params": {
+        "sk": "&mut BRSASecretKey"
+      },
+      "ret": "()"
+    },
+    "brsa_publickey_deinit": {
+      "params": {
+        "pk": "&mut BRSAPublicKey"
+      },
+      "ret": "()"
+    },
+    "brsa_serializedkey_deinit": {
+      "params": {
+        "serialized": "&mut BRSASerializedKey"
+      },
+      "ret": "()"
+    },
+    "brsa_blind_message_deinit": {
+      "params": {
+        "blind_message": "&mut BRSABlindMessage"
+      },
+      "ret": "()"
+    },
+    "brsa_blind_message_init": {
+      "params": {
+        "blind_message": "&mut BRSABlindMessage",
+        "modulus_bytes": "usize"
+      },
+      "ret": "i32"
+    },
+    "brsa_blinding_secret_deinit": {
+      "params": {
+        "secret": "&mut BRSABlindingSecret"
+      },
+      "ret": "()"
+    },
+    "brsa_blinding_secret_init": {
+      "params": {
+        "secret": "&mut BRSABlindingSecret",
+        "modulus_bytes": "usize"
+      },
+      "ret": "i32"
+    },
+    "brsa_blind_signature_deinit": {
+      "params": {
+        "blind_sig": "&mut BRSABlindSignature"
+      },
+      "ret": "()"
+    },
+    "brsa_blind_signature_init": {
+      "params": {
+        "blind_sig": "&mut BRSABlindSignature",
+        "blind_sig_len": "usize"
+      },
+      "ret": "i32"
+    },
+    "brsa_signature_deinit": {
+      "params": {
+        "sig": "&mut BRSASignature"
+      },
+      "ret": "()"
+    },
+    "brsa_signature_init": {
+      "params": {
+        "sig": "&mut BRSASignature",
+        "sig_len": "usize"
+      },
+      "ret": "i32"
+    },
+    "_hash": {
+      "params": {
+        "evp_md": "&EvpMd",
+        "prefix": "Option<&BRSAMessageRandomizer>",
+        "msg_hash": "&mut [u8]",
+        "msg_hash_len": {
+          "len_of": "msg_hash"
+        },
+        "msg": "&[u8]",
+        "msg_len": {
+          "len_of": "msg"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "ret": "i32"
+      }
+    },
+    "_blind": {
+      "params": {
+        "blind_message": "&mut BRSABlindMessage",
+        "secret_": "&mut BRSABlindingSecret",
+        "pk": "&mut BRSAPublicKey",
+        "bn_ctx": "&mut BnCtx",
+        "padded": "&[u8]",
+        "padded_len": {
+          "len_of": "padded"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "modulus_bytes": "usize"
+      }
+    },
+    "_check_canonical": {
+      "params": {
+        "sk": "&BRSASecretKey",
+        "blind_message": "&BRSABlindMessage"
+      },
+      "ret": "i32",
+      "locals": {
+        "evp_pkey": "Option<&EvpPkey>"
+      }
+    },
+    "brsa_blind": {
+      "params": {
+        "context": "&BRSAContext",
+        "blind_message": "&mut BRSABlindMessage",
+        "secret": "&mut BRSABlindingSecret",
+        "msg_randomizer": "Option<&mut BRSAMessageRandomizer>",
+        "pk": "&mut BRSAPublicKey",
+        "msg": "&[u8]",
+        "msg_len": {
+          "len_of": "msg"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "bn_ctx": "Option<Box<BnCtx>>",
+        "modulus_bytes": "usize",
+        "msg_hash": "[u8; 64]",
+        "padded": "Option<Vec<u8>>",
+        "padded_len": "usize",
+        "ret": "i32"
+      }
+    },
+    "brsa_blind_message_generate": {
+      "params": {
+        "context": "&BRSAContext",
+        "blind_message": "&mut BRSABlindMessage",
+        "msg": "&mut [u8]",
+        "msg_len": {
+          "len_of": "msg"
+        },
+        "secret": "&mut BRSABlindingSecret",
+        "pk": "&mut BRSAPublicKey"
+      },
+      "ret": "i32"
+    },
+    "brsa_blind_sign": {
+      "params": {
+        "context": "&BRSAContext",
+        "blind_sig": "&mut BRSABlindSignature",
+        "sk": "&mut BRSASecretKey",
+        "blind_message": "&BRSABlindMessage"
+      },
+      "ret": "i32"
+    },
+    "rsassa_pss_verify": {
+      "params": {
+        "context": "&BRSAContext",
+        "sig": "&BRSASignature",
+        "pk": "&mut BRSAPublicKey",
+        "msg_randomizer": "Option<&BRSAMessageRandomizer>",
+        "msg": "&[u8]",
+        "msg_len": {
+          "len_of": "msg"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "msg_hash": "[u8; 64]"
+      }
+    },
+    "_finalize": {
+      "params": {
+        "context": "&BRSAContext",
+        "sig": "&mut BRSASignature",
+        "blind_sig": "&BRSABlindSignature",
+        "secret_": "&BRSABlindingSecret",
+        "msg_randomizer": "Option<&BRSAMessageRandomizer>",
+        "pk": "&mut BRSAPublicKey",
+        "bn_ctx": "&mut BnCtx",
+        "msg": "&[u8]",
+        "msg_len": {
+          "len_of": "msg"
+        }
+      },
+      "ret": "i32"
+    },
+    "brsa_finalize": {
+      "params": {
+        "context": "&BRSAContext",
+        "sig": "&mut BRSASignature",
+        "blind_sig": "&BRSABlindSignature",
+        "secret": "&BRSABlindingSecret",
+        "msg_randomizer": "Option<&BRSAMessageRandomizer>",
+        "pk": "&mut BRSAPublicKey",
+        "msg": "&[u8]",
+        "msg_len": {
+          "len_of": "msg"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "bn_ctx": "Option<Box<BnCtx>>",
+        "ret": "i32"
+      }
+    },
+    "brsa_verify": {
+      "params": {
+        "context": "&BRSAContext",
+        "sig": "&BRSASignature",
+        "pk": "&mut BRSAPublicKey",
+        "msg_randomizer": "Option<&BRSAMessageRandomizer>",
+        "msg": "&[u8]",
+        "msg_len": {
+          "len_of": "msg"
+        }
+      },
+      "ret": "i32"
+    },
+    "brsa_publickey_export_spki": {
+      "params": {
+        "context": "&BRSAContext",
+        "spki": "&mut BRSASerializedKey",
+        "pk": "&BRSAPublicKey"
+      },
+      "ret": "i32",
+      "locals": {
+        "container_len": "usize",
+        "mgf1_s_data": "[u8; 13]",
+        "ret": "i32",
+        "spki_bytes": "Option<Vec<u8>>",
+        "spki_raw": "BRSASerializedKey",
+        "template_len": "usize"
+      }
+    },
+    "brsa_publickey_import_spki": {
+      "params": {
+        "context": "&BRSAContext",
+        "pk": "&mut BRSAPublicKey",
+        "spki": "&[u8]",
+        "spki_len": {
+          "len_of": "spki"
+        }
+      },
+      "ret": "i32",
+      "locals": {
+        "alg_len": "usize"
+      }
+    },
+    "brsa_publickey_id": {
+      "params": {
+        "context": "&BRSAContext",
+        "id": "&mut [u8]",
+        "id_len": {
+          "len_of": "id"
+        },
+        "pk": "&BRSAPublicKey"
+      },
+      "ret": "i32",
+      "locals": {
+        "out_len": "usize",
+        "spki": "BRSASerializedKey"
+      }
+    },
+    "malloc": {
+      "params": {
+        "n": "usize"
+      },
+      "ret": "Option<Vec<u8>>"
+    },
+    "free": {
+      "params": {
+        "p": "Option<Vec<u8>>"
+      },
+      "ret": "()"
+    },
+    "memset": {
+      "generics": [
+        "'a"
+      ],
+      "params": {
+        "p": "&'a mut [u8]",
+        "c": "i32",
+        "n": {
+          "len_of": "p"
+        }
+      },
+      "ret": "&'a mut [u8]"
+    }
+  }
+}
+
+Answer with the full corrected proposal (same JSON format).
+
+Only these parts may change; everything else is fixed and any change to it is discarded:
+  functions: _rsa_bits, _rsa_parameters_check, brsa_blind, brsa_blind_sign, brsa_finalize, brsa_publickey_import
+  structs: (none)
+# Your previous proposals (oldest first)
+
+Each round: the checker's verdict and findings, and the slots you changed from the round
+before. If you are undoing an earlier change, the two conflicts pull one value two ways:
+change a slot that both of them involve instead.
+
+Round 1: REJECTED
+  checker (15):
+    In brsa_publickey_recover, the call `brsa_publickey_import(pk, serialized.bytes, serialized.bytes_len)` is inconsistent: field BRSASerializedKey.bytes is a Option<Vec<u8>>, but brsa_publickey_import's parameter der is &[u8]. (Option<Vec<u8>> may be None (NULL), but &[u8] cannot)
+    In _check_canonical, `sk->evp_pkey` is inconsistent: field BRSASecretKey.evp_pkey is a Option<Box<EvpPkey>>, but evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    In brsa_blind_sign, the call `_rsa_parameters_check(sk->evp_pkey)` is inconsistent: field BRSASecretKey.evp_pkey is a Option<Box<EvpPkey>>, but _rsa_parameters_check's parameter evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    In brsa_blind, the call `_rsa_parameters_check(pk->evp_pkey)` is inconsistent: field BRSAPublicKey.evp_pkey is a Option<Box<EvpPkey>>, but _rsa_parameters_check's parameter evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    In brsa_publickey_import, the call `_rsa_n(pk->evp_pkey)` is inconsistent: field BRSAPublicKey.evp_pkey is a Option<Box<EvpPkey>>, but _rsa_n's parameter evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    In _blind, the call `_rsa_n(pk->evp_pkey)` is inconsistent: field BRSAPublicKey.evp_pkey is a Option<Box<EvpPkey>>, but _rsa_n's parameter evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    In _blind, the call `_rsa_e(pk->evp_pkey)` is inconsistent: field BRSAPublicKey.evp_pkey is a Option<Box<EvpPkey>>, but _rsa_e's parameter evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    In _blind, the call `_rsa_size(pk->evp_pkey)` is inconsistent: field BRSAPublicKey.evp_pkey is a Option<Box<EvpPkey>>, but _rsa_size's parameter evp_pkey is &EvpPkey. (Option<Box<EvpPkey>> may be None (NULL), but &EvpPkey cannot)
+    ... and 7 more
+
+Round 2: REJECTED
+  changed (6):
+    _check_canonical.locals.evp_pkey: "&EvpPkey" -> "Option<&EvpPkey>"
+    _rsa_e.params.evp_pkey: "&EvpPkey" -> "Option<&EvpPkey>"
+    _rsa_n.params.evp_pkey: "&EvpPkey" -> "Option<&EvpPkey>"
+    _rsa_parameters_check.params.evp_pkey: "&EvpPkey" -> "Option<&EvpPkey>"
+    _rsa_size.params.evp_pkey: "&EvpPkey" -> "Option<&EvpPkey>"
+    brsa_publickey_import.params.der: "&[u8]" -> "Option<&[u8]>"
+  checker (1):
+    In _rsa_parameters_check, the call `_rsa_bits(evp_pkey)` is inconsistent: evp_pkey is a Option<&EvpPkey>, but _rsa_bits's parameter evp_pkey is &EvpPkey. (Option<&EvpPkey> may be None (NULL), but &EvpPkey cannot)

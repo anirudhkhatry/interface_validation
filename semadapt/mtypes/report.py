@@ -511,6 +511,57 @@ def repair_prompt(res: CheckResult, pr: Proposal, gen, proposal_doc: dict) -> st
     return "\n".join(out)
 
 
+def minimal_slots(res: CheckResult) -> tuple[list, list]:
+    """The fewest proposed slots that meet every core (a minimum hitting set, z3 Optimize), and the
+    cores with no slot that may change (every slot fact pinned): those must still be reported."""
+    import z3
+    sets, stuck = [], []
+    for core in res.cores:
+        free = {f for f in core.facts if isinstance(f, Slot) and f not in core.pinned}
+        (sets.append(free) if free else stuck.append(core))
+    universe = sorted(set().union(*sets), key=lambda r: (r.func, r.kind, r.name)) if sets else []
+    if not universe:                    # every core is among pinned types only
+        return [], stuck
+    x = {r: z3.Bool(f"s{i}") for i, r in enumerate(universe)}
+    opt = z3.Optimize()
+    for st in sets:
+        opt.add(z3.Or([x[r] for r in st]))
+    opt.minimize(z3.Sum([z3.If(v, 1, 0) for v in x.values()]))
+    chosen = []
+    if universe and opt.check() == z3.sat:
+        m = opt.model()
+        chosen = [r for r in universe if z3.is_true(m.eval(x[r], model_completion=True))]
+    return chosen, stuck
+
+
+def minset_prompt(res: CheckResult, pr: Proposal, gen, proposal_doc: dict) -> str:
+    """repair_prompt with the conflicts replaced by the smallest set of slots whose change can meet
+    every core, each with one conflict it is part of (the smallest such core) as the reason."""
+    chosen, stuck = minimal_slots(res)
+    out = [f"Your proposal is inconsistent: the checker found {len(res.cores)} conflict(s). Changing the types of",
+           f"the {len(chosen)} slot(s) below is the smallest change that can resolve all of them (each conflict",
+           "involves at least one of these slots). Each comes with one conflict it is part of; choose its",
+           "new type so that this and the other uses of the slot are consistent.", ""]
+
+    def msgs(core):
+        return [explain(c, pr, gen, core.witnesses.get(c.label)) for c in core.constraints]
+    for i, r in enumerate(chosen, 1):
+        mine = [c for c in res.cores if r in c.facts]
+        core = min(mine, key=lambda c: (len(c.facts), len(c.constraints)))
+        out.append(f"{i}. {slot_name(r, pr)}, now {_ty(type_of(r, pr, gen))}")
+        out.append(f"   in {len(mine)} conflict(s); for example:")
+        out += ["     " + m for m in msgs(core)]
+    if stuck:
+        out += ["", "Conflicts among fixed (pinned) types only, to resolve by changing the other side:"]
+        out += ["  " + m for core in stuck for m in msgs(core)]
+    rep = representation_text(representation_groups(res, pr, gen), pr, gen)
+    if rep:
+        out += [""] + rep
+    out += ["", "Previous proposal:", json.dumps(proposal_doc, indent=2), "",
+            "Answer with the full corrected proposal (same JSON format)."]
+    return "\n".join(out)
+
+
 # ------------------------------------------------------------------ full report
 
 

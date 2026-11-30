@@ -24,6 +24,7 @@ from ..cfront import (CFunction, CProgram, CUnsupported, _parse_int_const, arith
                       promote, sizeof_type)
 from ..types import C_CHAR, C_INT, C_SIZE, CFloat, CFunPtr, CInt, CPtr, CStruct, CVoid, Type
 from .core import c_bits, c_bounds
+from .config import current as _config
 
 _GEN = c_generator.CGenerator()
 
@@ -433,9 +434,9 @@ class _Lowerer:
                         y = Null()
                     return into(lambda x: Prim(x, e.op, y, z, C_INT, line=line, text=text), C_INT)
                 if e.op in ("+", "-") and isinstance(ty, CPtr) and isinstance(tz, CInt) and isinstance(y, Var):
-                    return into(lambda x: PtrArith(x, y, z, e.op == "-", line=line, text=text), ty)
+                    return into(lambda x: PtrArith(x, y, z, e.op == "-" and _config().generics, line=line, text=text), ty)
                 if e.op == "-" and isinstance(ty, CPtr) and isinstance(tz, CPtr) and isinstance(y, Var) \
-                        and isinstance(z, Var):
+                        and isinstance(z, Var) and _config().array_pointers:
                     # pointer difference: the number of elements between two pointers into one array
                     return into(lambda x: Prim(x, "-", y, z, _PTRDIFF, line=line, text=text), _PTRDIFF)
                 return self._none(dest, out, e, "pointer operation")
@@ -473,7 +474,7 @@ class _Lowerer:
                         out.append(Prim(res, op, Var(tmp), Lit(1, C_INT), promote(pl["ctype"]), line=line, text=text))
                         v = self.convert(Var(res), pl["ctype"], out, line, text)
                     else:
-                        out.append(PtrArith(res, Var(tmp), Lit(1, C_INT), op == "-", line=line, text=text))
+                        out.append(PtrArith(res, Var(tmp), Lit(1, C_INT), op == "-" and _config().generics, line=line, text=text))
                         v = Var(res)
                     out.append(Store(v=v, line=line, text=text, **_store_args(pl)))
                     return self._atom_to(Var(tmp), dest, out, line, text) if dest else Var(tmp)
@@ -482,7 +483,7 @@ class _Lowerer:
                     return self._none(dest, out, e, "increment of memory")
                 t = self.ctypes.get(x.name)
                 if isinstance(t, CPtr):
-                    out.append(PtrArith(x.name, x, Lit(1, C_INT), op == "-", line=line, text=text))
+                    out.append(PtrArith(x.name, x, Lit(1, C_INT), op == "-" and _config().generics, line=line, text=text))
                 else:
                     out.append(Prim(x.name, op, x, Lit(1, C_INT), t, line=line, text=text))
                 return self._atom_to(x, dest, out, line, text) if dest else x
@@ -608,7 +609,7 @@ class _Lowerer:
                 last = self.expr(sub, out)
             return self._atom_to(last, dest, out, line, text) if last is not None else None
         if isinstance(e, c_ast.ArrayRef):
-            tab = self.table_read(e, out)
+            tab = self.table_read(e, out) if _config().const_tables else None
             if tab is not None:
                 table, elem = tab
                 lo, hi = min(table.values, default=0), max(table.values, default=0)
@@ -867,7 +868,7 @@ class _Lowerer:
         op = e.op[:-1]
         z = self.expr(e.rvalue, out)
         if isinstance(self.ctypes.get(x), CPtr) and op in ("+", "-") and isinstance(self.cty(z), CInt):
-            out.append(PtrArith(x, Var(x), z, op == "-", line=line, text=text))      # p += n, p -= n
+            out.append(PtrArith(x, Var(x), z, op == "-" and _config().generics, line=line, text=text))      # p += n, p -= n
             return None
         if z is None or _compound_type(self.ctypes.get(x), self.cty(z), op) is None:
             self._opaque(out, e, "compound assignment the types cannot see", x)
@@ -996,7 +997,8 @@ def _compound_type(tx, tz, op: str):
     type), or None where the types cannot follow it (a pointer, a struct, a shift of a float)."""
     if isinstance(tx, CInt) and isinstance(tz, CInt):
         return promote(tx) if op in ("<<", ">>") else arith_conv(tx, tz)
-    if isinstance(tx, (CInt, CFloat)) and isinstance(tz, (CInt, CFloat)) and op in ("+", "-", "*", "/"):
+    if isinstance(tx, (CInt, CFloat)) and isinstance(tz, (CInt, CFloat)) and op in ("+", "-", "*", "/") \
+            and _config().float_compound:
         return max((t for t in (tx, tz) if isinstance(t, CFloat)), key=lambda t: t.bits)
     return None
 
@@ -1084,7 +1086,8 @@ _ADDR_IN_TEXT = re.compile(r"&\s*\(?\s*([A-Za-z_]\w*)")
 def dead_constant_stores(fn: LFunction) -> set:
     """ids of the statements `x := c` (c a literal or NULL) whose value no path reads: x is assigned
     again, or the function ends, before any read (`free(x); x = NULL;`, `p = NULL;` overwritten
-    before use). Such a value never reaches a Rust value, so it constrains no type. An opaque
+    before use). Such a value never reaches a Rust value, so it constrains no type (condition
+    `dead_stores`; off: none, every constant store constrains its slot). An opaque
     statement reads the variables its C text names (its text is the preprocessed C expression, so a
     read is spelled there; without a text it reads every variable), and an opaque assignment
     `x := <unseen value>` overwrites x (satc's `double *nw = NULL; nw = alloca(..)`); a variable whose
@@ -1092,6 +1095,8 @@ def dead_constant_stores(fn: LFunction) -> set:
     Liveness is tracked only for the variables with such a store (each variable's liveness depends on
     its own reads and writes alone), so the sets stay small in a body of thousands of temporaries
     (merkle-tree-c's unrolled blake2b_compress); the result is computed once per function."""
+    if not _config().dead_stores:
+        return set()
     if getattr(fn, "_dead", None) is not None:
         return fn._dead
     escaped = {s.y.name for s in fn.walk() if isinstance(s, AddrOf) and isinstance(s.y, Var)}

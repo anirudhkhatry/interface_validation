@@ -30,6 +30,7 @@ from .core import (_RINTS, TK, MigType, MTypeError, RComp, T, c_bits, ceil, defa
                    make, mutable, nominals, nullable, parse_rtype, pointer_bits, rint_bits, rust_struct_name,
                    same_struct, value_set, value_set_within)
 from . import lifetimes
+from .config import current as _config
 from .generics import declared as generic_params
 from .generics import instance_binding, malformed, mentions, substitute, type_params, unify
 from .lower import (AddrOf, Assign, Call, Cast, Free, FunRef, ICall, If, LFunction, Lit, Load, Null, Opaque,
@@ -264,7 +265,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 # no Rust field of its own; inside C it is a usize
                 pr.field_len[(st.name, fname)] = v["len_of"]
                 v = "usize"
-            elif isinstance(v, dict) and "size_of" in v:
+            elif isinstance(v, dict) and "size_of" in v and _config().generics:
                 # the element size of the struct's type parameter (a generic queue's `width`)
                 pr.field_size_of[(st.name, fname)] = str(v["size_of"])
                 v = "usize"
@@ -279,7 +280,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
     known = {rust_struct_name(r).split("<")[0].strip() for r in pr.struct_rust.values()}
     for key, entry in doc.get("structs", {}).items():
         st = structs.get(key)
-        if isinstance(st, CStruct):
+        if isinstance(st, CStruct) and _config().generics:
             tps = type_params(entry.get("generics")) or generic_params(pr.struct_rust[st.name], known)
             if tps:
                 pr.struct_generics[st.name] = tps
@@ -290,7 +291,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
         lf = funcs[f]
         pr.param_order[f] = [n for n, _ in lf.params]
         ptypes = dict(lf.params)
-        if entry.get("generics"):
+        if entry.get("generics") and _config().generics:
             tps = type_params(entry["generics"])
             bad = malformed(entry["generics"])
             if bad:
@@ -315,7 +316,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 if _sequence(parse_rtype(c.text)):
                     # nothing would check it: a component of a signature is opaque, and calls are
                     # not checked (rule Call') (docs/mtypes_notes/design-sequences.md §2.5)
-                    pr.errors.append(f"{f}: τin({f}): {c.text} in a \"signature\" is not checked; a "
+                    _wf(pr).append(f"{f}: τin({f}): {c.text} in a \"signature\" is not checked; a "
                                      f"(pointer, length) pair is a parameter with {{\"len_of\": ...}}, or a "
                                      f"group \"(a, n)\": {{\"type\": \"{c.text}\", \"relation\": \"v' == a[0..n]\"}}")
         else:
@@ -330,11 +331,11 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 v = params[n]
                 if isinstance(v, dict) and "len_of" in v:
                     if v["len_of"] not in ptypes or isinstance(params.get(v["len_of"]), dict) and "len_of" in params[v["len_of"]]:
-                        pr.errors.append(f"{f}: {n} is the length of {v['len_of']!r}, which is not a slice parameter of {f}")
+                        _wf(pr).append(f"{f}: {n} is the length of {v['len_of']!r}, which is not a slice parameter of {f}")
                         continue
                     pr.absorbed.setdefault(f, {})[n] = v["len_of"]
                     v = "usize"
-                elif isinstance(v, dict) and "size_of" in v:
+                elif isinstance(v, dict) and "size_of" in v and _config().generics:
                     # the element size of a type parameter (C's `size_t width` beside a `void *`): Rust
                     # knows `size_of::<T>()`, so it has no parameter of its own; inside C it is a usize
                     if v["size_of"] not in pr.generics.get(f, ()):
@@ -386,7 +387,7 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                 (t.tree if t is not None and t.structural else None)
             if t is not None and not (seq is not None and seq.kind in (TK.REF, TK.VEC) and
                                       (seq.kind == TK.VEC or seq.inner.kind in (TK.SLICE, TK.STR))):
-                pr.errors.append(f"{f}: {n} is the length of {a}, but {a} is {t.tgt_text}, not a slice")
+                _wf(pr).append(f"{f}: {n} is the length of {a}, but {a} is {t.tgt_text}, not a slice")
     for slot, t in pr.types.items():
         # floats inside a structured type (`&[f32]` for a `double *`) are compared by name on flows,
         # so their fit to the C data is checked here
@@ -397,13 +398,13 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
                     full = value_set(ctype, RComp("f64" if isinstance(ctype, CFloat) and ctype.bits > 32 else "f32")) \
                         if isinstance(ctype, CFloat) else ("int", c_bits(ctype), ctype.signed)
                     if not value_set_within(full, value_set(ctype, comp)):
-                        pr.errors.append(f"{slot.label}: {t.tgt_text}: the C {ctype} values do not all fit "
+                        _wf(pr).append(f"{slot.label}: {t.tgt_text}: the C {ctype} values do not all fit "
                                          f"{named.name} (precision is lost)")
         if t.structural and t.tree.kind == TK.OPT and not isinstance(t.src[0][1], (CPtr, CFunPtr)) \
                 and slot not in (refined or set()):
-            pr.errors.append(f"{slot.label}: {t.tgt_text} for a C {t.src[0][1]}: Option is a pointer's "
+            _wf(pr).append(f"{slot.label}: {t.tgt_text} for a C {t.src[0][1]}: Option is a pointer's "
                              f"nullability; for an integer, say which value is None with a relation")
-        if isinstance(t.src[0][1], CFunPtr) and len(t.src) == 1 and len(t.tgt) == 1 and t.identity:
+        if isinstance(t.src[0][1], CFunPtr) and len(t.src) == 1 and len(t.tgt) == 1 and t.identity and _config().icall:
             ft = t.tree if t.structural else T(TK.SCALAR, name=t.tgt[0][1].text)
             ft = ft.inner if ft.kind == TK.OPT else ft
             why = _fn_mismatch(t.src[0][1], ft)
@@ -421,9 +422,15 @@ def parse_proposal(doc: dict, funcs: dict, refined: set | None = None, groups: d
             continue
         for path, named, ctype in nominals(t.tree, t.src[0][1]):
             if isinstance(ctype, CStruct) and ctype.name in pr.struct_rust and not same_struct(pr.struct_rust[ctype.name], named.name):
-                pr.errors.append(f"{slot.label}: {t.tgt_text} names {named.name} where C has struct "
+                _wf(pr).append(f"{slot.label}: {t.tgt_text} names {named.name} where C has struct "
                                  f"{ctype.name}, which is migrated as {pr.struct_rust[ctype.name]}")
     return pr
+
+
+def _wf(pr) -> list:
+    """Where a well-formedness error on a type that parses goes: the errors (condition `wf`, the
+    default), or the warnings (the draft solves such a proposal)."""
+    return pr.errors if _config().wf else pr.warnings
 
 
 def _signature_types(f: str, lf, pr) -> list:
@@ -506,7 +513,7 @@ def _fun_value(name: str, f: str, pr, funcs, g):
     proposed signature as a fn type (`fn(i32, i32) -> i32`), so the Copy / Call rules compare it with
     the slot it flows into. None if the function has no positional proposal with plain types."""
     lf = funcs.get(name)
-    if lf is None or not pr.positional.get(name) or pr.absorbed.get(name) or pr.groups.get(name):
+    if lf is None or not pr.positional.get(name) or pr.absorbed.get(name) or pr.groups.get(name) or not _config().icall:
         return None
     params = []
     for n, _ in lf.params:
@@ -772,8 +779,20 @@ class _FunctionRules:
         self.gamma: dict = {}               # temporaries -> Slot | Derived | None (aliases and derived types)
         self.dead = dead_constant_stores(lf)  # `x := NULL` no path reads: constrains no type
         self.conv_temps: set = set()        # temporaries holding an implicit `as` conversion
-        self.tested = _null_tested(lf)      # variables tested against NULL (their Some value flows)
+        self.tested = _null_tested(lf) if _config().null_narrow_vars else set()   # variables tested against
+        #                                    NULL (their Some value flows; condition null_narrow_vars)
+        # flow-sensitive NULL facts on fields (condition null_narrow_fields; ported from the main tree,
+        # 2026-11-23): the places `b->f` / `b.f` (b a named variable) known non-NULL at the current
+        # statement (a test on the path, or a test that returned when NULL), and the place each
+        # temporary was loaded from; a later load of such a place flows as its Some value
+        # (`if (dp->id) free_func(dp->id);`)
+        self.nonnull: set = set()
+        self.loaded: dict = {}
         self.freed = {st.y.name for st in lf.walk() if isinstance(st, Free) and isinstance(st.y, Var)}
+        # parameters freed on every path: `free(p)` at the top level of the body with no `return` that
+        # can leave before it. Writes through p (or through what was loaded from it) are then not lost
+        # to the caller, who cannot read p after the call in C either (`bostree_destroy`)
+        self.freed_always = _freed_always(lf)
         # for a value loaded through pointers (`t := p->bytes`): the pointers on the way and whether
         # each allows writes, so a later store through t (`t[i] := v`) needs them all writable
         self.via: dict = {}
@@ -940,7 +959,73 @@ class _FunctionRules:
             if base:
                 self.note(f"{a} is tested against NULL: `if let Some({a}) = …`", **base)
             return Proj(root_of(r), path, part, f"Some value of {a}")
+        place = self.loaded.get(a.name) if isinstance(a, Var) else None
+        if (place is not None and place in self.nonnull and t is not None and t.structural
+                and t.tree.kind == TK.OPT and isinstance(root_of(r), (Slot, Derived))
+                and not isinstance(r, Addr)):
+            inner = t.tree.inner
+            path = (r.path if isinstance(r, Proj) else ()) + ("?",)
+            part = MigType(t.src, ((t.tgt[0][0], RComp(str(inner))),), None, str(inner))
+            text = f"{place[0]}{place[1]}{place[2]}"
+            if base:
+                self.note(f"{text} is non-NULL here (tested on this path): `if let Some(..) = {text}`", **base)
+            return Proj(root_of(r), path, part, f"Some value of {text}")
         return r
+
+    # ---------------------------------------------------------------- flow-sensitive NULL facts
+
+    def _place(self, a):
+        """The field place a temporary was loaded from, as (base, step, field), or None."""
+        return self.loaded.get(a.name) if isinstance(a, Var) else None
+
+    def _cond_places(self, cond) -> tuple:
+        """(places non-NULL when `cond` holds, places non-NULL when it does not); none when the
+        condition null_narrow_fields is off."""
+        if not isinstance(cond, Var) or not _config().null_narrow_fields:
+            return set(), set()
+        k = self._place(cond)
+        if k is not None and isinstance(self.lf.ctypes.get(cond.name), CPtr):
+            return {k}, set()                                   # `if (b->f)`
+        d = self.defs.get(cond.name)
+        if isinstance(d, Prim) and d.op in ("!=", "==") and (isinstance(d.y, Null) or isinstance(d.z, Null)):
+            k = self._place(d.z if isinstance(d.y, Null) else d.y)
+            if k is not None:
+                return ({k}, set()) if d.op == "!=" else (set(), {k})
+        if isinstance(d, Prim) and d.op == "!" and d.z is None:
+            k = self._place(d.y)
+            if k is not None:
+                return set(), {k}                               # `if (!b->f) ... else ...`
+        return set(), set()
+
+    def _kill(self, s):
+        """Forget the facts statement `s` may invalidate: a call, a free or an unseen write may change
+        any field; a field store changes that field (of any object: bases may alias); an assignment
+        to a variable changes the places based on it."""
+        x = getattr(s, "x", None)
+        if x is not None and not isinstance(s, Load):
+            self.loaded.pop(x, None)          # a temporary given another value (`c ? b->f : NULL`)
+        if not self.nonnull:
+            return
+        if isinstance(s, (Call, ICall, Free)) or (isinstance(s, Opaque) and s.x is None) \
+                or (isinstance(s, Store) and s.step not in ("->", ".")):
+            self.nonnull.clear()
+            return
+        if isinstance(s, Store):
+            self.nonnull = {k for k in self.nonnull if k[2] != s.field}
+        x = getattr(s, "x", None)
+        if x is not None and x not in self.lf.temps:
+            self.nonnull = {k for k in self.nonnull if k[0] != x}
+
+    def _survivors(self, body) -> set:
+        """The current facts that no statement of `body` (a loop body, run any number of times) kills."""
+        keep = set(self.nonnull)
+        for s in _walk_all(body):
+            if not keep:
+                break
+            saved, self.nonnull = self.nonnull, keep
+            self._kill(s)
+            keep, self.nonnull = self.nonnull, saved
+        return keep
 
     def floor_of(self, a):
         if isinstance(a, Lit):
@@ -1109,6 +1194,15 @@ class _FunctionRules:
                     self.note(f"`{s.text}`: {self.nm(name)} is `as {b.text}` (lossless: {a.text} values fit)", **base)
                     fy, fz = (b, fz) if a is fy else (fy, b)
                     break
+                if (_config().conv and isinstance(a, RComp) and isinstance(b, RComp) and b.float and _is_int(a)
+                        and isinstance(s.ctype, CFloat)):
+                    # C converts an integer operand of a float operation to the float type (usual arithmetic
+                    # conversions), rounding to nearest when the integer has more bits than the mantissa;
+                    # Rust's `as` rounds the same way: the same value, so an obligation, not a conflict
+                    self.note(f"`{s.text}`: {self.nm(name)} is `as {b.text}` (C converts it too; values beyond "
+                              f"2^{24 if b.text == 'f32' else 53} round, in C and in Rust alike)", **base)
+                    fy, fz = (b, fz) if a is fy else (fy, b)
+                    break
         return fy, fz
 
     def define_temp(self, x, r):
@@ -1121,7 +1215,11 @@ class _FunctionRules:
         return None if x in self.lf.temps and x not in self.gamma else self.ref(Var(x))
 
     def walk(self, body):
+        prev = None
         for s in body:
+            if prev is not None:
+                self._kill(prev)             # after the previous statement's own flows were checked
+            prev = None if isinstance(s, (If, While)) else s
             base = dict(func=self.f, stmt=str(s), text=s.text, line=s.line)
             if isinstance(s, Prim):
                 self.defs[s.x] = s
@@ -1135,14 +1233,32 @@ class _FunctionRules:
                                         f"(make it an Option, or drop the test)", **base))
             if isinstance(s, (If, While)):
                 cond = self.defs.get(s.cond.name) if isinstance(s.cond, Var) else None
-                self.facts.append((cond, True))
-                self.walk(s.then if isinstance(s, If) else s.body)
-                self.facts.pop()
-                if isinstance(s, If):
-                    self.facts.append((cond, False))
-                    self.walk(s.els)
+                pos, neg = self._cond_places(s.cond)
+                before = set(self.nonnull)
+                if isinstance(s, While):
+                    entry = self._survivors(s.body)      # facts the body (any iteration) keeps
+                    self.nonnull = entry | pos
+                    self.facts.append((cond, True))
+                    self.walk(s.body)
                     self.facts.pop()
+                    self.nonnull = entry                 # the loop may run zero times
+                    continue
+                self.nonnull = before | pos
+                self.facts.append((cond, True))
+                self.walk(s.then)
+                self.facts.pop()
+                out_then = None if _exits(s.then) else self.nonnull
+                self.nonnull = before | neg
+                self.facts.append((cond, False))
+                self.walk(s.els)
+                self.facts.pop()
+                out_els = None if _exits(s.els) else self.nonnull
+                # after the if: what holds on every branch that falls through (`if (!b->f) return;`)
+                outs = [o for o in (out_then, out_els) if o is not None]
+                self.nonnull = set.intersection(*outs) if outs else before
             elif isinstance(s, Assign) and id(s) in self.dead:
+                if s.x not in self.lf.temps:
+                    self.note(f"rule Null-Live: `{s.text}` is never read: in Rust `let {s.x};`, assigned later", **base)
                 continue
             elif isinstance(s, Assign):
                 src = self.flow(s.y) if s.x not in self.lf.temps else self.ref(s.y)
@@ -1176,6 +1292,10 @@ class _FunctionRules:
                     self.add(Constraint("", True, "Copy", lhs=src, rhs=dst, what=f"the assignment to {s.x}", **base))
                 elif dst is not None:
                     self.ill_flow(s.y, f"the value assigned to {s.x}", **base)
+            elif isinstance(s, ICall) and not _config().icall:
+                self.g.unchecked.append(Unchecked(self.f, s.line, s.text, "call through a function pointer (icall off)"))
+                if s.x in self.lf.temps:
+                    self.define_temp(s.x, None)
             elif isinstance(s, ICall):
                 r = self.ref(s.fp)
                 t = self.mt(r)
@@ -1226,7 +1346,7 @@ class _FunctionRules:
                         self.define_temp(s.x, None)
                     continue
                 inst = {}
-                if self.pr.positional[s.f]:
+                if self.pr.positional[s.f] and (_config().len_of or not self.pr.absorbed.get(s.f)):
                     rs = [self.flow(a, **base) for a in s.args]
                     inst = self.instantiate(s, rs, **base)
                     for i, a in enumerate(s.args):
@@ -1248,7 +1368,7 @@ class _FunctionRules:
                         if r is None and isinstance(a, Var) and a.name in self.ill:
                             self.ill_flow(a, f"argument {i + 1} of {s.f}", **base)
                             continue
-                        if r is not None:
+                        if r is not None and _config().generics:
                             r = self.first_element(r, a, p, s.f, i, **base)
                         if r is None:
                             if not (isinstance(a, Var) and a.name in self.conv_temps):   # `a as T`: by construction
@@ -1257,6 +1377,9 @@ class _FunctionRules:
                             continue
                         self.add(Constraint("", True, "Call", lhs=r, rhs=p,
                                             what=f"argument {i + 1} of {s.f}", **base))
+                elif self.pr.positional[s.f]:
+                    self.g.unchecked.append(Unchecked(self.f, s.line, s.text,
+                                                      f"{s.f} takes a (pointer, length) pair (len_of off: rule Call')"))
                 else:
                     self.g.unchecked.append(Unchecked(self.f, s.line, s.text,
                                                       f"{s.f} is not positional (rule Call'): its arguments are not checked"))
@@ -1314,12 +1437,15 @@ class _FunctionRules:
                         self.gamma[s.x] = Lit(0, s.ctype)
                     continue
                 lifted = ceil(res, s.ctype, s.x) if res is not None else None
-                vr_ = _value_range(s, self.ranges.get(s.y.name, fy) if isinstance(s.y, Var) else fy, fz)
+                vr_ = _value_range(s, self.ranges.get(s.y.name, fy) if isinstance(s.y, Var) else fy, fz) \
+                    if _config().value_ranges else None
                 if vr_ is not None:
                     self.ranges[s.x] = vr_
                 for msg in _float_risks(s, res):
                     self.add(Constraint("", False, "Overflow", const=False, why=msg, **base))
-                for msg in _prim_risks(s, fy, fz, res, self.lf, self.facts[-1:], self.ranges):
+                vr_on = _config().value_ranges          # off: the overflow checks see the types only
+                for msg in _prim_risks(s, fy, fz, res, self.lf, self.facts[-1:] if vr_on else (),
+                                       self.ranges if vr_on else {}):
                     self.add(Constraint("", False, "Overflow", const=False, why=msg, **base))
                 # comparing with a constant the Rust type cannot hold: the test is never (or always) true
                 for var, lit, fv in ((s.y, s.z, fy), (s.z, s.y, fz)):
@@ -1354,6 +1480,14 @@ class _FunctionRules:
                     continue
                 self.add(Constraint("", False, "Prim", tyop=(s.op, fy, fz, res), result=lifted,
                                     rhs=self.target_of(s.x), **base))
+            elif isinstance(s, Cast) and s.implicit and not _config().conv:
+                src = self.ref(s.y) if s.x in self.lf.temps else self.flow(s.y)
+                if s.x in self.lf.temps:
+                    self.define_temp(s.x, src)
+                    continue
+                dst = self.ref(Var(s.x))
+                if dst is not None and src is not None:
+                    self.add(Constraint("", True, "Copy", lhs=src, rhs=dst, what=f"the assignment to {s.x}", **base))
             elif isinstance(s, Cast):
                 for msg in _conversion_notes(s, self.lf.ctypes.get(s.y.name) if isinstance(s.y, Var)
                                              else getattr(s.y, "ctype", None), self.nm(s.y)):
@@ -1381,6 +1515,10 @@ class _FunctionRules:
                         self.add(Constraint("", False, rule, tyop=tyinfo, result=lifted, **base))
                     continue
                 self.add(Constraint("", False, rule, tyop=tyinfo, result=lifted, rhs=self.target_of(s.x), **base))
+            elif isinstance(s, (Load, Store)) and s.step in ("->", ".") and not _config().fields:
+                self.g.opaque.append((self.f, Opaque(getattr(s, "x", None), "field access (fields off)", line=s.line, text=s.text)))
+                if isinstance(s, Load) and s.x in self.lf.temps:
+                    self.define_temp(s.x, None)
             elif isinstance(s, (Load, Store)):
                 if isinstance(s, Load) and not s.addr and (s.ctag, s.field) in self.pr.field_size_of:
                     self.sized[s.x] = self.pr.field_size_of[(s.ctag, s.field)]
@@ -1394,7 +1532,7 @@ class _FunctionRules:
                 target, notes, err, through = self.nav(br, s.step, s.field, s.ctag, ctype, self.nm(s.base),
                                                        s.index)
                 bt = self.mt(br)
-                if err is not None and root_of(br) in self.pr.refined and s.step in ("[]", "*") \
+                if err is not None and _config().array_pointers and root_of(br) in self.pr.refined and s.step in ("[]", "*") \
                         and bt is not None and len(bt.tgt) == 1 and bt.tgt[0][1].scalar and _is_int(bt.tgt[0][1]):
                     # a C pointer the proposal represents by an integer index with a relation
                     # (`top' == top - pool`): the relation check decides which element `*top` is
@@ -1415,10 +1553,14 @@ class _FunctionRules:
                         self.add(Constraint("", False, "Index", lhs=ir, tyop=("[]", fi, None, None),
                                             why=f"index {self.nm(s.index)} is {fi.text}" if fi.text != "usize" else "", **base))
                 if isinstance(s, Load):
+                    if (s.step in ("->", ".") and not s.addr and s.index is None
+                            and s.base.name not in self.lf.temps):
+                        self.loaded[s.x] = (s.base.name, s.step, s.field)
                     if br is not None and through is not None and err is None:
                         rt = root_of(br)
                         lost = (isinstance(rt, Slot) and rt.kind in (SK.PARAM, SK.SIG) and isinstance(br, Slot)
-                                and through.kind in (TK.VEC, TK.ARRAY, TK.BOX, TK.STRING, TK.NAMED))
+                                and through.kind in (TK.VEC, TK.ARRAY, TK.BOX, TK.STRING, TK.NAMED)
+                                and not (rt.kind == SK.PARAM and rt.name in self.freed_always))
                         ok_w = mutable(through) and not lost
                         self.via[s.x] = self.via.get(s.base.name, []) + [(rt, ok_w, self.nm(s.base),
                                                                self.mt(br).tgt_text + (" (passed by value: writes are lost)" if lost else ""))]
@@ -1477,7 +1619,9 @@ class _FunctionRules:
                 for fname, v in s.fields.items():
                     fs_ = Slot(s.ctag, SK.FIELD, fname)
                     vr = self.flow(v, **base)
-                    if fs_ in self.pr.types and vr is not None:
+                    if fs_ in self.pr.types and vr is not None and not _config().fields:
+                        self.g.opaque.append((self.f, Opaque(None, "field access (fields off)", line=s.line, text=s.text)))
+                    elif fs_ in self.pr.types and vr is not None:
                         self.add(Constraint("", True, "Copy", lhs=vr, rhs=fs_, what=f"field {fname} of the literal", **base))
                 d = None
                 if rust is not None and st is not None:
@@ -1536,7 +1680,8 @@ class _FunctionRules:
                 if isinstance(ct, CInt):
                     d = Derived(self.f, s.x, s.text)
                     self.g.derived[d] = ceil(RComp(default_rust(ct)), ct, s.x)
-                    self.ranges[s.x] = (s.lo, s.hi)
+                    if _config().value_ranges:
+                        self.ranges[s.x] = (s.lo, s.hi)
                     if s.x in self.lf.temps and self.define_temp(s.x, d):
                         continue
                     dst = self.ref(Var(s.x))
@@ -1557,11 +1702,13 @@ class _FunctionRules:
                     why, src_slot = _borrow_source(self.f, s.y, r, self.via, self.sig, self.pr, self.struct_lts, self.nm)
                     if why:
                         self.add(Constraint("", True, "Lifetime", lhs=out, rhs=src_slot, const=False, why=why, **base))
+        if prev is not None:
+            self._kill(prev)
 
     def external_params(self):
         """Rule External: a function callers outside the project can reach takes any C value of its
         parameters' types."""
-        if (self.lf.public or self.f not in self.called) and self.pr.positional.get(self.f):
+        if (self.lf.public or self.f not in self.called) and self.pr.positional.get(self.f) and _config().external:
             for n, ct in self.lf.params:
                 t = self.pr.types.get(Slot(self.f, SK.PARAM, n))
                 if t is None or n in self.pr.absorbed.get(self.f, {}):
@@ -1580,6 +1727,10 @@ class _FunctionRules:
                                             func=self.f, stmt=f"param {n}", text=f"{self.f}({n})", line=0))
 
 
+# rules that belong wholly to one condition (config.py): not generated when it is off
+_CONDITION = {"Own": "free", "Lifetime": "lifetimes", "Nullable": "null"}
+
+
 class _Rules:
     """The program-wide part of constraint generation: the constraints found so far (`g`) and their
     labels H1.., S1.. (`add` filters, rewrites and numbers each new constraint)."""
@@ -1589,9 +1740,18 @@ class _Rules:
         self.g = Generated([], [], {}, [], [])
         self.counter = {"H": 0, "S": 0}
 
+    def drop(self, c: Constraint, flag: str):
+        """A constraint of a condition that is off (config.py): not generated, and its statement is
+        counted as opaque (the draft has no rule for it)."""
+        self.g.opaque.append((c.func, Opaque(None, f"{c.rule} ({flag} off)", line=c.line, text=c.text)))
+
     def add(self, c: Constraint):
+        if c.rule in _CONDITION and not getattr(_config(), _CONDITION[c.rule]):
+            return self.drop(c, _CONDITION[c.rule])
         if c.hard and c.rule in ("Copy", "Call", "Return", "Call'") and (
                 root_of(c.lhs) in self.pr.refined or root_of(c.rhs) in self.pr.refined):
+            if not _config().relations:
+                self.drop(c, "relations")
             return                                   # a relation decides this flow (refinement layer, VC2/VC5)
         if isinstance(c.lhs, ElemAddr):
             c.lhs = _resolve(c.lhs, type_of_ref(c.rhs, self.pr, self.g), self.pr, self.g)
@@ -1611,6 +1771,10 @@ class _Rules:
                 self.add(Constraint("", False, "Note", why=f"the constant {c.lhs.value} must denote a value "
                                     f"of {t.tgt_text} (give a relation)", func=c.func, stmt=c.stmt, text=c.text, line=c.line))
                 return
+        if c.hard and isinstance(c.lhs, LitRef) and not _config().lit:
+            return self.drop(c, "lit")
+        if c.hard and isinstance(c.lhs, NullRef) and not _config().null:
+            return self.drop(c, "null")
         if c.hard and isinstance(c.lhs, NullRef):
             if t is not None and t.structural and t.tree.kind in (TK.VEC, TK.STRING):
                 self.add(Constraint("", False, "Note", why=f"NULL as an empty {t.tgt_text}", func=c.func,
@@ -1803,6 +1967,37 @@ def _conversion_notes(s, frm, what: str) -> list:
         return [f"`{s.text}`: {frm} → {to} rounds, and overflows to ±∞ beyond the {to} range "
                 f"(same in C and Rust's `as`)"]
     return []
+
+
+def _freed_always(lf) -> set:
+    """The parameters `free(p)` gives up on every path: a top-level statement of the body, with no
+    `return` before it (at the top level, or nested in a statement before it)."""
+    out, params = set(), {n for n, _ in lf.params}
+    for i, st in enumerate(lf.body):
+        if isinstance(st, Free) and isinstance(st.y, Var) and st.y.name in params:
+            if not any(isinstance(r, Return) for r in _walk_all(lf.body[:i])):
+                out.add(st.y.name)
+    return out
+
+
+def _walk_all(body):
+    """Every statement of a body, nested ones included."""
+    for s in body:
+        yield s
+        if isinstance(s, If):
+            yield from _walk_all(s.then)
+            yield from _walk_all(s.els)
+        elif isinstance(s, While):
+            yield from _walk_all(s.body)
+
+
+def _exits(body) -> bool:
+    """Whether every path through `body` ends in a return (the lowered language has no break,
+    continue or goto)."""
+    if not body:
+        return False
+    last = body[-1]
+    return isinstance(last, Return) or (isinstance(last, If) and _exits(last.then) and _exits(last.els))
 
 
 def _null_tested(lf: LFunction) -> set:

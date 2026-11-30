@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 import z3
 
 from .core import RComp
+from .config import current as _config
 
 
 class RefineError(Exception):
@@ -287,10 +288,10 @@ class _Parser:
         return e
 
     def un(self):
-        if self.is_op("!", "-", "*", "&"):
+        if self.is_op("!", "-", "*", "&") and (_config().array_pointers or not self.is_op("&")):
             op = self.take()[1]
             return Un(op, self.un())
-        if self.is_op("("):
+        if self.is_op("(") and _config().array_pointers:
             ty = self.cast_type()
             if ty is not None:
                 return Un(f"({ty})", self.un())
@@ -391,16 +392,17 @@ _PARSED: dict = {}
 
 
 def parse(text: str):
-    """The relation as an AST (cached)."""
-    if text not in _PARSED:
+    """The relation as an AST (cached; per condition array_pointers, which adds `&` and casts)."""
+    key = (text, _config().array_pointers)
+    if key not in _PARSED:
         p = _Parser(text)
         if not p.toks:
             raise RefineError("empty relation")
         e = p.iff()
         if p.peek()[0] != "eof":
             raise RefineError(f"cannot parse relation `{text}`: unexpected `{p.peek()[1]}`")
-        _PARSED[text] = desugar(e)
-    return _PARSED[text]
+        _PARSED[key] = desugar(e)
+    return _PARSED[key]
 
 
 def _is_ctor_form(n) -> bool:
@@ -1019,15 +1021,16 @@ def encode(node, env: Env):
             return {"&&": z3.And, "||": z3.Or, "=>": z3.Implies}.get(op, lambda x, y: x == y)(a, b), "bool"
         a, ka = go(n.a)
         b, kb = go(n.b)
-        if op == "-" and ka == "ptr" and kb == "ptr":
+        ap = _config().array_pointers                  # (off: none of the pointer forms below)
+        if ap and op == "-" and ka == "ptr" and kb == "ptr":
             defined.append(PBASE(a) == PBASE(b))       # only for two pointers into one array
             return env.ptr_diff(a, b), "int"            # elements between them
-        if op in ("+", "-") and ka == "ptr" and kb in ("int", "bool"):
+        if ap and op in ("+", "-") and ka == "ptr" and kb in ("int", "bool"):
             k = _as_int(b, kb, show(n.b))
             return offset_ptr(a, k if op == "+" else -k), "ptr"
-        if op == "+" and kb == "ptr" and ka in ("int", "bool"):
+        if ap and op == "+" and kb == "ptr" and ka in ("int", "bool"):
             return offset_ptr(b, _as_int(a, ka, show(n.a))), "ptr"
-        if op in ("==", "!=") and ka == "ptr" and kb == "ptr" and (a.get_id() in offsets or b.get_id() in offsets):
+        if ap and op in ("==", "!=") and ka == "ptr" and kb == "ptr" and (a.get_id() in offsets or b.get_id() in offsets):
             (ba, oa), (bb, ob) = based(a), based(b)
             eq = z3.And(PBASE(ba) == PBASE(bb), POFF(ba) + oa == POFF(bb) + ob)
             return (eq if op == "==" else z3.Not(eq)), "bool"

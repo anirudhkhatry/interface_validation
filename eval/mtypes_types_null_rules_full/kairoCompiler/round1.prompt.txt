@@ -1,0 +1,2151 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/compiler.c
+#include "compiler.h"
+#include <stdarg.h>
+#include<stdlib.h>
+
+struct lex_process_functions compiler_lex_functions = {
+    .next_char = compile_process_next_char,
+    .peek_char = compile_process_peek_char,
+    .push_char = compile_process_push_char 
+};
+
+void compiler_error(struct compile_process* compiler,const char* msg, ...)
+{
+    va_list args;
+    va_start(args,msg);
+    vfprintf(stderr,msg,args);
+    va_end(args);
+
+    fprintf(stderr, " on line %i, col %i in file %s\n",compiler->pos.line,compiler->pos.col,compiler->pos.filename);
+    exit(-1);
+}
+
+void compiler_warning(struct compile_process* compiler,const char* msg, ...)
+{
+    va_list args;
+    va_start(args,msg);
+    vfprintf(stderr,msg,args);
+    va_end(args);
+
+    fprintf(stderr, " on line %i, col %i in file %s\n",compiler->pos.line,compiler->pos.col,compiler->pos.filename);
+}
+
+int compile_file(const char* filename,const char* out_filename,int flags)
+{
+    struct compile_process* process = compile_process_create(filename,out_filename,flags);
+    if(!process)
+        return COMPILER_FAILED_WITH_ERRORS;
+    
+    // perform lexical analysis
+    struct lex_process* lex_process = lex_process_create(process, &compiler_lex_functions,NULL);
+    if(!lex_process){
+        return COMPILER_FAILED_WITH_ERRORS; 
+    }
+
+    if(lex(lex_process)!=LEXICAL_ANALYSIS_ALL_OK)
+    {
+        return COMPILER_FAILED_WITH_ERRORS;
+    }
+
+    process->token_vec = lex_process->token_vec;
+
+    // perform parsing
+    if(parse(process)!=PARSE_ALL_OK)
+    {
+        return COMPILER_FAILED_WITH_ERRORS; 
+    }
+
+    // perform code generation.. 
+    return COMPILER_FILE_COMPILED_OK;
+}
+
+// ---- c/cprocess.c
+#include<stdio.h>
+#include<stdlib.h>
+#include "compiler.h"
+#include "helpers/vector.h"
+
+struct compile_process* compile_process_create(const char* filename,const char* filename_out, int flags)
+{
+    FILE* file =fopen(filename,"r");
+    if(!file)
+    {
+        return NULL;
+    }
+    FILE* out_file=NULL;
+    if(filename_out)
+    {
+    out_file = fopen(filename_out,"w");
+    if(!out_file)
+    {
+        return NULL;
+    }
+    }
+
+    struct compile_process* process= calloc(1,sizeof(struct compile_process));
+    process->node_vec = vector_create(sizeof(struct node*));
+    process->node_tree_vec = vector_create(sizeof(struct node*));
+    
+    process->flags=flags;
+    process->cfile.fp=file;
+    process->ofile=out_file;
+    return process;
+}
+
+char compile_process_next_char(struct lex_process* lex_process)
+{
+    struct compile_process* compiler = lex_process->compiler;
+    compiler->pos.col +=1;
+    char c = getc(compiler->cfile.fp);
+    if(c=='\n')
+    {
+        compiler->pos.line +=1;
+        compiler->pos.col = 1;
+    }
+    return c;
+}
+
+char compile_process_peek_char(struct lex_process* lex_process)
+{
+    struct compile_process* compiler = lex_process->compiler;
+    char c =getc(compiler->cfile.fp);
+    ungetc(c,compiler->cfile.fp);
+    return c;
+}
+
+void compile_process_push_char(struct lex_process* lex_process,char c)
+{
+     struct compile_process* compiler = lex_process->compiler;
+     ungetc(c,compiler->cfile.fp);
+
+}
+
+// ---- c/helpers/buffer.c
+#include "buffer.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdarg.h>
+
+struct buffer* buffer_create()
+{
+    struct buffer* buf = calloc(sizeof(struct buffer), 1);
+    buf->data = calloc(BUFFER_REALLOC_AMOUNT, 1);
+    buf->len = 0;
+    buf->msize = BUFFER_REALLOC_AMOUNT;
+    return buf;
+}
+
+void buffer_extend(struct buffer* buffer, size_t size)
+{
+    buffer->data = realloc(buffer->data, buffer->msize+size);
+    buffer->msize+=size;
+}
+
+void buffer_need(struct buffer* buffer, size_t size)
+{
+    if (buffer->msize <= (buffer->len+size))
+    {
+        size += BUFFER_REALLOC_AMOUNT;
+        buffer_extend(buffer, size);
+    }
+}
+
+
+void buffer_printf(struct buffer* buffer, const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int index = buffer->len;
+    // Temporary, this is a limitation we are guessing the size is no more than 2048
+    int len = 2048;
+    buffer_extend(buffer, len);
+    int actual_len = vsnprintf(&buffer->data[index], len, fmt, args);
+    buffer->len += actual_len;
+    va_end(args);
+}
+
+void buffer_printf_no_terminator(struct buffer* buffer, const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int index = buffer->len;
+    // Temporary, this is a limitation we are guessing the size is no more than 2048
+    int len = 2048;
+    buffer_extend(buffer, len);
+    int actual_len = vsnprintf(&buffer->data[index], len, fmt, args);
+    buffer->len += actual_len-1;
+    va_end(args);
+}
+
+void buffer_write(struct buffer* buffer, char c)
+{
+    buffer_need(buffer, sizeof(char));
+
+    buffer->data[buffer->len] = c;
+    buffer->len++;
+}
+
+void* buffer_ptr(struct buffer* buffer)
+{
+    return buffer->data;
+}
+
+char buffer_read(struct buffer* buffer)
+{
+    if (buffer->rindex >= buffer->len)
+    {
+        return -1;
+    }
+    char c = buffer->data[buffer->rindex];
+    buffer->rindex++;
+    return c;
+}
+
+char buffer_peek(struct buffer* buffer)
+{
+    if (buffer->rindex >= buffer->len)
+    {
+        return -1;
+    }
+    char c = buffer->data[buffer->rindex];
+    return c;
+}
+
+void buffer_free(struct buffer* buffer)
+{
+    free(buffer->data);
+    free(buffer);
+}
+
+// ---- c/helpers/vector.c
+
+
+#include "vector.h"
+#include <memory.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+
+static bool vector_in_bounds_for_at(struct vector *vector, int index)
+{
+    return (index >= 0 && index < vector->rindex);
+}
+
+static bool vector_in_bounds_for_pop(struct vector *vector, int index)
+{
+    return (index >= 0 && index < vector->mindex);
+}
+
+static void vector_assert_bounds_for_pop(struct vector *vector, int index)
+{
+    assert(vector_in_bounds_for_pop(vector, index));
+}
+
+struct vector *vector_create_no_saves(size_t esize)
+{
+    struct vector *vector = calloc(sizeof(struct vector), 1);
+    vector->data = malloc(esize * VECTOR_ELEMENT_INCREMENT);
+    vector->mindex = VECTOR_ELEMENT_INCREMENT;
+    vector->rindex = 0;
+    vector->pindex = 0;
+    vector->esize = esize;
+    vector->count = 0;
+    return vector;
+}
+
+size_t vector_total_size(struct vector *vector)
+{
+    return vector->count * vector->esize;
+}
+
+size_t vector_element_size(struct vector *vector)
+{
+    return vector->esize;
+}
+
+struct vector *vector_clone(struct vector *vector)
+{
+    void *new_data_address = calloc(vector->esize, vector->count + VECTOR_ELEMENT_INCREMENT);
+    memcpy(new_data_address, vector->data, vector_total_size(vector));
+    struct vector *new_vec = calloc(sizeof(struct vector), 1);
+    memcpy(new_vec, vector, sizeof(struct vector));
+    new_vec->data = new_data_address;
+
+    // Saves are not cloned with vector_clone yet.
+    // assert(vector->saves == NULL);
+    return new_vec;
+}
+
+struct vector *vector_create(size_t esize)
+{
+    struct vector *vec = vector_create_no_saves(esize);
+    vec->saves = vector_create_no_saves(sizeof(struct vector));
+    return vec;
+}
+
+void vector_free(struct vector *vector)
+{
+    free(vector->data);
+    free(vector);
+}
+
+int vector_current_index(struct vector *vector)
+{
+    return vector->rindex;
+}
+
+void vector_resize_for_index(struct vector *vector, int start_index, int total_elements)
+{
+    if (start_index + total_elements < vector->mindex)
+    {
+        // Nothing to resize
+        return;
+    }
+
+    vector->data = realloc(vector->data, ((start_index + total_elements + VECTOR_ELEMENT_INCREMENT) * vector->esize));
+    assert(vector->data);
+    vector->mindex = start_index + total_elements;
+}
+
+void vector_resize_for(struct vector *vector, int total_elements)
+{
+    vector_resize_for_index(vector, vector->rindex, total_elements);
+}
+
+void vector_resize(struct vector *vector)
+{
+    // Zero elements as we want to see if we have already overflowed the index
+    vector_resize_for(vector, 0);
+}
+
+void *vector_at(struct vector *vector, int index)
+{
+    return vector->data + (index * vector->esize);
+}
+
+void vector_set_peek_pointer(struct vector *vector, int index)
+{
+    vector->pindex = index;
+}
+
+void vector_set_peek_pointer_end(struct vector *vector)
+{
+    vector_set_peek_pointer(vector, vector->rindex - 1);
+}
+
+void *vector_peek_at(struct vector *vector, int index)
+{
+    if (!vector_in_bounds_for_at(vector, index))
+    {
+        return NULL;
+    }
+
+    void* ptr = vector_at(vector, index);
+    return ptr;
+}
+
+void *vector_peek_no_increment(struct vector *vector)
+{
+    if (!vector_in_bounds_for_at(vector, vector->pindex))
+    {
+        return NULL;
+    }
+
+    void *ptr = vector_at(vector, vector->pindex);
+    return ptr;
+}
+
+void vector_peek_back(struct vector* vector)
+{
+    vector->pindex--;
+}
+
+void *vector_peek(struct vector *vector)
+{
+    void *ptr = vector_peek_no_increment(vector);
+    if (!ptr)
+    {
+        return NULL;
+    }
+
+    if (vector->flags & VECTOR_FLAG_PEEK_DECREMENT)
+        vector->pindex--;
+    else
+        vector->pindex++;
+
+    return ptr;
+}
+
+void vector_set_flag(struct vector *vector, int flag)
+{
+    vector->flags |= flag;
+}
+
+void vector_unset_flag(struct vector *vector, int flag)
+{
+    vector->flags &= ~flag;
+}
+
+void *vector_peek_ptr(struct vector *vector)
+{
+    void **ptr = vector_peek(vector);
+    if (!ptr)
+    {
+        return NULL;
+    }
+
+    return *ptr;
+}
+
+void *vector_peek_ptr_at(struct vector *vector, int index)
+{
+    if (index < 0 || index > vector->count)
+    {
+        return NULL;
+    }
+
+    void **ptr = vector_at(vector, index);
+    if (!ptr)
+    {
+        return NULL;
+    }
+
+    return *ptr;
+}
+
+void *vector_back_ptr(struct vector *vector)
+{
+    void **ptr = vector_back(vector);
+    if (!ptr)
+    {
+        return NULL;
+    }
+
+    return *ptr;
+}
+
+void vector_save(struct vector *vector)
+{
+    // Let's save the state of this vector to its self
+    struct vector tmp_vec = *vector;
+    // We not allowed to modify the saves so set it to NULL
+    // when we push it to the save stack.
+    tmp_vec.saves = NULL;
+    vector_push(vector->saves, &tmp_vec);
+}
+
+void vector_restore(struct vector *vector)
+{
+    struct vector save_vec = *((struct vector *)(vector_back(vector->saves)));
+    save_vec.saves = vector->saves;
+    *vector = save_vec;
+    vector_pop(vector->saves);
+}
+
+void vector_save_purge(struct vector *vector)
+{
+    vector_pop(vector->saves);
+}
+
+void vector_pop_last_peek(struct vector* vector)
+{
+    assert(vector->pindex >= 1);
+    vector_pop_at(vector, vector->pindex-1);
+}
+
+void vector_push(struct vector *vector, void *elem)
+{
+    void *ptr = vector_at(vector, vector->rindex);
+    memcpy(ptr, elem, vector->esize);
+
+    vector->rindex++;
+    vector->count++;
+
+    if (vector->rindex >= vector->mindex)
+    {
+        vector_resize(vector);
+    }
+}
+
+int vector_fread(struct vector *vector, int amount, FILE *fp)
+{
+    size_t read_amount = fread(vector->data, 1, 1, fp);
+    while (read_amount)
+    {
+        vector_push(vector, &read_amount);
+        read_amount = fread(vector->data, 1, 1, fp);
+    }
+
+    return 0;
+}
+
+const char *vector_string(struct vector *vec)
+{
+    return vec->data;
+}
+
+void *vector_data_end(struct vector *vector)
+{
+    return vector->data + vector->rindex * vector->esize;
+}
+
+size_t vector_elements_left(struct vector *vector, int index)
+{
+    return vector->count - index;
+}
+
+int vector_elements_until_end(struct vector *vector, int index)
+{
+    return vector->count - index;
+}
+
+void vector_shift_right_in_bounds_no_increment(struct vector *vector, int index, int amount)
+{
+    vector_resize_for_index(vector, index, amount);
+    int eindex = (index + amount);
+    size_t bytes_to_move = vector_elements_until_end(vector, index) * vector->esize;
+    memcpy(vector_at(vector, eindex), vector_at(vector, index), bytes_to_move);
+    memset(vector_at(vector, index), 0x00, amount * vector->esize);
+}
+
+void vector_shift_right_in_bounds(struct vector *vector, int index, int amount)
+{
+    vector_shift_right_in_bounds_no_increment(vector, index, amount);
+    vector->rindex += amount;
+    vector->count += amount;
+}
+
+void vector_stretch(struct vector *vector, int index)
+{
+    if (index < vector->rindex)
+        return;
+
+    vector_resize_for_index(vector, index, 0);
+    vector->count = index;
+    vector->rindex = index;
+}
+
+int vector_pop_value(struct vector* vector, void* val)
+{
+    int old_pp = vector->pindex;
+    vector_set_peek_pointer(vector, 0);
+    void* ptr = vector_peek_ptr(vector);
+    int index = 0;
+    while(ptr)
+    {
+        if (ptr == val)
+        {
+            vector_pop_at(vector, index);
+            break;
+        }
+        ptr = vector_peek_ptr(vector);
+        index++;
+    }
+
+    vector_set_peek_pointer(vector, old_pp);
+}
+
+int vector_pop_at_data_address(struct vector *vector, void *address)
+{
+    int index = (address - vector->data) / vector->esize;
+    vector_pop_at(vector, index);
+    return index;
+}
+
+void vector_shift_right(struct vector *vector, int index, int amount)
+{
+    if (index < vector->rindex)
+    {
+        vector_shift_right_in_bounds(vector, index, amount);
+        return;
+    }
+
+    // We don't need to shift anything because we are out of bounds
+    // lets stretch the vector up to index+amount
+    vector_stretch(vector, index + amount);
+    vector_shift_right_in_bounds_no_increment(vector, index, amount);
+}
+
+void vector_pop_at(struct vector *vector, int index)
+{
+    void *dst_pos = vector_at(vector, index);
+    void *next_element_pos = dst_pos + vector->esize;
+    void *end_pos = vector_data_end(vector);
+    size_t total = (size_t)end_pos - (size_t)next_element_pos;
+    memcpy(dst_pos, next_element_pos, total);
+    vector->count -= 1;
+    vector->rindex -= 1;
+}
+
+void vector_peek_pop(struct vector *vector)
+{
+    // Popping at a peek is an akward one
+    // we will need to shift all the elements to the left, annoying...
+    // This will also invalidate any pointers pointing directly to the vector data
+    vector_pop_at(vector, vector->pindex);
+}
+
+void vector_push_multiple_at(struct vector *vector, int dst_index, void *ptr, int total)
+{
+    vector_shift_right(vector, dst_index, total);
+    void *dst_ptr = vector_at(vector, dst_index);
+    size_t total_bytes = total * vector->esize;
+    memcpy(dst_ptr, ptr, total_bytes);
+}
+
+void vector_push_at(struct vector *vector, int index, void *ptr)
+{
+    vector_shift_right(vector, index, 1);
+
+    void *data_ptr = vector_at(vector, index);
+    memcpy(data_ptr, ptr, vector->esize);
+}
+
+int vector_insert(struct vector *vector_dst, struct vector *vector_src, int dst_index)
+{
+    if (vector_dst->esize != vector_src->esize)
+    {
+        return -1;
+    }
+
+    vector_push_multiple_at(vector_dst, dst_index, vector_at(vector_src, 0), vector_count(vector_src));
+
+    return 0;
+}
+
+void vector_pop(struct vector *vector)
+{
+
+    // Popping from the vector will just decrement the index, no need to free memory
+    // the next push will overwrite it.
+    vector->rindex -= 1;
+    vector->count -= 1;
+
+    vector_assert_bounds_for_pop(vector, vector->rindex);
+}
+
+void *vector_data_ptr(struct vector *vector)
+{
+    return vector->data;
+}
+
+bool vector_empty(struct vector *vector)
+{
+    return vector_count(vector) == 0;
+}
+
+void vector_clear(struct vector *vector)
+{
+    while (vector_count(vector))
+    {
+        vector_pop(vector);
+    }
+}
+
+void *vector_back_or_null(struct vector *vector)
+{
+    // We can't go back or we will access an invalid element
+    // out of bounds...
+    if (!vector_in_bounds_for_at(vector, vector->rindex - 1))
+    {
+        return NULL;
+    }
+
+    return vector_at(vector, vector->rindex - 1);
+}
+
+void *vector_back_ptr_or_null(struct vector *vector)
+{
+    void **ptr = vector_back_or_null(vector);
+    if (ptr)
+    {
+        return *ptr;
+    }
+
+    return NULL;
+}
+
+void *vector_back(struct vector *vector)
+{
+    vector_assert_bounds_for_pop(vector, vector->rindex - 1);
+
+    return vector_at(vector, vector->rindex - 1);
+}
+
+int vector_count(struct vector *vector)
+{
+    return vector->count;
+}
+
+// ---- c/lex_process.c
+#include "compiler.h"
+#include "helpers/vector.h"
+#include<stdlib.h>
+ 
+struct lex_process* lex_process_create(struct compile_process* compiler,struct lex_process_functions* functions, void* private)
+{
+    struct lex_process* process = calloc(1,sizeof(struct lex_process));
+    process->function = functions;
+    process->token_vec = vector_create(sizeof(struct token));
+    process->compiler = compiler;
+    process->private = private;
+    process->pos.line = 1;
+    process->pos.col = 1;
+    return process; 
+}
+
+void lex_process_free(struct lex_process* process)
+{
+    vector_free(process->token_vec);
+    free(process);
+}
+
+void* lex_process_private(struct lex_process* process)
+{
+    return process->private;
+}
+
+struct vector* lex_process_tokens(struct lex_process* process)
+{
+    return process->token_vec;
+}
+
+// ---- c/lexer.c
+#include "compiler.h"
+#include "helpers/vector.h"
+#include "helpers/buffer.h"
+#include <string.h>
+#include <assert.h>
+#include <ctype.h>
+
+#define LEX_GETC_IF(buffer, c, exp)     \
+    for (c = peekc(); exp; c = peekc()) \
+    {                                   \
+        buffer_write(buffer, c);        \
+        nextc();                        \
+    }
+bool lex_is_in_expression();
+struct token *read_next_token();
+static struct lex_process *lex_process;
+static struct token tmp_token;
+
+static char peekc()
+{
+    return lex_process->function->peek_char(lex_process);
+}
+
+static char nextc()
+{
+    char c = lex_process->function->next_char(lex_process);
+    if(lex_is_in_expression())
+    {
+        buffer_write(lex_process->parentheses_buffer,c);
+    }
+
+    lex_process->pos.col += 1;
+    if (c == '\n')
+    {
+        lex_process->pos.line += 1;
+        lex_process->pos.col = 1;
+    }
+
+    return c;
+}
+static void pushc(char c)
+{
+    lex_process->function->push_char(lex_process, c);
+}
+
+static char assert_next_char(char c)
+{
+     char next_c = nextc();
+     assert(c == next_c);
+     return next_c;
+}
+static struct pos lex_file_position()
+{
+    return lex_process->pos;
+}
+
+struct token *token_create(struct token *_token)
+{
+    memcpy(&tmp_token, _token, sizeof(struct token));
+    tmp_token.pos = lex_file_position();
+    if(lex_is_in_expression())
+    {
+        tmp_token.between_brackets = buffer_ptr(lex_process->parentheses_buffer);
+    }
+    return &tmp_token;
+}
+
+static struct token *lexer_last_token()
+{
+    return vector_back_or_null(lex_process->token_vec);
+}
+
+static struct token *handle_whitespace()
+{
+    struct token *last_token = lexer_last_token();
+    if (last_token)
+    {
+        last_token->whitespace = true;
+    }
+    nextc();
+    return read_next_token();
+}
+
+const char *read_number_str()
+{
+    const char *num = NULL;
+    struct buffer *buffer = buffer_create();
+    char c = peekc();
+
+    LEX_GETC_IF(buffer, c, (c >= '0' && c <= '9'))
+
+    buffer_write(buffer, 0x00);
+    return buffer_ptr(buffer);
+}
+
+unsigned long long read_number()
+{
+    const char *s = read_number_str();
+    return atoll(s);
+}
+
+ int lexer_number_type(char c)
+ {
+    int res = NUMBER_TYPE_NORMAL;
+    if(c == 'L')
+        res = NUMBER_TYPE_LONG;
+    else if (c == 'f')
+        res = NUMBER_TYPE_FLOAT;
+    return res;
+ }
+struct token *token_make_number_for_value(unsigned long number)
+{
+    int number_type = lexer_number_type(peekc());
+    if(number_type != NUMBER_TYPE_NORMAL)
+    {
+        nextc();
+    }
+    return token_create(&(struct token){.type = TOKEN_TYPE_NUMBER, .llnum = number,.num.type=number_type});
+}
+
+struct token *token_make_number()
+{
+    return token_make_number_for_value(read_number());
+}
+
+struct token *token_make_string(char start_delim, char end_delim)
+{
+    struct buffer *buf = buffer_create();
+    assert(nextc() == start_delim);
+    char c = nextc();
+    for (; c != end_delim && c != EOF; c = nextc())
+    {
+        if (c == '\\')
+        {
+            continue;
+        }
+        buffer_write(buf, c);
+    }
+    buffer_write(buf, 0x00);
+    return token_create(&(struct token){.type = TOKEN_TYPE_STRING, .sval = buffer_ptr(buf)});
+}
+
+static bool op_treated_as_one(char op)
+{
+    return op == '(' || op == '[' || op == ',' || op == '.' || op == '*' || op == '?';
+}
+
+static bool is_single_operator(char op)
+{
+    return op == '+' || op == '-' || op == '/' || op == '*' || op == '=' ||
+           op == '>' || op == '<' || op == '|' || op == '&' || op == '^' ||
+           op == '%' || op == '~' || op == '!' || op == '(' || op == '[' ||
+           op == ',' || op == '.' || op == '?';
+}
+
+bool op_valid(char *op)
+{
+    return S_EQ(op, "+") ||
+           S_EQ(op, "-") ||
+           S_EQ(op, "*") ||
+           S_EQ(op, "/") ||
+           S_EQ(op, "!") ||
+           S_EQ(op, "^") ||
+           S_EQ(op, "+=") ||
+           S_EQ(op, "-=") ||
+           S_EQ(op, "*=") ||
+           S_EQ(op, "/=") ||
+           S_EQ(op, ">>") ||
+           S_EQ(op, "<<") ||
+           S_EQ(op, ">=") ||
+           S_EQ(op, "<=") ||
+           S_EQ(op, ">") ||
+           S_EQ(op, "<") ||
+           S_EQ(op, "||") ||
+           S_EQ(op, "&&") ||
+           S_EQ(op, "|") ||
+           S_EQ(op, "&") ||
+           S_EQ(op, "++") ||
+           S_EQ(op, "--") ||
+           S_EQ(op, "= ") ||
+           S_EQ(op, "!=") ||
+           S_EQ(op, "==") ||
+           S_EQ(op, "->") ||
+           S_EQ(op, "(") ||
+           S_EQ(op, "[") ||
+           S_EQ(op, ",") ||
+           S_EQ(op, ".") ||
+           S_EQ(op, "...") ||
+           S_EQ(op, "~") ||
+           S_EQ(op, "?") ||
+           S_EQ(op, "%");
+}
+
+void read_op_flush_back_keep_first(struct buffer *buffer)
+{
+    //+*
+    const char *data = buffer_ptr(buffer);
+    int len = buffer->len;
+    for (int i = len - 1; i >= 1; i--)
+    {
+        if (data[i] == 0x00)
+        {
+            continue;
+        }
+
+        pushc(data[i]); // * is pushed back and only + remains
+    }
+}
+const char *read_op()
+{
+    bool single_operator = true; // eg : ++
+    char op = nextc();           // +
+    struct buffer *buffer = buffer_create();
+    buffer_write(buffer, op); //=+
+
+    if (!op_treated_as_one(op))
+    {
+        op = peekc(); // 2nd +
+        if (is_single_operator(op))
+        {
+            buffer_write(buffer, op); // =++
+            nextc();                  // after 2nd +
+            single_operator = false;
+        }
+    }
+    buffer_write(buffer, 0x00);
+    char *ptr = buffer_ptr(buffer);
+
+    // check if its valid like ++ and its not like +-
+    if (!single_operator)
+    {
+        if (!op_valid(ptr))
+        {
+            read_op_flush_back_keep_first(buffer);
+            ptr[1] = 0x00;
+        }
+    }
+    else if (!op_valid)
+    {
+        compiler_error(lex_process->compiler, "The operator %s is not valid\n", ptr);
+    }
+}
+
+static void lex_new_expression()
+{
+    lex_process->current_expression_count++;
+    if (lex_process->current_expression_count == 1)
+    {
+        lex_process->parentheses_buffer = buffer_create();
+    }
+}
+
+static void lex_finish_expression()
+{
+    lex_process->current_expression_count--;
+    if (lex_process->current_expression_count < 0)
+    {
+        compiler_error(lex_process->compiler, "You closed an expression that you never opened\n");
+    }
+}
+
+bool lex_is_in_expression()
+{
+    return lex_process->current_expression_count > 0;
+}
+
+bool is_keyword(const char *str)
+{
+    return S_EQ(str, "auto") ||
+           S_EQ(str, "break") ||
+           S_EQ(str, "case") ||
+           S_EQ(str, "char") ||
+           S_EQ(str, "const") ||
+           S_EQ(str, "continue") ||
+           S_EQ(str, "default") ||
+           S_EQ(str, "do") ||
+           S_EQ(str, "double") ||
+           S_EQ(str, "else") ||
+           S_EQ(str, "enum") ||
+           S_EQ(str, "extern") ||
+           S_EQ(str, "float") ||
+           S_EQ(str, "for") ||
+           S_EQ(str, "goto") ||
+           S_EQ(str, "if") ||
+           S_EQ(str, "inline") ||
+           S_EQ(str, "int") ||
+           S_EQ(str, "long") ||
+           S_EQ(str, "register") ||
+           S_EQ(str, "restrict") ||
+           S_EQ(str, "return") ||
+           S_EQ(str, "short") ||
+           S_EQ(str, "signed") ||
+           S_EQ(str, "sizeof") ||
+           S_EQ(str, "static") ||
+           S_EQ(str, "struct") ||
+           S_EQ(str, "switch") ||
+           S_EQ(str, "typedef") ||
+           S_EQ(str, "union") ||
+           S_EQ(str, "unsigned") ||
+           S_EQ(str, "void") ||
+           S_EQ(str, "volatile") ||
+           S_EQ(str, "while") ||
+           S_EQ(str, "_Alignas") ||
+           S_EQ(str, "_Alignof") ||
+           S_EQ(str, "_Atomic") ||
+           S_EQ(str, "_Bool") ||
+           S_EQ(str, "_Complex") ||
+           S_EQ(str, "_Generic") ||
+           S_EQ(str, "_Imaginary") ||
+           S_EQ(str, "_Noreturn") ||
+           S_EQ(str, "_Static_assert") ||
+           S_EQ(str, "_Thread_local") ||
+           S_EQ(str,"__ignore_typecheck");
+}
+static struct token *token_make_operator_or_string()
+{
+    char op = peekc();
+    if (op == '<') // <stdio.h>
+    {
+        struct token *last_token = lexer_last_token();
+        if (token_is_keyword(last_token, "include"))
+        {
+            return token_make_string('<', '>');
+        }
+    }
+    struct token *token = token_create(&(struct token){.type = TOKEN_TYPE_OPERATOR, .sval = read_op()});
+    if (op == '(')
+    {
+        lex_new_expression();
+    }
+
+    return token;
+}
+
+static struct token *token_make_symbol()
+{
+    char c = nextc();
+    if (c == ')')
+    {
+        lex_finish_expression();
+    }
+
+    struct token *token = token_create(&(struct token){.type = TOKEN_TYPE_SYMBOL, .cval = c});
+    return token;
+}
+
+static struct token *token_make_identifier_or_keyword()
+{
+    struct buffer *buffer = buffer_create();
+    char c = 0;
+    LEX_GETC_IF(buffer, c, (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+
+    buffer_write(buffer, 0x00);
+
+    // check if keyword
+    if(is_keyword(buffer_ptr(buffer)))
+    {
+        return token_create(&(struct token){.type=TOKEN_TYPE_KEYWORD,.sval=buffer_ptr(buffer)});
+    }
+    return token_create(&(struct token){.type = TOKEN_TYPE_IDENTIFIER, .sval = buffer_ptr(buffer)});
+}
+
+struct token *read_special_token()
+{
+    char c = peekc();
+    if (isalpha(c) || c == '_')
+    {
+        return token_make_identifier_or_keyword();
+    }
+
+    return NULL;
+}
+
+struct token* token_make_newline()
+{
+    nextc();
+    return token_create(&(struct token){.type=TOKEN_TYPE_NEWLINE});
+}
+
+struct token* token_make_one_line_comment()
+{
+    struct buffer* buffer=buffer_create();
+    char c=0;
+    LEX_GETC_IF(buffer,c,(c!='\n' && c!=EOF));
+
+    return token_create(&(struct token){.type=TOKEN_TYPE_COMMENT});
+}
+
+struct token* token_make_multiline_comment()
+{
+    struct buffer* buffer=buffer_create();
+    char c=0;
+    while (1)
+    {
+        LEX_GETC_IF(buffer,c,(c!='*' && c!=EOF));
+        if(c==EOF)
+        {
+            compiler_error(lex_process->compiler,"You did not close this multiline comment\n");
+        }
+        else if(c=='*')
+        {
+            nextc();
+            if(peekc()=='/')
+            {
+                nextc();
+                break; 
+            }
+        }
+    }
+    return token_create(&(struct token){.type=TOKEN_TYPE_COMMENT,.sval=buffer_ptr(buffer)});
+}
+
+struct token* handle_comment()
+{
+    char c = peekc();
+    if(c == '/')
+    {
+        nextc();
+        if(peekc() == '/')
+        {
+            nextc();
+            return token_make_one_line_comment();
+        }
+        else if(peekc() == '*')
+        {
+            nextc();
+            return token_make_multiline_comment();
+        }
+        pushc('/');
+        return token_make_operator_or_string();
+    }
+    return NULL;
+}
+char lex_get_escaped_char(char c)
+{
+    char co = 0;
+    switch (c)
+    {
+    case 'n':
+        co = '\n';
+        break;
+    
+    case '\\':
+        co = '\\';
+        break;
+    
+    case 't':
+        co = '\t';
+        break;
+    
+    case 'b':
+        co = '\b';
+        break;
+
+    case '\'':
+        co = '\'';
+        break;
+    }
+    return co;
+}
+
+void lexer_pop_token()
+{
+    vector_pop(lex_process->token_vec);
+}
+
+bool is_hex_char(char c)
+{
+     c = tolower(c);
+    return (c>='0' && c<='9') || (c>='a' && c<='f');
+}
+
+const char* read_hex_number_str()
+{
+    struct buffer* buffer = buffer_create();
+    char c = peekc(); 
+    LEX_GETC_IF(buffer,c,is_hex_char(c));
+    buffer_write(buffer,0x00);
+    return buffer_ptr(buffer);
+}
+
+struct token* token_make_special_number_hexadecimal()
+{
+    //skip the x
+    nextc();
+    unsigned long number = 0;
+    const char* number_str = read_hex_number_str();
+    number = strtol(number_str,0,16);
+    return token_make_number_for_value(number);
+}
+
+void lexer_validate_binary_string(const char* str)
+{
+    size_t len = strlen(str);
+    for(int i=0;i<len;i++)
+    {
+        if(str[i]!='0' && str[i]!='1')
+        {
+            compiler_error(lex_process->compiler,"Invalid Binary number\n");
+        }
+    }
+}
+struct token* token_make_special_number_binary()
+{
+    //skip the b
+    nextc();
+    unsigned long number = 0;
+    const char* number_str = read_number_str();
+    lexer_validate_binary_string(number_str);
+    number = strtol(number_str,0,2);
+
+    return token_make_number_for_value(number);
+}
+struct token* token_make_special_number()
+{
+     struct token* token =NULL;
+     struct token* last_token = lexer_last_token(); 
+    if(!last_token || !(last_token->type=TOKEN_TYPE_NUMBER && last_token->llnum == 0))
+    {
+        return token_make_identifier_or_keyword();
+    }
+     lexer_pop_token();
+     char c = peekc();
+     if(c == 'x')
+     {
+        token = token_make_special_number_hexadecimal();
+     }
+     else if(c == 'b')
+     {
+        token = token_make_special_number_binary();
+     }
+
+     return token;
+}
+struct token* token_make_quote()
+{
+     assert_next_char('\'');
+    char c = nextc();
+    if(c=='\\')
+    {
+        c = nextc();
+        c = lex_get_escaped_char(c);
+    }
+
+    if(nextc()!='\'')
+    {
+        compiler_error(lex_process->compiler,"You opened a quote ' but did not close it\n");
+    }
+
+    return token_create(&(struct token){.type=TOKEN_TYPE_NUMBER,.cval=c});
+}
+
+struct token *read_next_token()
+{
+    struct token *token = NULL;
+    char c = peekc();
+    // printf("Read character: '%c'\n", c);
+
+    token = handle_comment();
+    if(token)
+    {
+        return token;
+    }
+    switch (c)
+    {
+    NUMERIC_CASE:
+        token = token_make_number();
+        break;
+
+    OPERATOR_CASE_EXCLUDING_DIVISION:
+        token = token_make_operator_or_string();
+        break;
+
+    SYMBOL_CASE:
+        token = token_make_symbol();
+        break;
+
+    case 'b':
+        token = token_make_special_number();
+        break;
+
+    case 'x':
+        token = token_make_special_number();
+        break;
+
+    case '\'':
+        token = token_make_quote();
+        break;
+    
+    case '"':
+        token = token_make_string('"', '"');
+        break;
+    
+    case ' ':
+    case '\t':
+        token = handle_whitespace();
+        break;
+
+    case '\n':
+        token = token_make_newline();
+        break;
+    case '$':
+        // we have finished  lexical analysis on the file
+        break;
+
+    default:
+        token = read_special_token();
+        if (!token)
+            compiler_error(lex_process->compiler, "Unexpected token\n");
+    }
+
+    return token;
+}
+int lex(struct lex_process *process)
+{
+    process->current_expression_count = 0;
+    process->parentheses_buffer = NULL;
+    lex_process = process;
+    process->pos.filename = process->compiler->cfile.abs_path;
+
+    struct token *token = read_next_token();
+    while (token)
+    {
+        vector_push(process->token_vec, token);
+        token = read_next_token();
+    }
+    return LEXICAL_ANALYSIS_ALL_OK;
+}
+
+char lexer_string_buffer_next_char(struct lex_process* process)
+{
+    struct buffer* buf = lex_process_private(process);
+    return buffer_read(buf);
+}
+
+char lexer_string_buffer_peek_char(struct lex_process* process)
+{
+    struct buffer* buf = lex_process_private(process);
+    return buffer_peek(buf);
+}
+
+void lexer_string_buffer_push_char(struct lex_process* process,char c)
+{
+    struct buffer* buf = lex_process_private(process);
+    buffer_write(buf,c);
+}
+
+struct lex_process_functions lexer_string_buffer_functions = {
+    .next_char = lexer_string_buffer_next_char,
+    .peek_char = lexer_string_buffer_peek_char,
+    .push_char = lexer_string_buffer_push_char
+};
+// build token for input string
+struct lex_process* tokens_build_for_string(struct compile_process* compiler,const char* str)
+{
+    struct buffer* buffer = buffer_create();
+    buffer_printf(buffer,str);
+    struct lex_process* lex_process = lex_process_create(compiler,&lexer_string_buffer_functions,buffer);
+    if(!lex_process)
+    {
+        return NULL;
+    }
+    if(lex(lex_process)!=LEXICAL_ANALYSIS_ALL_OK)
+    {
+        return NULL;
+    }
+
+    return lex_process;
+}
+
+// ---- c/node.c
+#include "compiler.h"
+#include "helpers/vector.h"
+#include <assert.h>
+
+struct vector* node_vector = NULL;
+struct vector* node_vector_root = NULL;
+
+void node_set_vector(struct vector* vec, struct vector* root_vec)
+{
+    node_vector = vec;
+    node_vector_root = root_vec;
+}
+
+void node_push(struct node* node)
+{
+    vector_push(node_vector, &node);
+}
+
+struct node* node_peek_or_null()
+{
+    return vector_back_ptr_or_null(node_vector);
+}
+
+struct node* node_peek()
+{
+    return *(struct node**)(vector_back(node_vector));
+};
+
+struct node* node_pop()
+{
+    struct node* last_node =  vector_back_ptr(node_vector);
+    struct node* last_node_root = vector_empty(node_vector) ? NULL : vector_back_ptr(node_vector_root);
+
+    vector_pop(node_vector);
+
+    if(last_node == last_node_root)
+    {
+        vector_pop(node_vector_root);
+    }
+
+    return last_node; 
+}
+
+struct node* node_create(struct node* _node)
+{
+    struct node* node = malloc(sizeof(struct node));
+    memcpy(node,_node,sizeof(struct node));
+    #warning "we should set the binded owner and binded function here"
+    node_push(node);
+    return node;
+}
+
+// ---- c/parser.c
+#include "compiler.h"
+#include "helpers/vector.h"
+
+static struct compile_process *current_process;
+
+static struct token* parser_last_token;
+
+static void parser_ignore_nl_or_comment(struct token* token)
+{
+    while(token && token_is_nl_or_comment_or_newline_separator(token))
+    {
+        //skip the token
+        vector_peek(current_process->token_vec);
+        token = vector_peek_no_increment(current_process->token_vec);
+    }
+}
+static struct token* token_next()
+{
+    struct token* next_token = vector_peek_no_increment(current_process->token_vec);
+    parser_ignore_nl_or_comment(next_token);
+    current_process->pos = next_token->pos;
+    parser_last_token = next_token;
+
+    return vector_peek(current_process->token_vec);
+}
+
+static struct token* token_peek_next()
+{
+    struct token* next_token = vector_peek_no_increment(current_process->token_vec);
+    parser_ignore_nl_or_comment(next_token);
+    return vector_peek_no_increment(current_process->token_vec);
+}
+
+void parse_single_token_to_node()
+{
+    struct token* token = token_next();
+    struct node* node =NULL;
+
+    switch (token->type)
+    {
+    case TOKEN_TYPE_NUMBER:
+        node = node_create(&(struct node){.type =  NODE_TYPE_NUMBER, .llnum = token->llnum});
+        break;
+    
+    case TOKEN_TYPE_IDENTIFIER:
+        node = node_create(&(struct node){.type =  NODE_TYPE_IDENTIFIER, .sval = token->sval});
+        break;  
+    
+    case TOKEN_TYPE_STRING:
+        node = node_create(&(struct node){.type =  NODE_TYPE_STRING, .sval = token->sval});
+        break; 
+    default:
+        compiler_error(current_process,"This is not a token that can be converted to a node");
+    }
+}
+
+int parse_next()
+{
+    struct token* token = token_peek_next();
+    if(!token)
+    {
+        return -1;
+    }
+
+    int res = 0;
+    switch (token->type)
+    {
+    case TOKEN_TYPE_NUMBER:
+    case TOKEN_TYPE_IDENTIFIER:
+    case TOKEN_TYPE_STRING:
+        parse_single_token_to_node();
+        break;
+    
+    default:
+        break;
+    }
+    return 0;
+}
+
+int parse(struct compile_process *process)
+{
+    current_process = process;
+    parser_last_token = NULL;
+    node_set_vector(process->node_vec,process->node_tree_vec);
+    struct node* node = NULL;
+    vector_set_peek_pointer(process->token_vec, 0);
+
+    while(parse_next() == 0)
+    {
+        node = node_peek();
+        vector_push(process->node_tree_vec, &node);
+    }
+    return PARSE_ALL_OK;
+}
+
+// ---- c/token.c
+#include "compiler.h"
+
+bool token_is_keyword(struct token *token, const char *value)
+{
+    return token->type = TOKEN_TYPE_KEYWORD && S_EQ(token->sval, value);
+}
+
+bool token_is_symbol(struct token* token, char c)
+{
+    return token->type == TOKEN_TYPE_SYMBOL && token->cval == c;
+}
+
+bool token_is_nl_or_comment_or_newline_separator(struct token *token)
+{
+    return token->type == TOKEN_TYPE_NEWLINE ||
+           token->type == TOKEN_TYPE_COMMENT ||
+           token_is_symbol(token, '\\');
+}
+
+
+# C source
+/* Verbatim excerpt of c/helpers/buffer.{h,c}: struct buffer, buffer_read, buffer_peek.
+ * Excluded: buffer_create (fine, but returns a struct pointer to two fresh heap blocks; Rust
+ * returns the empty Buffer), buffer_extend / buffer_need / buffer_write (realloc),
+ * buffer_printf* (varargs, vsnprintf), buffer_ptr (returns the raw data pointer; Rust &[u8]
+ * of unknown length), buffer_free. Only //@ requires annotations are added. */
+#define BUFFER_REALLOC_AMOUNT 2000
+struct buffer
+{
+    char* data;
+    // Read index
+    int rindex;
+    int len;
+    int msize;
+};
+
+//@ requires valid(buffer, 1) && buffer->rindex >= 0 && buffer->len >= 0 && valid(buffer->data, buffer->len)
+char buffer_read(struct buffer* buffer)
+{
+    if (buffer->rindex >= buffer->len)
+    {
+        return -1;
+    }
+    char c = buffer->data[buffer->rindex];
+    buffer->rindex++;
+    return c;
+}
+
+//@ requires valid(buffer, 1) && buffer->rindex >= 0 && buffer->len >= 0 && valid(buffer->data, buffer->len)
+char buffer_peek(struct buffer* buffer)
+{
+    if (buffer->rindex >= buffer->len)
+    {
+        return -1;
+    }
+    char c = buffer->data[buffer->rindex];
+    return c;
+}
+#ifndef COMPILER_H
+#define COMPILER_H
+#include<stdio.h>
+#include<stdbool.h>
+#include<string.h>
+
+struct pos
+{
+    int line;
+    int col;
+    const char* filename; 
+};
+
+#define S_EQ(str,str2) \
+        (str && str2 && (strcmp(str,str2)==0))
+
+#define NUMERIC_CASE \
+    case '0':       \
+    case '1':       \
+    case '2':       \
+    case '3':       \
+    case '4':       \
+    case '5':       \
+    case '6':       \
+    case '7':       \
+    case '8':       \
+    case '9'
+
+
+#define OPERATOR_CASE_EXCLUDING_DIVISION \
+    case '+':                            \
+    case '-':                            \
+    case '*':                            \
+    case '>':                            \
+    case '<':                            \
+    case '^':                            \
+    case '%':                            \
+    case '!':                            \
+    case '=':                            \
+    case '~':                            \
+    case '|':                            \
+    case '&':                            \
+    case '(':                            \
+    case '[':                            \
+    case ',':                            \
+    case '.':                            \
+    case '?'
+
+ #define SYMBOL_CASE \
+    case '{':       \
+    case '}':       \
+    case ':':       \
+    case ';':       \
+    case '#':       \
+    case '\\':       \
+    case ')':       \
+    case ']'
+
+enum
+{
+    LEXICAL_ANALYSIS_ALL_OK,
+    LEXICAL_ANALYSIS_INPUT_ERROR
+};
+
+enum
+{
+    TOKEN_TYPE_IDENTIFIER,
+    TOKEN_TYPE_KEYWORD,
+    TOKEN_TYPE_OPERATOR,
+    TOKEN_TYPE_SYMBOL,
+    TOKEN_TYPE_NUMBER,
+    TOKEN_TYPE_STRING,
+    TOKEN_TYPE_COMMENT,
+    TOKEN_TYPE_NEWLINE
+};
+
+enum
+{
+    NUMBER_TYPE_NORMAL,
+    NUMBER_TYPE_LONG,
+    NUMBER_TYPE_FLOAT,
+    NUMBER_TYPE_DOUBLE
+};
+
+struct token
+{
+    int type;
+    int flags;
+    struct pos pos;
+
+    union 
+    {
+        char cval;          // 'a'
+        const char* sval;   // "hello"
+        unsigned int inum;  //123
+        unsigned long lnum; 
+        unsigned long long llnum;
+        void* any;
+    };
+
+    struct token_number
+    {
+        int type;
+    }num;
+    // True if there is space b/w the tokens
+    bool whitespace;
+    
+    // (Hello world)
+    const char* between_brackets;
+
+};
+
+struct lex_process;
+typedef char(*LEX_PROCESS_NEXT_CHAR)(struct lex_process* process);
+typedef char(*LEX_PROCESS_PEEK_CHAR)(struct lex_process* process);
+typedef void(*LEX_PROCESS_PUSH_CHAR)(struct lex_process* process,char c);
+
+struct lex_process_functions
+{
+    LEX_PROCESS_NEXT_CHAR next_char;
+    LEX_PROCESS_PEEK_CHAR peek_char;
+    LEX_PROCESS_PUSH_CHAR push_char;
+};
+
+struct lex_process
+{
+    struct pos pos;
+    struct vector* token_vec;
+    struct compile_process* compiler;
+
+    // count the no of brackets a exp is surrounded with
+    int current_expression_count;
+    struct buffer* parentheses_buffer;
+    struct lex_process_functions* function;
+
+    // this is private data that the lexer doesn't understand
+    // but i who using lexer can understand
+    void* private;
+};
+
+enum{
+    COMPILER_FILE_COMPILED_OK,
+    COMPILER_FAILED_WITH_ERRORS
+};
+
+struct compile_process{
+    //the flags in regards on how this file should be compiled
+    int flags;
+
+    struct pos pos;
+    struct compile_process_input_file
+    {
+        FILE* fp;
+        const char* abs_path;
+    } cfile;
+
+    // a vector of tokens from lexical analysis
+    struct vector* token_vec;
+    
+    struct vector* node_vec;
+    struct vector* node_tree_vec;
+
+    FILE* ofile;
+};
+
+enum
+{
+    PARSE_ALL_OK,
+    PARSE_GENERAL_ERROR
+};
+
+enum
+{
+    NODE_TYPE_EXPRESSION,
+    NODE_TYPE_EXPRESSION_PARENTHESES,
+    NODE_TYPE_NUMBER,
+    NODE_TYPE_IDENTIFIER,
+    NODE_TYPE_STRING,
+    NODE_TYPE_VARIABLE,
+    NODE_TYPE_VARIABLE_LIST,
+    NODE_TYPE_FUNCTION,
+    NODE_TYPE_BODY,
+    NODE_TYPE_STATEMENT_RETURN,
+    NODE_TYPE_STATEMENT_IF,
+    NODE_TYPE_STATEMENT_ELSE,
+    NODE_TYPE_STATEMENT_WHILE,
+    NODE_TYPE_STATEMENT_DO_WHILE,
+    NODE_TYPE_STATEMENT_FOR,
+    NODE_TYPE_STATEMENT_BREAK,
+    NODE_TYPE_STATEMENT_CONTINUE,
+    NODE_TYPE_STATEMENT_SWITCH,
+    NODE_TYPE_STATEMENT_CASE,
+    NODE_TYPE_STATEMENT_DEFAULT,
+    NODE_TYPE_STATEMENT_GOTO,
+
+    NODE_TYPE_UNARY,
+    NODE_TYPE_TENARY,
+    NODE_TYPE_LABEL,
+    NODE_TYPE_STRUCT,
+    NODE_TYPE_UNION,
+    NODE_TYPE_BRACKET,
+    NODE_TYPE_CAST,
+    NODE_TYPE_BLANK
+};
+
+struct node 
+{
+    int type;
+    int flags;
+
+    struct pos pos;
+
+    struct node_binded
+    {   
+        //pointer to our body node
+        struct node* owner;
+
+        // pointer to the function this node is in.
+        struct node* function;
+
+    }binded;
+
+    union 
+    {
+        char cval;          // 'a'
+        const char* sval;   // "hello"
+        unsigned int inum;  //123
+        unsigned long lnum; 
+        unsigned long long llnum;
+    };
+
+};
+
+int compile_file(const char* filename,const char* out_filename,int flags);
+struct compile_process* compile_process_create(const char* filename,const char* filename_out, int flags);
+
+char compile_process_next_char(struct lex_process* lex_process);
+char compile_process_peek_char(struct lex_process* lex_process);
+void compile_process_push_char(struct lex_process* lex_process,char c);
+
+void compiler_error(struct compile_process* compiler,const char* msg, ...);
+void compiler_warning(struct compile_process* compiler,const char* msg, ...);
+
+struct lex_process* lex_process_create(struct compile_process* compiler,struct lex_process_functions* functions, void* private);
+void lex_process_free(struct lex_process* process);
+void* lex_process_private(struct lex_process* process);
+struct vector* lex_process_tokens(struct lex_process* process);
+
+int lex(struct lex_process* process);
+bool token_is_keyword(struct token* token, const char* value);
+
+struct lex_process* tokens_build_for_string(struct compile_process* compiler,const char* str);
+
+int parse(struct compile_process *process);
+bool token_is_symbol(struct token* token, char c);
+bool token_is_nl_or_comment_or_newline_separator(struct token *token);
+struct node* node_pop();
+struct node* node_peek();
+struct node* node_peek_or_null();
+void node_push(struct node* node);
+void node_set_vector(struct vector* vec, struct vector* root_vec);
+struct node* node_create(struct node* _node);
+
+#endif
+
+#ifndef BUFFER_H
+#define BUFFER_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define BUFFER_REALLOC_AMOUNT 2000
+struct buffer
+{
+    char* data;
+    // Read index
+    int rindex;
+    int len;
+    int msize;
+};
+
+struct buffer* buffer_create();
+
+char buffer_read(struct buffer* buffer);
+char buffer_peek(struct buffer* buffer);
+
+void buffer_extend(struct buffer* buffer, size_t size);
+void buffer_printf(struct buffer* buffer, const char* fmt, ...);
+void buffer_printf_no_terminator(struct buffer* buffer, const char* fmt, ...);
+void buffer_write(struct buffer* buffer, char c);
+void* buffer_ptr(struct buffer* buffer);
+void buffer_free(struct buffer* buffer);
+
+
+#endif
+#ifndef VECTOR_H
+#define VECTOR_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+// We want at least 20 vector element spaces in reserve before having
+// to reallocate memory again
+#define VECTOR_ELEMENT_INCREMENT 20
+
+enum
+{
+    VECTOR_FLAG_PEEK_DECREMENT = 0b00000001
+};
+
+struct vector
+{
+    void* data;
+    // The pointer index is the index that will be read next upon calling "vector_peek".
+    // This index will then be incremented
+    int pindex;
+    int rindex;
+    int mindex;
+    int count;
+    int flags;
+    size_t esize;
+
+
+    // Vector of struct vector, holds saves of this vector. YOu can save the internal state
+    // at all times with vector_save
+    // Data is not restored and is permenant, save does not respect data, only pointers
+    // and variables are saved. Useful to temporarily push the vector state
+    // and restore it later.
+    struct vector* saves;
+};
+
+
+struct vector* vector_create(size_t esize);
+void vector_free(struct vector* vector);
+void* vector_at(struct vector* vector, int index);
+void* vector_peek_ptr_at(struct vector* vector, int index);
+void* vector_peek_no_increment(struct vector* vector);
+void* vector_peek(struct vector* vector);
+void *vector_peek_at(struct vector *vector, int index);
+void vector_set_flag(struct vector* vector, int flag);
+void vector_unset_flag(struct vector* vector, int flag);
+
+/**
+ * Pops off the last peeked element
+ */
+void vector_pop_last_peek(struct vector* vector);
+
+/**
+ * Peeks into the vector of pointers, returning the pointer value its self
+ * 
+ * Use this function instead of vector_peek if this is a vector of pointers
+ */
+void* vector_peek_ptr(struct vector* vector);
+void vector_set_peek_pointer(struct vector* vector, int index);
+void vector_set_peek_pointer_end(struct vector* vector);
+void vector_push(struct vector* vector, void* elem);
+void vector_push_at(struct vector *vector, int index, void *ptr);
+void vector_pop(struct vector* vector);
+void vector_peek_pop(struct vector* vector);
+
+void* vector_back(struct vector* vector);
+void *vector_back_or_null(struct vector *vector);
+
+void* vector_back_ptr(struct vector* vector);
+void* vector_back_ptr_or_null(struct vector* vector);
+
+/**
+ * Returns the vector data as a char pointer 
+ */
+const char* vector_string(struct vector* vec);
+
+/**
+ * Returns true if this vector is empty
+ */
+bool vector_empty(struct vector* vector);
+void vector_clear(struct vector* vector);
+
+int vector_count(struct vector* vector);
+/**
+ * freads from the file directly into the vector
+ */
+int vector_fread(struct vector* vector, int amount, FILE* fp);
+/**
+ * Returns a void pointer pointing to the data of this vector
+ */
+void* vector_data_ptr(struct vector* vector);
+
+int vector_insert(struct vector *vector_dst, struct vector *vector_src, int dst_index);
+
+/**
+ * Pops the element at the given data address.
+ * \param vector The vector to pop an element on
+ * \param address The address that is part of the vector->data range to pop off.
+ * \return Returns the index that we popped off.
+ */
+int vector_pop_at_data_address(struct vector* vector, void* address);
+
+/**
+ * Pops the given value from the vector. Only the first value found is popped
+ */
+int vector_pop_value(struct vector* vector, void* val);
+
+void vector_pop_at(struct vector *vector, int index);
+
+/**
+ * Decrements the peek pointer so that the next peek
+ * will point at the last peeked token
+ */
+void vector_peek_back(struct vector* vector);
+
+/**
+ * Returns the current index that a vector_push would push too
+ */
+int vector_current_index(struct vector* vector);
+
+/**
+ * Saves the state of the vector
+ */
+void vector_save(struct vector* vector);
+/**
+ * Restores the state of the vector
+ */
+void vector_restore(struct vector* vector);
+
+/**
+ * Purges the last save state as if it never happend
+ */
+void vector_save_purge(struct vector* vector);
+
+
+
+/**
+ * Returns the element size per element in this vector
+ */
+size_t vector_element_size(struct vector* vector);
+
+
+/**
+ * Clones the given vector including all vector data, saves are ignored
+ */
+struct vector* vector_clone(struct vector* vector);
+
+#endif
+
+# Slots to type
+buffer_read(buffer: struct buffer*) -> char  [public]
+  locals: c: char
+buffer_peek(buffer: struct buffer*) -> char  [public]
+  locals: c: char
+compile_file(filename: const char*, out_filename: const char*, flags: int) -> int  [public, declared only]
+compile_process_create(filename: const char*, filename_out: const char*, flags: int) -> struct compile_process*  [public, declared only]
+compile_process_next_char(lex_process: struct lex_process*) -> char  [public, declared only]
+compile_process_peek_char(lex_process: struct lex_process*) -> char  [public, declared only]
+compile_process_push_char(lex_process: struct lex_process*, c: char) -> void  [public, declared only]
+compiler_error(compiler: struct compile_process*, msg: const char*) -> void  [public, declared only]
+compiler_warning(compiler: struct compile_process*, msg: const char*) -> void  [public, declared only]
+lex_process_create(compiler: struct compile_process*, functions: struct lex_process_functions*, private: void*) -> struct lex_process*  [public, declared only]
+lex_process_free(process: struct lex_process*) -> void  [public, declared only]
+lex_process_private(process: struct lex_process*) -> void*  [public, declared only]
+lex_process_tokens(process: struct lex_process*) -> struct vector*  [public, declared only]
+lex(process: struct lex_process*) -> int  [public, declared only]
+token_is_keyword(token: struct token*, value: const char*) -> bool  [public, declared only]
+tokens_build_for_string(compiler: struct compile_process*, str: const char*) -> struct lex_process*  [public, declared only]
+parse(process: struct compile_process*) -> int  [public, declared only]
+token_is_symbol(token: struct token*, c: char) -> bool  [public, declared only]
+token_is_nl_or_comment_or_newline_separator(token: struct token*) -> bool  [public, declared only]
+node_pop() -> struct node*  [public, declared only]
+node_peek() -> struct node*  [public, declared only]
+node_peek_or_null() -> struct node*  [public, declared only]
+node_push(node: struct node*) -> void  [public, declared only]
+node_set_vector(vec: struct vector*, root_vec: struct vector*) -> void  [public, declared only]
+node_create(_node: struct node*) -> struct node*  [public, declared only]
+buffer_create() -> struct buffer*  [public, declared only]
+buffer_extend(buffer: struct buffer*, size: size_t) -> void  [public, declared only]
+buffer_printf(buffer: struct buffer*, fmt: const char*) -> void  [public, declared only]
+buffer_printf_no_terminator(buffer: struct buffer*, fmt: const char*) -> void  [public, declared only]
+buffer_write(buffer: struct buffer*, c: char) -> void  [public, declared only]
+buffer_ptr(buffer: struct buffer*) -> void*  [public, declared only]
+buffer_free(buffer: struct buffer*) -> void  [public, declared only]
+vector_create(esize: size_t) -> struct vector*  [public, declared only]
+vector_free(vector: struct vector*) -> void  [public, declared only]
+vector_at(vector: struct vector*, index: int) -> void*  [public, declared only]
+vector_peek_ptr_at(vector: struct vector*, index: int) -> void*  [public, declared only]
+vector_peek_no_increment(vector: struct vector*) -> void*  [public, declared only]
+vector_peek(vector: struct vector*) -> void*  [public, declared only]
+vector_peek_at(vector: struct vector*, index: int) -> void*  [public, declared only]
+vector_set_flag(vector: struct vector*, flag: int) -> void  [public, declared only]
+vector_unset_flag(vector: struct vector*, flag: int) -> void  [public, declared only]
+vector_pop_last_peek(vector: struct vector*) -> void  [public, declared only]
+vector_peek_ptr(vector: struct vector*) -> void*  [public, declared only]
+vector_set_peek_pointer(vector: struct vector*, index: int) -> void  [public, declared only]
+vector_set_peek_pointer_end(vector: struct vector*) -> void  [public, declared only]
+vector_push(vector: struct vector*, elem: void*) -> void  [public, declared only]
+vector_push_at(vector: struct vector*, index: int, ptr: void*) -> void  [public, declared only]
+vector_pop(vector: struct vector*) -> void  [public, declared only]
+vector_peek_pop(vector: struct vector*) -> void  [public, declared only]
+vector_back(vector: struct vector*) -> void*  [public, declared only]
+vector_back_or_null(vector: struct vector*) -> void*  [public, declared only]
+vector_back_ptr(vector: struct vector*) -> void*  [public, declared only]
+vector_back_ptr_or_null(vector: struct vector*) -> void*  [public, declared only]
+vector_string(vec: struct vector*) -> const char*  [public, declared only]
+vector_empty(vector: struct vector*) -> bool  [public, declared only]
+vector_clear(vector: struct vector*) -> void  [public, declared only]
+vector_count(vector: struct vector*) -> int  [public, declared only]
+vector_fread(vector: struct vector*, amount: int, fp: void*) -> int  [public, declared only]
+vector_data_ptr(vector: struct vector*) -> void*  [public, declared only]
+vector_insert(vector_dst: struct vector*, vector_src: struct vector*, dst_index: int) -> int  [public, declared only]
+vector_pop_at_data_address(vector: struct vector*, address: void*) -> int  [public, declared only]
+vector_pop_value(vector: struct vector*, val: void*) -> int  [public, declared only]
+vector_pop_at(vector: struct vector*, index: int) -> void  [public, declared only]
+vector_peek_back(vector: struct vector*) -> void  [public, declared only]
+vector_current_index(vector: struct vector*) -> int  [public, declared only]
+vector_save(vector: struct vector*) -> void  [public, declared only]
+vector_restore(vector: struct vector*) -> void  [public, declared only]
+vector_save_purge(vector: struct vector*) -> void  [public, declared only]
+vector_element_size(vector: struct vector*) -> size_t  [public, declared only]
+vector_clone(vector: struct vector*) -> struct vector*  [public, declared only]
+
+# C structs whose fields the functions use (fields to type marked *)
+struct buffer { *data: char*, *rindex: int, *len: int, msize: int }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}

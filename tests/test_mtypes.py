@@ -710,7 +710,8 @@ def test_generic_struct_mapping_and_array_decay():
 def test_invalid_feedback_quotes_the_relation_grammar():
     from semadapt.mtypes.report import invalid_prompt
     src = "int f(int x) { return x; }"
-    bad = {"functions": {"f": {"params": {"x": {"type": "i64", "relation": "x' == (int64_t) x"}}, "ret": "i32"}}}
+    # a method call is not in the relation syntax (C casts are, since the type layer reads them too)
+    bad = {"functions": {"f": {"params": {"x": {"type": "i64", "relation": "x'.abs() == x"}}, "ret": "i32"}}}
     _, _, res, pr, _ = check_proposal(lower_source(src), bad)
     assert res.status == "invalid" and "Relation syntax" in invalid_prompt(pr, bad)
     other = {"functions": {"f": {"params": {}, "ret": "i32"}}}

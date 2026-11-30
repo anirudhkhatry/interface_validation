@@ -1,0 +1,1602 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/m17.c
+//--------------------------------------------------------------------
+// M17 C library - m17.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 5 January 2024
+//--------------------------------------------------------------------
+#include <m17.h>
+
+/**
+ * @brief Generate symbol stream for a preamble.
+ * 
+ * @param out Frame buffer (192 floats).
+ * @param cnt Pointer to a variable holding the number of written symbols.
+ * @param type Preamble type (pre-BERT or pre-LSF).
+ */
+void send_preamble(float out[SYM_PER_FRA], uint32_t *cnt, const pream_t type)
+{
+    if(type==PREAM_BERT) //pre-BERT
+    {
+        for(uint16_t i=0; i<SYM_PER_FRA/2; i++) //40ms * 4800 = 192
+        {
+            out[(*cnt)++]=-3.0;
+            out[(*cnt)++]=+3.0;
+        }
+    }
+    else// if(type==PREAM_LSF) //pre-LSF
+    {
+        for(uint16_t i=0; i<SYM_PER_FRA/2; i++) //40ms * 4800 = 192
+        {
+            out[(*cnt)++]=+3.0;
+            out[(*cnt)++]=-3.0;
+        }
+    }
+}
+
+/**
+ * @brief Generate symbol stream for a syncword.
+ * 
+ * @param out Output buffer (8 floats).
+ * @param cnt Pointer to a variable holding the number of written symbols.
+ * @param syncword Syncword.
+ */
+void send_syncword(float out[SYM_PER_SWD], uint32_t *cnt, const uint16_t syncword)
+{
+    for(uint8_t i=0; i<SYM_PER_SWD*2; i+=2)
+    {
+        out[(*cnt)++]=symbol_map[(syncword>>(14-i))&3];
+    }
+}
+
+/**
+ * @brief Generate symbol stream for frame contents (without the syncword).
+ * Can be used for both LSF and data frames.
+ * 
+ * @param out Output buffer (184 floats).
+ * @param cnt Pointer to a variable holding the number of written symbols.
+ * @param in Data input - unpacked bits (1 bit per byte).
+ */
+void send_data(float out[SYM_PER_PLD], uint32_t *cnt, const uint8_t* in)
+{
+    for(uint16_t i=0; i<SYM_PER_PLD; i++) //40ms * 4800 - 8 (syncword)
+    {
+        out[(*cnt)++]=symbol_map[in[2*i]*2+in[2*i+1]];
+    }
+}
+
+/**
+ * @brief Generate symbol stream for the End of Transmission marker.
+ * 
+ * @param out Output buffer (192 floats).
+ * @param cnt Pointer to a variable holding the number of written symbols.
+ */
+void send_eot(float out[SYM_PER_FRA], uint32_t *cnt)
+{
+    for(uint16_t i=0; i<SYM_PER_FRA; i++) //40ms * 4800 = 192
+    {
+        out[(*cnt)++]=eot_symbols[i%8];
+    }
+}
+
+/**
+ * @brief Generate frame symbols.
+ * 
+ * @param out Output buffer for symbols (192 symbols).
+ * @param data Payload (16 or 25 bytes).
+ * @param type Frame type (LSF, Stream, Packet).
+ * @param lsf Pointer to a structure holding Link Setup Frame data.
+ * @param lich_cnt LICH counter (0..5).
+ * @param fn Frame number.
+ */
+void send_frame(float out[SYM_PER_FRA], const uint8_t* data, const frame_t type, const lsf_t* lsf, const uint8_t lich_cnt, const uint16_t fn)
+{
+    uint8_t lich[6];                    //48 bits packed raw, unencoded LICH
+    uint8_t lich_encoded[12];           //96 bits packed, encoded LICH
+    uint8_t enc_bits[SYM_PER_PLD*2];    //type-2 bits, unpacked
+    uint8_t rf_bits[SYM_PER_PLD*2];     //type-4 bits, unpacked
+    uint32_t sym_cnt=0;                 //symbols written counter
+
+    if(type==FRAME_LSF)
+    {
+        send_syncword(out, &sym_cnt, SYNC_LSF);
+        conv_encode_LSF(enc_bits, lsf);
+    }
+    else if(type==FRAME_STR)
+    {
+        send_syncword(out, &sym_cnt, SYNC_STR);
+        extract_LICH(lich, lich_cnt, lsf);
+        encode_LICH(lich_encoded, lich);
+        unpack_LICH(enc_bits, lich_encoded);
+        conv_encode_stream_frame(&enc_bits[96], data, fn); //stream frames require 16-byte payloads
+    }
+    else if(type==FRAME_PKT)
+    {
+        send_syncword(out, &sym_cnt, SYNC_PKT);
+        conv_encode_packet_frame(enc_bits, data); //packet frames require 200-bit payload chunks plus a 6-bit counter
+    }
+
+    //common stuff
+    reorder_bits(rf_bits, enc_bits);
+    randomize_bits(rf_bits);
+    send_data(out, &sym_cnt, rf_bits);
+}
+
+// ---- c/math.c
+//--------------------------------------------------------------------
+// M17 C library - math/rrc.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+#include <m17.h>
+#include <string.h>
+
+
+//sample RRC filter for 48kHz sample rate
+//alpha=0.5, span=8, sps=10, gain=sqrt(sps)
+const float rrc_taps_10[8*10+1]=
+{
+	-0.003195702904062073f, -0.002930279157647190f, -0.001940667871554463f,
+	-0.000356087678023658f,  0.001547011339077758f,  0.003389554791179751f,
+	 0.004761898604225673f,  0.005310860846138910f,  0.004824746306020221f,
+	 0.003297923526848786f,  0.000958710871218619f, -0.001749908029791816f,
+	-0.004238694106631223f, -0.005881783042101693f, -0.006150256456781309f,
+	-0.004745376707651645f, -0.001704189656473565f,  0.002547854551539951f,
+	 0.007215575568844704f,  0.011231038205363532f,  0.013421952197060707f,
+	 0.012730475385624438f,  0.008449554307303753f,  0.000436744366018287f,
+	-0.010735380379191660f, -0.023726883538258272f, -0.036498030780605324f,
+	-0.046500883189991064f, -0.050979050575999614f, -0.047340680079891187f,
+	-0.033554880492651755f, -0.008513823955725943f,  0.027696543159614194f,
+	 0.073664520037517042f,  0.126689053778116234f,  0.182990955139333916f,
+	 0.238080025892859704f,  0.287235637987091563f,  0.326040247765297220f,
+	 0.350895727088112619f,  0.359452932027607974f,  0.350895727088112619f,
+	 0.326040247765297220f,  0.287235637987091563f,  0.238080025892859704f,
+	 0.182990955139333916f,  0.126689053778116234f,  0.073664520037517042f,
+	 0.027696543159614194f, -0.008513823955725943f, -0.033554880492651755f,
+	-0.047340680079891187f, -0.050979050575999614f, -0.046500883189991064f,
+	-0.036498030780605324f, -0.023726883538258272f, -0.010735380379191660f,
+	 0.000436744366018287f,  0.008449554307303753f,  0.012730475385624438f,
+	 0.013421952197060707f,  0.011231038205363532f,  0.007215575568844704f,
+	 0.002547854551539951f, -0.001704189656473565f, -0.004745376707651645f,
+	-0.006150256456781309f, -0.005881783042101693f, -0.004238694106631223f,
+	-0.001749908029791816f,  0.000958710871218619f,  0.003297923526848786f,
+	 0.004824746306020221f,  0.005310860846138910f,  0.004761898604225673f,
+	 0.003389554791179751f,  0.001547011339077758f, -0.000356087678023658f,
+	-0.001940667871554463f, -0.002930279157647190f, -0.003195702904062073f
+};
+
+//sample RRC filter for 24kHz sample rate
+//alpha=0.5, span=8, sps=5, gain=sqrt(sps)
+const float rrc_taps_5[8*5+1]=
+{
+	-0.004519384154389f, -0.002744505321971f,
+	 0.002187793653660f,  0.006734308458208f,
+	 0.006823188093192f,  0.001355815246317f,
+	-0.005994389201970f, -0.008697733303330f,
+	-0.002410076268276f,  0.010204314627992f,
+	 0.018981413448435f,  0.011949415510291f,
+	-0.015182045838927f, -0.051615756197679f,
+	-0.072094910038768f, -0.047453533621088f,
+	 0.039168634270669f,  0.179164496628150f,
+	 0.336694345124862f,  0.461088271869920f,
+	 0.508340710642860f,  0.461088271869920f,
+	 0.336694345124862f,  0.179164496628150f,
+	 0.039168634270669f, -0.047453533621088f,
+	-0.072094910038768f, -0.051615756197679f,
+	-0.015182045838927f,  0.011949415510291f,
+	 0.018981413448435f,  0.010204314627992f,
+	-0.002410076268276f, -0.008697733303330f,
+	-0.005994389201970f,  0.001355815246317f,
+	 0.006823188093192f,  0.006734308458208f,
+	 0.002187793653660f, -0.002744505321971f,
+	-0.004519384154389f
+};
+
+//--------------------------------------------------------------------
+// M17 C library - math/golay.c
+//
+// This file contains:
+// - Golay(24, 12) encoder
+// - Golay(24, 12) soft decoder with accompanying utility functions
+// - Link Information Channel (LICH) decoder
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+
+
+/**
+ * @brief Precomputed encoding matrix for Golay(24, 12).
+ *
+ */
+const uint16_t encode_matrix[12]=
+{
+    0x8eb, 0x93e, 0xa97, 0xdc6, 0x367, 0x6cd,
+    0xd99, 0x3da, 0x7b4, 0xf68, 0x63b, 0xc75
+};
+
+/**
+ * @brief Precomputed decoding matrix for Golay(24, 12).
+ *
+ */
+const uint16_t decode_matrix[12]=
+{
+    0xc75, 0x49f, 0x93e, 0x6e3, 0xdc6, 0xf13,
+    0xab9, 0x1ed, 0x3da, 0x7b4, 0xf68, 0xa4f
+};
+
+/**
+ * @brief Encode a 12-bit value with Golay(24, 12).
+ *
+ * @param data 12-bit input value (right justified).
+ * @return uint32_t 24-bit Golay codeword.
+ */
+uint32_t golay24_encode(const uint16_t data)
+{
+    uint16_t checksum=0;
+
+    for(uint8_t i=0; i<12; i++)
+    {
+        if(data&(1<<i))
+        {
+            checksum ^= encode_matrix[i];
+        }
+    }
+
+    return ((uint32_t)data<<12) | checksum;
+}
+
+/**
+ * @brief Soft-valued equivalent of `popcount()`
+ *
+ * @param in Pointer to an array holding soft logic vector.
+ * @param siz Vector's size.
+ * @return uint32_t Sum of all values.
+ */
+uint32_t s_popcount(const uint16_t* in, uint8_t siz)
+{
+	uint32_t tmp=0;
+
+	for(uint8_t i=0; i<siz; i++)
+		tmp+=in[i];
+
+	return tmp;
+}
+
+/**
+ * @brief
+ *
+ * @param out
+ * @param value
+ */
+void s_calc_checksum(uint16_t* out, const uint16_t* value)
+{
+    uint16_t checksum[12];
+    uint16_t soft_em[12]; //soft valued encoded matrix entry
+
+    for(uint8_t i=0; i<12; i++)
+    	checksum[i]=0;
+
+    for(uint8_t i=0; i<12; i++)
+    {
+    	int_to_soft(soft_em, encode_matrix[i], 12);
+
+        if(value[i]>0x7FFF)
+        {
+            soft_XOR(checksum, checksum, soft_em, 12);
+        }
+    }
+
+    memcpy((uint8_t*)out, (uint8_t*)checksum, 12*2);
+}
+
+/**
+ * @brief Detect errors in a soft-valued Golay(24, 12) codeword.
+ *
+ * @param codeword Input 24-bit soft codeword.
+ * @return uint32_t Detected errors vector.
+ */
+uint32_t s_detect_errors(const uint16_t* codeword)
+{
+    uint16_t data[12];
+    uint16_t parity[12];
+    uint16_t cksum[12];
+    uint16_t syndrome[12];
+    uint32_t weight; //for soft popcount
+
+	memcpy((uint8_t*)data, (uint8_t*)&codeword[12], 2*12);
+	memcpy((uint8_t*)parity, (uint8_t*)&codeword[0], 2*12);
+
+	s_calc_checksum(cksum, data);
+	soft_XOR(syndrome, parity, cksum, 12);
+
+	weight=s_popcount(syndrome, 12);
+
+	//all (less than 4) errors in the parity part
+    if(weight < 4*0xFFFE)
+    {
+    	//printf("1: %1.2f\n", (float)weight/0xFFFF);
+        return soft_to_int(syndrome, 12);
+    }
+
+    //one of the errors in data part, up to 3 in parity
+    for(uint8_t i = 0; i<12; i++)
+    {
+        uint16_t e = 1<<i;
+        uint16_t coded_error = encode_matrix[i];
+        uint16_t scoded_error[12]; //soft coded_error
+        uint16_t sc[12]; //syndrome^coded_error
+
+        int_to_soft(scoded_error, coded_error, 12);
+        soft_XOR(sc, syndrome, scoded_error, 12);
+        weight=s_popcount(sc, 12);
+
+        if(weight < 3*0xFFFE)
+        {
+        	//printf("2: %1.2f\n", (float)weight/0xFFFF+1);
+        	uint16_t s=soft_to_int(syndrome, 12);
+            return (e << 12) | (s ^ coded_error);
+        }
+    }
+
+    //two of the errors in data part and up to 2 in parity
+    for(uint8_t i = 0; i<11; i++)
+    {
+    	for(uint8_t j = i+1; j<12; j++)
+    	{
+    		uint16_t e = (1<<i) | (1<<j);
+        	uint16_t coded_error = encode_matrix[i]^encode_matrix[j];
+        	uint16_t scoded_error[12]; //soft coded_error
+	        uint16_t sc[12]; //syndrome^coded_error
+
+	        int_to_soft(scoded_error, coded_error, 12);
+	        soft_XOR(sc, syndrome, scoded_error, 12);
+	        weight=s_popcount(sc, 12);
+
+	        if(weight < 2*0xFFFF)
+	        {
+	        	//printf("3: %1.2f\n", (float)weight/0xFFFF+2);
+	        	uint16_t s=soft_to_int(syndrome, 12);
+	            return (e << 12) | (s ^ coded_error);
+	        }
+		}
+    }
+
+	//algebraic decoding magic
+    uint16_t inv_syndrome[12]={0,0,0,0,0,0,0,0,0,0,0,0};
+    uint16_t dm[12]; //soft decode matrix
+
+    for(uint8_t i=0; i<12; i++)
+    {
+        if(syndrome[i] > 0x7FFF)
+        {
+        	int_to_soft(dm, decode_matrix[i], 12);
+        	soft_XOR(inv_syndrome, inv_syndrome, dm, 12);
+        }
+    }
+
+	//all (less than 4) errors in the data part
+	weight=s_popcount(inv_syndrome, 12);
+    if(weight < 4*0xFFFF)
+    {
+    	//printf("4: %1.2f\n", (float)weight/0xFFFF);
+        return soft_to_int(inv_syndrome, 12) << 12;
+    }
+
+	//one error in parity bits, up to 3 in data - this part has some quirks, the reason remains unknown
+    for(uint8_t i=0; i<12; i++)
+    {
+        uint16_t e = 1<<i;
+        uint16_t coding_error = decode_matrix[i];
+
+        uint16_t ce[12]; //soft coding error
+        uint16_t tmp[12];
+
+        int_to_soft(ce, coding_error, 12);
+        soft_XOR(tmp, inv_syndrome, ce, 12);
+        weight=s_popcount(tmp, 12);
+
+        if(weight < 3*(0xFFFF+2))
+        {
+        	//printf("5: %1.2f\n", (float)weight/0xFFFF+1);
+            return ((soft_to_int(inv_syndrome, 12) ^ coding_error) << 12) | e;
+        }
+    }
+
+    return 0xFFFFFFFFUL;
+}
+
+/**
+ * @brief Soft decode Golay(24, 12) codeword.
+ *
+ * @param codeword Pointer to a 24-element soft-valued (fixed-point) bit codeword.
+ * @return uint16_t Decoded data.
+ */
+uint16_t golay24_sdecode(const uint16_t codeword[24])
+{
+    //match the bit order in M17
+    uint16_t cw[24]; //local copy
+    for(uint8_t i=0; i<24; i++)
+        cw[i]=codeword[23-i];
+
+    uint32_t errors = s_detect_errors(cw);
+
+    if(errors == 0xFFFFFFFF)
+		return 0xFFFF;
+
+    return (((soft_to_int(&cw[0], 16) | (soft_to_int(&cw[16], 8) << 16)) ^ errors) >> 12) & 0x0FFF;
+}
+
+/**
+ * @brief Soft decode LICH into a 6-byte array.
+ *
+ * @param outp An array of packed, decoded bits.
+ * @param inp Pointer to an array of 96 soft bits.
+ */
+void decode_LICH(uint8_t outp[6], const uint16_t inp[96])
+{
+    uint16_t tmp;
+
+    memset(outp, 0, 6);
+
+    tmp=golay24_sdecode(&inp[0]);
+    outp[0]=(tmp>>4)&0xFF;
+    outp[1]|=(tmp&0xF)<<4;
+    tmp=golay24_sdecode(&inp[1*24]);
+    outp[1]|=(tmp>>8)&0xF;
+    outp[2]=tmp&0xFF;
+    tmp=golay24_sdecode(&inp[2*24]);
+    outp[3]=(tmp>>4)&0xFF;
+    outp[4]|=(tmp&0xF)<<4;
+    tmp=golay24_sdecode(&inp[3*24]);
+    outp[4]|=(tmp>>8)&0xF;
+    outp[5]=tmp&0xFF;
+}
+
+void encode_LICH(uint8_t outp[12], const uint8_t inp[6])
+{
+    uint32_t val;
+
+    val=golay24_encode((inp[0]<<4)|(inp[1]>>4));
+    outp[0]=(val>>16)&0xFF;
+    outp[1]=(val>>8)&0xFF;
+    outp[2]=(val>>0)&0xFF;
+    val=golay24_encode(((inp[1]&0x0F)<<8)|inp[2]);
+    outp[3]=(val>>16)&0xFF;
+    outp[4]=(val>>8)&0xFF;
+    outp[5]=(val>>0)&0xFF;
+    val=golay24_encode((inp[3]<<4)|(inp[4]>>4));
+    outp[6]=(val>>16)&0xFF;
+    outp[7]=(val>>8)&0xFF;
+    outp[8]=(val>>0)&0xFF;
+    val=golay24_encode(((inp[4]&0x0F)<<8)|inp[5]);
+    outp[9]=(val>>16)&0xFF;
+    outp[10]=(val>>8)&0xFF;
+    outp[11]=(val>>0)&0xFF;
+}
+
+//--------------------------------------------------------------------
+// M17 C library - math/rrc.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+
+//sample RRC filter for 48kHz sample rate
+//alpha=0.5, span=8, sps=10, gain=sqrt(sps)
+// const float rrc_taps_10[8*10+1]=
+// {
+// 	-0.003195702904062073f, -0.002930279157647190f, -0.001940667871554463f,
+// 	-0.000356087678023658f,  0.001547011339077758f,  0.003389554791179751f,
+// 	 0.004761898604225673f,  0.005310860846138910f,  0.004824746306020221f,
+// 	 0.003297923526848786f,  0.000958710871218619f, -0.001749908029791816f,
+// 	-0.004238694106631223f, -0.005881783042101693f, -0.006150256456781309f,
+// 	-0.004745376707651645f, -0.001704189656473565f,  0.002547854551539951f,
+// 	 0.007215575568844704f,  0.011231038205363532f,  0.013421952197060707f,
+// 	 0.012730475385624438f,  0.008449554307303753f,  0.000436744366018287f,
+// 	-0.010735380379191660f, -0.023726883538258272f, -0.036498030780605324f,
+// 	-0.046500883189991064f, -0.050979050575999614f, -0.047340680079891187f,
+// 	-0.033554880492651755f, -0.008513823955725943f,  0.027696543159614194f,
+// 	 0.073664520037517042f,  0.126689053778116234f,  0.182990955139333916f,
+// 	 0.238080025892859704f,  0.287235637987091563f,  0.326040247765297220f,
+// 	 0.350895727088112619f,  0.359452932027607974f,  0.350895727088112619f,
+// 	 0.326040247765297220f,  0.287235637987091563f,  0.238080025892859704f,
+// 	 0.182990955139333916f,  0.126689053778116234f,  0.073664520037517042f,
+// 	 0.027696543159614194f, -0.008513823955725943f, -0.033554880492651755f,
+// 	-0.047340680079891187f, -0.050979050575999614f, -0.046500883189991064f,
+// 	-0.036498030780605324f, -0.023726883538258272f, -0.010735380379191660f,
+// 	 0.000436744366018287f,  0.008449554307303753f,  0.012730475385624438f,
+// 	 0.013421952197060707f,  0.011231038205363532f,  0.007215575568844704f,
+// 	 0.002547854551539951f, -0.001704189656473565f, -0.004745376707651645f,
+// 	-0.006150256456781309f, -0.005881783042101693f, -0.004238694106631223f,
+// 	-0.001749908029791816f,  0.000958710871218619f,  0.003297923526848786f,
+// 	 0.004824746306020221f,  0.005310860846138910f,  0.004761898604225673f,
+// 	 0.003389554791179751f,  0.001547011339077758f, -0.000356087678023658f,
+// 	-0.001940667871554463f, -0.002930279157647190f, -0.003195702904062073f
+// };
+
+// //sample RRC filter for 24kHz sample rate
+// //alpha=0.5, span=8, sps=5, gain=sqrt(sps)
+// onst float rrc_taps_5[8*5+1]=
+// {
+// 	-0.004519384154389f, -0.002744505321971f,
+// 	 0.002187793653660f,  0.006734308458208f,
+// 	 0.006823188093192f,  0.001355815246317f,
+// 	-0.005994389201970f, -0.008697733303330f,
+// 	-0.002410076268276f,  0.010204314627992f,
+// 	 0.018981413448435f,  0.011949415510291f,
+// 	-0.015182045838927f, -0.051615756197679f,
+// 	-0.072094910038768f, -0.047453533621088f,
+// 	 0.039168634270669f,  0.179164496628150f,
+// 	 0.336694345124862f,  0.461088271869920f,
+// 	 0.508340710642860f,  0.461088271869920f,
+// 	 0.336694345124862f,  0.179164496628150f,
+// 	 0.039168634270669f, -0.047453533621088f,
+// 	-0.072094910038768f, -0.051615756197679f,
+// 	-0.015182045838927f,  0.011949415510291f,
+// 	 0.018981413448435f,  0.010204314627992f,
+// 	-0.002410076268276f, -0.008697733303330f,
+// 	-0.005994389201970f,  0.001355815246317f,
+// 	 0.006823188093192f,  0.006734308458208f,
+// 	 0.002187793653660f, -0.002744505321971f,
+// 	-0.004519384154389f
+// };
+
+
+//--------------------------------------------------------------------
+// M17 C library - math/math.c
+//
+// This file contains:
+// - absolute difference value
+// - Euclidean norm (L2) calculation for n-dimensional vectors (float)
+// - soft-valued arrays to integer conversion (and vice-versa)
+// - fixed-valued multiplication and division
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+// #include <math.h>
+// #include <m17.h>
+
+/**
+ * @brief Utility function returning the absolute value of a difference between
+ * two fixed-point values.
+ *
+ * @param v1 First value.
+ * @param v2 Second value.
+ * @return abs(v1-v2) value.
+ */
+uint16_t q_abs_diff(const uint16_t v1, const uint16_t v2)
+{
+    if(v2 > v1) return v2 - v1;
+    return v1 - v2;
+}
+
+/**
+ * @brief Calculate L2 norm between two n-dimensional vectors of floats.
+ *
+ * @param in1 Vector 1.
+ * @param in2 Vector 2.
+ * @param n Vectors' size.
+ * @return float L2 norm.
+ */
+float eucl_norm(const float* in1, const int8_t* in2, const uint8_t n)
+{
+    float tmp = 0.0f;
+
+    for(uint8_t i=0; i<n; i++)
+    {
+        tmp += (in1[i]-(float)in2[i])*(in1[i]-(float)in2[i]);
+    }
+
+    return sqrtf(tmp);
+}
+
+/**
+ * @brief Convert an unsigned int into an array of soft, fixed-point values.
+ * Maximum length is 16. LSB is at index 0.
+ * @param out Pointer to an array of uint16_t.
+ * @param in Input value.
+ * @param len Input's bit length.
+ */
+void int_to_soft(uint16_t* out, const uint16_t in, const uint8_t len)
+{
+	for(uint8_t i=0; i<len; i++)
+	{
+		(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);
+	}
+}
+
+/**
+ * @brief Convert an array of soft, fixed-point
+ * Maximum length is 16. LSB is at index 0.
+ * @param in Pointer to an array of uint16_t.
+ * @param len Input's length.
+ * @return uint16_t Return value.
+ */
+uint16_t soft_to_int(const uint16_t* in, const uint8_t len)
+{
+	uint16_t tmp=0;
+
+	for(uint8_t i=0; i<len; i++)
+	{
+		if(in[i]>0x7FFFU)
+			tmp|=(1<<i);
+	}
+
+	return tmp;
+}
+
+/**
+ * @brief 1st quadrant fixed point addition with saturation.
+ *
+ * @param a Addend 1.
+ * @param b Addend 2.
+ * @return uint16_t Sum = a+b.
+ */
+uint16_t add16(const uint16_t a, const uint16_t b)
+{
+	uint32_t r=(uint32_t)a+b;
+	
+	return r<=0xFFFFU ? r : 0xFFFFU;
+}
+
+/**
+ * @brief 1st quadrant fixed point subtraction with saturation.
+ *
+ * @param a Minuend.
+ * @param b Subtrahent.
+ * @return uint16_t Difference = a-b.
+ */
+uint16_t sub16(const uint16_t a, const uint16_t b)
+{	
+	if(a>=b)
+		return a-b;
+	else
+		return 0x0000U;
+}
+
+/**
+ * @brief 1st quadrant fixed point division with saturation.
+ *
+ * @param a Dividend.
+ * @param b Divisor.
+ * @return uint16_t Quotient = a/b.
+ */
+uint16_t div16(const uint16_t a, const uint16_t b)
+{
+	uint32_t aa=(uint32_t)a<<16;
+	uint32_t r=aa/b;
+
+	return r<=0xFFFFU ? r : 0xFFFFU;
+}
+
+/**
+ * @brief 1st quadrant fixed point multiplication.
+ *
+ * @param a Multiplicand.
+ * @param b Multiplier.
+ * @return uint16_t Product = a*b.
+ */
+uint16_t mul16(const uint16_t a, const uint16_t b)
+{
+	return (uint16_t)(((uint32_t)a*b)>>16);
+}
+
+/**
+ * @brief Bilinear interpolation (soft-valued expansion) for XOR.
+ * This approach retains XOR(0.5, 0.5)=0.5
+ * https://math.stackexchange.com/questions/3505934/evaluation-of-not-and-xor-in-fuzzy-logic-rules
+ * @param a Input A.
+ * @param b Input B.
+ * @return uint16_t Output = A xor B.
+ */
+uint16_t soft_bit_XOR(const uint16_t a, const uint16_t b)
+{
+	//a(1-b)+b(1-a)
+	//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));
+	return add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));
+}
+
+/**
+ * @brief Soft logic NOT.
+ * 
+ * @param a Input A.
+ * @return uint16_t Output = not A.
+ */
+uint16_t soft_bit_NOT(const uint16_t a)
+{
+	return 0xFFFFU-a;
+}
+
+/**
+ * @brief XOR for vectors of soft-valued logic.
+ * Max length is 255.
+ * @param out Output vector = A xor B.
+ * @param a Input vector A.
+ * @param b Input vector B.
+ * @param len Vectors' size.
+ */
+void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)
+{
+	for(uint8_t i=0; i<len; i++)
+		out[i]=soft_bit_XOR(a[i], b[i]);
+}
+
+// ---- c/payload.c
+//--------------------------------------------------------------------
+// M17 C library - payload/call.c
+//
+// This file contains:
+// - callsign encoders and decoders
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 24 September 2024
+//--------------------------------------------------------------------
+#include <stdio.h>
+#include <string.h>
+#include <m17.h>
+
+/**
+ * @brief Decode a 48-bit value (stored as uint64_t) into callsign string.
+ * 
+ * @param outp Decoded callsign string.
+ * @param inp Encoded value.
+ */
+void decode_callsign_value(uint8_t *outp, const uint64_t inp)
+{
+    uint64_t encoded=inp;
+    uint8_t start=0; //where to put the first decoded, non-# character
+
+	//address range check
+	if(encoded>=U40_9)
+	{
+        if(encoded==0xFFFFFFFFFFFF) //broadcast special address
+        {
+            sprintf((char*)outp, "@ALL");
+            return;
+        }
+        else if(encoded<=U40_9_8) //#-address range
+        {
+            start=1;
+            encoded-=U40_9;
+            outp[0]='#';
+        }
+        else //reserved address range
+        {
+            return;
+        }
+	}
+
+	//decode the callsign
+	uint8_t i=start;
+	while(encoded>0)
+	{
+		outp[i]=CHAR_MAP[encoded%40];
+		encoded/=40;
+		i++;
+	}
+	outp[i]=0;
+}
+
+/**
+ * @brief Decode a 6-byte long array (big-endian) into callsign string.
+ * 
+ * @param outp Decoded callsign string.
+ * @param inp Pointer to a byte array holding the encoded value (big-endian).
+ */
+void decode_callsign_bytes(uint8_t *outp, const uint8_t inp[6])
+{
+	uint64_t encoded=0;
+
+	//repack the data to a uint64_t
+	for(uint8_t i=0; i<6; i++)
+		encoded|=(uint64_t)inp[5-i]<<(8*i);
+
+	decode_callsign_value(outp, encoded);
+}
+
+/**
+ * @brief Encode callsign string into a 48-bit value, stored as uint64_t.
+ * 
+ * @param out Pointer to a uint64_t variable for the encoded value.
+ * @param inp Callsign string.
+ * @return int8_t Return value, 0 -> OK.
+ */
+int8_t encode_callsign_value(uint64_t *out, const uint8_t *inp)
+{
+    //assert inp length
+    if(strlen((const char*)inp)>9)
+        return -1;
+
+    const uint8_t charMap[40]=CHAR_MAP;
+
+    uint64_t tmp=0;
+    uint8_t start=0; //where's the first char of the address? this excludes the leading #, if present
+
+    //a special address that's encoded differently
+    if(strcmp((const char*)inp, "@ALL")==0)
+    {
+        *out=0xFFFFFFFFFFFF;
+        return 0;
+    }
+
+    //check if the address is in the hash-space
+    if(inp[0]=='#')
+        start=1;
+
+    for(int8_t i=strlen((const char*)inp)-1; i>=start; i--)
+    {
+        for(uint8_t j=0; j<40; j++)
+        {
+            if(inp[i]==charMap[j])
+            {
+                tmp=tmp*40+j;
+                break;
+            }
+        }
+    }
+
+    if(start) //starts with a hash?
+        tmp+=U40_9; //40^9
+
+    *out=tmp;
+    return 0;
+}
+
+/**
+ * @brief Encode callsign string and store in a 6-byte array (big-endian)
+ * 
+ * @param out Pointer to a byte array for the encoded value (big-endian).
+ * @param inp Callsign string.
+ * @return int8_t Return value, 0 -> OK.
+ */
+int8_t encode_callsign_bytes(uint8_t out[6], const uint8_t *inp)
+{
+    uint64_t tmp=0;
+
+    if(encode_callsign_value(&tmp, inp))
+    {
+        return -1;
+    }
+
+	for(uint8_t i=0; i<6; i++)
+    	out[5-i]=(tmp>>(8*i))&0xFF;
+    	
+    return 0;
+}
+
+
+//--------------------------------------------------------------------
+// M17 C library - payload/crc.c
+//
+// This file contains:
+// - CRC calculating functions (arbitrary length)
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+
+
+//M17 CRC polynomial
+const uint16_t M17_CRC_POLY = 0x5935;
+
+/**
+ * @brief Calculate CRC value.
+ *
+ * @param in Pointer to the input byte array.
+ * @param len Input's length.
+ * @return uint16_t CRC value.
+ */
+uint16_t CRC_M17(const uint8_t* in, const uint16_t len)
+{
+	uint32_t crc=0xFFFF; //init val
+
+	for(uint16_t i=0; i<len; i++)
+	{
+		crc^=in[i]<<8;
+		for(uint8_t j=0; j<8; j++)
+		{
+			crc<<=1;
+			if(crc&0x10000)
+				crc=(crc^M17_CRC_POLY)&0xFFFF;
+		}
+	}
+
+	return crc&(0xFFFF);
+}
+
+/**
+ * @brief Calculate CRC value for the Link Setup Frame.
+ *
+ * @param in Pointer to an LSF struct.
+ * @return uint16_t CRC value.
+ */
+uint16_t LSF_CRC(const lsf_t* in)
+{
+    uint8_t d[28];
+
+    memcpy(&d[0], in->dst, 6);
+    memcpy(&d[6], in->src, 6);
+    memcpy(&d[12], in->type, 2);
+    memcpy(&d[14], in->meta, 14);
+
+    return CRC_M17(d, 28);
+}
+
+//--------------------------------------------------------------------
+// M17 C library - payload/lich.c
+//
+// This file contains:
+// - Link Information CHannel (LICH) repacking functions
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 8 January 2024
+//--------------------------------------------------------------------
+
+/**
+ * @brief Extract LICH from the whole LSF.
+ * 
+ * @param outp 6-byte array for the LICH.
+ * @param cnt LICH counter (0 to 5)
+ * @param inp Pointer to an LSF struct.
+ */
+void extract_LICH(uint8_t outp[6], const uint8_t cnt, const lsf_t* inp)
+{
+    switch(cnt)
+    {
+        case 0:
+            outp[0]=inp->dst[0];
+            outp[1]=inp->dst[1];
+            outp[2]=inp->dst[2];
+            outp[3]=inp->dst[3];
+            outp[4]=inp->dst[4];
+        break;
+
+        case 1:
+            outp[0]=inp->dst[5];
+            outp[1]=inp->src[0];
+            outp[2]=inp->src[1];
+            outp[3]=inp->src[2];
+            outp[4]=inp->src[3];
+        break;
+
+        case 2:
+            outp[0]=inp->src[4];
+            outp[1]=inp->src[5];
+            outp[2]=inp->type[0];
+            outp[3]=inp->type[1];
+            outp[4]=inp->meta[0];
+        break;
+
+        case 3:
+            outp[0]=inp->meta[1];
+            outp[1]=inp->meta[2];
+            outp[2]=inp->meta[3];
+            outp[3]=inp->meta[4];
+            outp[4]=inp->meta[5];
+        break;
+
+        case 4:
+            outp[0]=inp->meta[6];
+            outp[1]=inp->meta[7];
+            outp[2]=inp->meta[8];
+            outp[3]=inp->meta[9];
+            outp[4]=inp->meta[10];
+        break;
+
+        case 5:
+            outp[0]=inp->meta[11];
+            outp[1]=inp->meta[12];
+            outp[2]=inp->meta[13];
+            outp[3]=inp->crc[0];
+            outp[4]=inp->crc[1];
+        break;
+
+        default:
+            ;
+        break;
+    }
+
+    outp[5]=cnt<<5;
+}
+
+/**
+ * @brief Unpack LICH bytes.
+ * 
+ * @param out Unpacked, encoded LICH bits (array of at least 96 bytes).
+ * @param in 12-byte (96 bits) encoded LICH, packed.
+ */
+void unpack_LICH(uint8_t *out, const uint8_t in[12])
+{
+    for(uint8_t i=0; i<12; i++)
+    {
+        for(uint8_t j=0; j<8; j++)
+            out[i*8+j]=(in[i]>>(7-j))&1;
+    }
+}
+
+// ---- c/phy.c
+//-------------------------------
+// M17 C library - phy/interleave.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 28 December 2023
+//-------------------------------
+
+#include <m17.h>
+
+//interleaver pattern
+const uint16_t intrl_seq[SYM_PER_PLD*2]=
+{
+	0, 137, 90, 227, 180, 317, 270, 39, 360, 129, 82, 219, 172, 309, 262, 31,
+	352, 121, 74, 211, 164, 301, 254, 23, 344, 113, 66, 203, 156, 293, 246, 15,
+	336, 105, 58, 195, 148, 285, 238, 7, 328, 97, 50, 187, 140, 277, 230, 367,
+	320, 89, 42, 179, 132, 269, 222, 359, 312, 81, 34, 171, 124, 261, 214, 351,
+	304, 73, 26, 163, 116, 253, 206, 343, 296, 65, 18, 155, 108, 245, 198, 335,
+	288, 57, 10, 147, 100, 237, 190, 327, 280, 49, 2, 139, 92, 229, 182, 319,
+	272, 41, 362, 131, 84, 221, 174, 311, 264, 33, 354, 123, 76, 213, 166, 303,
+	256, 25, 346, 115, 68, 205, 158, 295, 248, 17, 338, 107, 60, 197, 150, 287,
+	240, 9, 330, 99, 52, 189, 142, 279, 232, 1, 322, 91, 44, 181, 134, 271,
+	224, 361, 314, 83, 36, 173, 126, 263, 216, 353, 306, 75, 28, 165, 118, 255,
+	208, 345, 298, 67, 20, 157, 110, 247, 200, 337, 290, 59, 12, 149, 102, 239,
+	192, 329, 282, 51, 4, 141, 94, 231, 184, 321, 274, 43, 364, 133, 86, 223,
+	176, 313, 266, 35, 356, 125, 78, 215, 168, 305, 258, 27, 348, 117, 70, 207,
+	160, 297, 250, 19, 340, 109, 62, 199, 152, 289, 242, 11, 332, 101, 54, 191,
+	144, 281, 234, 3, 324, 93, 46, 183, 136, 273, 226, 363, 316, 85, 38, 175,
+	128, 265, 218, 355, 308, 77, 30, 167, 120, 257, 210, 347, 300, 69, 22, 159,
+	112, 249, 202, 339, 292, 61, 14, 151, 104, 241, 194, 331, 284, 53, 6, 143,
+	96, 233, 186, 323, 276, 45, 366, 135, 88, 225, 178, 315, 268, 37, 358, 127,
+	80, 217, 170, 307, 260, 29, 350, 119, 72, 209, 162, 299, 252, 21, 342, 111,
+	64, 201, 154, 291, 244, 13, 334, 103, 56, 193, 146, 283, 236, 5, 326, 95,
+	48, 185, 138, 275, 228, 365, 318, 87, 40, 177, 130, 267, 220, 357, 310, 79,
+	32, 169, 122, 259, 212, 349, 302, 71, 24, 161, 114, 251, 204, 341, 294, 63,
+	16, 153, 106, 243, 196, 333, 286, 55, 8, 145, 98, 235, 188, 325, 278, 47
+};
+
+/**
+ * @brief Reorder (interleave) 368 unpacked payload bits.
+ * 
+ * @param outp Reordered, unpacked type-4 bits.
+ * @param inp Input unpacked type-2/3 bits.
+ */
+void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2])
+{
+	for(uint16_t i=0; i<SYM_PER_PLD*2; i++)
+        outp[i]=inp[intrl_seq[i]];
+}
+
+/**
+ * @brief Reorder (interleave) 368 soft bits.
+ * 
+ * @param outp Reordered soft bits.
+ * @param inp Input soft bits.
+ */
+void reorder_soft_bits(uint16_t outp[SYM_PER_PLD*2], const uint16_t inp[SYM_PER_PLD*2])
+{
+	for(uint16_t i=0; i<SYM_PER_PLD*2; i++)
+        outp[i]=inp[intrl_seq[i]];
+}
+
+//--------------------------------------------------------------------
+// M17 C library - phy/randomize.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+
+//randomizing pattern
+const uint8_t rand_seq[46]=
+{
+    0xD6, 0xB5, 0xE2, 0x30, 0x82, 0xFF, 0x84, 0x62, 0xBA, 0x4E, 0x96, 0x90, 0xD8, 0x98, 0xDD, 0x5D, 0x0C, 0xC8, 0x52, 0x43, 0x91, 0x1D, 0xF8,
+    0x6E, 0x68, 0x2F, 0x35, 0xDA, 0x14, 0xEA, 0xCD, 0x76, 0x19, 0x8D, 0xD5, 0x80, 0xD1, 0x33, 0x87, 0x13, 0x57, 0x18, 0x2D, 0x29, 0x78, 0xC3
+};
+
+/**
+ * @brief Randomize type-4 unpacked bits.
+ * 
+ * @param inp Input 368 unpacked type-4 bits.
+ */
+void randomize_bits(uint8_t inp[SYM_PER_PLD*2])
+{
+    for(uint16_t i=0; i<SYM_PER_PLD*2; i++)
+    {
+        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'
+        {
+            if(inp[i])
+                inp[i]=0;
+            else
+                inp[i]=1;
+        }
+    }
+}
+
+/**
+ * @brief Randomize type-4 soft bits.
+ * 
+ * @param inp Input 368 soft type-4 bits.
+ */
+void randomize_soft_bits(uint16_t inp[SYM_PER_PLD*2])
+{
+    for(uint16_t i=0; i<SYM_PER_PLD*2; i++)
+    {
+        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'
+        {
+            inp[i]=soft_bit_NOT(inp[i]);
+        }
+    }
+}
+
+//-------------------------------
+// M17 C library - phy/slice.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 14 January 2024
+//-------------------------------
+
+/**
+ * @brief Slice payload symbols into soft dibits.
+ * Input (RRC filtered baseband sampled at symbol centers)
+ * should be already normalized to {-3, -1, +1 +3}.
+ * @param out Soft valued dibits (type-4).
+ * @param inp Array of 184 floats (1 sample per symbol).
+ */
+void slice_symbols(uint16_t out[2*SYM_PER_PLD], const float inp[SYM_PER_PLD])
+{
+    for(uint8_t i=0; i<SYM_PER_PLD; i++)
+    {
+        //bit 0
+        if(inp[i]>=symbol_list[3])
+        {
+            out[i*2+1]=0xFFFF;
+        }
+        else if(inp[i]>=symbol_list[2])
+        {
+            out[i*2+1]=-(float)0xFFFF/(symbol_list[3]-symbol_list[2])*symbol_list[2]+inp[i]*(float)0xFFFF/(symbol_list[3]-symbol_list[2]);
+        }
+        else if(inp[i]>=symbol_list[1])
+        {
+            out[i*2+1]=0x0000;
+        }
+        else if(inp[i]>=symbol_list[0])
+        {
+            out[i*2+1]=(float)0xFFFF/(symbol_list[1]-symbol_list[0])*symbol_list[1]-inp[i]*(float)0xFFFF/(symbol_list[1]-symbol_list[0]);
+        }
+        else
+        {
+            out[i*2+1]=0xFFFF;
+        }
+
+        //bit 1
+        if(inp[i]>=symbol_list[2])
+        {
+            out[i*2]=0x0000;
+        }
+        else if(inp[i]>=symbol_list[1])
+        {
+            out[i*2]=0x7FFF-inp[i]*(float)0xFFFF/(symbol_list[2]-symbol_list[1]);
+        }
+        else
+        {
+            out[i*2]=0xFFFF;
+        }
+    }
+}
+
+//--------------------------------------------------------------------
+// M17 C library - phy/sync.c
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 29 December 2023
+//--------------------------------------------------------------------
+
+//syncwords
+const uint16_t SYNC_LSF = 0x55F7;
+const uint16_t SYNC_STR = 0xFF5D;
+const uint16_t SYNC_PKT = 0x75FF;
+const uint16_t SYNC_BER = 0xDF55;
+const uint16_t EOT_MRKR = 0x555D;
+
+
+# C source
+/* Verbatim excerpt of c/math.c (Golay encoder and the soft-logic fixed-point helpers) and
+ * CRC_M17 + M17_CRC_POLY from c/payload.c. Only //@ requires are added: the documented maxima
+ * ("Maximum length is 16") and the array lengths. Excluded: floating point (rrc taps, eucl_norm,
+ * slice_symbols, m17.c), the 12-element soft Golay decoder (s_calc_checksum, s_detect_errors,
+ * golay24_sdecode: memcpy through uint8_t* casts of uint16_t arrays), LICH, Viterbi (globals),
+ * the 368-element interleaver/randomizer (sizes far beyond the bound). */
+const uint16_t encode_matrix[12]=
+{
+    0x8eb, 0x93e, 0xa97, 0xdc6, 0x367, 0x6cd,
+    0xd99, 0x3da, 0x7b4, 0xf68, 0x63b, 0xc75
+};
+
+const uint16_t M17_CRC_POLY = 0x5935;
+
+uint32_t golay24_encode(const uint16_t data)
+{
+    uint16_t checksum=0;
+
+    for(uint8_t i=0; i<12; i++)
+    {
+        if(data&(1<<i))
+        {
+            checksum ^= encode_matrix[i];
+        }
+    }
+
+    return ((uint32_t)data<<12) | checksum;
+}
+
+//@ requires valid(in, siz)
+uint32_t s_popcount(const uint16_t* in, uint8_t siz)
+{
+	uint32_t tmp=0;
+
+	for(uint8_t i=0; i<siz; i++)
+		tmp+=in[i];
+
+	return tmp;
+}
+
+uint16_t q_abs_diff(const uint16_t v1, const uint16_t v2)
+{
+    if(v2 > v1) return v2 - v1;
+    return v1 - v2;
+}
+
+//@ requires len <= 16 && valid(out, len)
+void int_to_soft(uint16_t* out, const uint16_t in, const uint8_t len)
+{
+	for(uint8_t i=0; i<len; i++)
+	{
+		(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);
+	}
+}
+
+//@ requires len <= 16 && valid(in, len)
+uint16_t soft_to_int(const uint16_t* in, const uint8_t len)
+{
+	uint16_t tmp=0;
+
+	for(uint8_t i=0; i<len; i++)
+	{
+		if(in[i]>0x7FFFU)
+			tmp|=(1<<i);
+	}
+
+	return tmp;
+}
+
+uint16_t add16(const uint16_t a, const uint16_t b)
+{
+	uint32_t r=(uint32_t)a+b;
+	
+	return r<=0xFFFFU ? r : 0xFFFFU;
+}
+
+uint16_t sub16(const uint16_t a, const uint16_t b)
+{	
+	if(a>=b)
+		return a-b;
+	else
+		return 0x0000U;
+}
+
+uint16_t div16(const uint16_t a, const uint16_t b)
+{
+	uint32_t aa=(uint32_t)a<<16;
+	uint32_t r=aa/b;
+
+	return r<=0xFFFFU ? r : 0xFFFFU;
+}
+
+uint16_t mul16(const uint16_t a, const uint16_t b)
+{
+	return (uint16_t)(((uint32_t)a*b)>>16);
+}
+
+uint16_t soft_bit_XOR(const uint16_t a, const uint16_t b)
+{
+	//a(1-b)+b(1-a)
+	//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));
+	return add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));
+}
+
+uint16_t soft_bit_NOT(const uint16_t a)
+{
+	return 0xFFFFU-a;
+}
+
+//@ requires valid(out, len) && valid(a, len) && valid(b, len)
+void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)
+{
+	for(uint8_t i=0; i<len; i++)
+		out[i]=soft_bit_XOR(a[i], b[i]);
+}
+
+//@ requires valid(in, len)
+uint16_t CRC_M17(const uint8_t* in, const uint16_t len)
+{
+	uint32_t crc=0xFFFF; //init val
+
+	for(uint16_t i=0; i<len; i++)
+	{
+		crc^=in[i]<<8;
+		for(uint8_t j=0; j<8; j++)
+		{
+			crc<<=1;
+			if(crc&0x10000)
+				crc=(crc^M17_CRC_POLY)&0xFFFF;
+		}
+	}
+
+	return crc&(0xFFFF);
+}
+//--------------------------------------------------------------------
+// M17 C library - m17.h
+//
+// Wojciech Kaczmarski, SP5WWP
+// M17 Project, 24 September 2024
+//--------------------------------------------------------------------
+#pragma once
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include <stdint.h>
+#include <stddef.h>
+
+// M17 C library - lib/lib.c
+#define BSB_SPS             10                      //samples per symbol
+#define FLT_SPAN            8                       //baseband RRC filter span in symbols
+#define SYM_PER_SWD         8                       //symbols per syncword
+#define SW_LEN              (BSB_SPS*SYM_PER_SWD)   //syncword detector length
+#define SYM_PER_PLD         184                     //symbols per payload in a frame
+#define SYM_PER_FRA         192                     //symbols per whole 40 ms frame
+#define RRC_DEV             7168.0f                 //.rrc file deviation for +1.0 symbol
+
+// M17 C library - lib/payload/call.c
+#define CHAR_MAP	" ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/."
+#define U40_9		(262144000000000UL)	//40^9
+#define U40_9_8		(268697600000000UL) //40^9+40^8
+
+void decode_callsign_bytes(uint8_t *outp, const uint8_t inp[6]);
+void decode_callsign_value(uint8_t *outp, const uint64_t inp);
+int8_t encode_callsign_bytes(uint8_t out[6], const uint8_t *inp);
+int8_t encode_callsign_value(uint64_t *out, const uint8_t *inp);
+
+// M17 C library - preamble
+/**
+ * @brief Preamble type (0 for LSF, 1 for BERT).
+ */
+typedef enum
+{
+	PREAM_LSF,
+	PREAM_BERT
+} pream_t;
+
+// M17 C library - frame type
+/**
+ * @brief Frame type (0 - LSF, 1 - stream, 2 - packet).
+ */
+typedef enum
+{
+	FRAME_LSF,
+	FRAME_STR,
+	FRAME_PKT
+} frame_t;
+
+// M17 C library - payload
+/**
+ * @brief Structure holding Link Setup Frame data.
+ */
+typedef struct
+{
+	uint8_t dst[6];
+	uint8_t src[6];
+	uint8_t type[2];
+	uint8_t meta[112/8];
+	uint8_t crc[2];
+} lsf_t;
+
+// M17 C library - high level functions
+void send_preamble(float out[SYM_PER_FRA], uint32_t* cnt, const pream_t type);
+void send_syncword(float out[SYM_PER_SWD], uint32_t* cnt, const uint16_t syncword);
+void send_data(float out[SYM_PER_PLD], uint32_t* cnt, const uint8_t* in);
+void send_eot(float out[SYM_PER_FRA], uint32_t* cnt);
+void send_frame(float out[SYM_PER_FRA], const uint8_t* data, const frame_t type, const lsf_t* lsf, const uint8_t lich_cnt, const uint16_t fn);
+
+// M17 C library - lib/encode/convol.c
+extern const uint8_t puncture_pattern_1[61];
+extern const uint8_t puncture_pattern_2[12];
+extern const uint8_t puncture_pattern_3[8];
+
+void conv_encode_stream_frame(uint8_t* out, const uint8_t* in, const uint16_t fn);
+void conv_encode_packet_frame(uint8_t* out, const uint8_t* in);
+void conv_encode_LSF(uint8_t* out, const lsf_t* in);
+
+// M17 C library - lib/payload/crc.c
+//M17 CRC polynomial
+extern const uint16_t M17_CRC_POLY;
+
+uint16_t CRC_M17(const uint8_t* in, const uint16_t len);
+uint16_t LSF_CRC(const lsf_t* in);
+
+// M17 C library - lib/payload/lich.c
+void extract_LICH(uint8_t outp[6], const uint8_t cnt, const lsf_t* inp);
+void unpack_LICH(uint8_t* out, const uint8_t in[12]);
+
+// M17 C library - lib/math/golay.c
+extern const uint16_t encode_matrix[12];
+extern const uint16_t decode_matrix[12];
+
+uint32_t golay24_encode(const uint16_t data);
+uint16_t golay24_sdecode(const uint16_t codeword[24]);
+void decode_LICH(uint8_t outp[6], const uint16_t inp[96]);
+void encode_LICH(uint8_t outp[12], const uint8_t inp[6]);
+
+// M17 C library - lib/phy/interleave.c
+//interleaver pattern
+extern const uint16_t intrl_seq[SYM_PER_PLD*2];
+
+void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2]);
+void reorder_soft_bits(uint16_t outp[SYM_PER_PLD*2], const uint16_t inp[SYM_PER_PLD*2]);
+
+// M17 C library - lib/math/math.c
+uint16_t q_abs_diff(const uint16_t v1, const uint16_t v2);
+float eucl_norm(const float* in1, const int8_t* in2, const uint8_t n);
+void int_to_soft(uint16_t* out, const uint16_t in, const uint8_t len);
+uint16_t soft_to_int(const uint16_t* in, const uint8_t len);
+uint16_t div16(const uint16_t a, const uint16_t b);
+uint16_t mul16(const uint16_t a, const uint16_t b);
+uint16_t soft_bit_XOR(const uint16_t a, const uint16_t b);
+uint16_t soft_bit_NOT(const uint16_t a);
+void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len);
+
+// M17 C library - lib/phy/randomize.c
+//randomizing pattern
+extern const uint8_t rand_seq[46];
+
+void randomize_bits(uint8_t inp[SYM_PER_PLD*2]);
+void randomize_soft_bits(uint16_t inp[SYM_PER_PLD*2]);
+
+// M17 C library - lib/phy/slice.c
+void slice_symbols(uint16_t out[2*SYM_PER_PLD], const float inp[SYM_PER_PLD]);
+
+// M17 C library - lib/math/rrc.c
+//sample RRC filter for 48kHz sample rate
+//alpha=0.5, span=8, sps=10, gain=sqrt(sps)
+extern const float rrc_taps_10[8*10+1];
+
+//sample RRC filter for 24kHz sample rate
+//alpha=0.5, span=8, sps=5, gain=sqrt(sps)
+extern const float rrc_taps_5[8*5+1];
+
+// M17 C library - lib/encode/symbols.c
+// dibits-symbols map (TX)
+extern const int8_t symbol_map[4];
+extern const int8_t symbol_list[4];
+
+// M17 C library - lib/phy/sync.c
+//syncwords
+extern const uint16_t SYNC_LSF;
+extern const uint16_t SYNC_STR;
+extern const uint16_t SYNC_PKT;
+extern const uint16_t SYNC_BER;
+extern const uint16_t EOT_MRKR;
+
+// M17 C library - lib/decode/viterbi.c
+#define NUM_STATES	        (1 << (5 - 1))          //number of states, constraint length K=5
+
+uint32_t viterbi_decode(uint8_t* out, const uint16_t* in, const uint16_t len);
+uint32_t viterbi_decode_punctured(uint8_t* out, const uint16_t* in, const uint8_t* punct, const uint16_t in_len, const uint16_t p_len);
+void viterbi_decode_bit(uint16_t s0, uint16_t s1, size_t pos);
+uint32_t viterbi_chainback(uint8_t* out, size_t pos, const uint16_t len);
+void viterbi_reset(void);
+
+//End of Transmission symbol pattern
+extern const float eot_symbols[8];
+
+// M17 C library - decode/symbols.c
+// syncword patterns (RX)
+// TODO: Compute those at runtime from the consts below
+extern const int8_t lsf_sync_symbols[8];
+extern const int8_t str_sync_symbols[8];
+extern const int8_t pkt_sync_symbols[8];
+
+// symbol levels (RX)
+extern const float symbol_levels[4];
+
+#ifdef __cplusplus
+}
+#endif
+
+# Slots to type
+golay24_encode(data: unsigned short) -> unsigned  [public]
+  locals: checksum: unsigned short
+s_popcount(in: const unsigned short*, siz: unsigned char) -> unsigned
+  locals: i: unsigned char, tmp: unsigned
+q_abs_diff(v1: unsigned short, v2: unsigned short) -> unsigned short  [public]
+int_to_soft(out: unsigned short*, in: unsigned short, len: unsigned char) -> void  [public]
+  locals: i: unsigned char
+soft_to_int(in: const unsigned short*, len: unsigned char) -> unsigned short  [public]
+  locals: i: unsigned char, tmp: unsigned short
+add16(a: unsigned short, b: unsigned short) -> unsigned short
+  locals: r: unsigned
+sub16(a: unsigned short, b: unsigned short) -> unsigned short
+div16(a: unsigned short, b: unsigned short) -> unsigned short  [public]
+  locals: aa: unsigned, r: unsigned
+mul16(a: unsigned short, b: unsigned short) -> unsigned short  [public]
+soft_bit_XOR(a: unsigned short, b: unsigned short) -> unsigned short  [public]
+soft_bit_NOT(a: unsigned short) -> unsigned short  [public]
+soft_XOR(out: unsigned short*, a: const unsigned short*, b: const unsigned short*, len: unsigned char) -> void  [public]
+  locals: i: unsigned char
+CRC_M17(in: const unsigned char*, len: unsigned short) -> unsigned short  [public]
+  locals: crc: unsigned, i: unsigned short
+decode_callsign_bytes(outp: unsigned char*, inp: const unsigned char*) -> void  [public, declared only]
+decode_callsign_value(outp: unsigned char*, inp: size_t) -> void  [public, declared only]
+encode_callsign_bytes(out: unsigned char*, inp: const unsigned char*) -> char  [public, declared only]
+encode_callsign_value(out: size_t*, inp: const unsigned char*) -> char  [public, declared only]
+send_preamble(out: float*, cnt: unsigned*, type: int) -> void  [public, declared only]
+send_syncword(out: float*, cnt: unsigned*, syncword: unsigned short) -> void  [public, declared only]
+send_data(out: float*, cnt: unsigned*, in: const unsigned char*) -> void  [public, declared only]
+send_eot(out: float*, cnt: unsigned*) -> void  [public, declared only]
+send_frame(out: float*, data: const unsigned char*, type: int, lsf: const lsf_t*, lich_cnt: unsigned char, fn: unsigned short) -> void  [public, declared only]
+conv_encode_stream_frame(out: unsigned char*, in: const unsigned char*, fn: unsigned short) -> void  [public, declared only]
+conv_encode_packet_frame(out: unsigned char*, in: const unsigned char*) -> void  [public, declared only]
+conv_encode_LSF(out: unsigned char*, in: const lsf_t*) -> void  [public, declared only]
+LSF_CRC(in: const lsf_t*) -> unsigned short  [public, declared only]
+extract_LICH(outp: unsigned char*, cnt: unsigned char, inp: const lsf_t*) -> void  [public, declared only]
+unpack_LICH(out: unsigned char*, in: const unsigned char*) -> void  [public, declared only]
+golay24_sdecode(codeword: const unsigned short*) -> unsigned short  [public, declared only]
+decode_LICH(outp: unsigned char*, inp: const unsigned short*) -> void  [public, declared only]
+encode_LICH(outp: unsigned char*, inp: const unsigned char*) -> void  [public, declared only]
+reorder_bits(outp: unsigned char*, inp: const unsigned char*) -> void  [public, declared only]
+reorder_soft_bits(outp: unsigned short*, inp: const unsigned short*) -> void  [public, declared only]
+eucl_norm(in1: const float*, in2: const char*, n: unsigned char) -> float  [public, declared only]
+randomize_bits(inp: unsigned char*) -> void  [public, declared only]
+randomize_soft_bits(inp: unsigned short*) -> void  [public, declared only]
+slice_symbols(out: unsigned short*, inp: const float*) -> void  [public, declared only]
+viterbi_decode(out: unsigned char*, in: const unsigned short*, len: unsigned short) -> unsigned  [public, declared only]
+viterbi_decode_punctured(out: unsigned char*, in: const unsigned short*, punct: const unsigned char*, in_len: unsigned short, p_len: unsigned short) -> unsigned  [public, declared only]
+viterbi_decode_bit(s0: unsigned short, s1: unsigned short, pos: size_t) -> void  [public, declared only]
+viterbi_chainback(out: unsigned char*, pos: size_t, len: unsigned short) -> unsigned  [public, declared only]
+viterbi_reset() -> void  [public, declared only]
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}

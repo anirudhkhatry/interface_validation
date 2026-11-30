@@ -1,0 +1,939 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/bucket.c
+#include "bucket.h"
+#include "cards.h"
+
+
+void BucketAdd(Bucket* bucket, const Card* card) {
+    if (bucket->count < 4) {
+        bucket->cards[bucket->count] = *card;
+        bucket->count++;
+    }
+}
+
+// ---- c/cards.c
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+
+#include "cards.h"
+
+
+Card INVALID_CARD = { .rank = InvalidRank, .suit = InvalidSuit };
+
+
+/*
+ * Return the 1-based index of c in chars.  Return
+ * 0 if the character isn't found.
+ */
+size_t indexOf(char c, const char* chars, size_t N) {
+    for (size_t i = 0; i < N; ++i) {
+        if (chars[i] == c) {
+            return i+1;
+        }
+    }
+    return 0;
+}
+
+
+/*
+ * Convert a char to the rank it represents or InvalidRank.
+ */
+Rank CharToRank(char r) {
+    return (Rank)indexOf(r, RANK_CHARS, RANKS_PER_DECK);
+}
+
+
+/*
+ * Convert a char to the suit it represents or InvalidSuit.
+ */
+Suit CharToSuit(char s) {
+    return (Suit)indexOf(s, SUIT_CHARS, SUITS_PER_DECK);
+}
+
+
+/*
+ * Create a new card and return it.  rank and suit are set
+ * to InvalidRank and InvalidSuit respectively if the
+ * parameters are invalid.
+ */
+Card NewCard(Rank rank, Suit suit) {
+    Card card = { .rank = rank, .suit = suit };
+
+    if (CardIsValid(&card))
+        return card;
+    else
+        return INVALID_CARD;
+}
+
+
+/*
+ * Create a new card from two chars representing the rank
+ * and the suit.
+ */
+Card NewCardFromChars(char r, char s) {
+    Rank rank = CharToRank(r);
+    Suit suit = CharToSuit(s);
+
+    return NewCard(rank, suit);
+}
+
+
+/*
+ * Create a new card from a 2-char string representing
+ * the rank and the suit.
+ */
+Card NewCardFromString(char *s) {
+    if (strlen(s) != 2)
+        return INVALID_CARD;
+    else
+        return NewCardFromChars(s[0], s[1]);
+}
+
+
+/*
+ * Compare two cards and return:
+ *   < 0 if a is smaller than b
+ *     0 if a is equal to b
+ *   > 0 if a is greater than b
+ */
+int CardCompare(const Card* a, const Card* b) {
+    return a->rank - b->rank;
+}
+
+
+/*
+ * Return whether two cards have the same rank and suit.
+ */
+bool CardEqual(const Card* a, const Card* b) {
+    return a->rank == b->rank && a->suit == b->suit;
+}
+
+
+/*
+ * Convert a card to its 2-char string representation.
+ */
+void CardToString(char* out, const Card* c) {
+    if (!CardIsValid(c)) {
+        out[0] = '-';
+        out[1] = '-';
+    }
+    else {
+        out[0] = RANK_CHARS[(int)c->rank - 1];
+        out[1] = SUIT_CHARS[(int)c->suit - 1];
+    }
+    out[2] = '\0';
+}
+
+
+/*
+ * Returns whether a card has valid values for its
+ * rank and suit.
+ */
+bool CardIsValid(const Card* c) {
+    return (c->rank >= Deuce && c->rank <= Ace &&
+            c->suit >= Club  && c->suit <= Spade);
+}
+
+
+/*
+ * Swap two cards.
+ */
+void CardSwap(Card* a, Card* b) {
+    Card t = *a;
+    *a = *b;
+    *b = t;
+}
+
+// ---- c/deck.c
+#include <stdlib.h>
+
+#include "cards.h"
+#include "deck.h"
+
+
+/*
+ * Shuffle the n first cards in a deck of `deck_size` cards.
+ */
+void DeckShuffle(Card* deck, size_t n, size_t deck_size) {
+    for (size_t i = 0; i < n; ++i) {
+        size_t j = rand() % deck_size;
+        CardSwap(&deck[i], &deck[j]);
+    }
+}
+
+
+/*
+ * Fills up deck with all cards in order except for those found in
+ * rejects.
+ */
+void NewDeck(Card* deck, const Card* rejects, size_t nb_rejects) {
+    size_t i = 0;
+
+    for (Rank r = Deuce; r <= Ace; ++r) {
+        for (Suit s = Club; s <= Spade; ++s) {
+            Card c = NewCard(r, s);
+            bool insert = true;
+
+            for (size_t j = 0; j < nb_rejects; ++j) {
+                if (CardEqual(&c, &rejects[j])) {
+                    insert = false;
+                    break;
+                }
+            }
+
+            if (insert) {
+                deck[i] = c;
+                i++;
+            }
+        }
+    }
+}
+
+// ---- c/hands.c
+#include <stdbool.h>
+#include <string.h>
+
+#include "bucket.h"
+#include "cards.h"
+#include "hands.h"
+
+
+static bool HandIsStraightFlush(const Card*);
+static bool HandIsWheelFlush(const Card*);
+static bool HandIsFourOfAKind(const Card*);
+static bool HandIsFullHouse(const Card*);
+static bool HandIsFlush(const Card*);
+static bool HandIsStraight(const Card*);
+static bool HandIsWheel(const Card*);
+static bool HandIsThreeOfAKind(const Card*);
+static bool HandIsTwoPair(const Card*);
+static bool HandIsPair(const Card*);
+static bool HandIsHighCard(const Card*);
+
+
+/*
+ * Compare two hands and return:
+ *   < 0 if hand1 < hand2
+ *     0 if hand1 = hand2
+ *   > 0 if hand1 > hand2
+ */
+int HandCompare(Card* hand1, Card* hand2) {
+    HandType hand1_type = HandClassify(hand1);
+    HandType hand2_type = HandClassify(hand2);
+    int diff = hand1_type - hand2_type;
+
+    if (diff != 0)
+        return diff;
+
+    // Tie breaker when two hands of the same type.
+    // Find the strongest hand by going card-by-card
+    // until one card is higher.  If no card is higher
+    // we have a tie.
+    for (size_t i = 0; i < HAND_LENGTH; ++i) {
+        int cmp = CardCompare(&hand1[i], &hand2[i]);
+        if (cmp != 0)
+            return cmp;
+    }
+    return 0;
+}
+
+
+/*
+ * Sort the cards by the number of cards of the same
+ * rank that appear in the hand and then by rank from
+ * strongest to weakest.
+ */
+void HandSort(Card* hand) {
+    Bucket buckets[RANKS_PER_DECK] = {{{{InvalidRank, InvalidSuit}}, 0}};
+
+    // Copy the cards into the buckets.
+    for (size_t i = 0; i < HAND_LENGTH; ++i) {
+        size_t bucket_index = hand[i].rank - 1;
+        BucketAdd(&buckets[bucket_index], &hand[i]);
+    }
+
+    size_t index = 0; // Index of the next card to insert in hand
+
+    // Search for buckets with 4 cards first, then 3, 2 and 1.
+    for (size_t count = 4; count > 0; --count) {
+
+        // Go from the highest rank to the lowest rank when inserting into hand
+        for (size_t j = RANKS_PER_DECK - 1; j != (size_t)-1; --j) {
+
+            // If the number of cards in the bucket matches the number
+            // we're looking for, insert them into the hand.
+            if (buckets[j].count == count) {
+                memcpy(&hand[index], &buckets[j].cards, sizeof(Card) * count);
+                index += count;
+            }
+        }
+    }
+}
+
+
+
+/*
+ * Find the type of the hand that's been given to us.  Go
+ * from strongest to weakest type; this assures us that a
+ * full house is not classified as merely a pair.
+ *
+ * The cards *must* be sorted in order for this function
+ * to work properly.
+ */
+HandType HandClassify(Card* cards) {
+    if (HandIsFlush(cards)) {
+        if (HandIsStraight(cards)) return StraightFlush;
+        if (HandIsWheel(cards))    return WheelFlush;
+        return Flush;
+    }
+    else {
+        if (HandIsFourOfAKind(cards))   return FourOfAKind;
+        if (HandIsFullHouse(cards))     return FullHouse;
+        if (HandIsStraight(cards))      return Straight;
+        if (HandIsWheel(cards))         return Wheel;
+        if (HandIsThreeOfAKind(cards))  return ThreeOfAKind;
+        if (HandIsTwoPair(cards))       return TwoPair;
+        if (HandIsPair(cards))          return Pair;
+        return HighCard;
+    }
+}
+
+
+/*
+ * A valid hand has 5 cards in decreasing order.
+ */
+bool HandIsValid(const Card* cards) {
+    for (size_t i = 0; i < HAND_LENGTH; ++i)
+        if (!CardIsValid(&cards[i]))
+            return false;
+
+    return true;
+}
+
+
+/*
+ * A straight flush is a straight _and_ a flush.
+ */
+static bool HandIsStraightFlush(const Card* cards) {
+    return HandIsStraight(cards) && HandIsFlush(cards);
+}
+
+
+/*
+ * A wheel flush is a wheel _and_ a flush.
+ */
+static bool HandIsWheelFlush(const Card* cards) {
+    return HandIsWheel(cards) && HandIsFlush(cards);
+}
+
+
+/*
+ * Four of a kind is when 4 of the 5 cards have the same rank.
+ */
+static bool HandIsFourOfAKind(const Card* cards) {
+    // If the cards are properly ordered, only in the
+    // case of quads should the first and fourth card
+    // be of the same rank.
+    return cards[0].rank == cards[3].rank;
+}
+
+
+/*
+ * A full house is when a hand is composed of a pair and three of a
+ * kind.
+ */
+static bool HandIsFullHouse(const Card* cards) {
+    // If the cards are properly ordered, only in the
+    // case of a full house should the first and third
+    // card be the same and the last two cards be the same.
+    return cards[0].rank == cards[2].rank
+        && cards[3].rank == cards[4].rank;
+}
+
+
+/*
+ * A flush is a hand where all cards have the same suit.
+ */
+static bool HandIsFlush(const Card* cards) {
+    for (size_t i = 1; i < HAND_LENGTH; ++i)
+        if (cards[i].suit != cards[0].suit)
+            return false;
+
+    return true;
+}
+
+
+/*
+ * A straight is a hand where all cards are successive.  The Ace
+ * is considered both high and low, meaning it can follow a King
+ * or precede a Deuce.
+ */
+static bool HandIsStraight(const Card* cards) {
+    // If the cards are properly ordered, if the first
+    // card's rank is equal to the rank of the next card
+    // plus 1 (meaning they have different ranks) and if
+    // the fifth card is 4 ranks lower than the first card,
+    // then we have a straight.
+    return cards[0].rank == cards[1].rank + 1
+        && cards[0].rank == cards[4].rank + 4;
+}
+
+
+/*
+ * A wheel is a straight from A to 5
+ */
+static bool HandIsWheel(const Card* cards) {
+       return cards[0].rank == Ace && cards[1].rank == Five;
+}
+
+
+/*
+ * A hand is three of a kind if three cards have the same rank
+ * and the other two cards don't match.
+ */
+static bool HandIsThreeOfAKind(const Card* cards) {
+    // If the cards are properly ordered and a full house
+    // wasn't found, if the first and third cards are of
+    // the same rank, we have trips.
+    return cards[0].rank == cards[2].rank;
+}
+
+
+/*
+ * A hand has two pairs if two sets of two cards share
+ * the same rank and the other card doesn't match.
+ */
+static bool HandIsTwoPair(const Card* cards) {
+    // If the4 cards are properly ordered and quads
+    // haven't been found, if the third and fourth
+    // cards are of the same rank, we have two pairs.
+    return cards[2].rank == cards[3].rank;
+}
+
+
+/*
+ * A hand is a pair if two cards share the same rank
+ * and the other three cards all have different ranks.
+ */
+static bool HandIsPair(const Card* cards) {
+    return cards[0].rank == cards[1].rank;
+}
+
+
+/*
+ * A hand is high card if there is no pair, no straight or
+ * no flush.  (Any hand is a high card hand)
+ */
+static bool HandIsHighCard(const Card* cards) {
+    (void)cards;
+    return true;
+}
+
+// ---- c/holdemodds.c
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "holdemodds.h"
+#include "cards.h"
+#include "deck.h"
+#include "hands.h"
+
+
+#define ITERATIONS 2000000
+
+void usage(const char* name) {
+    fprintf(stderr, "Usage: %s <c1> <c2> <c3> <c4>\n", name);
+    exit(1);
+}
+
+
+int main(int argc, char **argv) {
+    if (argc != 5) {
+        usage(argv[0]);
+    }
+
+    srand(time(NULL));
+
+    Card deck[48];
+    Card cards[4];
+    Card hand1[5];
+    Card hand2[5];
+    size_t results[3] = {0, 0, 0};
+
+    for (size_t i = 0; i < 4; ++i)
+        cards[i] = NewCardFromString(argv[i+1]);
+
+    NewDeck(deck, cards, 4);
+
+    for (size_t i = 0; i < ITERATIONS; ++i) {
+        DeckShuffle(deck, 3, 48);
+
+        hand1[0] = cards[0];
+        hand1[1] = cards[1];
+        hand2[0] = cards[2];
+        hand2[1] = cards[3];
+
+        for (size_t j = 0; j < 3; ++j) {
+            hand1[2 + j] = deck[j];
+            hand2[2 + j] = deck[j];
+        }
+
+        HandSort(hand1);
+        HandSort(hand2);
+
+        int c = HandCompare(hand1, hand2);
+
+        if (c > 0) results[0]++;
+        else if (c == 0) results[1]++;
+        else if (c < 0) results[2]++;
+    }
+
+    printf("WIN: %.2f\tTIE: %.2f\tLOSS: %.2f\n",
+           results[0] / (double)ITERATIONS,
+           results[1] / (double)ITERATIONS,
+           results[2] / (double)ITERATIONS);
+
+    return 0;
+}
+
+
+# C source
+/* Verbatim excerpts of c/cards.h, c/cards.c, c/hands.h, c/hands.c: card predicates and
+ * comparisons, and the hand classifier with its static helpers.
+ * Only //@ requires are added (each enum-typed field holds one of its enumerators; regions).
+ * Excluded: see NOTES.md. */
+#include <stdbool.h>
+#include <stddef.h>
+
+/* c/cards.h */
+#define RANKS_PER_DECK 13
+#define SUITS_PER_DECK 4
+
+typedef enum { InvalidSuit, Club, Diamond, Heart, Spade } Suit;
+typedef enum {
+    InvalidRank, Deuce, Trey, Four, Five, Six, Seven,
+    Eight, Nine, Ten, Jack, Queen, King, Ace
+} Rank;
+
+typedef struct {
+    Rank rank;
+    Suit suit;
+} Card;
+
+/* c/hands.h */
+#define HAND_LENGTH 5
+
+typedef enum {
+    InvalidHand, HighCard, Pair, TwoPair, ThreeOfAKind,
+    Wheel, Straight, Flush, FullHouse, FourOfAKind, WheelFlush,
+    StraightFlush,
+} HandType;
+
+/* c/cards.c */
+//@ requires valid(a, 1) && valid(b, 1) && a->rank >= 0 && a->rank <= 13 && b->rank >= 0 && b->rank <= 13
+int CardCompare(const Card* a, const Card* b) {
+    return a->rank - b->rank;
+}
+
+//@ requires valid(a, 1) && valid(b, 1)
+bool CardEqual(const Card* a, const Card* b) {
+    return a->rank == b->rank && a->suit == b->suit;
+}
+
+//@ requires valid(c, 1)
+bool CardIsValid(const Card* c) {
+    return (c->rank >= Deuce && c->rank <= Ace &&
+            c->suit >= Club  && c->suit <= Spade);
+}
+
+//@ requires valid(a, 1) && valid(b, 1)
+void CardSwap(Card* a, Card* b) {
+    Card t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/* c/hands.c */
+static bool HandIsStraightFlush(const Card*);
+static bool HandIsWheelFlush(const Card*);
+static bool HandIsFourOfAKind(const Card*);
+static bool HandIsFullHouse(const Card*);
+static bool HandIsFlush(const Card*);
+static bool HandIsStraight(const Card*);
+static bool HandIsWheel(const Card*);
+static bool HandIsThreeOfAKind(const Card*);
+static bool HandIsTwoPair(const Card*);
+static bool HandIsPair(const Card*);
+static bool HandIsHighCard(const Card*);
+HandType HandClassify(Card*);
+
+
+/*
+ * Compare two hands and return:
+ *   < 0 if hand1 < hand2
+ *     0 if hand1 = hand2
+ *   > 0 if hand1 > hand2
+ */
+int HandCompare(Card* hand1, Card* hand2) {
+    HandType hand1_type = HandClassify(hand1);
+    HandType hand2_type = HandClassify(hand2);
+    int diff = hand1_type - hand2_type;
+
+    if (diff != 0)
+        return diff;
+
+    // Tie breaker when two hands of the same type.
+    // Find the strongest hand by going card-by-card
+    // until one card is higher.  If no card is higher
+    // we have a tie.
+    for (size_t i = 0; i < HAND_LENGTH; ++i) {
+        int cmp = CardCompare(&hand1[i], &hand2[i]);
+        if (cmp != 0)
+            return cmp;
+    }
+    return 0;
+}
+
+
+/*
+ * Find the type of the hand that's been given to us.  Go
+ * from strongest to weakest type; this assures us that a
+ * full house is not classified as merely a pair.
+ *
+ * The cards *must* be sorted in order for this function
+ * to work properly.
+ */
+HandType HandClassify(Card* cards) {
+    if (HandIsFlush(cards)) {
+        if (HandIsStraight(cards)) return StraightFlush;
+        if (HandIsWheel(cards))    return WheelFlush;
+        return Flush;
+    }
+    else {
+        if (HandIsFourOfAKind(cards))   return FourOfAKind;
+        if (HandIsFullHouse(cards))     return FullHouse;
+        if (HandIsStraight(cards))      return Straight;
+        if (HandIsWheel(cards))         return Wheel;
+        if (HandIsThreeOfAKind(cards))  return ThreeOfAKind;
+        if (HandIsTwoPair(cards))       return TwoPair;
+        if (HandIsPair(cards))          return Pair;
+        return HighCard;
+    }
+}
+
+
+/*
+ * A valid hand has 5 cards in decreasing order.
+ */
+bool HandIsValid(const Card* cards) {
+    for (size_t i = 0; i < HAND_LENGTH; ++i)
+        if (!CardIsValid(&cards[i]))
+            return false;
+
+    return true;
+}
+
+
+/*
+ * A straight flush is a straight _and_ a flush.
+ */
+static bool HandIsStraightFlush(const Card* cards) {
+    return HandIsStraight(cards) && HandIsFlush(cards);
+}
+
+
+/*
+ * A wheel flush is a wheel _and_ a flush.
+ */
+static bool HandIsWheelFlush(const Card* cards) {
+    return HandIsWheel(cards) && HandIsFlush(cards);
+}
+
+
+/*
+ * Four of a kind is when 4 of the 5 cards have the same rank.
+ */
+static bool HandIsFourOfAKind(const Card* cards) {
+    // If the cards are properly ordered, only in the
+    // case of quads should the first and fourth card
+    // be of the same rank.
+    return cards[0].rank == cards[3].rank;
+}
+
+
+/*
+ * A full house is when a hand is composed of a pair and three of a
+ * kind.
+ */
+static bool HandIsFullHouse(const Card* cards) {
+    // If the cards are properly ordered, only in the
+    // case of a full house should the first and third
+    // card be the same and the last two cards be the same.
+    return cards[0].rank == cards[2].rank
+        && cards[3].rank == cards[4].rank;
+}
+
+
+/*
+ * A flush is a hand where all cards have the same suit.
+ */
+static bool HandIsFlush(const Card* cards) {
+    for (size_t i = 1; i < HAND_LENGTH; ++i)
+        if (cards[i].suit != cards[0].suit)
+            return false;
+
+    return true;
+}
+
+
+/*
+ * A straight is a hand where all cards are successive.  The Ace
+ * is considered both high and low, meaning it can follow a King
+ * or precede a Deuce.
+ */
+static bool HandIsStraight(const Card* cards) {
+    // If the cards are properly ordered, if the first
+    // card's rank is equal to the rank of the next card
+    // plus 1 (meaning they have different ranks) and if
+    // the fifth card is 4 ranks lower than the first card,
+    // then we have a straight.
+    return cards[0].rank == cards[1].rank + 1
+        && cards[0].rank == cards[4].rank + 4;
+}
+
+
+/*
+ * A wheel is a straight from A to 5
+ */
+static bool HandIsWheel(const Card* cards) {
+       return cards[0].rank == Ace && cards[1].rank == Five;
+}
+
+
+/*
+ * A hand is three of a kind if three cards have the same rank
+ * and the other two cards don't match.
+ */
+static bool HandIsThreeOfAKind(const Card* cards) {
+    // If the cards are properly ordered and a full house
+    // wasn't found, if the first and third cards are of
+    // the same rank, we have trips.
+    return cards[0].rank == cards[2].rank;
+}
+
+
+/*
+ * A hand has two pairs if two sets of two cards share
+ * the same rank and the other card doesn't match.
+ */
+static bool HandIsTwoPair(const Card* cards) {
+    // If the4 cards are properly ordered and quads
+    // haven't been found, if the third and fourth
+    // cards are of the same rank, we have two pairs.
+    return cards[2].rank == cards[3].rank;
+}
+
+
+/*
+ * A hand is a pair if two cards share the same rank
+ * and the other three cards all have different ranks.
+ */
+static bool HandIsPair(const Card* cards) {
+    return cards[0].rank == cards[1].rank;
+}
+
+
+/*
+ * A hand is high card if there is no pair, no straight or
+ * no flush.  (Any hand is a high card hand)
+ */
+static bool HandIsHighCard(const Card* cards) {
+    (void)cards;
+    return true;
+}
+#ifndef _BUCKET_H
+
+#define _BUCKET_H
+
+#include <stddef.h>
+
+#ifndef _CARDS_H
+
+#define _CARDS_H
+
+#include <stdlib.h>
+#include <stdbool.h>
+
+#define RANKS_PER_DECK 13
+#define SUITS_PER_DECK 4
+
+
+#define RANK_CHARS "23456789TJQKA"
+#define SUIT_CHARS "cdhs"
+
+
+typedef enum { InvalidSuit, Club, Diamond, Heart, Spade } Suit;
+typedef enum {
+    InvalidRank, Deuce, Trey, Four, Five, Six, Seven,
+    Eight, Nine, Ten, Jack, Queen, King, Ace
+} Rank;
+
+typedef struct {
+    Rank rank;
+    Suit suit;
+} Card;
+
+
+
+size_t    indexOf(char, const char*, size_t);
+
+/* Constructors */
+Card      NewCard(Rank, Suit);
+Card      NewCardFromChars(char, char);
+Card      NewCardFromString(char*);
+
+bool      CardIsValid(const Card *);
+Rank      CharToRank(char);
+Suit      CharToSuit(char);
+int       CardCompare(const Card*, const Card*);
+bool      CardEqual(const Card*, const Card*);
+void      CardToString(char *, const Card*);
+void      CardSwap(Card*, Card*);
+
+
+#endif
+
+
+
+typedef struct {
+    Card    cards[4];
+    size_t  count;
+} Bucket;
+
+
+void   BucketAdd(Bucket*, const Card*);
+
+
+#endif
+#ifndef _DECK_H
+
+#define _DECK_H
+
+#define CARDS_PER_DECK 52
+
+
+
+
+
+void DeckShuffle(Card*, size_t, size_t);
+void NewDeck(Card*, const Card*, size_t);
+
+#endif
+#ifndef _HANDS_H
+
+#define _HANDS_H
+
+#include <stddef.h>
+#include <stdbool.h>
+
+
+
+#define HAND_LENGTH 5
+
+
+typedef enum {
+    InvalidHand, HighCard, Pair, TwoPair, ThreeOfAKind,
+    Wheel, Straight, Flush, FullHouse, FourOfAKind, WheelFlush,
+    StraightFlush,
+} HandType;
+
+
+int      HandCompare(Card*, Card*);
+HandType HandClassify(Card*);
+void     HandSort(Card*);
+bool     HandIsValid(const Card*);
+
+#endif
+#ifndef _HOLDEMODDS_H_
+
+#define _HOLDEMODDS_H_
+
+#define HOLDEMODDS_VERSION "0.0.0"
+
+#endif
+
+# Slots to type
+CardCompare(a: const Card*, b: const Card*) -> int  [public]
+CardEqual(a: const Card*, b: const Card*) -> bool  [public]
+CardIsValid(c: const Card*) -> bool  [public]
+CardSwap(a: Card*, b: Card*) -> void  [public]
+  locals: t: Card
+HandCompare(hand1: Card*, hand2: Card*) -> int  [public]
+  locals: cmp: int, diff: int, hand1_type: int, hand2_type: int, i: size_t
+HandClassify(cards: Card*) -> int  [public]
+HandIsValid(cards: const Card*) -> bool  [public]
+  locals: i: size_t
+HandIsStraightFlush(cards: const Card*) -> bool
+HandIsWheelFlush(cards: const Card*) -> bool
+HandIsFourOfAKind(cards: const Card*) -> bool
+HandIsFullHouse(cards: const Card*) -> bool
+HandIsFlush(cards: const Card*) -> bool
+HandIsStraight(cards: const Card*) -> bool
+HandIsWheel(cards: const Card*) -> bool
+HandIsThreeOfAKind(cards: const Card*) -> bool
+HandIsTwoPair(cards: const Card*) -> bool
+HandIsPair(cards: const Card*) -> bool
+HandIsHighCard(cards: const Card*) -> bool
+indexOf(arg1: char, arg2: const char*, arg3: size_t) -> size_t  [public, declared only]
+NewCard(arg1: int, arg2: int) -> Card  [public, declared only]
+NewCardFromChars(arg1: char, arg2: char) -> Card  [public, declared only]
+NewCardFromString(arg1: char*) -> Card  [public, declared only]
+CharToRank(arg1: char) -> int  [public, declared only]
+CharToSuit(arg1: char) -> int  [public, declared only]
+CardToString(arg1: char*, arg2: const Card*) -> void  [public, declared only]
+BucketAdd(arg1: Bucket*, arg2: const Card*) -> void  [public, declared only]
+DeckShuffle(arg1: Card*, arg2: size_t, arg3: size_t) -> void  [public, declared only]
+NewDeck(arg1: Card*, arg2: const Card*, arg3: size_t) -> void  [public, declared only]
+HandSort(arg1: Card*) -> void  [public, declared only]
+
+# C structs whose fields the functions use (fields to type marked *)
+struct Card { *rank: int, *suit: int }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}

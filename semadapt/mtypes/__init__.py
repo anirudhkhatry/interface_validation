@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..cfront import parse_c
+from .config import CheckerConfig, using
 from .core import group_members
 from .lower import lower_program
 from .rules import Generated, generate, parse_proposal
@@ -172,12 +173,14 @@ def load_source(path: str | Path) -> str:
     return load(path).text
 
 
-def lower_source(source: str | Source, names: list | None = None) -> dict:
+def lower_source(source: str | Source, names: list | None = None, config: CheckerConfig | None = None) -> dict:
     """Lower every function defined or declared in `source`; with a `Source`, functions declared
-    (non-static) in a header are marked public."""
+    (non-static) in a header are marked public. `config` (config.py): the conditions the lowering
+    reads (None: the current configuration, by default all on)."""
     text = source.text if isinstance(source, Source) else source
     prog = parse_c(text, lenient=True)
-    funcs = lower_program(prog, names)
+    with using(config):
+        funcs = lower_program(prog, names)
     if isinstance(source, Source):
         for n, lf in funcs.items():
             decls = [d for d in (prog.functions.get(n), prog.prototypes.get(n)) if d is not None]
@@ -332,8 +335,20 @@ def _fieldwise_identity(doc: dict, funcs: dict) -> tuple:
     return (out if out is not None else doc), notes
 
 
-def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None):
-    """(text report, JSON report, CheckResult, Proposal, Generated) of one proposal. `safe` (default):
+def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None,
+                   config: CheckerConfig | None = None):
+    """(text report, JSON report, CheckResult, Proposal, Generated) of one proposal under `config`
+    (config.py: which of the checker's additions to the draft are on; None: all, the checker as it
+    is). See `_check_proposal` for `safe` and the two layers."""
+    with using(config):
+        return _check_proposal(funcs, doc, rustc, safe and (config is None or config.safe), source,
+                               config is None or config.relations)
+
+
+def _check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = True, source=None,
+                    relations: bool = True):
+    """check_proposal under the current configuration (`relations` False: the refinement layer is
+    not run, condition `relations` off). `safe` (default):
     types that are not safe Rust (raw pointers, c_void, libc types) make the proposal invalid;
     `safe=False` only lists them. A proposal with
     representation relations is checked by both layers: the type layer on its types (relations
@@ -346,7 +361,7 @@ def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = Tru
         tdoc, _ = type_layer_doc(doc)
     pr = parse_proposal(tdoc, funcs, _refined_slots(doc, funcs), _groups(doc))
     pr.warnings += fieldwise
-    if tdoc is not doc:
+    if tdoc is not doc and relations:
         # a relation neither layer can read is reported once (the type layer's message names the slot)
         pr.errors += [e for t, e in _unparsable_relations(doc) if not any(t in x for x in pr.errors)]
     if safe:
@@ -356,7 +371,7 @@ def check_proposal(funcs: dict, doc: dict, rustc: bool = False, safe: bool = Tru
                       f"Vec or an owned type): {u}" for u in pr.unsafe_free]
     gen = generate(funcs, pr) if not pr.errors else Generated([], [], {}, [], [])
     res = check(pr, gen)
-    if tdoc is not doc and not pr.errors:
+    if tdoc is not doc and not pr.errors and relations:
         refine = check_relations(funcs, doc, consts=getattr(funcs, "consts", {}), source=source)
         if refine.conflicts and res.status in ("accepted", "unknown"):
             res.status = "rejected"

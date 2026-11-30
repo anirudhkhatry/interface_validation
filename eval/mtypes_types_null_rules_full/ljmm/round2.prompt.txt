@@ -1,0 +1,607 @@
+# C source
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <fcntl.h>  /* for open(2) */
+#include <stdio.h>  /* for snprintf */
+#include <string.h>
+
+#ifdef DEBUG
+    #include <stdlib.h>
+    #define ASSERT(c) if (!(c))\
+        { fprintf(stderr, "%s:%d Assert: %s\n", __FILE__, __LINE__, #c); abort(); }
+#else
+    #define ASSERT(c) ((void)0)
+#endif
+
+#define unlikely(x) __builtin_expect((x),0)
+#define likely(x)   __builtin_expect((x),1)
+
+#define REAL_MMAP __real_mmap64
+#define WRAP_MMAP __wrap_mmap64
+
+extern void * REAL_MMAP(void *addr, size_t length, int prot, int flags,
+                        int fd, off_t offset);
+
+typedef struct {
+    uintptr_t   page_size;
+    uintptr_t   page_mask;
+
+    uintptr_t   addr_upbound;
+    uintptr_t   addr_lowbound;
+
+    char        *dummy_blk;
+
+    const char  *map_file; /* "/proc/$PID/maps" */
+
+    char        *buffer;   /* the buffer to read /proc/$PID/maps */
+    int          buf_len;
+
+    /* it is up to OS to take care the 1G..2G space */
+    char         OS_take_care_1G_2G;
+    char         init_succ;
+} ljmm_t;
+
+static ljmm_t ljmm;
+
+enum {
+    BUFFER_SZ           = 8192,
+    DUMMY_BLK_SZ        = 12,
+    ADDR_2G             = 0x80000000,
+    ADDR_1G             = 0x40000000,
+};
+
+/* Initialize before the main() is entered */
+__attribute__((constructor)) static void
+ljmm_init(void) {
+    ljmm.OS_take_care_1G_2G =
+#if defined(STRESS_TEST)
+    0
+#else
+    1
+#endif
+    ;
+
+    ljmm.addr_lowbound = (uintptr_t)sbrk(0);
+    ljmm.addr_upbound  = ADDR_2G;
+
+    ljmm.page_size = sysconf(_SC_PAGESIZE);
+    ljmm.page_mask = ljmm.page_size - 1;
+
+    /* step 1: mmap() a tiny block to prevent heap from growing, whichby we
+     *   reserve the space [sbrk(0) - 2G].
+     */
+    char* p = REAL_MMAP(sbrk(0), DUMMY_BLK_SZ, PROT_READ|PROT_WRITE,
+                        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (unlikely(p == MAP_FAILED)) {
+        return;
+    }
+    ljmm.dummy_blk = p;
+
+    ljmm.map_file = "/proc/self/maps";
+
+    /* step 2: create buffer for reading content from /proc/$PID/maps */
+    p = REAL_MMAP(NULL, BUFFER_SZ, PROT_READ|PROT_WRITE,
+                  MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (unlikely(p == MAP_FAILED)) {
+        return;
+    }
+    ljmm.buffer = p;
+
+    ljmm.init_succ = 1;
+}
+
+/* This function will be called when the process exit normally.*/
+__attribute__((destructor)) static void
+ljmm_finalize(void) {
+    if (ljmm.dummy_blk && ljmm.dummy_blk != MAP_FAILED) {
+        munmap(ljmm.dummy_blk, DUMMY_BLK_SZ);
+        ljmm.dummy_blk = NULL;
+        ljmm.map_file = NULL;
+    }
+
+    if (ljmm.buffer && ljmm.buffer != MAP_FAILED) {
+        munmap(ljmm.buffer, BUFFER_SZ);
+    }
+
+    ljmm.init_succ = 0;
+}
+
+/* Read the first "BUFFER_SZ - 1" bytes from the given files into ljmm.buffer. */
+static int
+read_maps_to_buffer(void) {
+    int fd = open(ljmm.map_file, 0);
+    if (fd == -1) {
+        return -1;
+    }
+
+    int len = read(fd, ljmm.buffer, BUFFER_SZ - 1);
+    if (len >= 0 && ljmm.buffer[len-1] != '\n') {
+        ljmm.buffer[len++] = '\n';
+    }
+
+    close(fd);
+
+    ljmm.buf_len = len;
+    return len;
+}
+
+
+static inline uintptr_t
+page_align_addr(uintptr_t addr) {
+    return (addr + ljmm.page_size - 1) & ~ljmm.page_mask;
+}
+
+
+/* Parse the addr-string, stop at a char which is neither '0'-'9' nor
+ * 'a'-'f', nor ['A'-'F'].  The resulting address is saved to <addr_val>,
+ * and the number of char the address spans is returned to the called.
+ */
+static int
+parse_addr(const char* addr_str, uintptr_t *addr_val) {
+    uintptr_t addr = 0;
+    const char* p = addr_str;
+    while (1) {
+        char c = *p++;
+        if (c >= '0' && c <= '9') {
+            addr = addr * 16 + c - '0';
+            continue;
+        }
+
+        c |= 0x20;
+        if (c >= 'a' && c <= 'f') {
+            addr = addr * 16 + 10 + c - 'a';
+            continue;
+        }
+
+        *addr_val = addr;
+        return p - 1 - addr_str;
+    }
+
+    return 0;
+}
+
+
+typedef struct {
+    uintptr_t start;
+    size_t size;
+} mem_blk_t;
+
+
+/* Going through the /proc/$PID/map in an attempt to find an unallocated hole
+ * that tightly/best fit the allocation request. Return the best-fit address
+ * if it prevailed, or NULL otherwise.
+ */
+static uintptr_t
+find_best_fit(size_t length) {
+    /* read the /proc/$PID/maps into the in-memory buffer */
+    if (read_maps_to_buffer() < 0) {
+        return 0;
+    }
+
+    length = page_align_addr(length);
+
+    mem_blk_t best_fit, prev_blk;
+    const char* buffer;
+    int ofst, buf_len;
+    uintptr_t upbound, lowbound;
+
+    lowbound = ljmm.addr_lowbound;
+    upbound = ljmm.addr_upbound;
+    best_fit.size = -1;
+    best_fit.start = upbound;
+    prev_blk.size = prev_blk.start = 0;
+    ofst = 0;
+    buffer = ljmm.buffer;
+    buf_len = ljmm.buf_len;
+
+    /* iterate the /proc/$PID/maps, the fields of each line are:
+     *   - address range:
+     *   - permission
+     *   - offset    : The offset of the file being mmapped. If it's not file
+     *                 mapping, this column must take value 0.
+     *   - dev       :
+     *   - inode     : inode of file being mmapped or empty otherwise
+     *   - pathname  : path of the file being mmaped or empty otherwise
+     *
+     * e.g
+     * ...
+     * 00618000-00619000 rw-p 00018000 08:02 13505427    /usr/lib/thunderbird/thunderbird
+     * 7f2b4b200000-7f2b4b300000 rw-p 00000000 00:00 0
+     * 7f2b4b400000-7f2b4ca00000 rw-p 00000000 00:00 0
+     * ...
+     *
+     *  We only care about the address-ranges.
+     */
+    ASSERT(buffer[buf_len-1] == '\n');
+    while (ofst < buf_len) {
+        uintptr_t start_addr, end_addr;
+
+        /* step 1: get the lower-bound of the address range */
+        int advance = parse_addr(ljmm.buffer + ofst, &start_addr);
+        if (advance && (buffer[ofst + advance] == '-')) {
+            ofst += advance + 1;
+        } else {
+            /* the buffer is not large enough to accommodate /proc/$PID/map */
+            break;
+        }
+
+        /* step 2: get the upper bound of the address range */
+        advance = parse_addr(buffer + ofst , &end_addr);
+        if (advance && buffer[ofst + advance] == ' ') {
+            ofst += advance + 1;
+            ASSERT(ofst < buf_len);
+            /* skip the rest of the line. */
+            while (buffer[ofst++] != '\n') {}
+        } else {
+            /* we can move on with incomplete up-bound address */
+            end_addr = upbound >= start_addr ? upbound : start_addr;
+        }
+
+        end_addr = page_align_addr(end_addr);
+
+        /* step 3: get the unallocated hole between the previous and current
+         *  mmapped blocks, and see if the hole is the best-fit.
+         */
+        uintptr_t hole_start = prev_blk.start + prev_blk.size;
+        uintptr_t hole_size = start_addr - hole_start;
+
+        if (hole_size >= length &&
+            (hole_start >= lowbound && (hole_start + length) <= upbound) &&
+            hole_size < best_fit.size) {
+            best_fit.start = hole_start;
+            best_fit.size = hole_size;
+
+            if (best_fit.size == length) {
+                break;
+            }
+        }
+
+        /* step 4: determine if we need to examine the next line */
+        if (unlikely(start_addr >= ADDR_1G)) {
+            /* We let OS to take care the [1G, 2G] space */
+            if (!ljmm.OS_take_care_1G_2G || start_addr >= upbound) {
+                break;
+            }
+        }
+
+        if (unlikely(end_addr >= upbound)) {
+            /* HINT: the lines are in the ascending order of the address-range.
+             */
+            break;
+        }
+
+        prev_blk.start = start_addr;
+        prev_blk.size = end_addr - start_addr;
+    }
+
+    return (best_fit.size != (uintptr_t)-1) ? best_fit.start : 0;
+}
+
+
+/* All the calls to mmap64() will be replaced by the calls to this function,
+ * which will be done by the linker fed with "--wrap=mmap64" flag.
+ */
+void *
+WRAP_MMAP(void *addr, size_t length, int prot, int flags, int fd,
+    off_t offset) {
+
+    if (!(flags & MAP_32BIT) || addr || !ljmm.init_succ) {
+        return REAL_MMAP(addr, length, prot, flags, fd, offset);
+    }
+
+    if (ljmm.OS_take_care_1G_2G) {
+        void *blk = REAL_MMAP(NULL, length, prot, flags, fd, offset);
+        if (blk != MAP_FAILED) {
+            return blk;
+        }
+    }
+
+    uintptr_t best_fit = find_best_fit(length);
+    if (best_fit) {
+        return REAL_MMAP((void*)best_fit, length, prot,
+                         flags & ~MAP_32BIT, fd, offset);
+    }
+
+    /* Do not directly return MAP_FAILED. We should call mmap64() in order to
+     * set errno properly.
+     */
+    return REAL_MMAP(NULL, length, prot, flags, fd, offset);
+}
+
+
+void
+ljmm_let_OS_take_care_1G_2G(int turn_on) {
+    ljmm.OS_take_care_1G_2G = turn_on;
+}
+
+
+void
+ljmm_test_set_test_param(const char* map_file, void *sbrk0, int page_size) {
+    ljmm.map_file = map_file;
+    ljmm.addr_lowbound = (uintptr_t)sbrk0;
+
+    /* page-size must be a power-of-two */
+    ASSERT(page_size && (((page_size - 1) & page_size) == 0));
+    ljmm.page_size = page_size;
+    ljmm.page_mask = page_size - 1;
+}
+/* Wave-3 CBMC wrappers (not CRUST-bench code): the hidden `static ljmm_t ljmm` of ljmm.c becomes an explicit
+ * state parameter.  Each wrapper installs *st as the global, calls the unchanged C function, and copies the global
+ * back.  Included after ljmm.c in one translation unit, so the static global is visible. */
+#include <stdint.h>
+
+void ljmm_let_OS_take_care_1G_2G_st(ljmm_t *st, int turn_on) {
+    ljmm = *st;
+    ljmm_let_OS_take_care_1G_2G(turn_on);
+    *st = ljmm;
+}
+
+void ljmm_test_set_test_param_st(ljmm_t *st, const char *map_file, uintptr_t sbrk0, int page_size) {
+    ljmm = *st;
+    ljmm_test_set_test_param(map_file, (void *)sbrk0, page_size);
+    *st = ljmm;
+}
+
+/* Environment models for the system calls the constructor `ljmm_init` (run by CBMC before main) makes. They only
+ * shape the initial global, which every wrapper above overwrites with *st first, so they do not affect the checked
+ * behaviour; without bodies CBMC reports every harness as undecided. */
+void *sbrk(intptr_t increment) { (void)increment; return (void *)0x10000; }
+void *__real_mmap64(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    (void)addr; (void)length; (void)prot; (void)flags; (void)fd; (void)offset;
+    return MAP_FAILED;
+}
+#ifndef LJMM_H
+#define LJMM_H
+
+#include <unistd.h>
+
+int ljmm_init(void);
+
+/* OS take care the [1G..2G] space */
+void ljmm_let_OS_take_care_1G_2G(int turn_on);
+
+void ljmm_test_set_test_param(const char* map_file, void *sbrk0, int page_size);
+
+#endif
+
+# Slots to type
+ljmm_init() -> void  [public]
+ljmm_finalize() -> void
+read_maps_to_buffer() -> int
+  locals: len: int
+page_align_addr(addr: size_t) -> size_t
+parse_addr(addr_str: const char*, addr_val: size_t*) -> int
+  locals: addr: size_t, c: char, p: const char*
+find_best_fit(length: size_t) -> size_t
+  locals: advance: int, best_fit: mem_blk_t, buffer: const char*, end_addr: size_t, hole_size: size_t, hole_start: size_t, ofst: int, prev_blk: mem_blk_t, start_addr: size_t, upbound: size_t
+__wrap_mmap64(addr: void*, length: size_t, prot: int, flags: int, fd: int, offset: long) -> void*
+  locals: blk: void*
+ljmm_let_OS_take_care_1G_2G(turn_on: int) -> void  [public]
+ljmm_test_set_test_param(map_file: const char*, sbrk0: void*, page_size: int) -> void  [public]
+ljmm_let_OS_take_care_1G_2G_st(st: ljmm_t*, turn_on: int) -> void
+ljmm_test_set_test_param_st(st: ljmm_t*, map_file: const char*, sbrk0: size_t, page_size: int) -> void
+sbrk(increment: long) -> void*
+__real_mmap64(addr: void*, length: size_t, prot: int, flags: int, fd: int, offset: long) -> void*
+
+# C structs whose fields the functions use (fields to type marked *)
+struct mem_blk_t { *start: size_t, *size: size_t }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
+
+# Checker feedback on your previous answer
+
+Your proposal is invalid; fix each of these errors:
+  - structs: ljmm_t.buffer: relation `(buffer == NULL && buffer' == None) || (buffer != NULL && buffer' == Some(buffer[0..BUFFER_SZ]))` mentions unknown `NULL` (known: buffer, buffer')
+
+Previous proposal:
+{
+  "structs": {
+    "mem_blk_t": {
+      "rust": "MemBlk",
+      "fields": {
+        "start": "usize",
+        "size": "usize"
+      }
+    },
+    "ljmm_t": {
+      "rust": "Ljmm<'a>",
+      "fields": {
+        "page_size": "usize",
+        "page_mask": "usize",
+        "addr_upbound": "usize",
+        "addr_lowbound": "usize",
+        "dummy_blk": {
+          "type": "usize",
+          "relation": "dummy_blk' == (uintptr_t)dummy_blk"
+        },
+        "map_file": "Option<&'a std::ffi::CStr>",
+        "buffer": {
+          "type": "Option<&'a mut [u8]>",
+          "relation": "(buffer == NULL && buffer' == None) || (buffer != NULL && buffer' == Some(buffer[0..BUFFER_SZ]))"
+        },
+        "buf_len": "i32",
+        "OS_take_care_1G_2G": "i8",
+        "init_succ": "i8"
+      }
+    }
+  },
+  "functions": {
+    "ljmm_init": {
+      "params": {},
+      "ret": "()"
+    },
+    "ljmm_finalize": {
+      "params": {},
+      "ret": "()"
+    },
+    "read_maps_to_buffer": {
+      "params": {},
+      "ret": "i32",
+      "locals": {
+        "len": "i32"
+      }
+    },
+    "page_align_addr": {
+      "params": {
+        "addr": "usize"
+      },
+      "ret": "usize"
+    },
+    "parse_addr": {
+      "params": {
+        "addr_str": "&[u8]",
+        "addr_val": "&mut usize"
+      },
+      "ret": "i32",
+      "locals": {
+        "addr": "usize",
+        "c": "i8",
+        "p": "&[u8]"
+      }
+    },
+    "find_best_fit": {
+      "params": {
+        "length": "usize"
+      },
+      "ret": "usize",
+      "locals": {
+        "advance": "i32",
+        "best_fit": "MemBlk",
+        "buffer": "&[u8]",
+        "end_addr": "usize",
+        "hole_size": "usize",
+        "hole_start": "usize",
+        "ofst": "i32",
+        "prev_blk": "MemBlk",
+        "start_addr": "usize",
+        "upbound": "usize"
+      }
+    },
+    "__wrap_mmap64": {
+      "params": {
+        "addr": {
+          "type": "usize",
+          "relation": "addr' == (uintptr_t)addr"
+        },
+        "length": "usize",
+        "prot": "i32",
+        "flags": "i32",
+        "fd": "i32",
+        "offset": "i64"
+      },
+      "ret": {
+        "type": "usize",
+        "relation": "result' == (uintptr_t)result"
+      },
+      "locals": {
+        "blk": {
+          "type": "usize",
+          "relation": "blk' == (uintptr_t)blk"
+        }
+      }
+    },
+    "ljmm_let_OS_take_care_1G_2G": {
+      "params": {
+        "turn_on": "i32"
+      },
+      "ret": "()"
+    },
+    "ljmm_test_set_test_param": {
+      "params": {
+        "map_file": "Option<&'static std::ffi::CStr>",
+        "sbrk0": {
+          "type": "usize",
+          "relation": "sbrk0' == (uintptr_t)sbrk0"
+        },
+        "page_size": "i32"
+      },
+      "ret": "()"
+    },
+    "ljmm_let_OS_take_care_1G_2G_st": {
+      "params": {
+        "st": "&mut Ljmm<'_>",
+        "turn_on": "i32"
+      },
+      "ret": "()"
+    },
+    "ljmm_test_set_test_param_st": {
+      "generics": [
+        "'a"
+      ],
+      "params": {
+        "st": "&mut Ljmm<'a>",
+        "map_file": "Option<&'a std::ffi::CStr>",
+        "sbrk0": "usize",
+        "page_size": "i32"
+      },
+      "ret": "()"
+    },
+    "sbrk": {
+      "params": {
+        "increment": "i64"
+      },
+      "ret": {
+        "type": "usize",
+        "relation": "result' == (uintptr_t)result"
+      }
+    },
+    "__real_mmap64": {
+      "params": {
+        "addr": {
+          "type": "usize",
+          "relation": "addr' == (uintptr_t)addr"
+        },
+        "length": "usize",
+        "prot": "i32",
+        "flags": "i32",
+        "fd": "i32",
+        "offset": "i64"
+      },
+      "ret": {
+        "type": "usize",
+        "relation": "result' == (uintptr_t)result"
+      }
+    }
+  }
+}
+
+Answer with the full corrected proposal (same JSON format).
+# Your previous proposals (oldest first)
+
+Each round: the checker's verdict and findings, and the slots you changed from the round
+before. If you are undoing an earlier change, the two conflicts pull one value two ways:
+change a slot that both of them involve instead.
+
+Round 1: INVALID
+  checker (1):
+    structs: ljmm_t.buffer: relation `(buffer == NULL && buffer' == None) || (buffer != NULL && buffer' == Some(buffer[0..BUFFER_SZ]))` mentions unknown `NULL` (known: buffer, buffer')

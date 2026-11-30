@@ -1,0 +1,1329 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/hash_table.c
+#include "hash_table.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+unsigned int hash(const char *key) {
+  unsigned long hash = 5381;
+  int c;
+  while ((c = *key++))
+    hash = ((hash << 5) + hash) + c;
+  return hash % HASH_TABLE_SIZE;
+}
+
+void insert(HashTable *hashTable, const char *key, struct AstNode *value) {
+  unsigned int index = hash(key);
+  HashNode *newNode = (HashNode *)malloc(sizeof(HashNode));
+  newNode->key = strdup(key);
+  newNode->value = value;
+  newNode->next = NULL;
+
+  if (hashTable->table[index] == NULL) {
+    hashTable->table[index] = newNode;
+  } else {
+    HashNode *current = hashTable->table[index];
+    while (current->next != NULL)
+      current = current->next;
+    current->next = newNode;
+  }
+}
+
+bool table_exists(HashTable *hashTable, const char *key) {
+  unsigned int index = hash(key);
+  HashNode *node = hashTable->table[index];
+  return node != NULL;
+}
+
+AstNode *search(HashTable *hashTable, const char *key) {
+  if (key == NULL) {
+    return NULL;
+  }
+
+  unsigned int index = hash(key);
+  HashNode *current = hashTable->table[index];
+
+  while (current != NULL) {
+    if (strcmp(current->key, key) == 0) {
+      return current->value;
+    }
+    current = current->next;
+  }
+
+  return NULL;
+}
+
+void delete_c(HashTable *hashTable, const char *key) {
+  unsigned int index = hash(key);
+  HashNode *current = hashTable->table[index];
+  HashNode *prev = NULL;
+
+  while (current != NULL) {
+    if (strcmp(current->key, key) == 0) {
+      if (prev == NULL)
+        hashTable->table[index] = current->next;
+      else
+        prev->next = current->next;
+      free(current->key);
+      free(current);
+      return;
+    }
+    prev = current;
+    current = current->next;
+  }
+}
+
+HashTable *createHashTable() {
+  HashTable *hashTable = (HashTable *)malloc(sizeof(HashTable));
+  memset(hashTable->table, 0, sizeof(hashTable->table));
+  return hashTable;
+}
+
+void destroyHashTable(HashTable *hashTable) {
+  for (int i = 0; i < HASH_TABLE_SIZE; i++) {
+    HashNode *current = hashTable->table[i];
+    while (current != NULL) {
+      HashNode *temp = current;
+      current = current->next;
+      if (temp->value != NULL) {
+        free(temp->value);
+      }
+      free(temp->key);
+      free(temp);
+    }
+  }
+  free(hashTable);
+}
+
+// ---- c/parser.c
+#include "parser.h"
+#include "common.h"
+#include "../hash-table/hash_table.h"
+#include "io.h"
+#include "reducer.h"
+#include <string.h>
+#include <math.h>
+
+static int n = 1;
+
+tokens_t parse_token(char token) {
+  if (token == '(') {
+    return L_PAREN;
+  } else if (token == ')') {
+    return R_PAREN;
+  } else if (token == '@') {
+    return LAMBDA;
+  } else if (token == '.') {
+    return DOT;
+  } else if (is_variable(token)) {
+    return VARIABLE;
+  } else if (token == ' ') {
+    return WHITESPACE;
+  } else if (token == '\n') {
+    return NEWLINE;
+  } else if (token == '=') {
+    return EQ;
+  } else if (token == '"') {
+    return QUOTE;
+  } else if (token == ':') {
+    return COLON;
+  }
+  return ERROR;
+}
+
+void p_print_token(tokens_t token) {
+  switch (token) {
+  case L_PAREN:
+    printf("( ");
+    return;
+
+  case R_PAREN:
+    printf(") ");
+    return;
+
+  case LAMBDA:
+    printf("@ ");
+    return;
+
+  case DOT:
+    printf(". ");
+    return;
+
+  case VARIABLE:
+    printf("VARIABLE ");
+    return;
+
+  case WHITESPACE:
+    printf("WHITESPACE ");
+    return;
+
+  case NEWLINE:
+    printf("NEWLINE ");
+    return;
+
+  case EQ:
+    printf("= ");
+    return;
+
+  default:
+    printf("ERROR ");
+    return;
+  }
+}
+
+void p_print_astNode_type(AstNode *n) {
+  switch (n->type) {
+  case 0:
+    printf("AstNode Type: LAMBDA_EXPR\n");
+    break;
+
+  case 1:
+    printf("AstNode Type: APPLICATION\n");
+    break;
+
+  case 2:
+    printf("AstNode Type: VAR\n");
+    break;
+
+  case DEFINITION:
+    printf("AstNode Type: DEFINITION\n");
+    break;
+  }
+}
+
+void print_ast(AstNode *node) {
+  if (node == NULL) {
+    return;
+  }
+
+  switch (node->type) {
+  case LAMBDA_EXPR:
+    printf("(LAMBDA %s : %s", node->node.lambda_expr->parameter, node->node.lambda_expr->type);
+    print_ast(node->node.lambda_expr->body);
+    printf(") ");
+    break;
+
+  case APPLICATION:
+    printf("(APP ");
+    print_ast(node->node.application->function);
+    print_ast(node->node.application->argument);
+    printf(") ");
+    break;
+
+  case VAR:
+    printf("(VAR %s ", node->node.variable->name);
+    if (node->node.variable->type != NULL) {
+      printf(": %s", node->node.variable->type);
+    }
+    printf(")");
+    break;
+
+  case DEFINITION:
+    printf("(DEFINITION %s) ", node->node.variable->name);
+    break;
+
+  default:
+    printf("(UNKNOWN) ");
+  }
+}
+
+bool is_variable(char token) {
+  int cmp = (int)token;
+  if (cmp == '_') return true;
+  if ((cmp >= 97 && cmp <= 122) || (cmp >= 65 && cmp <= 90)) {
+    return true;
+  }
+  return false;
+}
+
+char peek(FILE *in) {
+  char c = fgetc(in);
+  ungetc(c, in);
+  return c;
+}
+
+void peek_print(FILE *in, int n) {
+    char buffer[n + 1];
+    int i;
+
+    for (i = 0; i < n; i++) {
+        int c = fgetc(in);
+        if (c == EOF) {
+            break;
+        }
+        buffer[i] = (char)c;
+    }
+    buffer[i] = '\0';
+
+    printf("%s", buffer);
+
+    for (i--; i >= 0; i--) {
+        ungetc(buffer[i], in);
+    }
+}
+
+void consume(tokens_t t, FILE *in, char *expected) {
+  char c = next(in);
+  tokens_t p = parse_token(c);
+  if (p != t) {
+    expect(expected, c);
+  }
+}
+
+AstNode *create_variable(char *name, char *type) {
+  AstNode *var = (AstNode *)malloc(sizeof(AstNode));
+  HANDLE_NULL(var);
+  var->type = VAR;
+  var->node.variable = (Variable *)malloc(sizeof(Variable));
+  var->node.variable->name = name;
+  var->node.variable->type = type;
+  return var;
+}
+
+AstNode *create_application(AstNode *function, AstNode *argument) {
+  AstNode *app = (AstNode *)malloc(sizeof(AstNode));
+  HANDLE_NULL(app);
+  app->type = APPLICATION;
+  app->node.application = (Application *)malloc(sizeof(Application));
+  app->node.application->function = function;
+  app->node.application->argument = argument;
+  return app;
+}
+
+AstNode *create_lambda(char *variable, AstNode *body, char *type) {
+  AstNode *lambda = (AstNode *)malloc(sizeof(AstNode));
+  HANDLE_NULL(lambda);
+  lambda->type = LAMBDA_EXPR;
+  lambda->node.lambda_expr =
+      (LambdaExpression *)malloc(sizeof(LambdaExpression));
+  lambda->node.lambda_expr->parameter = variable;
+  lambda->node.lambda_expr->body = body;
+  lambda->node.lambda_expr->type = type;
+  return lambda;
+}
+
+// Alpha conversion -> if we have two lambda expressions with same variable
+// name, change one of them to create a new variable: (@x.xx)(@x.x) ->
+// (@x.xx)(@y.y) or -> (@x.xx)(@x'.x')
+// Beta reduction: substitution -> we have to look for scope (@x.xy)z => zy
+// Eta Conversion / reduction -> Converts between @x.(f x) and f whenever x does
+// not appear free in f which means @x.(f x) = f if f does not make use of x
+// @x.(@y.yy)x) is equivalent to (@y.yy) because f does not make use of x.
+
+// Just convert var to var_n
+char *alpha_convert(char *old) {
+  int digits = (int)log10(abs(n)) + 1;
+
+  char *new = malloc(strlen(old) + digits + 2);
+  HANDLE_NULL(new);
+  char num_str[digits + 1];
+
+  strcpy(new, old);
+
+  sprintf(num_str, "_%d", n);
+  strcat(new, num_str);
+
+  n++;
+
+  return new;
+}
+
+bool is_used(HashTable *table, char *variable) {
+  return table_exists(table, variable);
+}
+
+
+void parse_space_chars(FILE *in) {
+  char c = peek(in);
+  while (c == ' ' || c == '\n' || c == '\t') {
+    next(in);
+    c = peek(in);
+  }
+}
+
+AstNode *parse_lambda(HashTable *table, FILE *in) {
+  char parameter;
+  tokens_t param;
+
+  if (parse_token(peek(in)) != VARIABLE) {
+    expect("A variable", parameter);
+  }
+
+  char *var = parse_variable(in);
+  char *new_var = NULL;
+  if (is_used(table, var)) {
+    if (search(table, var) != NULL) {
+      const char * error_msg = format("A definition with name %s already exists. Cannot use same name for lambda abstraction.\n", var);
+      error(error_msg, __FILE__, __LINE__, __func__);
+    }
+    new_var = alpha_convert(var);
+    insert(table, new_var, NULL);
+  } else {
+    insert(table, var, NULL);
+  }
+
+  parse_space_chars(in);
+
+  consume(COLON, in, ":");
+
+  parse_space_chars(in);
+
+  if (parse_token(peek(in)) != VARIABLE) {
+    error("Lambda abstractions should be typed.", __FILE__, __LINE__, __func__);
+  }
+  char *type = parse_type(table, in);
+
+  consume(DOT, in, ".");
+
+  AstNode *body = parse_expression(table, in);
+
+  if (new_var != NULL) {
+    replace(body, var, new_var);
+    print_verbose("Alpha converted %s to %s\n", var, new_var);
+    return create_lambda(new_var, body, type);
+  }
+  return create_lambda(var, body, type);
+}
+
+AstNode *parse_expression(HashTable *table, FILE *in) {
+  while (parse_token(peek(in)) == WHITESPACE || parse_token(peek(in)) == NEWLINE) {
+    next(in);
+  }
+  tokens_t scanned = parse_token(peek(in));
+
+  if (scanned == ERROR) {
+    printf("Error: %c is  a valid token\n", peek(in));
+    exit(1);
+  }
+
+  if (scanned == LAMBDA) {
+    next(in);
+    return parse_lambda(table, in);
+  }
+
+  else if (scanned == L_PAREN) {
+    // advance();
+    next(in);
+    AstNode *expr = parse_expression(table, in);
+
+    print_ast(expr);
+    tokens_t next_token = parse_token(peek(in));
+
+    // if it is a whitespace, it is a function application
+    if (next_token == WHITESPACE) {
+      AstNode *expr_2 = parse_expression(table, in);
+      AstNode *application = (AstNode *)malloc(sizeof(AstNode));
+      application->type = APPLICATION;
+      application->node.application =
+          (Application *)malloc(sizeof(Application));
+      application->node.application->function = expr;
+      application->node.application->argument = expr_2;
+
+      consume(R_PAREN, in, ")");
+
+      return application;
+    }
+    consume(R_PAREN, in, ")");
+    return expr;
+  }
+
+  else if (scanned == VARIABLE) {
+    char *var_name = parse_variable(in);
+
+    if (strcmp(var_name, "def") == 0) {
+      parse_definition(table, in);
+      if (peek(in) != EOF) {
+        return parse_expression(table, in);
+      }
+      return NULL;
+    } else if (strcmp(var_name, "import") == 0) {
+      parse_import(table, in);
+      if (peek(in) != EOF) {
+        return parse_expression(table, in);
+      }
+    } else if (strcmp(var_name, "type") == 0) {
+      parse_type_definition(table, in);
+      if (peek(in) != EOF) {
+        return parse_expression(table, in);
+      }
+    }
+
+    // parse variable type
+    char *type = NULL;
+
+    parse_space_chars(in);
+    // if a variable is in our table, it means its used as a bound in lambda abstraction
+    // therefore should not be typed (because the lambda already type it)
+    // so if it does not exist, it is a constant and should be typed
+    if (!table_exists(table, var_name)) {
+      if (parse_token(peek(in)) != COLON) {
+        const char *error_msg = format("Constant Variable %s is not typed. Please provide a type.\n", var_name);
+        error(error_msg, __FILE__, __LINE__, __func__);
+      }
+      consume(COLON, in, ":");
+      parse_space_chars(in);
+      type = parse_type(table, in);
+    }
+
+    AstNode *variable = create_variable(var_name, type);
+    if (search(table, var_name) != NULL) {
+      variable->type = DEFINITION;
+    }
+    return variable;
+  }
+  return NULL;
+}
+
+void parse_import(HashTable *table, FILE *in) {
+    // in this step we already parsed the string "import"
+    char next_token;
+    tokens_t n;
+
+    consume(WHITESPACE, in, "a whitespace");
+
+    consume(QUOTE, in, "\"");
+
+    char *file_path = malloc(100 * sizeof(char));
+    HANDLE_NULL(file_path);
+
+    next_token = next(in);
+    n = parse_token(next_token);
+
+    file_path[0] = '\0';
+    int current_length = 0;
+
+    while (n != QUOTE) {
+      // parse the file path
+      if (current_length < 100 - 1) {
+        file_path[current_length] = next_token;
+        current_length++;
+        file_path[current_length] = '\0';
+      } else {
+        const char *error_msg = "File path is too long. Please make sure it is less than 100 characters.";
+        error(error_msg, __FILE__, __LINE__, __func__);
+      }
+
+      next_token = next(in);
+      n = parse_token(next_token);
+    }
+
+    if (n != QUOTE) {
+      expect("a closing quote", next_token);
+    }
+
+    FILE *imported_file = get_file(file_path, "r");
+    HANDLE_NULL(imported_file);
+
+    char imported_tkn;
+    while ((imported_tkn = peek(imported_file)) != EOF) {
+      tokens_t scanned = parse_token(imported_tkn);
+      parse_space_chars(imported_file);
+      if (scanned == VARIABLE) {
+        char *var_name = parse_variable(imported_file);
+        if (strcmp(var_name, "def") == 0) {
+          parse_definition(table, imported_file);
+        } else if (strcmp(var_name, "type") == 0) {
+          parse_type_definition(table, imported_file);
+        } else {
+          const char *error_msg = format("Expected a definition in the imported file, but got %s\n", var_name);
+          error(error_msg, __FILE__, __LINE__, __func__);
+        }
+      }
+    }
+    return;
+}
+
+void parse_definition(HashTable *table, FILE *in) {
+  // at this moment the "def" string was already parsed
+  char next_token;
+  tokens_t n;
+
+  consume(WHITESPACE, in, "a whitespace");
+
+  if (parse_token(peek(in)) != VARIABLE) {
+    expect("a variable", next_token);
+  }
+
+  char *def_name = parse_variable(in);
+
+  consume(WHITESPACE, in, "a whitespace");
+
+  consume(EQ, in, "=");
+
+  consume(WHITESPACE, in, "a whitespace");
+
+  AstNode *definition = parse_expression(table, in);
+  insert(table, def_name, definition);
+}
+
+bool is_uppercase(char c) {
+  return c >= 'A' && c <= 'Z';
+}
+
+void parse_type_definition(HashTable *types_table, FILE *in) {
+  // at this point we already parsed the word "type"
+  char next_token = next(in);
+  tokens_t n = parse_token(next_token);
+  if (n != WHITESPACE) {
+    expect(" ", next_token);
+  }
+
+  next_token = peek(in);
+  n = parse_token(next_token);
+  if (n != VARIABLE) {
+    expect("a type definition", next_token);
+  }
+
+  if (!is_uppercase(next_token)) {
+    error("Type names must start with an uppercase letter", __FILE__, __LINE__, __func__);
+  }
+
+  char *type_name = parse_variable(in);
+  if (table_exists(types_table, type_name)) {
+    const char *error_msg = format("Type %s was already defined.\n", type_name);
+    error(error_msg, __FILE__, __LINE__, __func__);
+  }
+  insert(types_table, type_name, NULL);
+}
+
+char *parse_type(HashTable *types_table, FILE *in) {
+  // here we already parsed the : symbol and the whitespace after
+  char *type_name = malloc(256 * sizeof(char));
+  int index = 0;
+  char token = next(in);
+
+  if (!is_uppercase(token)) {
+    error("Types should start with an uppercase letter.", __FILE__, __LINE__, __func__);
+  }
+
+  type_name[index] = token;
+  index++;
+
+  while (is_variable(peek(in))) {
+    type_name[index] = next(in);
+    index++;
+  }
+
+  if (!table_exists(types_table, type_name)) {
+    const char *error_msg = format("Type %s was not defined.\n", type_name);
+    error(error_msg, __FILE__, __LINE__, __func__);
+  }
+  return type_name;
+}
+
+char *parse_variable(FILE *in) {
+  char *variable_name = malloc(256 * sizeof(char));
+  int index = 0;
+
+  while (is_variable(peek(in))) {
+    variable_name[index] = next(in);
+    index++;
+  }
+  return variable_name;
+}
+
+void expect(char *expected, char received) {
+  printf("Syntax Error: Expected %s , received %c \n", expected, received);
+  exit(EXIT_FAILURE);
+}
+
+void free_ast(AstNode *node) {
+  if (node == NULL) {
+    return;
+  }
+
+  switch (node->type) {
+  case LAMBDA_EXPR:
+    if (node->node.lambda_expr != NULL) {
+      free(node->node.lambda_expr->parameter);
+      free_ast(node->node.lambda_expr->body);
+      free(node->node.lambda_expr);
+    }
+    break;
+
+  case APPLICATION:
+    if (node->node.application != NULL) {
+      free_ast(node->node.application->function);
+      free_ast(node->node.application->argument);
+      free(node->node.application);
+    }
+    break;
+
+  case VAR:
+    if (node->node.variable != NULL) {
+      free(node->node.variable->name);
+      free(node->node.variable);
+    }
+    break;
+
+  default:
+    break;
+  }
+
+  free(node);
+}
+
+// Expression ::= LambdaExpression | Application | Variable
+// LambdaExpression ::= "@" Identifier "." Expression
+// Application ::= "(" Expression Expression ")"
+// Variable ::= Identifier
+
+
+# C source
+/* Verbatim excerpt of c/parser.c (parse_token, is_variable, is_uppercase) with the tokens_t
+ * enum from c/common.h. Excluded: everything reading FILE* streams (peek, next, consume,
+ * parse_*), building or printing AstNode trees (tagged unions of malloc'd structs holding
+ * char*), the string-keyed hash table, alpha_convert (uses the mutable global `n` and
+ * sprintf), and the typechecker/reducer (trees, strings). No annotations are needed. */
+#include <stdbool.h>
+
+typedef enum {
+  L_PAREN,
+  R_PAREN,
+  LAMBDA,
+  DOT,
+  VARIABLE,
+  ERROR,
+  WHITESPACE,
+  NEWLINE,
+  EQ,
+  QUOTE,
+  COLON,
+} tokens_t;
+
+bool is_variable(char token);
+
+tokens_t parse_token(char token) {
+  if (token == '(') {
+    return L_PAREN;
+  } else if (token == ')') {
+    return R_PAREN;
+  } else if (token == '@') {
+    return LAMBDA;
+  } else if (token == '.') {
+    return DOT;
+  } else if (is_variable(token)) {
+    return VARIABLE;
+  } else if (token == ' ') {
+    return WHITESPACE;
+  } else if (token == '\n') {
+    return NEWLINE;
+  } else if (token == '=') {
+    return EQ;
+  } else if (token == '"') {
+    return QUOTE;
+  } else if (token == ':') {
+    return COLON;
+  }
+  return ERROR;
+}
+
+bool is_variable(char token) {
+  int cmp = (int)token;
+  if (cmp == '_') return true;
+  if ((cmp >= 97 && cmp <= 122) || (cmp >= 65 && cmp <= 90)) {
+    return true;
+  }
+  return false;
+}
+
+bool is_uppercase(char c) {
+  return c >= 'A' && c <= 'Z';
+}
+#ifndef COMMON_H
+#define COMMON_H
+#include <stdbool.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define HANDLE_NULL(ptr)                                                       \
+  do {                                                                         \
+    if ((ptr) == NULL) {                                                       \
+      fprintf(stderr, "ERROR: Null pointer encountered at %s:%d in %s\n",      \
+              __FILE__, __LINE__, __func__);                                   \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
+
+typedef enum {
+  L_PAREN,
+  R_PAREN,
+  LAMBDA,
+  DOT,
+  VARIABLE,
+  ERROR,
+  WHITESPACE,
+  NEWLINE,
+  EQ,
+  QUOTE,
+  COLON,
+} tokens_t;
+
+typedef struct AstNode AstNode;
+
+typedef enum {
+  LAMBDA_EXPR,
+  APPLICATION,
+  VAR,
+  DEFINITION,
+} AstNodeType;
+
+typedef struct {
+  char *parameter;
+  char *type;
+  AstNode *body;
+} LambdaExpression;
+
+typedef struct {
+  AstNode *function;
+  AstNode *argument;
+} Application;
+
+typedef struct {
+  char *name;
+  char *type;
+} Variable;
+
+typedef union {
+  LambdaExpression *lambda_expr;
+  Application *application;
+  Variable *variable;
+} AstNodeUnion;
+
+struct AstNode {
+  AstNodeType type;
+  AstNodeUnion node;
+};
+
+void set_verbose(bool verbose);
+
+void print_ast_verbose(AstNode *n);
+
+void print_verbose(const char *format, ...);
+
+void error(const char *msg, const char *file, int line, const char *func);
+
+char* format(const char *fmt, ...);
+
+void append_to_buffer(char **buffer, size_t *buffer_size, size_t *length, const char *str);
+
+void append_ast_to_buffer(char **buffer, size_t *buffer_size, size_t *length, AstNode *node);
+
+char *ast_to_string(AstNode *node);
+
+#endif
+#ifndef HASH_TABLE_H
+#define HASH_TABLE_H
+
+#include "../src/common.h"
+#include <stdbool.h>
+
+#define HASH_TABLE_SIZE 2000
+
+typedef struct HashNode {
+  char *key;
+  struct AstNode *value;
+  struct HashNode *next;
+} HashNode;
+
+typedef struct HashTable {
+  HashNode *table[HASH_TABLE_SIZE];
+} HashTable;
+
+unsigned int hash(const char *key);
+
+void insert(HashTable *hashTable, const char *key, struct AstNode *value);
+
+bool table_exists(HashTable *hashTable, const char *key);
+
+AstNode *search(HashTable *hashTable, const char *key);
+
+void delete_c(HashTable *hashTable, const char *key);
+
+HashTable *createHashTable();
+
+void destroyHashTable(HashTable *hashTable);
+
+#endif
+#ifndef PARSER_H
+#define PARSER_H
+
+
+#include "../hash-table/hash_table.h"
+#include <ctype.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+tokens_t parse_token(char token);
+
+void p_print_token(tokens_t token);
+
+void p_print_astNode_type(AstNode *n);
+
+void print_ast(AstNode *node);
+
+bool is_variable(char token);
+
+char peek(FILE *in);
+
+void peek_print(FILE *in, int n);
+
+void consume(tokens_t t, FILE *in, char *expected);
+
+AstNode *create_variable(char *name, char *type);
+
+AstNode *create_application(AstNode *function, AstNode *argument);
+
+AstNode *create_lambda(char *variable, AstNode *body, char *type);
+
+char *alpha_convert(char *old);
+
+bool is_used(HashTable *table, char *variable);
+
+void parse_space_chars(FILE *in);
+
+AstNode *parse_lambda(HashTable *table, FILE *in);
+
+AstNode *parse_expression(HashTable *table, FILE *in);
+
+void parse_import(HashTable *table, FILE *in);
+
+void parse_definition(HashTable *table, FILE *in);
+
+bool is_uppercase(char c);
+
+void parse_type_definition(HashTable *types_table, FILE *in);
+
+char *parse_type(HashTable *types_table, FILE *in);
+
+char *parse_variable(FILE *in);
+
+void expect(char *expected, char received);
+
+void free_ast(AstNode *node);
+
+
+#endif
+
+# Slots to type
+parse_token(token: char) -> int  [public]
+is_variable(token: char) -> bool  [public]
+is_uppercase(c: char) -> bool  [public]
+set_verbose(verbose: bool) -> void  [public, declared only]
+print_ast_verbose(n: struct AstNode*) -> void  [public, declared only]
+print_verbose(format: const char*) -> void  [public, declared only]
+error(msg: const char*, file: const char*, line: int, func: const char*) -> void  [public, declared only]
+format(fmt: const char*) -> char*  [public, declared only]
+append_to_buffer(buffer: char**, buffer_size: size_t*, length: size_t*, str: const char*) -> void  [public, declared only]
+append_ast_to_buffer(buffer: char**, buffer_size: size_t*, length: size_t*, node: struct AstNode*) -> void  [public, declared only]
+ast_to_string(node: struct AstNode*) -> char*  [public, declared only]
+hash(key: const char*) -> unsigned  [public, declared only]
+insert(hashTable: struct HashTable*, key: const char*, value: struct AstNode*) -> void  [public, declared only]
+table_exists(hashTable: struct HashTable*, key: const char*) -> bool  [public, declared only]
+search(hashTable: struct HashTable*, key: const char*) -> struct AstNode*  [public, declared only]
+delete_c(hashTable: struct HashTable*, key: const char*) -> void  [public, declared only]
+createHashTable() -> struct HashTable*  [public, declared only]
+destroyHashTable(hashTable: struct HashTable*) -> void  [public, declared only]
+p_print_token(token: int) -> void  [public, declared only]
+p_print_astNode_type(n: struct AstNode*) -> void  [public, declared only]
+print_ast(node: struct AstNode*) -> void  [public, declared only]
+peek(in: void*) -> char  [public, declared only]
+peek_print(in: void*, n: int) -> void  [public, declared only]
+consume(t: int, in: void*, expected: char*) -> void  [public, declared only]
+create_variable(name: char*, type: char*) -> struct AstNode*  [public, declared only]
+create_application(function: struct AstNode*, argument: struct AstNode*) -> struct AstNode*  [public, declared only]
+create_lambda(variable: char*, body: struct AstNode*, type: char*) -> struct AstNode*  [public, declared only]
+alpha_convert(old: char*) -> char*  [public, declared only]
+is_used(table: struct HashTable*, variable: char*) -> bool  [public, declared only]
+parse_space_chars(in: void*) -> void  [public, declared only]
+parse_lambda(table: struct HashTable*, in: void*) -> struct AstNode*  [public, declared only]
+parse_expression(table: struct HashTable*, in: void*) -> struct AstNode*  [public, declared only]
+parse_import(table: struct HashTable*, in: void*) -> void  [public, declared only]
+parse_definition(table: struct HashTable*, in: void*) -> void  [public, declared only]
+parse_type_definition(types_table: struct HashTable*, in: void*) -> void  [public, declared only]
+parse_type(types_table: struct HashTable*, in: void*) -> char*  [public, declared only]
+parse_variable(in: void*) -> char*  [public, declared only]
+expect(expected: char*, received: char) -> void  [public, declared only]
+free_ast(node: struct AstNode*) -> void  [public, declared only]
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
+
+# Checker feedback on your previous answer
+
+Your proposal is invalid; fix each of these errors:
+  - structs: AstNodeUnion is not a C struct of the program
+
+Previous proposal:
+{
+  "structs": {
+    "AstNode": {
+      "rust": "AstNode",
+      "fields": {
+        "type": "i32",
+        "node": "AstNodeUnion"
+      }
+    },
+    "AstNodeUnion": {
+      "rust": "AstNodeUnion",
+      "fields": {
+        "lambda_expr": "Option<Box<LambdaExpression>>",
+        "application": "Option<Box<Application>>",
+        "variable": "Option<Box<Variable>>"
+      }
+    },
+    "LambdaExpression": {
+      "rust": "LambdaExpression",
+      "fields": {
+        "parameter": "String",
+        "type": "String",
+        "body": "Option<Box<AstNode>>"
+      }
+    },
+    "Application": {
+      "rust": "Application",
+      "fields": {
+        "function": "Option<Box<AstNode>>",
+        "argument": "Option<Box<AstNode>>"
+      }
+    },
+    "Variable": {
+      "rust": "Variable",
+      "fields": {
+        "name": "String",
+        "type": "Option<String>"
+      }
+    },
+    "HashNode": {
+      "rust": "HashNode",
+      "fields": {
+        "key": "String",
+        "value": "Option<Box<AstNode>>",
+        "next": "Option<Box<HashNode>>"
+      }
+    },
+    "HashTable": {
+      "rust": "HashTable",
+      "fields": {
+        "table": "[Option<Box<HashNode>>; 2000]"
+      }
+    }
+  },
+  "functions": {
+    "parse_token": {
+      "params": {
+        "token": "char"
+      },
+      "ret": "i32"
+    },
+    "is_variable": {
+      "params": {
+        "token": "char"
+      },
+      "ret": "bool"
+    },
+    "is_uppercase": {
+      "params": {
+        "c": "char"
+      },
+      "ret": "bool"
+    },
+    "set_verbose": {
+      "params": {
+        "verbose": "bool"
+      },
+      "ret": "()"
+    },
+    "print_ast_verbose": {
+      "params": {
+        "n": "Option<&AstNode>"
+      },
+      "ret": "()"
+    },
+    "print_verbose": {
+      "params": {
+        "format": "&str"
+      },
+      "ret": "()"
+    },
+    "error": {
+      "params": {
+        "msg": "&str",
+        "file": "&str",
+        "line": "i32",
+        "func": "&str"
+      },
+      "ret": "()"
+    },
+    "format": {
+      "params": {
+        "fmt": "&str"
+      },
+      "ret": "String"
+    },
+    "append_to_buffer": {
+      "params": {
+        "(buffer, buffer_size, length)": {
+          "type": "&mut Vec<u8>",
+          "name": "v",
+          "relation": "v' == (*buffer)[0..*length] && cap(v') == *buffer_size"
+        },
+        "str": "&str"
+      },
+      "ret": "()"
+    },
+    "append_ast_to_buffer": {
+      "params": {
+        "(buffer, buffer_size, length)": {
+          "type": "&mut Vec<u8>",
+          "name": "v",
+          "relation": "v' == (*buffer)[0..*length] && cap(v') == *buffer_size"
+        },
+        "node": "Option<&AstNode>"
+      },
+      "ret": "()"
+    },
+    "ast_to_string": {
+      "params": {
+        "node": "Option<&AstNode>"
+      },
+      "ret": "String"
+    },
+    "hash": {
+      "params": {
+        "key": "&str"
+      },
+      "ret": "u32"
+    },
+    "insert": {
+      "params": {
+        "hashTable": "&mut HashTable",
+        "key": "&str",
+        "value": "Option<Box<AstNode>>"
+      },
+      "ret": "()"
+    },
+    "table_exists": {
+      "params": {
+        "hashTable": "&HashTable",
+        "key": "&str"
+      },
+      "ret": "bool"
+    },
+    "search": {
+      "generics": [
+        "'a"
+      ],
+      "params": {
+        "hashTable": "&'a HashTable",
+        "key": "Option<&str>"
+      },
+      "ret": "Option<&'a AstNode>"
+    },
+    "delete_c": {
+      "params": {
+        "hashTable": "&mut HashTable",
+        "key": "&str"
+      },
+      "ret": "()"
+    },
+    "createHashTable": {
+      "params": {},
+      "ret": "Box<HashTable>"
+    },
+    "destroyHashTable": {
+      "params": {
+        "hashTable": "Box<HashTable>"
+      },
+      "ret": "()"
+    },
+    "p_print_token": {
+      "params": {
+        "token": "i32"
+      },
+      "ret": "()"
+    },
+    "p_print_astNode_type": {
+      "params": {
+        "n": "&AstNode"
+      },
+      "ret": "()"
+    },
+    "print_ast": {
+      "params": {
+        "node": "Option<&AstNode>"
+      },
+      "ret": "()"
+    },
+    "peek": {
+      "params": {
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "char"
+    },
+    "peek_print": {
+      "params": {
+        "in": "&mut dyn std::io::BufRead",
+        "n": "i32"
+      },
+      "ret": "()"
+    },
+    "consume": {
+      "params": {
+        "t": "i32",
+        "in": "&mut dyn std::io::BufRead",
+        "expected": "&str"
+      },
+      "ret": "()"
+    },
+    "create_variable": {
+      "params": {
+        "name": "String",
+        "type": "Option<String>"
+      },
+      "ret": "Box<AstNode>"
+    },
+    "create_application": {
+      "params": {
+        "function": "Option<Box<AstNode>>",
+        "argument": "Option<Box<AstNode>>"
+      },
+      "ret": "Box<AstNode>"
+    },
+    "create_lambda": {
+      "params": {
+        "variable": "String",
+        "body": "Option<Box<AstNode>>",
+        "type": "String"
+      },
+      "ret": "Box<AstNode>"
+    },
+    "alpha_convert": {
+      "params": {
+        "old": "&str"
+      },
+      "ret": "String"
+    },
+    "is_used": {
+      "params": {
+        "table": "&HashTable",
+        "variable": "&str"
+      },
+      "ret": "bool"
+    },
+    "parse_space_chars": {
+      "params": {
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "()"
+    },
+    "parse_lambda": {
+      "params": {
+        "table": "&mut HashTable",
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "Box<AstNode>"
+    },
+    "parse_expression": {
+      "params": {
+        "table": "&mut HashTable",
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "Option<Box<AstNode>>"
+    },
+    "parse_import": {
+      "params": {
+        "table": "&mut HashTable",
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "()"
+    },
+    "parse_definition": {
+      "params": {
+        "table": "&mut HashTable",
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "()"
+    },
+    "parse_type_definition": {
+      "params": {
+        "types_table": "&mut HashTable",
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "()"
+    },
+    "parse_type": {
+      "params": {
+        "types_table": "&HashTable",
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "String"
+    },
+    "parse_variable": {
+      "params": {
+        "in": "&mut dyn std::io::BufRead"
+      },
+      "ret": "String"
+    },
+    "expect": {
+      "params": {
+        "expected": "&str",
+        "received": "char"
+      },
+      "ret": "()"
+    },
+    "free_ast": {
+      "params": {
+        "node": "Option<Box<AstNode>>"
+      },
+      "ret": "()"
+    }
+  }
+}
+
+Answer with the full corrected proposal (same JSON format).
+# Your previous proposals (oldest first)
+
+Each round: the checker's verdict and findings, and the slots you changed from the round
+before. If you are undoing an earlier change, the two conflicts pull one value two ways:
+change a slot that both of them involve instead.
+
+Round 1: INVALID
+  checker (1):
+    structs: AstNodeUnion is not a C struct of the program

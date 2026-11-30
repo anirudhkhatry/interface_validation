@@ -1,0 +1,1457 @@
+# C source
+/* Front-end shim (not part of dict). The checker's declaration front end (cfront) parses the
+ * sources without their #include lines and has no <stdarg.h> macros, so `va_arg(ap, void *)` is a
+ * syntax error there and the whole file is rejected. These definitions exist only for that parse
+ * (they make the variadic helpers parse; cfront then skips them as unsupported). CBMC defines
+ * __CPROVER__, so the harness sees none of this and compiles the real dict.c with <stdarg.h>. */
+#ifndef __CPROVER__
+typedef int wchar_t;               /* <wchar.h> */
+#define va_start(ap, last) ((void)0)
+#define va_end(ap) ((void)0)
+#define va_arg(ap, T) (*(T *)(ap))
+#endif
+#ifndef __DICT_H__
+#define __DICT_H__
+
+#include <stdio.h>
+#include <errno.h>
+#include <wchar.h>
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+
+typedef enum
+{
+    DICT_CHAR,     // char
+    DICT_WCHAR,    // wchar_t
+    DICT_I32,      // int32_t
+    DICT_U32,      // uint32_t
+    DICT_F32,      // float
+    DICT_I64,      // int64_t
+    DICT_U64,      // uint64_t
+    DICT_F64,      // double
+    DICT_PTR,      // void*
+    DICT_STR,      // char*
+    DICT_STRUCT,   // struct
+} dict_type_t;
+
+typedef void (*dict_deep_copy)( void* dest, const void* src );      // if not specified, memcpy will be performed for DICT_STRUCT, strdup will be performed for DICT_STR, shallow copy for all others
+typedef void (*dict_desctructor)( void* ptr );                      // needs to be specified if has inner allocation
+
+typedef int (*dict_cmpr)( const void* ptr1, const void* ptr2 );     // used to compare if key is equal, return 0 if equal. 
+typedef uint64_t (*dict_hash)( const void* ptr );                   // return the hash code of the type. Two equal object should return the same code. 
+
+typedef void* (*dict_malloc)( size_t size );                        // malloc for custom allocator
+typedef void  (*dict_free)( void* ptr );                            // free for custom alloc
+
+typedef struct
+{
+    dict_malloc    malloc;      // must be provided if a custom allocator is desired
+    dict_free      free;        // not necessary, because things like an arena alloc may not have a free function
+} dict_alloc_t;
+
+typedef struct
+{
+    dict_type_t         type;
+    size_t              size;
+    dict_deep_copy      copy;   // if not provided, memcpy for DICT_STRUCT, and strdup for DICT_STR, shallow copy for DICT_PTR. 
+    dict_desctructor    free;   // only needed if copy is provided
+    dict_hash           hash;
+    dict_cmpr           cmpr;
+} dict_key_attr_t;
+
+typedef struct
+{
+    size_t              size;
+    dict_desctructor    free;   // free the inside alloation, the value address space is managed by the library. 
+} dict_val_attr_t;
+
+typedef struct
+{
+    dict_key_attr_t     key;    // key attribute
+    dict_val_attr_t     val;    // val attribute
+    dict_alloc_t        alloc;  // cumstom alloc set for dict
+} dict_args_t;
+
+typedef struct dict dict_t;
+
+
+// function
+dict_t*     dict_create( dict_args_t args );                                    // dictionary constructor, return a pointer of `dict_t`
+dict_t*     dict_new( dict_type_t key_type, size_t key_size, size_t val_size ); // dictionary constructor, return a pointer of `dict_t`. Easier to use, but with less control. 
+void        dict_destroy( dict_t* dict );                                       // dictionary destructor. Free the memory used by dict, also free each key and value if destructor provided. 
+void*       dict_get( dict_t* dict, /* T key */... );                           // for DICT_STRUCT, pass in the address of the struct. Return the address of `val` to the corresponding `key`. Create new key-val pair if the input key was not in the dictionary. 
+bool        dict_remove( dict_t* dict, /* T key */... );                        // for DICT_STRUCT, pass in the address of the struct. Return true if key deleted and it was in the dict. 
+bool        dict_has( const dict_t* dict, /* T key */... );                     // for DICT_STRUCT, pass in the address of the struct. Return true if key is in the dict. 
+size_t      dict_len( const dict_t* dict );                                     // return the total amount of pairs exist in the dict
+const void* dict_key( const dict_t* dict, size_t* size );                       // return an array contains all the keys of the dict unordered. The array is allocated by `alloc.malloc` if specified, otherwise libc malloc is used. Don't change the key in the array since shallow copy is used. 
+void*       dict_serialize( const dict_t* dict, size_t* bytes );                // return the pointer to the encoded data, allocated using specified `malloc`. 
+dict_t*     dict_deserialize( dict_args_t args, const void* data );             // this function does not free `data`, you still need to free `data` if necessary. 
+
+
+
+// dict_create_args( dict_key_attr_t key, dict_key_attr_t val, dict_alloc_t alloc )
+// .key = { .type, .size, .copy, .free, .hash, .cmpr }
+// .val = { .size, .free }
+// .alloc = { .malloc, .free }
+#define dict_create_args( ... )                     dict_create( (dict_args_t) { __VA_ARGS__ } )
+
+
+#endif  // __DICT_H__
+
+
+#define DEFAULT_MOD     8
+#define DEFAULT_STEP    2
+#define HASH_BASE       256LLU
+#define HASH_MOD        1000000007LLU
+#define ASSERT_MEM(x)   if(x==NULL){fprintf(stderr,"[ERRO]: out of memory.\n");exit(1);}
+
+typedef struct dict_elem dict_elem_t;
+struct dict_elem
+{
+    uint64_t        code;
+    dict_elem_t*    prev;
+    dict_elem_t*    next;
+    char            key[];
+};
+
+typedef struct dict_list
+{
+    size_t          size;
+    dict_elem_t*    head;
+    dict_elem_t*    tail;
+} dict_list_t;
+
+struct dict
+{
+    dict_key_attr_t     key;
+    dict_val_attr_t     val;
+    dict_alloc_t        alloc;
+    size_t              mod;
+    dict_list_t*        list;
+    void*               key_temp;
+};
+
+
+static inline bool dict_reshape( dict_t* restrict dict, size_t step )
+{
+    size_t old_size = dict->mod;
+    size_t new_size = old_size * step * DEFAULT_STEP;
+
+    dict_list_t* old_list = dict->list;
+    dict_list_t* new_list = dict->alloc.malloc( sizeof (dict_list_t) * new_size );
+
+    if ( new_list == NULL ) return false;
+
+    dict->mod   = new_size;
+    dict->list  = new_list;
+
+    memset( dict->list, 0, sizeof (dict_list_t) * new_size );
+
+    dict_elem_t* curr;
+    dict_elem_t* next;
+    uint64_t index;
+    for ( size_t i = 0; i < old_size; i++ )
+    {
+        curr = old_list[i].head;
+        while ( curr != NULL )
+        {
+            next    = curr->next;
+            index   = curr->code % new_size;
+            
+            if ( new_list[ index ].head == NULL )
+            {
+                new_list[ index ].head = new_list[ index ].tail = curr;
+                curr->prev = NULL;
+            }
+            else
+            {
+                new_list[ index ].tail->next = curr;
+                new_list[ index ].tail = curr;
+                curr->prev = new_list[ index ].tail;
+            }
+            new_list[ index ].size++;
+            curr = next;
+        }
+    }
+
+    for ( size_t i = 0; i < new_size; i++ )
+    {
+        new_list[i].tail->next = NULL;
+    }
+
+    if ( dict->alloc.free != NULL )
+    {
+        dict->alloc.free( old_list );
+    }
+
+    return true;
+}
+
+
+static inline void* dict_get_key( const dict_t* restrict dict, va_list ap )
+{
+    void* key = dict->key_temp;
+    if ( dict->key.copy != NULL )
+    {
+        void* data = va_arg( ap, void* );
+        dict->key.copy( key, data );
+    }
+    else
+    {
+        switch ( dict->key.type )
+        {
+            case DICT_CHAR:         *(char*)        key = va_arg( ap, int );            break;
+            case DICT_WCHAR:        *(wchar_t*)     key = va_arg( ap, int );            break;
+            case DICT_I32:          *(int32_t*)     key = va_arg( ap, int32_t );        break;
+            case DICT_U32:          *(uint32_t*)    key = va_arg( ap, uint32_t );       break;
+            case DICT_F32:          *(float*)       key = va_arg( ap, double );         break;
+            case DICT_I64:          *(int64_t*)     key = va_arg( ap, int64_t );        break;
+            case DICT_U64:          *(uint64_t*)    key = va_arg( ap, uint64_t );       break;
+            case DICT_F64:          *(double*)      key = va_arg( ap, double );         break;
+            case DICT_PTR:          *(void**)       key = va_arg( ap, void* );          break;
+            case DICT_STR:
+            {
+                char* str = va_arg( ap, char* );
+                *(char**) key = dict->alloc.malloc( strlen(str) + 1 );
+                ASSERT_MEM( *(char**) key );
+                strcpy( *(char**) key, str );
+                break;
+            }
+            case DICT_STRUCT:
+            {
+                void* data = va_arg( ap, void* );
+                memcpy( key, data, dict->key.size );
+                break;
+            }
+            default:                fprintf( stderr, "[ERRO]: illegal type.\n" );       exit(1);
+        }
+    }
+    return key;
+}
+
+
+static inline uint64_t dict_get_hash( const dict_t* restrict dict, void* restrict key )
+{
+    uint64_t code = 0;
+    if ( dict->key.hash != NULL )
+    {
+        code = dict->key.hash( key );
+    }
+    else
+    {
+        size_t length;
+        switch ( dict->key.type )
+        {
+            case DICT_CHAR:         code = *(char*)     key;    break;
+            case DICT_WCHAR:        code = *(wchar_t*)  key;    break;
+            case DICT_I32:          code = *(int32_t*)  key;    break;
+            case DICT_U32:          code = *(uint32_t*) key;    break;
+            case DICT_F32:          code = *(float*)    key;    break;
+            case DICT_I64:          code = *(int64_t*)  key;    break;
+            case DICT_U64:          code = *(uint64_t*) key;    break;
+            case DICT_F64:          code = *(double*)   key;    break;
+            case DICT_PTR:
+            {
+                code = *(uintptr_t*) key;
+                break;
+            }
+            case DICT_STR:          
+                length = strlen( *(char**) key );
+                for ( size_t i = 0; i < length; i++ )
+                {
+                    code = ( code * HASH_BASE + ( *(char**) key )[i] ) % HASH_MOD;
+                }
+                break;
+            case DICT_STRUCT:
+                length = dict->key.size;
+                for ( size_t i = 0; i < length; i++ )
+                {
+                    code = ( code * HASH_BASE + ( (char*) key )[i] ) % HASH_MOD;
+                }
+                break;
+            default:
+            {
+                fprintf( stderr, "[ERRO]: illegal type.\n" );
+                exit(1);
+            }
+        }
+    }
+    return code;
+}
+
+
+static inline void dict_free_key( const dict_t* restrict dict, void* restrict key )
+{
+    if ( dict->key.copy != NULL && dict->key.free != NULL )
+    {
+        dict->key.free( key );
+    }
+    else if ( dict->key.type == DICT_STR )
+    {
+        dict->alloc.free( *(char**) key );
+    }
+}
+
+
+static inline void dict_free_val( const dict_t* restrict dict, void* restrict val )
+{
+    if ( dict->val.free != NULL )
+    {
+        dict->val.free( val );
+    }
+}
+
+
+static inline void dict_free_node( const dict_t* restrict dict, dict_elem_t* restrict node )
+{
+    if ( dict->alloc.free != NULL )
+    {
+        dict->alloc.free( node );
+    }
+}
+
+
+static inline void dict_delete_node( dict_list_t* restrict list, dict_elem_t* restrict curr )
+{
+    if ( curr == list->head )
+    {
+        list->head = curr->next;
+    }
+    if ( curr == list->tail )
+    {
+        list->tail = curr->prev;
+    }
+    if ( curr->prev != NULL )
+    {
+        curr->prev->next = curr->next;
+    }
+    if ( curr->next != NULL )
+    {
+        curr->next->prev = curr->prev;
+    }
+    list->size--;
+}
+
+
+dict_t* dict_create( dict_args_t args )
+{
+    size_t key_size;
+    switch ( args.key.type )
+    {
+        case DICT_CHAR:    key_size = sizeof ( char );                      break;
+        case DICT_WCHAR:   key_size = sizeof ( wchar_t );                   break;
+        case DICT_I32:     key_size = sizeof ( int32_t );                   break;
+        case DICT_U32:     key_size = sizeof ( uint32_t );                  break;
+        case DICT_F32:     key_size = sizeof ( float );                     break;
+        case DICT_I64:     key_size = sizeof ( int64_t );                   break;
+        case DICT_U64:     key_size = sizeof ( uint64_t );                  break;
+        case DICT_F64:     key_size = sizeof ( double );                    break;
+        case DICT_PTR:     key_size = sizeof ( void* );                     break;
+        case DICT_STR:     key_size = sizeof ( char* );                     break;
+        case DICT_STRUCT:  
+        {
+            key_size = ( args.key.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );
+            break;
+        }
+        default:           fprintf( stderr, "[ERRO]: illegal type.\n" );    exit(1);
+    }
+
+    size_t val_size = ( args.val.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );
+
+    dict_t* dict = NULL;
+    if ( args.alloc.malloc != NULL )
+    {
+        dict = args.alloc.malloc( sizeof (dict_t) );
+        ASSERT_MEM( dict );
+        dict->alloc = args.alloc;
+    }
+    else
+    {
+        dict = malloc( sizeof (dict_t) );
+        ASSERT_MEM( dict );
+        dict->alloc = (dict_alloc_t)
+        {
+            .malloc = malloc,
+            .free   = free,
+        };
+    }
+
+    dict->key = args.key;
+    dict->key.size = key_size;
+
+    dict->val = args.val;
+    dict->val.size = val_size;
+
+    dict->key_temp = dict->alloc.malloc( dict->key.size );
+    ASSERT_MEM( dict->key_temp );
+
+    dict->mod   = DEFAULT_MOD;
+    dict->list  = dict->alloc.malloc( sizeof (dict_list_t) * dict->mod );
+    ASSERT_MEM( dict->list );
+    memset( dict->list, 0, sizeof (dict_list_t) * dict->mod );
+
+    return dict;
+}
+
+
+dict_t* dict_new( dict_type_t key_type, size_t key_size, size_t val_size )
+{
+    return dict_create( (dict_args_t)
+    {
+        .key = (dict_key_attr_t)
+        {
+            .type = key_type,
+            .size = key_size,
+        },
+        .val = (dict_val_attr_t)
+        {
+            .size = val_size,
+        },
+        .alloc = (dict_alloc_t) { 0 },
+    });
+}
+
+
+void dict_destroy( dict_t* restrict dict )
+{
+    for ( size_t i = 0; i < dict->mod; i++ )
+    {
+        dict_elem_t* curr = dict->list[i].head;
+        dict_elem_t* next;
+        while ( curr != NULL )
+        {
+            next = curr->next;
+            
+            dict_free_key( dict, curr->key );
+            if ( dict->val.size != 0 )
+            {
+                dict_free_val( dict, curr->key + dict->key.size );
+            }
+            dict_free_node( dict, curr );
+
+            curr = next;
+        }
+    }
+
+    if ( dict->alloc.free != NULL )
+    {
+        dict->alloc.free( dict->key_temp );
+        dict->alloc.free( dict->list );
+        dict->alloc.free( dict );
+        dict = NULL;
+    }
+}
+
+
+void* dict_get( dict_t* restrict dict, ... )
+{
+    va_list ap;
+    va_start( ap, dict );
+
+    // get the key
+    void* key = dict_get_key( dict, ap );
+
+    va_end(ap);
+
+    // get hash code
+    uint64_t code = dict_get_hash( dict, key );
+
+    // get into the linked list
+    size_t index = code % dict->mod;
+    for ( dict_elem_t* curr = dict->list[ index ].head; curr != NULL; curr = curr->next )
+    {
+        if ( curr->code != code ) continue;
+        if ( dict->key.cmpr != NULL )
+        {
+            if ( dict->key.cmpr( curr->key, key ) == 0 )
+            {
+                dict_free_key( dict, key );
+                return curr->key + dict->key.size;
+            }
+        }
+        else
+        {
+            switch ( dict->key.type )
+            {
+                case DICT_CHAR:
+                case DICT_WCHAR:
+                case DICT_I32:
+                case DICT_U32:
+                case DICT_F32:
+                case DICT_I64:
+                case DICT_U64:
+                case DICT_F64:
+                case DICT_PTR:
+                case DICT_STRUCT:
+                {
+                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )
+                    {
+                        dict_free_key( dict, key );
+                        return curr->key + dict->key.size;
+                    }
+                    break;
+                }
+                case DICT_STR:
+                {
+                    if ( strcmp( *(char**) curr->key, *(char**) key ) == 0 )
+                    {
+                        dict_free_key( dict, key );
+                        return curr->key + dict->key.size;
+                    }
+                    break;
+                }
+                default:
+                {
+                    fprintf( stderr, "[ERRO]: illegal type.\n" );
+                    exit(1);
+                }
+            }
+        }
+    }
+
+    // doesn't already appear in the list
+    dict_elem_t* elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );
+    ASSERT_MEM( elem );
+    *elem = (dict_elem_t)
+    {
+        .code   = code,
+        .prev   = dict->list[ index ].tail,
+    };
+    memcpy( elem->key, key, dict->key.size );
+    memset( elem->key + dict->key.size, 0, dict->val.size );
+    if ( dict->list[ index ].size == 0 )
+    {
+        dict->list[ index ].head = dict->list[ index ].tail = elem;
+    }
+    else
+    {
+        dict->list[ index ].tail->next = elem;
+        dict->list[ index ].tail = elem;
+    }
+    if ( dict->list[ index ].size++ > dict->mod )
+    {
+        if ( dict_reshape( dict, 1 ) == false )
+        {
+            return NULL;
+        }
+    }
+    return elem->key + dict->key.size;
+}
+
+
+bool dict_remove( dict_t* restrict dict, ... )
+{
+    va_list ap;
+    va_start( ap, dict );
+
+    // get the key
+    void* key = dict_get_key( dict, ap );
+
+    va_end(ap);
+
+    // get hash code
+    uint64_t code = dict_get_hash( dict, key );
+
+    // get into the linked list
+    size_t index = code % dict->mod;
+    for ( dict_elem_t* curr = dict->list[ index ].head; curr != NULL; curr = curr->next )
+    {
+        if ( curr->code != code ) continue;
+        if ( dict->key.cmpr != NULL )
+        {
+            if ( dict->key.cmpr( curr->key, key ) == 0 )
+            {
+                // redirect node
+                dict_free_key( dict, key );
+                dict_delete_node( &dict->list[ index ], curr );
+                // delete key and val and node
+                dict_free_key( dict, curr->key );
+                dict_free_val( dict, curr->key + dict->key.size );
+                dict_free_node( dict, curr );
+                return true;
+            }
+        }
+        else
+        {
+            switch ( dict->key.type )
+            {
+                case DICT_CHAR:
+                case DICT_WCHAR:
+                case DICT_I32:
+                case DICT_U32:
+                case DICT_F32:
+                case DICT_I64:
+                case DICT_U64:
+                case DICT_F64:
+                case DICT_PTR:
+                case DICT_STRUCT:
+                {
+                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )
+                    {
+                        // redirect node
+                        dict_free_key( dict, key );
+                        dict_delete_node( &dict->list[ index ], curr );
+                        // delete key and val and node
+                        dict_free_key( dict, curr->key );
+                        dict_free_val( dict, curr->key + dict->key.size );
+                        dict_free_node( dict, curr );
+                        return true;
+                    }
+                    break;
+                }
+                case DICT_STR:
+                {
+                    if ( strcmp( curr->key, key ) == 0 )
+                    {
+                        // redirect node
+                        dict_free_key( dict, key );
+                        dict_delete_node( &dict->list[ index ], curr );
+                        // delete key and val and node
+                        dict_free_key( dict, curr->key );
+                        dict_free_val( dict, curr->key + dict->key.size );
+                        dict_free_node( dict, curr );
+                        return true;
+                    }
+                    break;
+                }
+                default:
+                {
+                    fprintf( stderr, "[ERRO]: illegal type.\n" );
+                    exit(1);
+                }
+            }
+        }
+    }
+
+    // doesn't already appear in the list
+    dict_free_key( dict, key );
+    return false;
+}
+
+
+bool dict_has( const dict_t* restrict dict, ... )
+{
+    va_list ap;
+    va_start( ap, dict );
+
+    void* key = dict_get_key( dict, ap );
+
+    va_end(ap);
+
+    uint64_t code = dict_get_hash( dict, key );
+
+    // get into the linked list
+    size_t index = code % dict->mod;
+    for ( dict_elem_t* curr = dict->list[ index ].head; curr != NULL; curr = curr->next )
+    {
+        if ( curr->code != code ) continue;
+        if ( dict->key.cmpr != NULL )
+        {
+            if ( dict->key.cmpr( curr->key, key ) == 0 )
+            {
+                return true;
+            }
+        }
+        else
+        {
+            switch ( dict->key.type )
+            {
+                case DICT_CHAR:
+                case DICT_WCHAR:
+                case DICT_I32:
+                case DICT_U32:
+                case DICT_F32:
+                case DICT_I64:
+                case DICT_U64:
+                case DICT_F64:
+                case DICT_PTR:
+                case DICT_STRUCT:
+                {
+                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )
+                    {
+                        dict_free_key( dict, key );
+                        return true;
+                    }
+                    break;
+                }
+                case DICT_STR:
+                {
+                    if ( strcmp( curr->key, key ) == 0 )
+                    {
+                        dict_free_key( dict, key );
+                        return true;
+                    }
+                    break;
+                }
+                default:
+                {
+                    fprintf( stderr, "[ERRO]: illegal type.\n" );
+                    exit(1);
+                }
+            }
+        }
+    }
+
+    // doesn't already appear in the list
+    dict_free_key( dict, key );
+    return false;
+}
+
+
+size_t dict_len( const dict_t* restrict dict )
+{
+    size_t size = 0;
+    for ( size_t i = 0; i < dict->mod; i++ )
+    {
+        size += dict->list[i].size;
+    }
+    return size;
+}
+
+
+const void* dict_key( const dict_t* restrict dict, size_t* restrict size )
+{
+    *size = dict_len( dict );
+
+    if ( *size == 0 )
+    {
+        return NULL;
+    }
+
+    char* arr = dict->alloc.malloc( dict->key.size * (*size) );
+
+    size_t index = 0;
+    for ( size_t i = 0; i < dict->mod; i++ )
+    {
+        for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )
+        {
+            memcpy( arr + ( dict->key.size * index ), curr->key, dict->key.size );
+            if ( index++ == *size ) return arr;
+        }
+    }
+
+    return arr;
+}
+
+
+void* dict_serialize( const dict_t* restrict dict, size_t* restrict bytes )
+{
+    size_t space;
+    if ( bytes == NULL )
+    {
+        bytes = &space;
+    }
+
+    // calculate key size and val size
+    uint32_t size = dict_len( dict );
+    uint32_t key_val_size[3] = { dict->key.size, dict->val.size, size };
+    size_t   elem_size = dict->key.type == DICT_STR ? sizeof (uint32_t) + dict->val.size : dict->key.size + dict->val.size;
+
+    // calculate total size
+    if ( dict->key.type == DICT_STR )
+    {
+        *bytes = sizeof (uint32_t) * 3 + size * elem_size;
+    }
+    else
+    {
+        *bytes = sizeof (uint32_t) * 3 + size * elem_size;
+    }
+
+    // calculate key size if string type
+    #ifdef __STDC_NO_VLA__
+        uint32_t* strlen_table;
+        if (dict->key.type == DICT_STR )
+        {
+            strlen_table = dict->alloc.malloc( sizeof (uint32_t) * size );
+            ASSERT_MEM( strlen_table );
+        }
+    #else
+        uint32_t strlen_table[size];
+    #endif  // __STDC_NO_VLA__
+    if ( dict->key.type == DICT_STR )
+    {
+        size_t index = 0;
+        for ( size_t i = 0; i < dict->mod; i++ )
+        {
+            for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )
+            {
+                strlen_table[index] = (uint32_t) strlen( *(char**) curr->key );
+                *bytes += strlen_table[index];
+                index++;
+            }
+        }
+    }
+
+
+    // allocate memory
+    void* data = dict->alloc.malloc( *bytes );
+    if ( data == NULL )
+    {
+        *bytes = 0;
+        return NULL;
+    }
+    char* ptr = data;
+
+    // store header
+    memcpy( ptr, key_val_size, sizeof (uint32_t) * 3 );
+    ptr += sizeof (uint32_t) * 3;
+
+    // store individual items
+    if ( dict->key.type == DICT_STR )
+    {
+        size_t index = 0;
+        char* str_ptr = ptr + size * elem_size;
+        for ( size_t i = 0; i < dict->mod; i++ )
+        {
+            for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )
+            {
+                memcpy( ptr, &strlen_table[index], sizeof (uint32_t) );
+                ptr += sizeof (uint32_t);
+                memcpy( ptr, curr->key + dict->key.size, dict->val.size );
+                ptr += dict->val.size;
+                memcpy( str_ptr, *(char**) curr->key, strlen_table[index] );
+                str_ptr += strlen_table[index];
+                index++;
+            }
+        }
+    }
+    else
+    {
+        for ( size_t i = 0; i < dict->mod; i++ )
+        {
+            for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )
+            {
+                memcpy( ptr, curr->key, elem_size );
+                ptr += elem_size;
+            }
+        }
+    }
+
+    // clean up memory allocation
+    #ifdef __STDC_NO_VLA__
+        if ( dict->key.type != DICT_STR && dict->alloc.free != NULL )
+        {
+            dict->alloc.free( strlen_table );
+        }
+    #endif  // __STDC_NO_VLA__
+
+    return data;
+}
+
+
+dict_t* dict_deserialize( dict_args_t args, const void* restrict data )
+{
+    const char* ptr = data;
+    uint32_t key_val_size[3];
+    memcpy( key_val_size, ptr, sizeof (uint32_t) * 3 );
+    ptr += sizeof (uint32_t) * 3;
+
+    size_t key_size;
+    switch ( args.key.type )
+    {
+        case DICT_CHAR:    key_size = sizeof ( char );                      break;
+        case DICT_WCHAR:   key_size = sizeof ( wchar_t );                   break;
+        case DICT_I32:     key_size = sizeof ( int32_t );                   break;
+        case DICT_U32:     key_size = sizeof ( uint32_t );                  break;
+        case DICT_F32:     key_size = sizeof ( float );                     break;
+        case DICT_I64:     key_size = sizeof ( int64_t );                   break;
+        case DICT_U64:     key_size = sizeof ( uint64_t );                  break;
+        case DICT_F64:     key_size = sizeof ( double );                    break;
+        case DICT_PTR:     key_size = sizeof ( void* );                     break;
+        case DICT_STR:     key_size = sizeof ( char* );                     break;
+        case DICT_STRUCT:
+        {
+            key_size = ( args.key.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );
+            break;
+        }
+        default:           fprintf( stderr, "[ERRO]: illegal type.\n" );    exit(1);
+    }
+
+    size_t val_size = ( args.val.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );
+
+    if ( key_size != key_val_size[0] )
+    {
+        fprintf( stderr, "[ERRO]: key type conflict, data corrupted.\n" );
+        return NULL;
+    }
+
+    if ( val_size != key_val_size[1] )
+    {
+        fprintf( stderr, "[ERRO]: val type conflict, data corrupted.\n" );
+        return NULL;
+    }
+
+    dict_t* dict = NULL;
+    if ( args.alloc.malloc != NULL )
+    {
+        dict = args.alloc.malloc( sizeof (dict_t) );
+        ASSERT_MEM( dict );
+        dict->alloc = args.alloc;
+    }
+    else
+    {
+        dict = malloc( sizeof (dict_t) );
+        ASSERT_MEM( dict );
+        dict->alloc = (dict_alloc_t)
+        {
+            .malloc = malloc,
+            .free   = free,
+        };
+    }
+
+    dict->key = args.key;
+    dict->key.size = key_size;
+
+    dict->val = args.val;
+    dict->val.size = val_size;
+
+    dict->key_temp = dict->alloc.malloc( dict->key.size );
+    ASSERT_MEM( dict->key_temp );
+
+    dict->mod = DEFAULT_MOD;
+    dict->list  = dict->alloc.malloc( sizeof (dict_list_t) * dict->mod );
+    ASSERT_MEM( dict->list );
+    memset( dict->list, 0, sizeof (dict_list_t) * dict->mod );
+
+    // assign all the values
+    size_t elem_size = dict->key.type == DICT_STR ? sizeof (uint32_t) + dict->val.size : dict->key.size + dict->val.size;
+    size_t index;
+    uint64_t code;
+    dict_elem_t* elem;
+    if ( dict->key.type == DICT_STR )
+    {
+        const char* str_ptr = ptr + key_val_size[2] * elem_size;
+        for ( size_t i = 0; i < key_val_size[2]; i++ )
+        {
+            elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );
+            ASSERT_MEM( elem );
+            // copy string
+            *(char**) elem->key = dict->alloc.malloc( *(uint32_t*) ptr + 1 );
+            ASSERT_MEM( elem->key );
+            memcpy( *(char**) elem->key, str_ptr, *(uint32_t*) ptr );
+            ( *(char**) elem->key )[ *(uint32_t*) ptr ] = 0;
+            str_ptr += *(uint32_t*) ptr;
+            ptr += sizeof (uint32_t);
+            memcpy( elem->key + dict->key.size, ptr, dict->val.size );
+            ptr += dict->val.size;
+            code = dict_get_hash( dict, elem->key );
+            elem->code = code;
+            index = code % dict->mod;
+            elem->prev = dict->list[index].tail;
+            elem->next = NULL;
+            if ( dict->list[index].size++ == 0 )
+            {
+                dict->list[index].head = dict->list[index].tail = elem;
+            }
+            else 
+            {
+                dict->list[index].tail->next = elem;
+                dict->list[index].tail = elem;
+            }
+        }
+    }
+    else 
+    {
+        for ( size_t i = 0; i < key_val_size[2]; i++ )
+        {
+            elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );
+            ASSERT_MEM( elem );
+            memcpy( elem->key, ptr, elem_size );
+            ptr += elem_size;
+            code = dict_get_hash( dict, elem->key );
+            elem->code = code;
+            index = code % dict->mod;
+            elem->prev = dict->list[index].tail;
+            elem->next = NULL;
+            if ( dict->list[index].size++ == 0 )
+            {
+                dict->list[index].head = dict->list[index].tail = elem;
+            }
+            else
+            {
+                dict->list[index].tail->next = elem;
+                dict->list[index].tail = elem;
+            }
+        }
+    }
+
+    size_t max = 0;
+    for ( size_t i = 0; i < dict->mod; i++ )
+    {
+        if ( dict->list[i].size > max )
+        {
+            max = dict->list[i].size;
+        }
+    }
+
+    if ( max <= DEFAULT_MOD ) return dict;
+    max /= DEFAULT_MOD;
+    if ( dict_reshape( dict, max ) == false )
+    {
+        return NULL;
+    }
+    return dict;
+}
+
+# Slots to type
+dict_reshape(dict: struct dict*, step: size_t) -> bool
+  locals: curr: struct dict_elem*, i: size_t, i_2: size_t, index: size_t, new_list: struct dict_list*, new_size: size_t, next: struct dict_elem*, old_list: struct dict_list*, old_size: size_t
+dict_get_key(dict: const struct dict*, ap: void*) -> void*
+  locals: data: void*, key: void*
+dict_get_hash(dict: const struct dict*, key: void*) -> size_t
+  locals: code: size_t
+dict_free_key(dict: const struct dict*, key: void*) -> void
+dict_free_val(dict: const struct dict*, val: void*) -> void
+dict_free_node(dict: const struct dict*, node: struct dict_elem*) -> void
+dict_delete_node(list: struct dict_list*, curr: struct dict_elem*) -> void
+dict_create(args: dict_args_t) -> struct dict*  [public]
+  locals: dict: struct dict*, key_size: size_t, val_size: size_t
+dict_new(key_type: int, key_size: size_t, val_size: size_t) -> struct dict*  [public]
+dict_destroy(dict: struct dict*) -> void  [public]
+  locals: curr: struct dict_elem*, i: size_t, next: struct dict_elem*
+dict_get(dict: struct dict*) -> void*  [public]
+  locals: ap: void*, code: size_t, curr: struct dict_elem*, elem: struct dict_elem*, index: size_t, key: void*
+dict_remove(dict: struct dict*) -> bool  [public]
+  locals: ap: void*, code: size_t, curr: struct dict_elem*, index: size_t, key: void*
+dict_has(dict: const struct dict*) -> bool  [public]
+  locals: ap: void*, code: size_t, curr: struct dict_elem*, index: size_t, key: void*
+dict_len(dict: const struct dict*) -> size_t  [public]
+  locals: i: size_t, size: size_t
+dict_key(dict: const struct dict*, size: size_t*) -> const void*  [public]
+  locals: arr: char*
+dict_serialize(dict: const struct dict*, bytes: size_t*) -> void*  [public]
+  locals: data: void*, elem_size: size_t, index: size_t, key_val_size: unsigned*, size: unsigned, space: size_t, strlen_table: unsigned*
+dict_deserialize(args: dict_args_t, data: const void*) -> struct dict*  [public]
+  locals: code: size_t, dict: struct dict*, elem: struct dict_elem*, i_3: size_t, index: size_t, key_size: size_t, max: size_t, val_size: size_t
+
+# C structs whose fields the functions use (fields to type marked *)
+struct dict { *key: dict_key_attr_t, *val: dict_val_attr_t, *alloc: dict_alloc_t, *mod: size_t, *list: struct dict_list*, *key_temp: void* }
+struct dict_alloc_t { *malloc: void*(*)(size_t), *free: void(*)(void*) }
+struct dict_args_t { *key: dict_key_attr_t, *val: dict_val_attr_t, *alloc: dict_alloc_t }
+struct dict_elem { *code: size_t, *prev: struct dict_elem*, *next: struct dict_elem*, *key: char* }
+struct dict_key_attr_t { *type: int, *size: size_t, *copy: void(*)(void*, const void*), *free: void(*)(void*), *hash: size_t(*)(const void*), *cmpr: int(*)(const void*, const void*) }
+struct dict_list { *size: size_t, *head: struct dict_elem*, *tail: struct dict_elem* }
+struct dict_val_attr_t { *size: size_t, *free: void(*)(void*) }
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
+
+# Checker feedback on your previous answer
+
+Your proposal is invalid; fix each of these errors:
+  - dict_free_node: Γ(node) in dict_free_node (parameter): cannot parse relation `node' == *node`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+  - dict_create: Γ(dict) in dict_create: cannot parse relation `dict' == *dict`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+  - dict_destroy: Γ(dict) in dict_destroy (parameter): cannot parse relation `dict' == *dict`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+  - dict_get: Γ(elem) in dict_get: cannot parse relation `elem' == *elem`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+  - dict_deserialize: Γ(dict) in dict_deserialize: cannot parse relation `dict' == *dict`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+  - dict_deserialize: Γ(elem) in dict_deserialize: cannot parse relation `elem' == *elem`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+
+Relation syntax (a relation is only needed where the Rust value is NOT the C value itself;
+for identity, give just the type, e.g. "&mut Blake2bParam" for a `blake2b_param *`):
+
+  relation ::= atom | relation && relation | relation || relation | !relation
+             | relation => relation | relation <=> relation | (relation) | true | false
+  atom     ::= term op term                    op: == != < <= > >=
+             | none(x') | is_some(x') | is_ok(x') | is_err(x')
+             | x' == a[lo..hi]                 the Rust sequence x' is the C memory a[lo], ..., a[hi-1]
+  term     ::= C value | Rust value | term (+ - * / %) term | -term | (cond ? term : term)
+             | (C integer type) term           C's conversion: "(unsigned char) ch", "(uint32_t) x"
+             | p - q                           pointers into one array: the elements between them
+  C value  ::= a C variable of this function | p->f | s.f | a[k] | NULL | integer | enum constant / macro
+             | &a[k] | p + k                   a pointer to element k
+  Rust value ::= x' (the Rust value of slot x; ret' or result' for the result)
+             | some(x') | ok(x') | err(x') | len(x') | cap(x') | x'.f | Enum::Variant
+  sugar:   x' == None,  x' == Some(e),  x' == Ok(e),  x' == Err(e),
+           x' == (c ? None : Some(e))  (constructors only on the right of x' ==)
+
+A pointer into an array represented in Rust by an index: "top' == top - pool" (top' is a usize: the
+offset of top in pool; `*(top - 1)` is then the element top' - 1 of pool's Rust sequence). `top - pool`
+is defined only while top points into pool, so the struct also states that as an invariant, with the
+bounds the C keeps: "invariant": "top - pool >= 0 && top - pool <= cap".
+
+Not in the syntax: function calls (sizeof, bytes(..)), `*p` on the Rust side, casts to non-integer
+types other than pointers. Examples:
+  "flag' == (flag != 0)"
+  "ret' == (ret == -1 ? None : Some(ret))"
+  "(none(p') <=> p == NULL)"
+  "(a, n)": {"type": "&[i32]", "name": "v", "relation": "v' == a[0..n]"}
+
+Previous proposal:
+{
+  "structs": {
+    "dict": {
+      "rust": "Dict",
+      "fields": {
+        "key": "DictKeyAttr",
+        "val": "DictValAttr",
+        "alloc": "DictAlloc",
+        "mod": "usize",
+        "list": {
+          "type": "Vec<DictList>",
+          "relation": "list' == list[0..mod]"
+        },
+        "key_temp": {
+          "type": "Vec<u8>",
+          "relation": "key_temp' == key_temp[0..key.size]"
+        }
+      }
+    },
+    "dict_alloc_t": {
+      "rust": "DictAlloc",
+      "fields": {
+        "malloc": "Option<fn(usize) -> Option<Vec<u8>>>",
+        "free": "Option<fn(Vec<u8>)>"
+      }
+    },
+    "dict_args_t": {
+      "rust": "DictArgs",
+      "fields": {
+        "key": "DictKeyAttr",
+        "val": "DictValAttr",
+        "alloc": "DictAlloc"
+      }
+    },
+    "dict_elem": {
+      "rust": "DictElem",
+      "fields": {
+        "code": "u64",
+        "prev": "Option<std::rc::Weak<std::cell::RefCell<DictElem>>>",
+        "next": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "key": "Vec<u8>"
+      }
+    },
+    "dict_key_attr_t": {
+      "rust": "DictKeyAttr",
+      "fields": {
+        "type": "i32",
+        "size": "usize",
+        "copy": "Option<fn(&mut [u8], &[u8])>",
+        "free": "Option<fn(&mut [u8])>",
+        "hash": "Option<fn(&[u8]) -> u64>",
+        "cmpr": "Option<fn(&[u8], &[u8]) -> i32>"
+      }
+    },
+    "dict_list": {
+      "rust": "DictList",
+      "fields": {
+        "size": "usize",
+        "head": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "tail": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>"
+      }
+    },
+    "dict_val_attr_t": {
+      "rust": "DictValAttr",
+      "fields": {
+        "size": "usize",
+        "free": "Option<fn(&mut [u8])>"
+      }
+    }
+  },
+  "functions": {
+    "dict_reshape": {
+      "params": {
+        "dict": "&mut Dict",
+        "step": "usize"
+      },
+      "ret": "bool",
+      "locals": {
+        "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "i": "usize",
+        "i_2": "usize",
+        "index": "usize",
+        "new_list": {
+          "type": "Vec<DictList>",
+          "relation": "new_list' == new_list[0..new_size]"
+        },
+        "new_size": "usize",
+        "next": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "old_list": {
+          "type": "Vec<DictList>",
+          "relation": "old_list' == old_list[0..old_size]"
+        },
+        "old_size": "usize"
+      }
+    },
+    "dict_get_key": {
+      "params": {
+        "dict": "&Dict",
+        "ap": "&[u8]"
+      },
+      "ret": {
+        "type": "Vec<u8>",
+        "relation": "result' == result[0..dict->key.size]"
+      },
+      "locals": {
+        "data": "&[u8]",
+        "key": {
+          "type": "Vec<u8>",
+          "relation": "key' == key[0..dict->key.size]"
+        }
+      }
+    },
+    "dict_get_hash": {
+      "params": {
+        "dict": "&Dict",
+        "key": "&[u8]"
+      },
+      "ret": "u64",
+      "locals": {
+        "code": "u64"
+      }
+    },
+    "dict_free_key": {
+      "params": {
+        "dict": "&Dict",
+        "key": "&mut [u8]"
+      },
+      "ret": "()"
+    },
+    "dict_free_val": {
+      "params": {
+        "dict": "&Dict",
+        "val": "&mut [u8]"
+      },
+      "ret": "()"
+    },
+    "dict_free_node": {
+      "params": {
+        "dict": "&Dict",
+        "node": {
+          "type": "std::rc::Rc<std::cell::RefCell<DictElem>>",
+          "relation": "node' == *node"
+        }
+      },
+      "ret": "()"
+    },
+    "dict_delete_node": {
+      "params": {
+        "list": "&mut DictList",
+        "curr": "std::rc::Rc<std::cell::RefCell<DictElem>>"
+      },
+      "ret": "()"
+    },
+    "dict_create": {
+      "params": {
+        "args": "DictArgs"
+      },
+      "ret": "Box<Dict>",
+      "locals": {
+        "dict": {
+          "type": "Box<Dict>",
+          "relation": "dict' == *dict"
+        },
+        "key_size": "usize",
+        "val_size": "usize"
+      }
+    },
+    "dict_new": {
+      "params": {
+        "key_type": "i32",
+        "key_size": "usize",
+        "val_size": "usize"
+      },
+      "ret": "Box<Dict>"
+    },
+    "dict_destroy": {
+      "params": {
+        "dict": {
+          "type": "Box<Dict>",
+          "relation": "dict' == *dict"
+        }
+      },
+      "ret": "()",
+      "locals": {
+        "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "i": "usize",
+        "next": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>"
+      }
+    },
+    "dict_get": {
+      "signature": "fn<'a>(&'a mut Dict, &[u8]) -> Option<&'a mut [u8]>",
+      "ret": "Option<&'a mut [u8]>",
+      "locals": {
+        "dict": "&'a mut Dict",
+        "ap": "&[u8]",
+        "code": "u64",
+        "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "elem": {
+          "type": "std::rc::Rc<std::cell::RefCell<DictElem>>",
+          "relation": "elem' == *elem"
+        },
+        "index": "usize",
+        "key": "Vec<u8>"
+      }
+    },
+    "dict_remove": {
+      "signature": "fn(&mut Dict, &[u8]) -> bool",
+      "ret": "bool",
+      "locals": {
+        "dict": "&mut Dict",
+        "ap": "&[u8]",
+        "code": "u64",
+        "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "index": "usize",
+        "key": "Vec<u8>"
+      }
+    },
+    "dict_has": {
+      "signature": "fn(&Dict, &[u8]) -> bool",
+      "ret": "bool",
+      "locals": {
+        "dict": "&Dict",
+        "ap": "&[u8]",
+        "code": "u64",
+        "curr": "Option<std::rc::Rc<std::cell::RefCell<DictElem>>>",
+        "index": "usize",
+        "key": "Vec<u8>"
+      }
+    },
+    "dict_len": {
+      "params": {
+        "dict": "&Dict"
+      },
+      "ret": "usize",
+      "locals": {
+        "i": "usize",
+        "size": "usize"
+      }
+    },
+    "dict_key": {
+      "params": {
+        "dict": "&Dict",
+        "size": "&mut usize"
+      },
+      "ret": "Option<Vec<u8>>",
+      "locals": {
+        "arr": {
+          "type": "Vec<u8>",
+          "relation": "arr' == arr[0..dict->key.size * *size]"
+        }
+      }
+    },
+    "dict_serialize": {
+      "params": {
+        "dict": "&Dict",
+        "bytes": "Option<&mut usize>"
+      },
+      "ret": "Option<Vec<u8>>",
+      "locals": {
+        "data": "Option<Vec<u8>>",
+        "elem_size": "usize",
+        "index": "usize",
+        "key_val_size": "[u32; 3]",
+        "size": "u32",
+        "space": "usize",
+        "strlen_table": "Vec<u32>"
+      }
+    },
+    "dict_deserialize": {
+      "params": {
+        "args": "DictArgs",
+        "data": "&[u8]"
+      },
+      "ret": "Option<Box<Dict>>",
+      "locals": {
+        "code": "u64",
+        "dict": {
+          "type": "Box<Dict>",
+          "relation": "dict' == *dict"
+        },
+        "elem": {
+          "type": "std::rc::Rc<std::cell::RefCell<DictElem>>",
+          "relation": "elem' == *elem"
+        },
+        "i_3": "usize",
+        "index": "usize",
+        "key_size": "usize",
+        "max": "usize",
+        "val_size": "usize"
+      }
+    }
+  }
+}
+
+Answer with the full corrected proposal (same JSON format).
+# Your previous proposals (oldest first)
+
+Each round: the checker's verdict and findings, and the slots you changed from the round
+before. If you are undoing an earlier change, the two conflicts pull one value two ways:
+change a slot that both of them involve instead.
+
+Round 1: INVALID
+  checker (2):
+    structs: dict_elem.key: cannot parse relation `key'.0 == key[0..len(key'.0)] && *key'.1.borrow() == key[len(key'.0)..len(key'.0) + len(*key'.1.borrow())]`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+    dict_get: τout(dict_get): cannot parse relation `(result == NULL && result'.is_none()) || (result != NULL && result'.is_some() && *result'.as_ref().unwrap().borrow() == result[0..dict->val.size])`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+
+Round 2: REJECTED
+  changed (4):
+    dict_get.locals.dict: "&mut Dict" -> "&'a mut Dict"
+    dict_get.ret: {"relation": "(result == NULL && result'.is_none()) || (result != NULL && result'.is_some() && *result'.as_ref().unwrap().borrow() == result[0..dict->val.size])", "type": "Option<std::rc::Rc<std::cell::RefCell<Vec<u8>>>>"} -> "Option<&'a mut [u8]>"
+    dict_get.signature: "fn(&mut Dict, &[u8]) -> Option<std::rc::Rc<std::cell::RefCell<Vec<u8>>>>" -> "fn<'a>(&'a mut Dict, &[u8]) -> Option<&'a mut [u8]>"
+    struct dict_elem.key: {"relation": "key'.0 == key[0..len(key'.0)] && *key'.1.borrow() == key[len(key'.0)..len(key'.0) + len(*key'.1.borrow())]", "type": "(Vec<u8>, std::rc::Rc<std::cell::RefCell<Vec<u8>>>)"} -> "Vec<u8>"
+  checker (14):
+    In dict_create, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)
+    In dict_destroy, `dict->alloc.free(dict->list)` is inconsistent: field Dict.list is a Vec<DictList>, but `dict->alloc.free(dict->list)` is a Vec<u8>. (DictList and u8 are incompatible)
+    In dict_deserialize, `dict->list = dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * dict->mod)` is a Option<Vec<u8>>, but field Dict.list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)
+    In dict_reshape, `dict->alloc.free(old_list)` is inconsistent: old_list is a Vec<DictList>, but `dict->alloc.free(old_list)` is a Vec<u8>. (DictList and u8 are incompatible)
+    In dict_reshape, `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is inconsistent: `dict->alloc.malloc((sizeof(dict_list_t)) * new_size)` is a Option<Vec<u8>>, but new_list is a Vec<DictList>. (Option<Vec<u8>> may be None (NULL), but Vec<DictList> cannot)
+    In dict_create, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)
+    In dict_deserialize, `dict->key_temp = dict->alloc.malloc(dict->key.size)` is inconsistent: `dict->alloc.malloc(dict->key.size)` is a Option<Vec<u8>>, but field Dict.key_temp is a Vec<u8>. (Option<Vec<u8>> may be None (NULL), but Vec<u8> cannot)
+    In dict_free_node, `dict->alloc.free(node)` is inconsistent: node is a std::rc::Rc<std::cell::RefCell<DictElem>>, but `dict->alloc.free(node)` is a Vec<u8>. (Rc<RefCell<DictElem>> and Vec<u8> are incompatible)
+    ... and 6 more
+
+Round 3: INVALID
+  changed (12):
+    dict_create.locals.dict: "Box<Dict>" -> {"relation": "dict' == *dict", "type": "Box<Dict>"}
+    dict_deserialize.locals.dict: "Box<Dict>" -> {"relation": "dict' == *dict", "type": "Box<Dict>"}
+    dict_deserialize.locals.elem: "std::rc::Rc<std::cell::RefCell<DictElem>>" -> {"relation": "elem' == *elem", "type": "std::rc::Rc<std::cell::RefCell<DictElem>>"}
+    dict_destroy.params.dict: "Box<Dict>" -> {"relation": "dict' == *dict", "type": "Box<Dict>"}
+    dict_free_node.params.node: "std::rc::Rc<std::cell::RefCell<DictElem>>" -> {"relation": "node' == *node", "type": "std::rc::Rc<std::cell::RefCell<DictElem>>"}
+    dict_get.locals.elem: "std::rc::Rc<std::cell::RefCell<DictElem>>" -> {"relation": "elem' == *elem", "type": "std::rc::Rc<std::cell::RefCell<DictElem>>"}
+    dict_get_key.locals.key: "Vec<u8>" -> {"relation": "key' == key[0..dict->key.size]", "type": "Vec<u8>"}
+    dict_key.locals.arr: "Vec<u8>" -> {"relation": "arr' == arr[0..dict->key.size * *size]", "type": "Vec<u8>"}
+    dict_reshape.locals.new_list: "Vec<DictList>" -> {"relation": "new_list' == new_list[0..new_size]", "type": "Vec<DictList>"}
+    dict_reshape.locals.old_list: "Vec<DictList>" -> {"relation": "old_list' == old_list[0..old_size]", "type": "Vec<DictList>"}
+    struct dict.key_temp: "Vec<u8>" -> {"relation": "key_temp' == key_temp[0..key.size]", "type": "Vec<u8>"}
+    struct dict.list: "Vec<DictList>" -> {"relation": "list' == list[0..mod]", "type": "Vec<DictList>"}
+  checker (6):
+    dict_free_node: Γ(node) in dict_free_node (parameter): cannot parse relation `node' == *node`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+    dict_create: Γ(dict) in dict_create: cannot parse relation `dict' == *dict`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+    dict_destroy: Γ(dict) in dict_destroy (parameter): cannot parse relation `dict' == *dict`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+    dict_get: Γ(elem) in dict_get: cannot parse relation `elem' == *elem`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+    dict_deserialize: Γ(dict) in dict_deserialize: cannot parse relation `dict' == *dict`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)
+    dict_deserialize: Γ(elem) in dict_deserialize: cannot parse relation `elem' == *elem`: invalid syntax (function and method calls, `*p'`, Rust-side indexing, quantifiers and prose are not in the relation syntax)

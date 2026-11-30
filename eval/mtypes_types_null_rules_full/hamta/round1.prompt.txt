@@ -1,0 +1,518 @@
+# Full original C (read-only context)
+The rest of the project, for context only: how the functions below are called and how their
+structs are used. Type only the slots listed under "# Slots to type"; the checker verifies
+your proposal against "# C source".
+
+// ---- c/hamta.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+#include "hamta.h"
+
+// detect 64 and 32 bit architectures
+#if UINTPTR_MAX > 0xffffffff
+    #define CHUNK_SIZE 6
+    #define FNV_BASE 14695981039346656037
+    #define FNV_PRIME 1099511628211
+#else
+    #define CHUNK_SIZE 5
+    #define FNV_BASE 2166136261
+    #define FNV_PRIME 16777619;
+#endif
+
+
+#define KEY_VALUE_T_FLAG 0 // leaf.values can be NULL, so keep order of constants this way
+#define HAMT_NODE_T_FLAG 1
+
+
+
+union hamt_node_;
+typedef struct sub_node_ {
+    unsigned int bitmap;
+    union hamt_node_ *children;
+} sub_node_t;
+
+typedef union hamt_node_ {
+    key_value_t leaf;
+    sub_node_t sub;
+} hamt_node_t;
+
+
+
+
+bool hamt_int_equals(void *a, void *b) {
+    if (a == NULL || b == NULL)
+        return a == b;
+    return memcmp(a, b, sizeof(int)) == 0;
+}
+
+bool hamt_str_equals(void *a, void *b) {
+    if (a == NULL || b == NULL)
+        return a == b;
+    return strcmp(a, b) == 0;
+}
+
+// FNV-1 Hash function
+unsigned int hamt_fnv1_hash(void *key, size_t len) {
+    unsigned int hash = FNV_BASE;
+    for (size_t i = 0; i < len; i++) {
+        hash *= FNV_PRIME;
+        hash ^= ((char*) key)[i];
+    }
+    return hash;
+}
+
+unsigned int hamt_int_hash(void *key) {
+    return hamt_fnv1_hash(key, sizeof(int));
+}
+
+// FNV-1 Hash function
+unsigned int hamt_str_hash(void *key) {
+    unsigned int hash = FNV_BASE;
+    for (; *(char*) key != 0; key ++) {
+        hash *= FNV_PRIME;
+        hash ^= *(char*) key;
+    }
+    return hash;
+}
+
+
+int hamt_get_symbol(unsigned int hash, int lvl) {
+    int left = lvl * CHUNK_SIZE;
+    int left_plus_chunk = left + CHUNK_SIZE;
+    int right = 32 - left_plus_chunk;
+    if (left_plus_chunk > 32)
+        right = 0;
+
+    unsigned int symbol = hash << left;
+    // UINTPTR_MAX is 0xffffffff on 32bit and 0xffffffffffffffff
+    assert((symbol & UINTPTR_MAX) == symbol);
+    symbol >>= (right + left);
+
+    // assert(symbol < 32);
+    return symbol;
+}
+
+hamt_node_t* get_children_pointer(hamt_node_t *node) {
+    int children_ptr = (int) (node->sub.children);
+    children_ptr &= ~HAMT_NODE_T_FLAG;
+    return (hamt_node_t*) children_ptr;
+}
+
+bool is_leaf(hamt_node_t *node) {
+    assert(node != NULL);
+    int children_ptr = (int) (node->sub.children);
+    return (children_ptr & 1) == KEY_VALUE_T_FLAG;
+}
+
+// TODO return const key_value_t*
+key_value_t *hamt_node_search(hamt_node_t *node, unsigned int hash, int lvl, void *key, equals_fn_t equals_fn) {
+    assert(node != NULL);
+
+    if (is_leaf(node)) {
+        if (equals_fn(node->leaf.key, key))
+            return (key_value_t*) node;
+    } else {
+        hamt_node_t *children = get_children_pointer(node);
+        int symbol = hamt_get_symbol(hash, lvl);
+        unsigned int shifted = node->sub.bitmap >> symbol;
+        bool child_exists = shifted & 1;
+
+        if (child_exists) {
+            // position of child is popcount of 1-bits to the left of bitmap at
+            // keyed position
+            int child_position = __builtin_popcount(shifted >> 1);
+            return hamt_node_search(&children[child_position], hash, lvl + 1, key, equals_fn);
+        }
+    }
+
+    return NULL;
+}
+
+// return true if size of the tree increases after inserting
+bool hamt_node_insert(hamt_node_t *node, unsigned int hash, int lvl, void *key, void *value,
+                      hash_fn_t hash_fn, equals_fn_t equals_fn, key_value_t *conflict_kv) {
+    if (lvl * CHUNK_SIZE > 32) {
+        assert(false); // TODO make conflict arrays at the floor of the tree
+        return false;
+    }
+
+    if (is_leaf(node)) {
+        if (equals_fn(node->leaf.key, key)) {
+            conflict_kv->key = node->leaf.key;
+            conflict_kv->value = node->leaf.value;
+
+            node->leaf.key = key;
+            node->leaf.value = value;
+
+            assert(is_leaf(node));
+
+            return false;
+        }
+
+        unsigned int original_hash = hash_fn(node->leaf.key);
+        int original_next_symbol = hamt_get_symbol(original_hash, lvl);
+
+        hamt_node_t *new_children = (hamt_node_t*) malloc(sizeof(hamt_node_t) * 1);
+        new_children[0].leaf.key = node->leaf.key;
+        new_children[0].leaf.value = node->leaf.value;
+        assert(is_leaf(&new_children[0]));
+
+        node->sub.bitmap = 1 << original_next_symbol;
+        node->sub.children = (hamt_node_t*) ((int) new_children | HAMT_NODE_T_FLAG);
+
+        return hamt_node_insert(node, hash, lvl, key, value, hash_fn, equals_fn, conflict_kv);
+    }
+
+    hamt_node_t *children = get_children_pointer(node);
+    int symbol = hamt_get_symbol(hash, lvl);
+    unsigned int shifted = (node->sub.bitmap) >> symbol;
+    bool child_exists = shifted & 1;
+
+    if (child_exists) {
+        int child_position = __builtin_popcount(shifted >> 1);
+        return hamt_node_insert(&children[child_position], hash, lvl + 1, key, value, hash_fn, equals_fn, conflict_kv);
+    } else {
+        // case: free node
+
+        int children_size = __builtin_popcount(node->sub.bitmap);
+        int children_before = __builtin_popcount(shifted >> 1);
+
+        assert(children_size > 0);
+
+        // set new bit
+        node->sub.bitmap |= 1 << symbol;
+        hamt_node_t *new_children = (hamt_node_t*) malloc(sizeof(hamt_node_t) * (children_size + 1));
+
+        // copy over children until the spot for the new guy
+        int i;
+        for (i = 0; i < children_before; i++)
+            new_children[i] = children[i];
+
+        new_children[i].leaf.key = key;
+        new_children[i].leaf.value = value;
+        assert(is_leaf(&new_children[i]));
+
+        for (; i < children_size; i++)
+            new_children[i + 1] = children[i];
+
+        // destroy the old children array
+        free(children);
+        node->sub.children = (hamt_node_t*) ((int) new_children | HAMT_NODE_T_FLAG);
+
+        return true;
+    }
+}
+
+bool hamt_node_remove(hamt_node_t *node, unsigned int hash, int lvl, void *key, equals_fn_t equals_fn, key_value_t *removed_kv) {
+    hamt_node_t *children = get_children_pointer(node);
+    int symbol = hamt_get_symbol(hash, lvl);
+    unsigned int shifted = (node->sub.bitmap) >> symbol;
+    bool child_exists = shifted & 1;
+
+    bool removed = false;
+    if (child_exists) {
+        int child_position = __builtin_popcount(shifted >> 1);
+        hamt_node_t *subnode = &children[child_position];
+
+        if (is_leaf(subnode)) {
+            if (equals_fn(subnode->leaf.key, key)) {
+                int children_size = __builtin_popcount(node->sub.bitmap);
+                assert(children_size);
+
+                // clear the leaf's bit
+                node->sub.bitmap &= ~(1 << symbol);
+                children_size--;
+
+                removed = true;
+
+                hamt_node_t *new_children = NULL;
+                if (children_size > 0) {
+                    new_children = (hamt_node_t*) malloc(sizeof(hamt_node_t) * children_size);
+
+                    int i;
+                    for (i = 0; i < child_position; i++)
+                        new_children[i] = children[i];
+
+                    removed_kv->key = subnode->leaf.key;
+                    removed_kv->value = subnode->leaf.value;
+
+                    for (; i < children_size; i++)
+                        new_children[i] = children[i + 1];
+                }
+
+                // free the old array and set HAMT_NODE_T_FLAG in the new pointer
+                free(children);
+                node->sub.children = (hamt_node_t*) ((int) new_children | HAMT_NODE_T_FLAG);
+                children = new_children;
+            }
+        } else
+            removed = hamt_node_remove(subnode, hash, lvl + 1, key, equals_fn, removed_kv);
+    }
+
+    // if some element below was removed, check if the children array has only
+    // one element and should collapse
+    int children_size = __builtin_popcount(node->sub.bitmap);
+    if (children_size < 2) {
+        // If children array would contain only one element after node removal,
+        // then collapse this single element array one level up to a single
+        // key_value node
+        assert(children_size == 1);
+        hamt_node_t *only_remaining_child = &children[0];
+        if (is_leaf(only_remaining_child)) {
+            *node = *only_remaining_child;
+            free(children);
+        }
+    }
+
+    return removed;
+}
+
+void hamt_node_destroy(hamt_node_t *node, deallocate_fn_t deallocate_fn) {
+    if (!is_leaf(node)) {
+        hamt_node_t *children = get_children_pointer(node);
+
+        int children_size = __builtin_popcount(node->sub.bitmap);
+        for (int i = 0; i < children_size; i++)
+            hamt_node_destroy(&children[i], deallocate_fn);
+
+        free(children);
+    } else if (deallocate_fn != NULL) {
+        deallocate_fn(node->leaf.key);
+        deallocate_fn(node->leaf.value);
+    }
+}
+
+void hamt_node_print(hamt_node_t *node, int lvl, str_fn_t str_fn) {
+    for (int i = 0; i < lvl * 2; i++)
+        putchar(' ');
+
+    if (is_leaf(node)) {
+        key_value_t *leaf = (key_value_t*) node;
+        printf("{%s -> %s}\n", str_fn(leaf->key), str_fn(leaf->value));
+    } else {
+        int children_size = __builtin_popcount(node->sub.bitmap);
+        hamt_node_t *children = get_children_pointer(node);
+
+        printf("bitmap: %08x\n", node->sub.bitmap);
+        for (int i = 0; i < children_size; i++)
+            hamt_node_print(&children[i], lvl + 1, str_fn);
+    }
+}
+
+
+// HAMTa constructor
+hamt_t *new_hamt(hash_fn_t hash_fn, equals_fn_t equals_fn) {
+    hamt_t *h = (hamt_t*) malloc(sizeof(hamt_t));
+    assert(h != NULL);
+
+    h->root = (hamt_node_t*) malloc(sizeof(hamt_node_t) * 1);
+    assert(h->root != NULL);
+
+    h->root->leaf.key = NULL;
+    h->root->leaf.value = NULL;
+    h->size = 0;
+    h->hash_fn = hash_fn;
+    h->equals_fn = equals_fn;
+
+    return h;
+}
+
+int hamt_size(hamt_t *trie) {
+    return trie->size;
+}
+
+
+// return true if original_kv should be freed
+bool hamt_set(hamt_t *trie, void *key, void *value, key_value_t *conflict_kv) {
+    unsigned int hash = trie->hash_fn(key);
+    bool inserted = false;
+
+    if (trie->size == 0) {
+        trie->root->leaf.key = key;
+        trie->root->leaf.value = value;
+        trie->size = 1;
+        return false;
+    }
+
+    inserted = hamt_node_insert(trie->root, hash, 0, key, value, trie->hash_fn, trie->equals_fn, conflict_kv);
+
+    if (inserted)
+        trie->size ++;
+
+    return !inserted;
+}
+
+
+key_value_t *hamt_search(hamt_t *trie, void *key) {
+    unsigned int hash = trie->hash_fn(key);
+    return hamt_node_search(trie->root, hash, 0, key, trie->equals_fn);
+}
+
+bool hamt_remove(hamt_t *trie, void *key, key_value_t *removed_kv) {
+    unsigned int hash = trie->hash_fn(key);
+
+    if (trie->size == 0)
+        return false;
+
+    bool removed = false;
+    if (trie->size == 1) {
+        assert(is_leaf(trie->root));
+        removed_kv->key = trie->root->leaf.key;
+        removed_kv->value = trie->root->leaf.value;
+        removed = true;
+    } else
+        removed = hamt_node_remove(trie->root, hash, 0, key, trie->equals_fn, removed_kv);
+
+    if (removed)
+        trie->size--;
+
+    return removed;
+}
+
+void hamt_destroy(hamt_t *trie, deallocate_fn_t deallocate_fn) {
+    if (trie->size > 0)
+        hamt_node_destroy(trie->root, deallocate_fn);
+    free(trie->root);
+    free(trie);
+}
+
+void hamt_print(hamt_t *trie, str_fn_t str_fn) {
+    if (trie->size > 0)
+        hamt_node_print(trie->root, 0, str_fn);
+    else
+        printf("{}\n");
+    printf("---\n\n");
+}
+
+
+# C source
+/* Verbatim excerpt of c/hamta.c: the FNV-1 byte hash and the per-level symbol extraction.
+ * The 64-bit branch of the #if is kept (the platform the RBench constants describe:
+ * CHUNK_SIZE 6, 64-bit FNV constants). UINTPTR_MAX (stdint.h) is inlined because includes
+ * are stripped. Only //@ requires are added. */
+#define CHUNK_SIZE 6
+#define FNV_BASE 14695981039346656037
+#define FNV_PRIME 1099511628211
+#define UINTPTR_MAX 0xffffffffffffffffUL
+
+// FNV-1 Hash function
+//@ requires valid(key, len)
+unsigned int hamt_fnv1_hash(void *key, size_t len) {
+    unsigned int hash = FNV_BASE;
+    for (size_t i = 0; i < len; i++) {
+        hash *= FNV_PRIME;
+        hash ^= ((char*) key)[i];
+    }
+    return hash;
+}
+
+//@ requires lvl >= 0 && lvl <= 5
+int hamt_get_symbol(unsigned int hash, int lvl) {
+    int left = lvl * CHUNK_SIZE;
+    int left_plus_chunk = left + CHUNK_SIZE;
+    int right = 32 - left_plus_chunk;
+    if (left_plus_chunk > 32)
+        right = 0;
+
+    unsigned int symbol = hash << left;
+    // UINTPTR_MAX is 0xffffffff on 32bit and 0xffffffffffffffff
+    assert((symbol & UINTPTR_MAX) == symbol);
+    symbol >>= (right + left);
+
+    // assert(symbol < 32);
+    return symbol;
+}
+#ifndef HAMTA_H
+#define HAMTA_H
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef unsigned int (*hash_fn_t)(void *key);
+typedef bool (*equals_fn_t)(void *a, void *b);
+typedef char* (*str_fn_t)(void *a);
+typedef void (*deallocate_fn_t)(void *ptr);
+
+unsigned int hamt_int_hash(void *key);
+unsigned int hamt_str_hash(void *key);
+
+bool hamt_int_equals(void *a, void *b);
+bool hamt_str_equals(void *a, void *b);
+
+
+// TODO make const void* ?
+typedef struct {
+    void *key;
+    void *value;
+} key_value_t;
+
+union hamt_node_;
+typedef struct {
+    union hamt_node_ *root;
+    int size;
+    hash_fn_t hash_fn;
+    equals_fn_t equals_fn;
+} hamt_t;
+
+
+hamt_t *new_hamt(hash_fn_t hash_fn, equals_fn_t equals_fn);
+int hamt_size(hamt_t *trie);
+bool hamt_set(hamt_t *trie, void *key, void *value, key_value_t *conflict_kv);
+key_value_t *hamt_search(hamt_t *trie, void *key);
+bool hamt_remove(hamt_t *trie, void *key, key_value_t *removed_kv);
+void hamt_destroy(hamt_t *trie, deallocate_fn_t deallocate_fn);
+void hamt_print(hamt_t *trie, str_fn_t str_fn);
+
+#endif
+
+# Slots to type
+hamt_fnv1_hash(key: void*, len: size_t) -> unsigned
+  locals: hash: unsigned
+hamt_get_symbol(hash: unsigned, lvl: int) -> int
+  locals: left: int, left_plus_chunk: int, right: int, symbol: unsigned
+hamt_int_hash(key: void*) -> unsigned  [public, declared only]
+hamt_str_hash(key: void*) -> unsigned  [public, declared only]
+hamt_int_equals(a: void*, b: void*) -> bool  [public, declared only]
+hamt_str_equals(a: void*, b: void*) -> bool  [public, declared only]
+new_hamt(hash_fn: unsigned(*)(void*), equals_fn: bool(*)(void*, void*)) -> hamt_t*  [public, declared only]
+hamt_size(trie: hamt_t*) -> int  [public, declared only]
+hamt_set(trie: hamt_t*, key: void*, value: void*, conflict_kv: key_value_t*) -> bool  [public, declared only]
+hamt_search(trie: hamt_t*, key: void*) -> key_value_t*  [public, declared only]
+hamt_remove(trie: hamt_t*, key: void*, removed_kv: key_value_t*) -> bool  [public, declared only]
+hamt_destroy(trie: hamt_t*, deallocate_fn: void(*)(void*)) -> void  [public, declared only]
+hamt_print(trie: hamt_t*, str_fn: char*(*)(void*)) -> void  [public, declared only]
+
+[public]: declared in a project header, called from outside the project; [declared only]: no body here, but calls to it are checked against its signature.
+
+Propose a migration type for every slot below: each function's parameters and
+result, each listed local, and the fields of the C structs the functions use. A type is a Rust type
+related to the C value by identity: integers ("i32", "usize", ...), "bool", "char", references and
+owning pointers to the C value's pointee ("&T", "&mut T", "Box<T>", "Rc<RefCell<T>>"), slices / vectors / arrays of
+its elements ("&[u8]", "&mut [i32]", "Vec<T>", "[u8; 16]"), strings ("&str", "String"), "Option<...>"
+for a pointer that may be NULL, and Rust structs you map C structs to. The target is safe Rust: raw
+pointers ("*const T", "*mut T", "NonNull<T>"), "c_void" and libc types ("libc::FILE") make a proposal
+invalid; a struct that borrows declares its lifetime ("Reader<'a>" with "data": "&'a [u8]"), and a
+borrowed result names the parameter it borrows from when there are several ("fn f<'a>(a: &'a [u8],
+b: &[u8]) -> &'a [u8]"). Any other relation:
+{"type": ..., "relation": ...} (C-like predicate; an unnamed target is written with a prime:
+"flag' == (flag != 0)"; named components: "(x: i32, y: i32)" with "p.x == x && p.y == y").
+A C length parameter that becomes the length of a slice parameter has no Rust parameter of its
+own: {"len_of": "<that parameter>"}. Several C parameters that form one Rust sequence are a group
+whose relation says where the elements are: "(data, length, capacity)": {"type": "&mut Vec<u8>",
+"name": "v", "relation": "v' == (*data)[0..*length] && cap(v') == *capacity"}. A function whose
+Rust parameters cannot be matched one per C parameter in any of these ways uses "signature" instead
+of "params" (one type over the whole parameter tuple, scalars only: never a (pointer, length) pair)
+and types its relevant C parameters under "locals". Map each C struct once:
+  "structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}}
+C code that is generic through `void *` (a sort, a queue, an allocator) can be generic in Rust: a
+function lists its type parameters, "generics": ["T"], and uses T in its types ("&mut [T]",
+"fn(&T, &T) -> i32"); a struct declares them in its name ("rust": "Queue<'a, T>", "data": "&'a mut [T]").
+Each call instantiates T from the arguments' types. A C element size beside a `void *` (`size_t width`,
+used as `base + i * width`) has no Rust parameter: {"size_of": "T"} (as a struct field too).
+Answer with one JSON object:
+  {"structs": {...}, "functions": {"f": {"params": {"p": "T", "n": {"len_of": "p"}}, "ret": "T",
+                                          "locals": {"x": "T"}}}}
