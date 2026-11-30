@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..mtypes.stubs import Build, build
+from ..mtypes.c_to_rust.stubs import Build, build
 
 DERIVE = "#[derive(Debug, PartialEq)]\n"
 

@@ -5,7 +5,7 @@ tests/fixtures/mtypes_conditions/<case>."""
 import json
 from pathlib import Path
 
-from semadapt.mtypes import check_proposal, load, lower_source
+from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
 
 EX = Path(__file__).resolve().parent / "fixtures" / "mtypes_conditions"
 

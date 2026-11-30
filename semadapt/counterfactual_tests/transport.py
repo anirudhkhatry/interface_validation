@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import re
 
-from ..mtypes.core import parse_rtype
-from ..mtypes.report import _ident
+from ..mtypes.c_to_rust.rtypes import parse_rtype
+from ..mtypes.c_to_rust.report import _ident
 from ..types import CFloat, CInt
 from .record import Shape
 

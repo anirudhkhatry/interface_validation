@@ -26,12 +26,13 @@ import time
 from pathlib import Path
 
 from semadapt.llm import LLMConfig, Request, make_client
-from semadapt.mtypes import check_proposal, load, lower_source
+from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
 import copy
 import re
 
 from semadapt.mtypes.artifacts import check_record, checker_version
-from semadapt.mtypes.report import invalid_prompt, lowered_text, propose_prompt, repair_prompt
+from semadapt.mtypes.report import invalid_prompt, lowered_text, repair_prompt
+from semadapt.mtypes.c_to_rust.report import propose_prompt
 
 ROOT = Path(__file__).resolve().parent
 DATASETS = "datasets/CRUST_bench"          # the projects, relative to the repository root
@@ -77,7 +78,7 @@ def blamed(res, pr, doc: dict, gen=None) -> tuple:
     names_f = set(doc.get("functions") or {})
     names_s = set(doc.get("structs") or {})
     tag_key = {pr.struct_rust.get(k, k): k for k in names_s}
-    from semadapt.mtypes.rules import Slot, root_of
+    from semadapt.mtypes.constraints import Slot, root_of
     hit = set()                          # blamed signatures (function names) and fields (Slots)
 
     def take(r):

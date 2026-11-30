@@ -21,7 +21,8 @@ import copy
 import re
 from dataclasses import dataclass
 
-from .core import TYPE_WORDS, group_members
+from .csem import TYPE_WORDS
+from ..core import group_members
 
 
 class RelationError(Exception):

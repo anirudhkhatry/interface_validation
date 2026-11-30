@@ -4,12 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from semadapt.mtypes import check_proposal, load_source, lower_source
+from semadapt.mtypes.c_to_rust import check_proposal, load_source, lower_source
 from semadapt.mtypes.core import MTypeError, counterexample, is_subtype, make
-from semadapt.mtypes.lower import render
-from semadapt.mtypes.rules import tyop
-from semadapt.mtypes.core import RComp
-from semadapt.mtypes.lower import Lit
+from semadapt.mtypes.ir import render
+from semadapt.mtypes.c_to_rust.rules import tyop
+from semadapt.mtypes.c_to_rust.rtypes import RComp
+from semadapt.mtypes.ir import Lit
 from semadapt.types import C_INT, C_LONG, C_SIZE, CStruct
 
 EX = Path(__file__).resolve().parent.parent / "examples" / "mtypes"
@@ -153,7 +153,7 @@ def test_widening_keeps_the_cross_function_check():
 
 
 def test_relation_with_keyword_names():
-    from semadapt.mtypes.core import relation_formula
+    from semadapt.mtypes.c_to_rust.csem import relation_formula
     import z3
     f = relation_formula("in' == (in != 0) && p.x == 0xff", {"in": z3.Int("a"), "in'": z3.Int("b"),
                                                             "p.x": z3.Int("c")})
@@ -239,8 +239,8 @@ def test_local_headers_are_inlined(tmp_path):
 
 
 def test_header_functions_are_slots_and_public(tmp_path):
-    from semadapt.mtypes import load
-    from semadapt.mtypes.report import propose_prompt
+    from semadapt.mtypes.c_to_rust import load
+    from semadapt.mtypes.c_to_rust.report import propose_prompt
     # api.h declares the library; only.h declares a function defined nowhere in the sources;
     # bad.h is C++ and cannot be parsed, so it is left out (and reported)
     (tmp_path / "api.h").write_text("int lookup(unsigned idx);\nstatic int helper(int x) { return x; }\n")
@@ -281,7 +281,7 @@ def test_header_functions_are_slots_and_public(tmp_path):
 
 def test_second_definition_in_an_extra_header_is_dropped(tmp_path):
     """A slice copies functions of the original header: the sources' definition wins."""
-    from semadapt.mtypes import load
+    from semadapt.mtypes.c_to_rust import load
     (tmp_path / "migration.json").write_text('{"sources": ["slice/s.c"]}')
     (tmp_path / "slice").mkdir()
     (tmp_path / "c").mkdir()
@@ -465,7 +465,7 @@ def test_bug1_source_and_target_names_do_not_clash():
 
 def test_bug2_logical_not_has_c_precedence():
     import z3
-    from semadapt.mtypes.core import relation_formula
+    from semadapt.mtypes.c_to_rust.csem import relation_formula
     x, y = z3.Int("x"), z3.Int("y")
     s = z3.Solver()
     s.add(x == 2, relation_formula("y == (!x == 1)", {"x": x, "y": y}), y == 1)
@@ -474,7 +474,7 @@ def test_bug2_logical_not_has_c_precedence():
 
 def test_bug3_division_truncates_like_c():
     import z3
-    from semadapt.mtypes.core import relation_formula
+    from semadapt.mtypes.c_to_rust.csem import relation_formula
     x, y = z3.Int("x"), z3.Int("y")
     for rel, want in (("y == x / 2", -1), ("y == x % 2", -1)):
         s = z3.Solver()
@@ -491,7 +491,7 @@ def test_bug4_arrow_is_not_a_bracket():
 
 
 def test_bug5_wrappers_keep_their_names():
-    from semadapt.mtypes.core import compat, parse_rtype
+    from semadapt.mtypes.c_to_rust.rtypes import compat, parse_rtype
     assert str(parse_rtype("Arc<i32>")) == "Arc<i32>" and str(parse_rtype("Mutex<i32>")) == "Mutex<i32>"
     assert compat(parse_rtype("Arc<i32>"), parse_rtype("Rc<i32>")).reason
     assert compat(parse_rtype("Mutex<i32>"), parse_rtype("RefCell<i32>")).reason
@@ -499,7 +499,7 @@ def test_bug5_wrappers_keep_their_names():
 
 
 def test_bug6_nullable_raw_pointer_is_not_a_reference():
-    from semadapt.mtypes.core import compat, parse_rtype
+    from semadapt.mtypes.c_to_rust.rtypes import compat, parse_rtype
     assert compat(parse_rtype("*const i32"), parse_rtype("&i32")).reason
     assert compat(parse_rtype("NonNull<i32>"), parse_rtype("&i32")).reason is None
     src = "int get(const int *p) { return *p; }\nint use(const int *q) { if (q) return get(q); return 0; }"
@@ -512,7 +512,7 @@ def test_bug6_nullable_raw_pointer_is_not_a_reference():
 
 
 def test_lifetimes_do_not_matter_for_opaque_types():
-    from semadapt.mtypes.core import opaque_coerces
+    from semadapt.mtypes.c_to_rust.rtypes import opaque_coerces
     assert opaque_coerces("&'a Foo", "&Foo")
 
 
@@ -543,7 +543,7 @@ def test_floats_are_checked():
 
 
 def test_data_model_ilp32():
-    from semadapt.mtypes.core import set_target
+    from semadapt.mtypes.c_to_rust.csem import set_target
     src = "unsigned long len(unsigned long n) { return n; }\nunsigned get(unsigned long n) { return len(n); }"
     doc = {"functions": {"len": {"params": {"n": "usize"}, "ret": "usize"},
                          "get": {"params": {"n": "usize"}, "ret": "u32"}}}
@@ -567,7 +567,8 @@ def test_data_model_ilp32():
 
 def test_relation_ternary_and_bitwise():
     import z3
-    from semadapt.mtypes.core import MTypeError, relation_formula
+    from semadapt.mtypes.core import MTypeError
+    from semadapt.mtypes.c_to_rust.csem import relation_formula
     x, y = z3.Int("x"), z3.Int("y")
     env = {"x": x, "y": y}
     cases = [("y == (x < 0 ? -x : x)", -5, 5), ("y == ((x & 6) | 1)", 7, 7), ("y == ~x", 0, -1),
@@ -595,7 +596,8 @@ def test_undecided_subtyping_is_reported_not_rejected():
 
 def test_ieee_rounding_nan_infinity_in_relations():
     import z3
-    from semadapt.mtypes.core import counterexample, relation_formula, subtype_verdict
+    from semadapt.mtypes.core import counterexample, subtype_verdict
+    from semadapt.mtypes.c_to_rust.csem import relation_formula
     from semadapt.types import CFloat
     x = z3.FP("x", z3.Float64())
 
@@ -699,7 +701,7 @@ int init(void) { struct param P[1]; P->depth = 1; return P->depth; }
 
 
 def test_generic_struct_mapping_and_array_decay():
-    from semadapt.mtypes.core import compat, parse_rtype, same_struct
+    from semadapt.mtypes.c_to_rust.rtypes import compat, parse_rtype, same_struct
     assert same_struct("Buffer<T>", "Buffer<Node>") and not same_struct("Buffer<T>", "Node")
     # `f(P)` with C `T P[1]` and `f(T *p)`: Rust passes `&P[0]`
     c = compat(parse_rtype("[Param; 1]"), parse_rtype("&Param"))
@@ -720,7 +722,8 @@ def test_invalid_feedback_quotes_the_relation_grammar():
 
 
 def test_pinned_all_fixes_locals_too():
-    from semadapt.mtypes.rules import Slot, parse_proposal
+    from semadapt.mtypes.constraints import Slot
+    from semadapt.mtypes.c_to_rust.rules import parse_proposal
     src = "int f(int x) { int k = x; return k; }"
     fs = lower_source(src)
     doc = {"functions": {"f": {"params": {"x": "i32"}, "ret": "i32", "locals": {"k": "i32"}, "pinned": "all"}}}
@@ -783,7 +786,7 @@ def callbacks_doc(cmp="fn(i32, i32) -> i32", less_ret="i32", better_ret="i32"):
 
 
 def test_fn_pointer_types_parse_and_compare():
-    from semadapt.mtypes.core import compat, parse_rtype
+    from semadapt.mtypes.c_to_rust.rtypes import compat, parse_rtype
     assert str(parse_rtype("fn(a: i32, &'a [u8]) -> bool")) == "fn(i32, &[u8]) -> bool"
     assert str(parse_rtype('Option<unsafe extern "C" fn(*mut c_void)>')) == 'Option<unsafe extern "C" fn(*mut c_void)>'
     assert compat(parse_rtype("fn(i32) -> i32"), parse_rtype("fn(i32) -> i32")).reason is None
@@ -813,8 +816,8 @@ def test_function_values_and_indirect_calls_are_checked():
 
 
 def test_fn_type_slices_absorb_lengths_and_c_aliases_are_scalars():
-    from semadapt.mtypes.core import parse_rtype
-    from semadapt.mtypes.rules import _fn_mismatch, fn_align
+    from semadapt.mtypes.c_to_rust.rtypes import parse_rtype
+    from semadapt.mtypes.c_to_rust.rules import _fn_mismatch, fn_align
     from semadapt.types import CFunPtr
     fs = lower_source("void h(void (*f)(char *, unsigned long, unsigned *)) {}")
     cf = fs["h"].params[0][1]
@@ -833,7 +836,7 @@ def test_stubs_build_a_crate_that_compiles(tmp_path):
     import shutil
     if shutil.which("cargo") is None:
         pytest.skip("no cargo")
-    from semadapt.mtypes.stubs import build
+    from semadapt.mtypes.c_to_rust.stubs import build
     src = "struct node { int key; struct node *next; }; int first(struct node *n) { return n->key; }"
     doc = {"structs": {"node": {"rust": "Node", "fields": {"key": "i32", "next": "Option<Box<Node>>"}}},
            "functions": {"first": {"params": {"n": "&Node"}, "ret": "i32"}}}
@@ -857,7 +860,7 @@ def _lifetime_cores(src, doc):
 
 
 def test_lifetime_positions():
-    from semadapt.mtypes.lifetimes import positions
+    from semadapt.mtypes.c_to_rust.lifetimes import positions
     show = lambda t, sl=None: [str(p) for p in positions(t, sl or {})]
     assert show("&mut [u8]") == ["elided"] and show("&'a str") == ["'a"]
     assert show("Option<&'a mut Node>") == ["'a"] and show("Foo<'a, &'b u8>") == ["'a", "'b"]
@@ -927,7 +930,7 @@ def test_unsafe_types_are_errors_unless_pinned_or_allowed():
 # ------------------------------------------------------------------ review of the 100-project cores
 
 def test_box_into_rc_and_rc_clone():
-    from semadapt.mtypes.core import compat, parse_rtype as P
+    from semadapt.mtypes.c_to_rust.rtypes import compat, parse_rtype as P
     c = compat(P("Box<Node>"), P("Option<Rc<Node>>"))            # SlothLang `S->top = p`
     assert c.reason is None and any("Rc::from" in n for n in c.notes)
     c = compat(P("&Rc<RefCell<Obj>>"), P("Rc<RefCell<Obj>>"))     # worsp `obj = &memory_pool[i]`
@@ -964,9 +967,9 @@ def test_implicit_conversion_to_char_takes_the_destination_byte_type():
 
 
 def test_views_and_indexing_are_left_to_the_relation():
-    from semadapt.mtypes import _uses_refinements
+    from semadapt.mtypes.c_to_rust import _uses_refinements
     assert _uses_refinements({"functions": {"f": {"params": {"t": {"type": "&[u32]", "relation": "t' == t[0..n]"}}}}})
-    from semadapt.mtypes.relations import type_layer_doc
+    from semadapt.mtypes.c_to_rust.relations import type_layer_doc
     out, _ = type_layer_doc({"functions": {"f": {"params": {"t": {"type": "u8", "relation": "t' == buf[0]"}}}}})
     assert out["functions"]["f"]["params"]["t"] == "u8"
 
@@ -1102,7 +1105,7 @@ def test_opaque_statement_reads_only_what_its_text_names():
     """satc's `double *nw = NULL; nw = alloca(..);`: the opaque assignment overwrites nw and reads
     nothing it does not name, so the NULL is dead and constrains no type; a variable whose address
     an opaque statement takes (`f(&p)`) may be read later through the pointer, so its NULL is kept."""
-    from semadapt.mtypes.lower import dead_constant_stores
+    from semadapt.mtypes.c_to_rust.lower import dead_constant_stores
     src = ("#include <alloca.h>\n"
            "double first(void) { double *nw = NULL; nw = (double *) alloca(sizeof(double) * 2);"
            " nw[0] = 1.0; return nw[0]; }\n"
@@ -1211,7 +1214,7 @@ def test_generics_list_accepts_rust_spelling():
 
 def test_pointer_subtraction_keeps_its_sign():
     """`p - n`, `p--`, `p -= n` and `*--q->top` were lowered as additions."""
-    from semadapt.mtypes.lower import PtrArith
+    from semadapt.mtypes.ir import PtrArith
     src = ("int *back(int *p, unsigned n) { return p - n; }\nint *prev(int *p) { p--; return p; }\n"
            "int *minus(int *p, unsigned n) { p -= n; return p; }\nint *next(int *p) { p++; return p; }\n"
            "struct s { int *top; };\nint pop(struct s *st) { return *--st->top; }\n")
@@ -1261,7 +1264,7 @@ def test_constant_tables_are_read_as_their_element_type():
     its element type (u8), not an opaque statement; the C front end records the N-D table with its
     dimensions and leaves `tables` and `mutable_globals` as they were."""
     from semadapt.cfront import parse_c
-    from semadapt.mtypes.lower import Opaque, TableRead
+    from semadapt.mtypes.ir import Opaque, TableRead
     src = ("#include <stdint.h>\n"
            "static const uint8_t sigma[2][3] = {{1, 2, 3}, {4, 5}};\n"
            "static const uint8_t iv[4] = {7, 8, 9, 10};\n"
@@ -1281,7 +1284,7 @@ def test_constant_tables_are_read_as_their_element_type():
 def test_float_compound_assignment_is_lowered():
     """`f[i].y -= m * 9.81`, `c[0] += a[k] * b[k]` and `s += a[i]` on doubles were opaque (only integer
     compound assignments were lowered); a shift of a float stays outside (C has none)."""
-    from semadapt.mtypes.lower import Opaque, Prim
+    from semadapt.mtypes.ir import Opaque, Prim
     src = ("struct vec { double x; double y; };\n"
            "void gravity(struct vec *f, double m, int n) { for (int i = 0; i < n; i++) f[i].y -= m * 9.81; }\n"
            "void mac(double *c, double *a, double *b, int n) { for (int k = 0; k < n; k++) c[0] += a[k] * b[k]; }\n"
@@ -1294,7 +1297,7 @@ def test_float_compound_assignment_is_lowered():
 def test_unsized_coercion_to_dyn_any_only():
     """dict's allocator: `free(void *)` as `fn(Box<dyn Any>)` takes a `Box<Dict>` (an unsized coercion,
     valid Rust); other traits are not checked, and only behind a pointer."""
-    from semadapt.mtypes.core import compat, parse_rtype
+    from semadapt.mtypes.c_to_rust.rtypes import compat, parse_rtype
     ok = lambda a, b: compat(parse_rtype(a), parse_rtype(b)).reason is None
     assert ok("Box<Dict>", "Box<dyn std::any::Any>") and ok("&mut Dict", "&mut dyn Any")
     assert not ok("Box<Dict>", "Box<dyn Display>")      # a trait the checker cannot check
@@ -1303,7 +1306,7 @@ def test_unsized_coercion_to_dyn_any_only():
 
 
 def test_relation_syntax_casts_address_of_and_pointer_difference():
-    from semadapt.mtypes.relations import parse, show
+    from semadapt.mtypes.c_to_rust.relations import parse, show
     assert show(parse("ch' == (unsigned char)ch")) == "(ch' == (unsigned char)ch)"
     assert show(parse("p' == &a[i]")) == "(p' == &(a[i]))"
     assert show(parse("top' == top - pool")) == "(top' == (top - pool))"

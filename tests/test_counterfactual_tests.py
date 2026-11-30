@@ -8,7 +8,7 @@ import pytest
 from semadapt.counterfactual_tests.crate import build_with_tests
 from semadapt.counterfactual_tests.record import CGen, HEADER, Shapes, calls, definition, mask, observations
 from semadapt.counterfactual_tests.transport import Untransportable, render_test, rust_str
-from semadapt.mtypes import check_proposal, lower_source
+from semadapt.mtypes.c_to_rust import check_proposal, lower_source
 
 LIB = r"""
 #include <stddef.h>

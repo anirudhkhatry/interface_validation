@@ -17,7 +17,7 @@ import re
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from semadapt.mtypes import check_proposal, load, lower_source
+from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
 from semadapt.mtypes.artifacts import check_record
 from semadapt.mtypes.report import lowered_text
 

@@ -1,5 +1,5 @@
 """The structured record of one check (`round<k>.check.json` of eval/mtypes_llm/run.py): what was
-proposed, every constraint the C generated with its verdict, the cores, and the checker version — the text report as data.
+proposed, every constraint the source generated with its verdict, the cores, and the checker version — the text report as data.
 
     check_record(funcs, doc, res, pr, gen) -> dict
     checker_version() -> {"commit", "dirty", "hash"}
@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 from .report import _side, _ty, explain, label, representation_groups, slot_name, source_loc
-from .rules import Derived, LitRef, NullRef, Slot, root_of
+from .constraints import Derived, LitRef, NullRef, Slot, root_of
 from .smt import constraint_verdicts, type_of, witness
 
 PKG = Path(__file__).resolve().parent
@@ -19,10 +19,10 @@ PKG = Path(__file__).resolve().parent
 
 def checker_version() -> dict:
     """The git commit, whether the checker's files differ from it, and a hash of their contents
-    (semadapt/mtypes/*.py): two runs with the same hash ran the same checker."""
+    (semadapt/mtypes/**/*.py): two runs with the same hash ran the same checker."""
     h = hashlib.sha256()
-    for p in sorted(PKG.glob("*.py")):
-        h.update(p.name.encode() + b"\0" + p.read_bytes())
+    for p in sorted(PKG.rglob("*.py")):
+        h.update(str(p.relative_to(PKG)).encode() + b"\0" + p.read_bytes())
 
     def git(*a):
         r = subprocess.run(["git", *a], cwd=PKG, capture_output=True, text=True)

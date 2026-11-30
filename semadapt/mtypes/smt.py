@@ -15,10 +15,8 @@ from dataclasses import dataclass, field
 
 import z3
 
-from .core import (MigType, Side, c_convert, compat, concrete_bounds, counterexample,
-                   shape_mismatch, src_leaves, subtype_formula, subtype_verdict)
-from .rules import (Addr, Constraint, Derived, ElemAddr, Generated, LitRef, Proj, Proposal, Slot,
-                    root_of, type_of_ref)
+from .constraints import Addr, Constraint, Derived, ElemAddr, Generated, LitRef, Proj, Proposal, Slot, root_of, type_of_ref
+from .core import LANG, MigType, Side, concrete_bounds, counterexample, shape_mismatch, subtype_formula
 
 
 @dataclass
@@ -88,14 +86,14 @@ class _Encoder:
 
     def constraint(self, c: Constraint):
         self.n += 1
-        if c.const is not None and c.rule in ("Lifetime", "Op"):
-            # decided by the shapes of the slots it names (the result and the parameter it borrows
-            # from; the operands of an operator Rust does not have), so a core names every one
-            shapes = [self.sym(r)[0] for r in (c.lhs, c.rhs) + tuple(c.more) if r is not None]
-            return z3.Implies(z3.And(*shapes), z3.BoolVal(c.const))
-        if c.const is not None:          # Use / Mut / Null: decided by the shape of one type
-            r = c.rhs if c.rule == "Null" else c.lhs
-            shape, _ = self.sym(r)
+        if c.const is not None:
+            # decided by the shapes of the types it names: all of them (a tuple), so a core names
+            # every one, or one type (LANG.decided_by)
+            d = LANG.decided_by(c)
+            if isinstance(d, tuple):
+                shapes = [self.sym(r)[0] for r in d]
+                return z3.Implies(z3.And(*shapes), z3.BoolVal(c.const))
+            shape, _ = self.sym(d)
             return z3.Implies(shape, z3.BoolVal(c.const))
         tb = type_of(c.rhs, self.pr, self.gen)
         sb, bb = self.sym(c.rhs)
@@ -108,9 +106,9 @@ class _Encoder:
 
 def lit_formula(lit: LitRef, t: MigType, bounds: list):
     """The literal (converted to t's source type) is allowed by t: ∃x′. ⟦t⟧(lit, x′)."""
-    if len(t.src) != 1 or len(src_leaves(*t.src[0])) != 1:
+    if len(t.src) != 1 or len(LANG.src_leaves(*t.src[0])) != 1:
         return z3.BoolVal(False)
-    x = c_convert(z3.IntVal(lit.value), lit.ctype, t.src[0][1])
+    x = LANG.convert(z3.IntVal(lit.value), lit.ctype, t.src[0][1])
     ys = [z3.Int(f"lit!{n}") for n, _ in t.tgt]
     body = Side(t, [x], ys, bounds).holds()
     return z3.Exists(ys, body) if ys else body
@@ -175,10 +173,9 @@ def _minimise(s: z3.Solver, core: list) -> list:
 
 
 def witness(c: Constraint, pr: Proposal, gen: Generated):
-    if c.rule in ("Use", "Mut", "Own", "Lifetime", "Op"):
-        return c.why
-    if c.rule == "Null":
-        return f"NULL does not fit {type_of(c.rhs, pr, gen).tgt_text}: make it an Option"
+    special, w = LANG.special_witness(c, pr, gen)
+    if special:
+        return w
     tb = type_of(c.rhs, pr, gen)
     if isinstance(c.lhs, LitRef):
         return {"value": c.lhs.value}
@@ -225,19 +222,9 @@ def check(pr: Proposal, gen: Generated, timeout_ms: int = 20000) -> CheckResult:
         if not cons:
             break
     res = CheckResult(status, cores)
-    res.soft = check_soft(pr, gen)
+    res.soft = LANG.check_soft(pr, gen)
     for c in gen.hard:
-        if c.rule == "Op":
-            continue                     # names operand types, not a flow between them
-        ta, tb = type_of(c.lhs, pr, gen), type_of(c.rhs, pr, gen)
-        if ta is not None and tb is not None and ta.structural and tb.structural:
-            res.conversions += [(c, n) for n in compat(ta.tree, tb.tree).notes]
-        elif (ta is not None and tb is not None and ta.identity and tb.identity and len(ta.tgt) == 1
-              and len(tb.tgt) == 1 and (ta.tgt[0][1].scalar or ta.tgt[0][1].float)
-              and (tb.tgt[0][1].scalar or tb.tgt[0][1].float)
-              and ta.tgt[0][1].text != tb.tgt[0][1].text):
-            # the values fit (the note's semantic subtyping), but rustc needs the conversion
-            res.conversions.append((c, f"`{ta.tgt[0][1].text} as {tb.tgt[0][1].text}`"))
+        res.conversions += [(c, n) for n in LANG.conversions(c, pr, gen)]
     return res
 
 
@@ -261,55 +248,3 @@ def constraint_verdicts(pr: Proposal, gen: Generated, timeout_ms: int = 5000) ->
     return out
 
 
-def check_soft(pr: Proposal, gen: Generated) -> list:
-    out = []
-    for c in gen.soft:
-        if c.rule == "Note":
-            out.append(SoftResult(c, True, c.why))
-            continue
-        if c.rule in ("Nullable", "External", "Overflow"):
-            out.append(SoftResult(c, c.const, c.why))
-            continue
-        if c.rule == "Index":
-            fi = c.tyop[1]
-            ok = getattr(fi, "text", "usize") == "usize"
-            out.append(SoftResult(c, ok, "" if ok else f"{c.why}: Rust indexes with usize (`as usize`)"))
-            continue
-        op, fy, fz, res = c.tyop
-        if c.rule == "Conv":
-            frm = getattr(fy, "text", None)
-            note = (f"C converts implicitly here; the Rust code needs `{frm} as {res.text}`"
-                    if frm is not None and frm != res.text else "")
-            tb = type_of(c.rhs, pr, gen) if c.rhs is not None else None
-            if tb is not None and subtype_verdict(c.result, tb) is False:
-                cx = shape_mismatch(c.result, tb) or counterexample(c.result, tb)
-                out.append(SoftResult(c, False, f"{note}, but {c.result} does not fit {tb} ({_fmt_cx(cx)})"))
-            else:
-                out.append(SoftResult(c, True, note))
-            continue
-        if res is None:
-            ops = ", ".join(str(getattr(a, "text", a)) for a in (fy, fz) if a is not None)
-            out.append(SoftResult(c, False, f"Rust has no `{op}` on ({ops})"))
-            continue
-        tb = type_of(c.rhs, pr, gen) if c.rhs is not None else None
-        if tb is None or c.result is None:
-            out.append(SoftResult(c, True))
-            continue
-        v = subtype_verdict(c.result, tb)
-        if v is None:
-            out.append(SoftResult(c, True, "undecided: the solver could not decide this (non-linear or "
-                                           "quantified relation) — check it by hand"))
-        elif v:
-            out.append(SoftResult(c, True))
-        else:
-            cx = shape_mismatch(c.result, tb) or counterexample(c.result, tb)
-            out.append(SoftResult(c, False, f"the result {c.result} does not fit {tb} ({_fmt_cx(cx)})"))
-    return out
-
-
-def _fmt_cx(cx) -> str:
-    if isinstance(cx, str):
-        return cx
-    if not cx:
-        return "no witness"
-    return ", ".join(f"{k} = {v}" for k, v in cx.items())

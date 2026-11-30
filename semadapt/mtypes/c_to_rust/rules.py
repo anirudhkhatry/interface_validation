@@ -21,128 +21,23 @@ C structs are mapped once, program-wide (docs/mtypes_notes/design-pointers.md):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import StrEnum
+from dataclasses import dataclass
 
-from ..cfront import arith_conv
-from ..types import C_INT, CFloat, CFunPtr, CInt, CPtr, CStruct, CVoid
-from .core import (_RINTS, TK, MigType, MTypeError, RComp, T, c_bits, ceil, default_rust,
-                   make, mutable, nominals, nullable, parse_rtype, pointer_bits, rint_bits, rust_struct_name,
-                   same_struct, value_set, value_set_within)
+from ...cfront import arith_conv
+from ...types import C_INT, CFloat, CFunPtr, CInt, CPtr, CStruct, CVoid
+from .rtypes import _RINTS, TK, RComp, T, mutable, nullable, parse_rtype, rint_bits, rust_struct_name, same_struct
+from ..core import MigType, MTypeError, ceil, make
+from .csem import c_bits, pointer_bits
+from .pairing import default_rust, nominals, value_set, value_set_within
 from . import lifetimes
 from .generics import declared as generic_params
 from .generics import instance_binding, malformed, mentions, substitute, type_params, unify
-from .lower import (AddrOf, Assign, Call, Cast, Free, FunRef, ICall, If, LFunction, Lit, Load, Null, Opaque,
-                    Prim, PtrArith, Return, Store, Str, StructLit, TableRead, Var, While, dead_constant_stores,
-                    relevant_vars)
+from ..ir import AddrOf, Assign, Call, Cast, Free, FunRef, ICall, If, LFunction, Lit, Load, Null, Opaque, Prim, PtrArith, Return, Store, Str, StructLit, TableRead, Var, While, relevant_vars
+from .lower import dead_constant_stores
+from ..constraints import Addr, Constraint, Derived, ElemAddr, Generated, LitRef, NullRef, Proj, Proposal, SK, Slot, Unchecked, root_of, type_of_ref
 
 
 # ------------------------------------------------------------------ type references
-
-
-class SK(StrEnum):
-    """The kind of a slot (`Slot.kind`)."""
-    PARAM = "param"     # a positional parameter
-    SIG = "sig"         # a non-positional parameter tuple
-    RET = "ret"
-    LOCAL = "local"
-    FIELD = "field"     # a struct field (`func` is the struct's tag)
-
-
-@dataclass(frozen=True)
-class Slot:
-    """A proposed type: kind is an `SK`."""
-    func: str
-    kind: SK
-    name: str = ""
-
-    def __post_init__(self):
-        object.__setattr__(self, "kind", SK(self.kind))
-
-    @property
-    def label(self) -> str:
-        if self.kind == SK.FIELD:
-            return f"field {self.name} of struct {self.func}"
-        if self.kind == SK.PARAM:
-            return f"Γ({self.name}) in {self.func} (parameter)"
-        if self.kind == SK.SIG:
-            return f"τin({self.func})"
-        if self.kind == SK.RET:
-            return f"τout({self.func})"
-        return f"Γ({self.name}) in {self.func}"
-
-
-@dataclass(frozen=True)
-class Derived:
-    """The type of a temporary, computed from its definition (never proposed)."""
-    func: str
-    name: str
-    text: str            # the C expression it holds
-
-    @property
-    def label(self) -> str:
-        return f"Γ({self.name}) in {self.func} (derived: {self.text})"
-
-
-@dataclass(frozen=True)
-class LitRef:
-    value: int
-    ctype: CInt
-
-    @property
-    def label(self) -> str:
-        return f"literal {self.value}"
-
-
-@dataclass(frozen=True)
-class Proj:
-    """A part of a value of structural type: the elements / referent / Some value of `root` at
-    tree path `path` (sharing the root's leaves in the SMT encoding)."""
-    root: object          # Slot | Derived
-    path: tuple
-    mt: MigType
-    what: str             # "elements of a"
-
-    @property
-    def label(self) -> str:
-        return f"the {self.what}"
-
-
-@dataclass(frozen=True)
-class Addr:
-    """`&x`: a mutable reference to x's value (same leaves as x)."""
-    inner: object
-    mt: MigType
-
-    @property
-    def label(self) -> str:
-        return f"&({self.inner.label})"
-
-
-@dataclass(frozen=True)
-class ElemAddr:
-    """`&a[i]`: in C both a pointer to one element and the rest of the array; which one the Rust
-    code means is decided where it is used (a `&T` parameter: the element; `&[T]`: a sub-slice)."""
-    elem: object          # Addr of the element projection (or None)
-    sub: object           # the array's own reference (a sub-slice has its type)
-    offset: "int | None" = None   # a constant index: the sub-array's length is known
-
-    @property
-    def label(self) -> str:
-        return f"&(element of {getattr(self.sub, 'label', '?')})"
-
-
-@dataclass(frozen=True)
-class NullRef:
-    @property
-    def label(self) -> str:
-        return "NULL"
-
-
-def root_of(r):
-    while isinstance(r, (Proj, Addr, ElemAddr)):
-        r = r.root if isinstance(r, Proj) else r.inner if isinstance(r, Addr) else r.sub
-    return r
 
 
 def _resolve(r, want: "MigType | None", pr=None, g=None):
@@ -185,40 +80,6 @@ def _as_slice(r, pr, g, offset=None, want_n=None):
     if len(mt_.leaves()) != len(t.leaves()):
         return r
     return Proj(root, path, mt_, f"sub-slice of {getattr(r, 'what', getattr(r, 'name', 'it'))}")
-
-
-@dataclass
-class Proposal:
-    types: dict                 # Slot -> MigType
-    positional: dict            # func -> bool
-    param_order: dict           # func -> [C parameter names]
-    errors: list = field(default_factory=list)
-    warnings: list = field(default_factory=list)
-    struct_rust: dict = field(default_factory=dict)   # C struct key -> Rust struct name
-    fixed: set = field(default_factory=set)           # slots of pinned (externally fixed) signatures
-    refined: set = field(default_factory=set)         # slots with a relation: their flows are not checked (opaque)
-    groups: dict = field(default_factory=dict)        # func -> {C param: (group name, Rust type)} (not checked)
-    unsafe: list = field(default_factory=list)        # slots whose type is not safe Rust (raw pointers, c_void)
-    unsafe_free: list = field(default_factory=list)   # those the proposal may change (not pinned)
-    field_len: dict = field(default_factory=dict)     # (struct, field) -> the sequence field it is the length of
-    struct_lts: dict = field(default_factory=dict)    # C struct tag -> lifetimes its Rust mapping declares
-    absorbed: dict = field(default_factory=dict)      # func -> {C param: slice param it is the length of}
-    generics: dict = field(default_factory=dict)      # func -> its type parameters ("generics": ["T"])
-    struct_generics: dict = field(default_factory=dict)  # C struct tag -> type parameters of its mapping
-    size_of: dict = field(default_factory=dict)       # func -> {C param: type parameter it is the size of}
-    field_size_of: dict = field(default_factory=dict) # (struct, field) -> type parameter it is the size of
-
-    def sigma_in(self, f: str, i: int) -> Slot | None:
-        if not self.positional.get(f):
-            return None
-        n = self.param_order[f][i]
-        if n in self.groups.get(f, {}):
-            return None                     # a group member: the group's relation, not checked
-        return Slot(f, SK.PARAM, n)
-
-    def tau_out(self, f: str) -> Slot | None:
-        s = Slot(f, SK.RET)
-        return s if s in self.types else None
 
 
 def _identity_relation(src: tuple, rel) -> bool:
@@ -599,7 +460,7 @@ def _scalar_alias(rt: T) -> T:
 def _value_fit(ct, rt: T, into_rust: bool) -> str | None:
     """A C value of type ct and a Rust value of type rt across a function-pointer call: every C value
     has a Rust value (into_rust: a C argument) or every Rust value has a C value (a Rust result)."""
-    from .core import c_bounds
+    from .csem import c_bounds
     rt = _scalar_alias(rt)
     if isinstance(ct, CInt):
         if rt.kind != TK.SCALAR:
@@ -730,42 +591,6 @@ class PlaceNote:
     violation: bool = False
 
 
-@dataclass
-class Constraint:
-    label: str            # H1, S1, ...
-    hard: bool
-    rule: str             # Copy, Call, Call', Prim, Return
-    func: str
-    stmt: str             # the lowered statement
-    text: str             # the C it came from
-    line: int
-    lhs: object = None    # Slot | Derived | LitRef  (left of <:)
-    rhs: object = None    # Slot | Derived
-    what: str = ""        # e.g. "argument 1 of next"
-    tyop: tuple | None = None   # Prim: (op, operand types, result or None)
-    result: MigType | None = None   # Prim: ⌈T′⌉_T
-    const: bool | None = None   # Use / Mut / Null: the verdict, decided by the shape of a type
-    why: str = ""               # Use / Mut / Note / Index / Nullable: the explanation
-    more: tuple = ()            # Lifetime: further slots the verdict depends on (every borrowed parameter)
-
-
-@dataclass
-class Unchecked:
-    func: str
-    line: int
-    text: str
-    why: str
-
-
-@dataclass
-class Generated:
-    hard: list
-    soft: list
-    derived: dict          # Derived -> MigType
-    unchecked: list
-    opaque: list           # [(func, Opaque)]
-
-
 class _FunctionRules:
     """The typing rules over one function's lowered body (note §2): `walk` visits the statements in
     order and adds their constraints through `_Rules.add`. The fields set in `__init__` are the
@@ -880,7 +705,7 @@ class _FunctionRules:
                 return None, notes, f"{name} is {t.tgt_text}, which cannot be indexed or dereferenced", None
             part = MigType(((name, ctype),), ((name + "'", RComp(str(cur))),), None, str(cur))
             if isinstance(root, Slot) or isinstance(root, Derived):
-                from .core import leaf_label
+                from .rtypes import leaf_label
                 return Proj(root, path, part, f"{leaf_label(path)} of {name}"), notes, None, through
             return None, notes, None, through
         # a field
@@ -1676,7 +1501,7 @@ class _FunctionRules:
                 for leaf_c, comp, where in _scalar_positions(t, ct):
                     full = ceil(RComp(default_rust(leaf_c)), leaf_c, n)
                     part = MigType(((n, leaf_c),), ((n + "'", comp),), None, comp.text)
-                    from .core import counterexample, subtype_verdict
+                    from ..core import counterexample, subtype_verdict
                     if subtype_verdict(full, part) is False:
                         cx = counterexample(full, part)
                         held = (f"{comp.text} cannot hold e.g. {next(iter(cx.values()), '?')}" if cx
@@ -1781,7 +1606,7 @@ def _owned(t: T) -> bool:
 
 def _scalar_positions(t: MigType, ctype):
     """(C leaf type, Rust scalar, words) for the scalar positions of a parameter's type."""
-    from .core import leaf_label
+    from .rtypes import leaf_label
     if t.identity and len(t.tgt) == 1 and (t.tgt[0][1].scalar or t.tgt[0][1].float) \
             and isinstance(ctype, (CInt, CFloat)) and not _bytes_pair(ctype, t.tgt[0][1]):
         yield ctype, t.tgt[0][1], "the argument"
@@ -1924,18 +1749,6 @@ def _null_tested(lf: LFunction) -> set:
         if isinstance(s, (If, While)) and isinstance(s.cond, Var) and isinstance(lf.ctypes.get(s.cond.name), CPtr):
             out.add(s.cond.name)
     return out
-
-
-def type_of_ref(r, pr: Proposal, g: "Generated") -> MigType | None:
-    if isinstance(r, ElemAddr):
-        return type_of_ref(r.elem if r.elem is not None else r.sub, pr, g)
-    if isinstance(r, Slot):
-        return pr.types.get(r)
-    if isinstance(r, Derived):
-        return g.derived.get(r)
-    if isinstance(r, (Proj, Addr)):
-        return r.mt
-    return None
 
 
 def _structural(r, pr, g) -> bool:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 
-from .core import TK, parse_rtype
+from .rtypes import TK, parse_rtype
 
 _VAR = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 

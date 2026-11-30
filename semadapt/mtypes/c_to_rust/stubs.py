@@ -1,6 +1,6 @@
 """Build an accepted proposal's Rust interface as a crate and check that it compiles.
 
-    python3 -m semadapt.mtypes stubs SRC PROPOSAL.json --out DIR
+    python3 -m semadapt.mtypes.c_to_rust stubs SRC PROPOSAL.json --out DIR
 
 writes DIR/Cargo.toml and DIR/src/lib.rs and runs `cargo check` on it:
   - every struct mapping of the proposal as `pub struct Rust { pub field: T, ... }` (the proposed field

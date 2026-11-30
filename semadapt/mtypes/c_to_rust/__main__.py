@@ -1,10 +1,10 @@
 """Migration-type checking without an LLM in the loop: the proposals are written by hand (or by an
 oracle outside this tool) and each round is checked here.
 
-    python3 -m semadapt.mtypes lower  SRC [--functions f,g]      # the small-language bodies
-    python3 -m semadapt.mtypes prompt SRC [--functions f,g]      # the propose prompt for the oracle
-    python3 -m semadapt.mtypes check  SRC PROPOSAL.json [--rustc] [--functions f,g] [--out DIR]
-    python3 -m semadapt.mtypes stubs  SRC PROPOSAL.json --out DIR  # the interface as a crate, cargo check
+    python3 -m semadapt.mtypes.c_to_rust lower  SRC [--functions f,g]      # the small-language bodies
+    python3 -m semadapt.mtypes.c_to_rust prompt SRC [--functions f,g]      # the propose prompt for the oracle
+    python3 -m semadapt.mtypes.c_to_rust check  SRC PROPOSAL.json [--rustc] [--functions f,g] [--out DIR]
+    python3 -m semadapt.mtypes.c_to_rust stubs  SRC PROPOSAL.json --out DIR  # the interface as a crate, cargo check
 
 SRC is a .c file or a project directory. `check` prints the constraints, the verdict, the minimal
 cores with counterexamples, the soft constraints, unchecked calls and (when accepted) the Rust
@@ -20,7 +20,8 @@ import sys
 from pathlib import Path
 
 from . import check_proposal, load, lower_source
-from .report import lowered_text, propose_prompt, repair_prompt
+from ..report import lowered_text, repair_prompt
+from .report import propose_prompt
 
 
 def main(argv=None) -> int:
@@ -36,7 +37,7 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-unsafe", action="store_true",
                     help="raw pointers / c_void / libc types are only listed (default: they make a proposal invalid)")
     a = ap.parse_args(argv)
-    from .core import set_target
+    from .csem import set_target
     set_target(a.target)
     source = load(a.source)
     names = a.functions.split(",") if a.functions else None

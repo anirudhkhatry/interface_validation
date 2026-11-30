@@ -20,7 +20,7 @@ Besides the type rules, two Rust rules: **If-Let** (inside `if (p != NULL)`, a r
 value, as `if let Some(p) = p`) and **Null-Live** (a NULL that no read sees constrains nothing, Rust's
 deferred `let p;`).
 
-    PYTHONPATH=. python3 -m semadapt.mtypes check <project dir or .c> <proposal.json>
+    PYTHONPATH=. python3 -m semadapt.mtypes.c_to_rust check <project dir or .c> <proposal.json>
 
 ## The repair loop (`eval/mtypes_llm/run.py`)
 

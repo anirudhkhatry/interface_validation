@@ -3,8 +3,8 @@
 as a `Conv` obligation, and writes through a parameter the function frees on every path."""
 import z3
 
-from semadapt.mtypes import check_proposal, load, lower_source
-from semadapt.mtypes.core import relation_formula
+from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
+from semadapt.mtypes.c_to_rust.csem import relation_formula
 
 
 def check(tmp_path, src, doc):

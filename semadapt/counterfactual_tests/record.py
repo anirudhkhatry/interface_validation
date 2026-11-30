@@ -24,7 +24,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from ..mtypes.core import parse_rtype
+from ..mtypes.c_to_rust.rtypes import parse_rtype
 from ..types import CFloat, CFunPtr, CInt, CPtr, CStruct, CVoid
 
 PREFIX = "@@RMT "                # a call begins: {"f": .., "pre": {..}}

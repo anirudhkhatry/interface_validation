@@ -45,8 +45,8 @@ from pathlib import Path
 
 from semadapt.llm import LLMConfig, Request, Response, make_client
 from semadapt.llm.core import Backend, Cache, Client
-from semadapt.mtypes import check_proposal, load, lower_source
-from semadapt.mtypes.report import rust_signature
+from semadapt.mtypes.c_to_rust import check_proposal, load, lower_source
+from semadapt.mtypes.c_to_rust.report import rust_signature
 
 from . import mutants as M
 from . import record
