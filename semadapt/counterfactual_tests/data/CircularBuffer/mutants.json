@@ -1,0 +1,520 @@
+{
+ "project": "CircularBuffer",
+ "baseline": "CircularBuffer",
+ "cbench": "CircularBuffer",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "CircularBufferCreate",
+   "reachable_via": "new (observed through push / read / get_capacity)",
+   "fault_class": "alloc_size",
+   "semantic_change": "When a buffer of capacity N is constructed, the backing byte storage is allocated with room for only N-1 bytes, while the capacity recorded in the buffer (and reported to callers) stays N. Every index computation elsewhere still treats N as the number of usable slots, so as soon as data occupies the highest slot (index N-1) the write or read touches storage that was never allocated. The difference is visible only once a buffer is filled to its full stated capacity; for any smaller occupancy nothing changes.",
+   "observable_effect": "Filling a buffer completely (pushing capacity-many bytes, or pushing enough to wrap into the last slot) writes one byte past the end of the allocated storage: memory corruption in C, an out-of-bounds index panic in a bounds-checked port. Capacity queries still report the requested size, so the inconsistency is only detected at the boundary.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -21,7 +21,7 @@\n \n extern CircularBuffer CircularBufferCreate(size_t size)\n {\n-    size_t totalSize = sizeof(struct s_circularBuffer) + size;\n+    size_t totalSize = sizeof(struct s_circularBuffer) + size - 1;\n     void *p = malloc(totalSize);\n     CircularBuffer buffer = (CircularBuffer)p;\n     buffer->buffer = p + sizeof(struct s_circularBuffer);\n"
+  },
+  {
+   "id": "m02",
+   "function": "CircularBufferGetCapacity",
+   "reachable_via": "get_capacity",
+   "fault_class": "spec_misread",
+   "semantic_change": "The capacity query is reinterpreted as 'remaining free space' rather than 'total storage size'. It now returns the total size minus the number of bytes currently stored, so it only agrees with the true capacity while the buffer is empty and reports 0 when the buffer is full. The separate total-size query is unchanged, so the two accessors now disagree once any data is present.",
+   "observable_effect": "After pushing k bytes into a buffer of capacity N, the capacity accessor returns N-k instead of N; on a full buffer it returns 0. The size accessor still returns N, so the two values diverge.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -48,7 +48,7 @@\n \n size_t CircularBufferGetCapacity(CircularBuffer cBuf) {\n     \n-    return cBuf->size;\n+    return cBuf->size - cBuf->dataSize;\n }\n \n size_t CircularBufferGetSize(CircularBuffer cBuf)\n"
+  },
+  {
+   "id": "m03",
+   "function": "CircularBufferReset",
+   "reachable_via": "new, reset (observed through push / pop / get_data_size)",
+   "fault_class": "invariant",
+   "semantic_change": "Resetting (which also happens at construction) puts the buffer into the state 'head = 0, tail = 0, stored bytes = 0' instead of the distinct 'nothing has ever been written' state that the push logic expects. Because a push appends starting at the position immediately after the tail, the very first push after a reset begins writing at index 1 and leaves index 0 untouched, yet the stored-byte count is then computed as the inclusive span from head 0 to the new tail. Every fresh or reset buffer therefore behaves as if one phantom byte were already present at the front.",
+   "observable_effect": "Create (or reset) a buffer and push 3 bytes: the reported data size is 4, and popping returns 4 bytes whose first byte is uninitialised garbage followed by the 3 pushed bytes. Wrapping and fullness are reached one byte early for the rest of that buffer's life.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -41,8 +41,8 @@\n \n void CircularBufferReset(CircularBuffer cBuf)\n {\n-    cBuf->headOffset = -1;\n-    cBuf->tailOffset = -1;\n+    cBuf->headOffset = 0;\n+    cBuf->tailOffset = 0;\n     cBuf->dataSize = 0;\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "CircularBufferPush",
+   "reachable_via": "push (observed through pop / read / get_data_size)",
+   "fault_class": "spec_misread",
+   "semantic_change": "When a single push supplies more bytes than the buffer can hold, the truncation keeps the wrong end of the input: instead of discarding the leading excess and storing the LAST capacity-many bytes (so the buffer ends up holding the newest data), it stores the FIRST capacity-many bytes and silently drops the tail of the input. The reported data size is the same (capacity) in both cases; only the contents differ.",
+   "observable_effect": "Pushing the 7-byte input 'ABCDEFG' into a buffer of capacity 4 leaves 'ABCD' instead of 'DEFG'; a subsequent pop/read returns the beginning of the oversized input rather than its most recent bytes.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -71,9 +71,8 @@\n     \n     if(writableLen > cBuf->size)//in case of size overflow\n     {\n-        size_t overFlowLen = writableLen - cBuf->size;\n         writableLen = cBuf->size;\n-        pSrc = src + overFlowLen;\n+        pSrc = src;\n     }\n     \n     \n"
+  },
+  {
+   "id": "m05",
+   "function": "CircularBufferPush",
+   "reachable_via": "push (observed through get_data_size / pop / read)",
+   "fault_class": "boundary",
+   "semantic_change": "After a push, the stored-byte count for the case where the live data wraps around the end of the storage is computed with the tail position treated as exclusive, while the non-wrapping case still counts it inclusively. The result is that whenever the data spans the wrap point (head index greater than tail index) the buffer reports one byte fewer than it actually holds, and that last-written byte becomes unreachable.",
+   "observable_effect": "Drive the buffer into a wrapped layout (e.g. capacity 5: push 4, pop 3, push 3). The reported data size is 3 instead of 4, and a pop returns only 3 bytes, omitting the most recently written byte; the non-wrapped cases stay correct, so only wrapped states are wrong.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -124,7 +124,7 @@\n         if(cBuf->tailOffset >= cBuf->headOffset)\n             cBuf->dataSize = cBuf->tailOffset - cBuf->headOffset + 1;\n         else\n-            cBuf->dataSize = cBuf->size - (cBuf->headOffset - cBuf->tailOffset - 1);\n+            cBuf->dataSize = cBuf->size - (cBuf->headOffset - cBuf->tailOffset);\n     }\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "CircularBufferPush",
+   "reachable_via": "push (observed through get_data_size / pop)",
+   "fault_class": "memory_bound",
+   "semantic_change": "The test that decides whether the incoming data fits without wrapping now also accepts the case where the data would end exactly one position past the last storage slot. In that exact-boundary situation the push takes the contiguous path and copies the whole block starting just after the tail, running one byte beyond the end of the storage instead of splitting the copy into an end fragment and a wrapped fragment.",
+   "observable_effect": "With capacity 4: push 1 byte, then push 4 bytes. The second push writes 4 bytes starting at index 1, i.e. one byte past the storage end (corruption in C, out-of-bounds panic in a bounds-checked port), and the reported data size becomes 5, larger than the capacity.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -79,7 +79,7 @@\n     \n     bool resetHead = false;\n     //in case the circle buffer won't be full after adding the data\n-    if(cBuf->tailOffset+writableLen < cBuf->size)\n+    if(cBuf->tailOffset+writableLen <= cBuf->size)\n     {\n         memcpy(&cBuf->buffer[cBuf->tailOffset + 1], pSrc, writableLen);\n         \n"
+  },
+  {
+   "id": "m07",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "pop, read, inter_read (observed through the returned length, the output bytes and get_data_size)",
+   "fault_class": "spec_misread",
+   "semantic_change": "The requested read length is clamped against the buffer's total capacity instead of against the number of bytes actually stored. A request larger than the stored data therefore transfers up to capacity-many bytes \u2014 reading through positions that hold stale or never-written data \u2014 reports that larger count as the number of bytes read, and, for the consuming variant, subtracts that larger count from the stored-byte total, which underflows when it exceeds the data actually present.",
+   "observable_effect": "On a capacity-8 buffer holding 3 bytes, pop(100) returns 8 and fills 8 output bytes (5 of them garbage) instead of returning 3; afterwards the reported data size is a huge wrapped-around value (or the subtraction panics) instead of 0. If the live data starts at a nonzero offset, the copy also reads past the end of the storage.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -135,8 +135,8 @@\n     \n     size_t rdLen = length;\n     \n-    if(cBuf->dataSize < rdLen)\n-        rdLen = cBuf->dataSize;\n+    if(cBuf->size < rdLen)\n+        rdLen = cBuf->size;\n     \n     \n     if(cBuf->headOffset <= cBuf->tailOffset)\n"
+  },
+  {
+   "id": "m08",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "pop (observed through a later push plus get_data_size / read)",
+   "fault_class": "invariant",
+   "semantic_change": "When a consuming read drains the buffer in the two-fragment (wrapped) case \u2014 i.e. the read spans the end of the storage and takes the last remaining bytes \u2014 the buffer is no longer returned to the distinct 'empty' state. The stored-byte count still becomes 0, but the head index is left sitting just past the tail index instead of being marked empty, so the emptiness of the buffer is recorded in one place and contradicted by the positions. The equivalent non-wrapped drain still resets correctly, so only wrapped full drains are affected.",
+   "observable_effect": "Drain a wrapped buffer with a pop, then push a couple of bytes: the buffer immediately reports its data size as the full capacity instead of the number of bytes just pushed, and a subsequent read returns capacity-many bytes, most of them stale, starting from the wrong position.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -181,11 +181,6 @@\n             if(resetHead)\n             {\n                 cBuf->headOffset = frg2len;\n-                if(cBuf->headOffset > cBuf->tailOffset)\n-                {\n-                    cBuf->headOffset = -1;\n-                    cBuf->tailOffset = -1;\n-                }\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m09",
+   "function": "CircularBufferRead",
+   "reachable_via": "read (observed through get_data_size and a second read)",
+   "fault_class": "state_update",
+   "semantic_change": "The non-destructive read is performed with the consuming flag set, so a read now advances the head position and decreases the stored-byte count exactly like a pop. Peeking is no longer idempotent.",
+   "observable_effect": "After read(k) on a buffer holding n bytes, the reported data size is n-k instead of n, and an immediately repeated read returns the following bytes (or nothing) instead of the same bytes again.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -204,7 +204,7 @@\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,false);\n+    return inter_circularBuffer_read(cBuf,length,dataOut,true);\n }\n \n \n"
+  },
+  {
+   "id": "m10",
+   "function": "CircularBufferPrint",
+   "reachable_via": "print",
+   "fault_class": "boundary",
+   "semantic_change": "The rendering of the buffer treats the head and tail positions as lying just outside the live data rather than at its first and last bytes. Consequently, in both the contiguous and the wrapped layout, the slot holding the oldest byte and the slot holding the newest byte are rendered as the 'empty' placeholder instead of their contents, and in the wrapped layout the two slots adjacent to them on the free side are rendered as data. The stored-byte count printed alongside is unchanged, so the picture contradicts the count.",
+   "observable_effect": "Printing a capacity-5 buffer containing 'ABC' at positions 0..2 emits '_|B|_|_|_|' instead of 'A|B|C|_|_|' while still announcing dataSize 3; for wrapped contents the free-region marks are shifted so that stale positions appear as data.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -225,14 +225,14 @@\n         }\n         else if (cBuf->tailOffset < cBuf->headOffset)\n         {\n-            if(i>cBuf->tailOffset && i<cBuf->headOffset)\n+            if(i>=cBuf->tailOffset && i<=cBuf->headOffset)\n                 c = '_';\n             else\n               c = b[i];\n         }\n         else\n         {\n-            if(i>cBuf->tailOffset || i<cBuf->headOffset)\n+            if(i>=cBuf->tailOffset || i<=cBuf->headOffset)\n                 c = '_';\n             else\n                 c = b[i];\n"
+  },
+  {
+   "id": "m11",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "A push decides whether the newly written bytes have run over the oldest stored byte (and therefore whether the oldest data must be dropped and the buffer declared full). That decision now treats the region occupied by the new bytes as if its last byte were not part of it: the overwrite is only recognised when the write goes strictly past the position of the oldest byte, not when it lands exactly on it. Both places that make this decision \u2014 the case where the new data fits without crossing the end of the storage, and the case where it wraps around \u2014 are changed the same way. In the exact-landing situation the buffer no longer marks itself as full: the position of the oldest byte is left pointing at a slot that was just overwritten, and the stored-byte count is then recomputed from that stale oldest position to the new newest position, yielding 1 instead of the full capacity. The difference is visible only when a single push ends exactly on the byte that was the oldest one before the push.",
+   "observable_effect": "Example (capacity 10): push 6 bytes, pop 2 bytes (2 bytes consumed, 4 stored), then push 7 bytes. The buffer should report 10 stored bytes holding the newest 10 bytes; instead it reports 1 stored byte, and a subsequent pop/read returns a single byte instead of the whole buffer contents. The same happens for a non-wrapping push that exactly fills the remaining free space up to the oldest byte.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -83,7 +83,7 @@\n     {\n         memcpy(&cBuf->buffer[cBuf->tailOffset + 1], pSrc, writableLen);\n         \n-        if((cBuf->tailOffset < cBuf->headOffset) && (cBuf->tailOffset+writableLen >= cBuf->headOffset) )\n+        if((cBuf->tailOffset < cBuf->headOffset) && (cBuf->tailOffset+writableLen > cBuf->headOffset) )\n             resetHead = true;\n         \n         cBuf->tailOffset += writableLen;\n@@ -100,7 +100,7 @@\n             resetHead = true;\n         else\n         {\n-            if(coverSize>cBuf->headOffset)\n+            if(coverSize>cBuf->headOffset+1)\n                 resetHead = true;\n         }\n         \n"
+  },
+  {
+   "id": "m12",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a read (peeking or consuming) has to be served in two pieces because the stored data wraps past the end of the backing storage, the size of the first piece \u2014 the run from the oldest byte to the physical end of the storage \u2014 is computed one byte too short, as if the very last storage slot were a wrap marker rather than a data slot. Consequently the byte living in the final storage slot is never delivered, and because the total number of bytes transferred is still the requested amount, one extra byte is taken from the beginning of the storage to make up the difference. The returned data is therefore shifted: it is missing the byte at the wrap point and contains one byte that logically belongs later in the stream. For a consuming read the oldest-byte position is afterwards advanced one slot too far, so one stored byte is silently skipped and lost even though the reported stored-byte count is reduced only by the number of bytes returned. The fault is visible only for reads whose span crosses the end of the storage.",
+   "observable_effect": "Fill a buffer so the live data wraps (e.g. capacity 8: push 8 bytes, pop 3, push 3, so the data starts near the end of the storage), then read or pop more bytes than remain before the wrap point: the returned bytes are wrong \u2014 the byte stored in the last physical slot is omitted and the byte after the wrap appears one position early, with the remainder shifted. After a consuming read of this shape, a following pop returns data starting one byte further along than it should, so one byte of the stream never comes out.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -170,7 +170,7 @@\n         }\n         else\n         {\n-            size_t frg1Len = cBuf->size - cBuf->headOffset;\n+            size_t frg1Len = cBuf->size - cBuf->headOffset - 1;\n             if(dataOut)\n                 memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], frg1Len);\n             \n"
+  },
+  {
+   "id": "m13",
+   "function": "CircularBufferCreate",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "Creating a buffer allocates one byte less backing storage than the requested capacity requires. The buffer still reports the full requested capacity, so the difference is visible when later pushes fill the advertised capacity.",
+   "observable_effect": "A buffer created with capacity N can report capacity N, but pushing N bytes can write one byte beyond the allocated object, causing allocator diagnostics, memory corruption, or a crash instead of safely storing N bytes.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -21,7 +21,7 @@\n \n extern CircularBuffer CircularBufferCreate(size_t size)\n {\n-    size_t totalSize = sizeof(struct s_circularBuffer) + size;\n+    size_t totalSize = sizeof(struct s_circularBuffer) + size - 1;\n     void *p = malloc(totalSize);\n     CircularBuffer buffer = (CircularBuffer)p;\n     buffer->buffer = p + sizeof(struct s_circularBuffer);\n"
+  },
+  {
+   "id": "m14",
+   "function": "CircularBufferFree",
+   "reachable_via": "free",
+   "fault_class": "spec_misread",
+   "semantic_change": "Freeing a buffer now treats the internal byte storage as if it were a separately owned allocation. The original object layout allocates the control block and byte storage together, so only the outer buffer object should be freed.",
+   "observable_effect": "Calling free on a buffer can pass an interior pointer to the allocator before freeing the real allocation, producing an invalid-free failure or heap corruption instead of cleanly releasing the buffer.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -35,6 +35,7 @@\n     CircularBufferReset(cBuf);\n     cBuf->size = 0;\n     cBuf->dataSize = 0;\n+    free(cBuf->buffer);\n     cBuf->buffer = NULL;\n     free(cBuf);\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "CircularBufferReset",
+   "reachable_via": "reset",
+   "fault_class": "invariant",
+   "semantic_change": "Resetting an empty buffer now leaves the read and write positions at slot zero instead of marking them as absent. The buffer still reports zero stored bytes immediately after reset, but the next push starts from the wrong state.",
+   "observable_effect": "After creating or resetting a buffer, pushing a single byte can store it at the second slot and report two bytes available, so a subsequent read or pop can return stale data before the byte that was pushed.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -41,8 +41,8 @@\n \n void CircularBufferReset(CircularBuffer cBuf)\n {\n-    cBuf->headOffset = -1;\n-    cBuf->tailOffset = -1;\n+    cBuf->headOffset = 0;\n+    cBuf->tailOffset = 0;\n     cBuf->dataSize = 0;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "CircularBufferGetCapacity",
+   "reachable_via": "get_capacity",
+   "fault_class": "return_value",
+   "semantic_change": "The capacity query now returns the number of bytes currently stored rather than the fixed maximum number of bytes the buffer can hold.",
+   "observable_effect": "A newly created buffer reports capacity zero instead of its requested capacity, and the reported capacity changes after pushes and pops even though the allocation size has not changed.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -48,7 +48,7 @@\n \n size_t CircularBufferGetCapacity(CircularBuffer cBuf) {\n     \n-    return cBuf->size;\n+    return cBuf->dataSize;\n }\n \n size_t CircularBufferGetSize(CircularBuffer cBuf)\n"
+  },
+  {
+   "id": "m17",
+   "function": "CircularBufferGetDataSize",
+   "reachable_via": "get_data_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The data-size query now reports remaining free capacity instead of the number of bytes currently stored.",
+   "observable_effect": "An empty buffer reports its full capacity as the data size, a full buffer reports zero, and intermediate states report the amount of space left rather than the amount of readable data.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -58,7 +58,7 @@\n \n size_t CircularBufferGetDataSize(CircularBuffer cBuf)\n {\n-    return cBuf->dataSize;\n+    return cBuf->size - cBuf->dataSize;\n }\n \n void CircularBufferPush(CircularBuffer cBuf,void *src, size_t length)\n"
+  },
+  {
+   "id": "m18",
+   "function": "CircularBufferPop",
+   "reachable_via": "pop",
+   "fault_class": "state_update",
+   "semantic_change": "Popping bytes now copies data without consuming it. The operation still returns the number of bytes copied, but it leaves the stored-data count and read position unchanged.",
+   "observable_effect": "After pushing data, calling pop returns the expected bytes, but get_data_size does not decrease and a second pop returns the same bytes again instead of the following data or an empty result.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -199,7 +199,7 @@\n \n size_t CircularBufferPop(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,true);\n+    return inter_circularBuffer_read(cBuf,length,dataOut,false);\n }\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n"
+  },
+  {
+   "id": "m19",
+   "function": "CircularBufferRead",
+   "reachable_via": "read",
+   "fault_class": "state_update",
+   "semantic_change": "Reading bytes now consumes them from the buffer. The operation still returns the requested data, but it advances the read position and reduces the stored-data count as a pop would.",
+   "observable_effect": "After a read, get_data_size is smaller and a later read or pop starts after the bytes that were only supposed to be inspected.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -204,7 +204,7 @@\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,false);\n+    return inter_circularBuffer_read(cBuf,length,dataOut,true);\n }\n \n \n"
+  },
+  {
+   "id": "m20",
+   "function": "CircularBufferPrint",
+   "reachable_via": "print",
+   "fault_class": "boundary",
+   "semantic_change": "Printing now treats the newest occupied slot as if it were the first empty slot after the data. The rendered view excludes the byte at the current write end in both wrapped and non-wrapped layouts.",
+   "observable_effect": "After pushing bytes, print shows an underscore in place of the most recently stored byte even though reads and pops can still return that byte.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -225,14 +225,14 @@\n         }\n         else if (cBuf->tailOffset < cBuf->headOffset)\n         {\n-            if(i>cBuf->tailOffset && i<cBuf->headOffset)\n+            if(i>=cBuf->tailOffset && i<cBuf->headOffset)\n                 c = '_';\n             else\n               c = b[i];\n         }\n         else\n         {\n-            if(i>cBuf->tailOffset || i<cBuf->headOffset)\n+            if(i>=cBuf->tailOffset || i<cBuf->headOffset)\n                 c = '_';\n             else\n                 c = b[i];\n"
+  },
+  {
+   "id": "m21",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "Pushing data now treats a write that exactly reaches the end boundary as a non-wrapping write. Instead of splitting the final byte to the start of the circular storage, it copies the whole chunk contiguously and records the write end past the valid slots.",
+   "observable_effect": "When existing data leaves the next push ending exactly at the physical end of the buffer, the push can write one byte past the backing storage, report an impossible data size, or corrupt later reads instead of wrapping correctly.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -79,7 +79,7 @@\n     \n     bool resetHead = false;\n     //in case the circle buffer won't be full after adding the data\n-    if(cBuf->tailOffset+writableLen < cBuf->size)\n+    if(cBuf->tailOffset+writableLen <= cBuf->size)\n     {\n         memcpy(&cBuf->buffer[cBuf->tailOffset + 1], pSrc, writableLen);\n         \n"
+  },
+  {
+   "id": "m22",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "inter_read, read, pop",
+   "fault_class": "condition",
+   "semantic_change": "The read-length limiting rule is inverted. A request for fewer bytes than are available is expanded to all available bytes, while a request for more bytes than are available is no longer clamped down to the stored-data count.",
+   "observable_effect": "Reading or popping 2 bytes from a buffer containing 4 bytes returns and may consume 4 bytes; requesting more than the buffer contains can copy stale or out-of-range data and corrupt the recorded data size.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -135,7 +135,7 @@\n     \n     size_t rdLen = length;\n     \n-    if(cBuf->dataSize < rdLen)\n+    if(cBuf->dataSize > rdLen)\n         rdLen = cBuf->dataSize;\n     \n     \n"
+  },
+  {
+   "id": "m23",
+   "function": "CircularBufferCreate",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor now allocates only the bookkeeping header and not the byte storage that follows it. Any non-empty buffer therefore writes beyond the allocated block instead of into reserved storage.",
+   "observable_effect": "Creating a buffer with positive capacity and then pushing data can corrupt adjacent memory or return wrong contents instead of safely storing the bytes.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -21,7 +21,7 @@\n \n extern CircularBuffer CircularBufferCreate(size_t size)\n {\n-    size_t totalSize = sizeof(struct s_circularBuffer) + size;\n+    size_t totalSize = sizeof(struct s_circularBuffer);\n     void *p = malloc(totalSize);\n     CircularBuffer buffer = (CircularBuffer)p;\n     buffer->buffer = p + sizeof(struct s_circularBuffer);\n"
+  },
+  {
+   "id": "m24",
+   "function": "CircularBufferReset",
+   "reachable_via": "reset",
+   "fault_class": "state_update",
+   "semantic_change": "Reset now marks an empty buffer as starting at slot 0 instead of using the empty sentinel for both ends. After a reset, the next push is treated as if one element were already present.",
+   "observable_effect": "After reset or construction, the first push leaves the buffer in the wrong position and the reported size no longer matches the actual layout.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -41,8 +41,8 @@\n \n void CircularBufferReset(CircularBuffer cBuf)\n {\n-    cBuf->headOffset = -1;\n-    cBuf->tailOffset = -1;\n+    cBuf->headOffset = 0;\n+    cBuf->tailOffset = 0;\n     cBuf->dataSize = 0;\n }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "CircularBufferGetCapacity",
+   "reachable_via": "get_capacity",
+   "fault_class": "return_value",
+   "semantic_change": "The capacity query now reports the current occupied byte count instead of the fixed maximum the buffer can hold.",
+   "observable_effect": "As data is pushed and popped, get_capacity changes with the fill level instead of staying constant.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -48,7 +48,7 @@\n \n size_t CircularBufferGetCapacity(CircularBuffer cBuf) {\n     \n-    return cBuf->size;\n+    return cBuf->dataSize;\n }\n \n size_t CircularBufferGetSize(CircularBuffer cBuf)\n"
+  },
+  {
+   "id": "m26",
+   "function": "CircularBufferGetSize",
+   "reachable_via": "get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size query now returns the last valid index rather than the buffer's true size in bytes.",
+   "observable_effect": "Every non-empty buffer reports one less than its actual size, so callers using get_size as a byte count receive the wrong bound.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -53,7 +53,7 @@\n \n size_t CircularBufferGetSize(CircularBuffer cBuf)\n {\n-    return cBuf->size;\n+    return cBuf->size - 1;\n }\n \n size_t CircularBufferGetDataSize(CircularBuffer cBuf)\n"
+  },
+  {
+   "id": "m27",
+   "function": "CircularBufferGetDataSize",
+   "reachable_via": "get_data_size",
+   "fault_class": "return_value",
+   "semantic_change": "The data-size query now reports the buffer's capacity instead of how many bytes are currently stored.",
+   "observable_effect": "An empty buffer appears full and a partially filled buffer reports the wrong occupancy, so clients make wrong read or push decisions.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -58,7 +58,7 @@\n \n size_t CircularBufferGetDataSize(CircularBuffer cBuf)\n {\n-    return cBuf->dataSize;\n+    return cBuf->size;\n }\n \n void CircularBufferPush(CircularBuffer cBuf,void *src, size_t length)\n"
+  },
+  {
+   "id": "m28",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "When a push is longer than the buffer can hold, the overwrite logic now keeps the leading bytes from the caller instead of discarding them and keeping the newest bytes that fit.",
+   "observable_effect": "Pushing more than the capacity stores the oldest part of the input rather than the last capacity bytes, so later reads return the wrong tail of the data.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -73,7 +73,7 @@\n     {\n         size_t overFlowLen = writableLen - cBuf->size;\n         writableLen = cBuf->size;\n-        pSrc = src + overFlowLen;\n+        pSrc = src;\n     }\n     \n     \n"
+  },
+  {
+   "id": "m29",
+   "function": "CircularBufferRead",
+   "reachable_via": "read",
+   "fault_class": "state_update",
+   "semantic_change": "The ordinary read path now consumes bytes from the buffer just like a pop operation. Calling read changes the buffer state and reduces the stored byte count.",
+   "observable_effect": "After read, later reads or pops no longer see the same data; the buffer appears partially or fully emptied even though the caller asked for a non-destructive read.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -204,7 +204,7 @@\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,false);\n+    return inter_circularBuffer_read(cBuf,length,dataOut,true);\n }\n \n \n"
+  },
+  {
+   "id": "m30",
+   "function": "CircularBufferPop",
+   "reachable_via": "pop",
+   "fault_class": "state_update",
+   "semantic_change": "The pop path now behaves like a read: it copies bytes without advancing the head or shrinking the stored byte count.",
+   "observable_effect": "Repeated pop calls return the same bytes again instead of removing them, and get_data_size does not decrease after popping.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -199,7 +199,7 @@\n \n size_t CircularBufferPop(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,true);\n+    return inter_circularBuffer_read(cBuf,length,dataOut,false);\n }\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n"
+  },
+  {
+   "id": "m31",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "inter_read",
+   "fault_class": "boundary",
+   "semantic_change": "The helper now treats a buffer whose unread range starts and ends at the same position as wrapped rather than contiguous, so it takes the split-copy branch even when no wrap exists.",
+   "observable_effect": "Reading or popping a one-element or exactly-aligned buffer can copy the wrong amount of data and normalize the head incorrectly.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -139,7 +139,7 @@\n         rdLen = cBuf->dataSize;\n     \n     \n-    if(cBuf->headOffset <= cBuf->tailOffset)\n+    if(cBuf->headOffset < cBuf->tailOffset)\n     {\n         if(dataOut)\n             memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], rdLen);\n"
+  },
+  {
+   "id": "m33",
+   "function": "CircularBufferCreate",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor now stores one more slot of capacity than was requested, so every later bound check and capacity report is off by one.",
+   "observable_effect": "A buffer created with N bytes reports and behaves as if it had N+1 bytes of capacity, so an extra push succeeds before wrapping or truncation happens.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -25,7 +25,7 @@\n     void *p = malloc(totalSize);\n     CircularBuffer buffer = (CircularBuffer)p;\n     buffer->buffer = p + sizeof(struct s_circularBuffer);\n-    buffer->size = size;\n+    buffer->size = size + 1;\n     CircularBufferReset(buffer);\n     return buffer;\n }\n"
+  },
+  {
+   "id": "m34",
+   "function": "CircularBufferCreate",
+   "reachable_via": "new",
+   "fault_class": "invariant",
+   "semantic_change": "Construction now leaves the occupied-byte count equal to the requested capacity instead of zero, so a newly created buffer looks full even though nothing was written.",
+   "observable_effect": "Immediately after new, get_data_size reports the buffer as full and reads or prints act as if valid bytes already exist.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -27,6 +27,7 @@\n     buffer->buffer = p + sizeof(struct s_circularBuffer);\n     buffer->size = size;\n     CircularBufferReset(buffer);\n+    buffer->dataSize = size;\n     return buffer;\n }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "CircularBufferGetCapacity",
+   "reachable_via": "get_capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity query now assumes one slot must always stay empty, so it reports one less than the requested capacity whenever the buffer is non-empty-capable.",
+   "observable_effect": "A fresh buffer reports N-1 capacity instead of N, and callers will believe the buffer fills one byte early.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -48,7 +48,7 @@\n \n size_t CircularBufferGetCapacity(CircularBuffer cBuf) {\n     \n-    return cBuf->size;\n+    return cBuf->size ? cBuf->size - 1 : 0;\n }\n \n size_t CircularBufferGetSize(CircularBuffer cBuf)\n"
+  },
+  {
+   "id": "m36",
+   "function": "CircularBufferGetSize",
+   "reachable_via": "get_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The size query now includes the current occupancy in the reported size, so the value grows as bytes are pushed instead of staying fixed.",
+   "observable_effect": "After data is written, get_size returns a larger number than the buffer's fixed capacity, and the result changes as content changes.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -53,7 +53,7 @@\n \n size_t CircularBufferGetSize(CircularBuffer cBuf)\n {\n-    return cBuf->size;\n+    return cBuf->size + cBuf->dataSize;\n }\n \n size_t CircularBufferGetDataSize(CircularBuffer cBuf)\n"
+  },
+  {
+   "id": "m37",
+   "function": "CircularBufferGetDataSize",
+   "reachable_via": "get_data_size",
+   "fault_class": "edge_case",
+   "semantic_change": "The data-size query now treats a single stored byte as empty, so exactly one-byte buffers are reported as having no data.",
+   "observable_effect": "After pushing one byte, get_data_size returns 0 and callers that rely on the count believe the buffer is empty.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -58,7 +58,7 @@\n \n size_t CircularBufferGetDataSize(CircularBuffer cBuf)\n {\n-    return cBuf->dataSize;\n+    return cBuf->dataSize == 1 ? 0 : cBuf->dataSize;\n }\n \n void CircularBufferPush(CircularBuffer cBuf,void *src, size_t length)\n"
+  },
+  {
+   "id": "m38",
+   "function": "CircularBufferReset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Reset no longer clears the stored write position, so the next push resumes from the old tail instead of starting from an empty buffer state.",
+   "observable_effect": "After resetting a non-empty buffer, a later push appends relative to stale history and print/read operations reveal bytes from before the reset.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -42,7 +42,6 @@\n void CircularBufferReset(CircularBuffer cBuf)\n {\n     cBuf->headOffset = -1;\n-    cBuf->tailOffset = -1;\n     cBuf->dataSize = 0;\n }\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "CircularBufferReset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Reset no longer clears the read position, so the next operation still believes the oldest byte lives at the old head offset.",
+   "observable_effect": "After resetting and then pushing again, later reads and prints are anchored to a stale head position instead of the start of the new data.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -41,7 +41,6 @@\n \n void CircularBufferReset(CircularBuffer cBuf)\n {\n-    cBuf->headOffset = -1;\n     cBuf->tailOffset = -1;\n     cBuf->dataSize = 0;\n }\n"
+  },
+  {
+   "id": "m40",
+   "function": "CircularBufferReset",
+   "reachable_via": "reset",
+   "fault_class": "state_update",
+   "semantic_change": "Reset now leaves the buffer claiming to contain one byte even though both ends are set to the empty sentinel.",
+   "observable_effect": "After reset, get_data_size reports 1 and a later read/pop can be asked to consume data that is not actually there.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -43,7 +43,7 @@\n {\n     cBuf->headOffset = -1;\n     cBuf->tailOffset = -1;\n-    cBuf->dataSize = 0;\n+    cBuf->dataSize = 1;\n }\n \n size_t CircularBufferGetCapacity(CircularBuffer cBuf) {\n"
+  },
+  {
+   "id": "m41",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a push is larger than the buffer, the truncation now starts one byte too late, so the newest retained data skips the first byte that should have survived.",
+   "observable_effect": "Pushing more bytes than capacity causes the buffer to hold the wrong suffix of the caller's data; the first byte of the retained window is missing.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -73,7 +73,7 @@\n     {\n         size_t overFlowLen = writableLen - cBuf->size;\n         writableLen = cBuf->size;\n-        pSrc = src + overFlowLen;\n+        pSrc = src + overFlowLen + 1;\n     }\n     \n     \n"
+  },
+  {
+   "id": "m42",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "invariant",
+   "semantic_change": "After a normal push, the occupied-byte count is replaced with the length of the most recent write instead of the total live range.",
+   "observable_effect": "Two short pushes no longer accumulate: after the second push, get_data_size reflects only the second write and earlier bytes appear to vanish from the reported count.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -122,9 +122,9 @@\n     else\n     {\n         if(cBuf->tailOffset >= cBuf->headOffset)\n-            cBuf->dataSize = cBuf->tailOffset - cBuf->headOffset + 1;\n-        else\n-            cBuf->dataSize = cBuf->size - (cBuf->headOffset - cBuf->tailOffset - 1);\n+            cBuf->dataSize = writableLen;\n+        else\n+            cBuf->dataSize = writableLen;\n     }\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "The write cursor is left on the first byte of the newly written region instead of advancing to the byte after it.",
+   "observable_effect": "Subsequent pushes overlap the last byte of the previous write, and the reported live range is one byte too short.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -86,7 +86,7 @@\n         if((cBuf->tailOffset < cBuf->headOffset) && (cBuf->tailOffset+writableLen >= cBuf->headOffset) )\n             resetHead = true;\n         \n-        cBuf->tailOffset += writableLen;\n+        cBuf->tailOffset += writableLen - 1;\n     }\n     else//in case the circle buffer will be overflow after adding the data\n     {\n"
+  },
+  {
+   "id": "m44",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "memory_bound",
+   "semantic_change": "A fitting push now starts writing on the current tail byte instead of the slot after it, so the last stored byte is overwritten before the new data is appended.",
+   "observable_effect": "After any non-empty push, the newest data overwrites one existing byte and the buffer contents are shifted by one position.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -81,7 +81,7 @@\n     //in case the circle buffer won't be full after adding the data\n     if(cBuf->tailOffset+writableLen < cBuf->size)\n     {\n-        memcpy(&cBuf->buffer[cBuf->tailOffset + 1], pSrc, writableLen);\n+        memcpy(&cBuf->buffer[cBuf->tailOffset], pSrc, writableLen);\n         \n         if((cBuf->tailOffset < cBuf->headOffset) && (cBuf->tailOffset+writableLen >= cBuf->headOffset) )\n             resetHead = true;\n"
+  },
+  {
+   "id": "m45",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "The first write into an empty buffer now records the oldest byte at slot 1 instead of slot 0.",
+   "observable_effect": "After the initial push, print and subsequent reads show the live data shifted one slot forward, with slot 0 left looking empty.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -108,7 +108,7 @@\n     }\n     \n     if(cBuf->headOffset == -1)\n-        cBuf->headOffset = 0;\n+        cBuf->headOffset = 1;\n     \n     if(resetHead)\n     {\n"
+  },
+  {
+   "id": "m46",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "When a push wraps around, the write cursor is placed one slot too far ahead in the wrapped region.",
+   "observable_effect": "A wrapped push leaves the tail pointing past the last byte that was actually written, so later pushes start in the wrong place.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -104,7 +104,7 @@\n                 resetHead = true;\n         }\n         \n-        cBuf->tailOffset = coverSize - 1;\n+        cBuf->tailOffset = coverSize;\n     }\n     \n     if(cBuf->headOffset == -1)\n"
+  },
+  {
+   "id": "m49",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "condition",
+   "semantic_change": "The overwrite detection now waits until the new data passes one slot beyond the oldest byte before declaring the buffer full.",
+   "observable_effect": "A push that reaches the current head exactly no longer drops the oldest byte, so one stale byte remains visible in the buffer.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -100,7 +100,7 @@\n             resetHead = true;\n         else\n         {\n-            if(coverSize>cBuf->headOffset)\n+            if(coverSize>cBuf->headOffset + 1)\n                 resetHead = true;\n         }\n         \n"
+  },
+  {
+   "id": "m50",
+   "function": "CircularBufferPush",
+   "reachable_via": "push",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a write wraps, the portion copied back to the start of the buffer begins one byte too late and skips the first wrapped byte.",
+   "observable_effect": "A wrapped push loses the first byte that should have landed at the start of the circular storage, so readback data is missing that byte.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -94,7 +94,7 @@\n         memcpy(&cBuf->buffer[cBuf->tailOffset+1], pSrc, remainSize);\n         \n         size_t coverSize = writableLen - remainSize; //size of data to be covered from the beginning\n-        memcpy(cBuf->buffer, pSrc+remainSize, coverSize);\n+        memcpy(cBuf->buffer, pSrc+remainSize+1, coverSize);\n         \n         if(cBuf->tailOffset < cBuf->headOffset)\n             resetHead = true;\n"
+  },
+  {
+   "id": "m51",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "inter_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "In the contiguous read path, copying now starts one byte after the oldest byte instead of at the oldest byte itself.",
+   "observable_effect": "A read or pop skips the first unread byte whenever the unread region does not wrap around the end of storage.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -142,7 +142,7 @@\n     if(cBuf->headOffset <= cBuf->tailOffset)\n     {\n         if(dataOut)\n-            memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], rdLen);\n+            memcpy(dataOut, &cBuf->buffer[cBuf->headOffset + 1], rdLen);\n         \n         if(resetHead)\n         {\n"
+  },
+  {
+   "id": "m52",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "inter_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "In the wrapped read path, the second fragment now starts one byte too far into the circular storage.",
+   "observable_effect": "Whenever a read spans the wrap point, the first byte from the start of the buffer is dropped from the returned data.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -176,7 +176,7 @@\n             \n             size_t frg2len = rdLen - frg1Len;\n             if(dataOut)\n-                memcpy(dataOut+frg1Len, cBuf->buffer, frg2len);\n+                memcpy(dataOut+frg1Len, cBuf->buffer + 1, frg2len);\n             \n             if(resetHead)\n             {\n"
+  },
+  {
+   "id": "m54",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "pop",
+   "fault_class": "state_update",
+   "semantic_change": "When a wrapped consuming read lands exactly on the physical end of the buffer, the head is no longer wrapped back to zero.",
+   "observable_effect": "After such a pop, the read cursor sits at the size index instead of the start, so the next operation uses an invalid head position.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -164,7 +164,7 @@\n             if(resetHead)\n             {\n                 cBuf->headOffset += rdLen;\n-                if(cBuf->headOffset == cBuf->size)\n+                if(cBuf->headOffset > cBuf->size)\n                     cBuf->headOffset = 0;\n             }\n         }\n"
+  },
+  {
+   "id": "m55",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "read",
+   "fault_class": "edge_case",
+   "semantic_change": "A read request that asks for all available bytes, or more, now returns one byte less than was actually stored.",
+   "observable_effect": "Exact-length reads and oversized reads both leave one byte behind instead of draining or returning the full available data.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -135,8 +135,8 @@\n     \n     size_t rdLen = length;\n     \n-    if(cBuf->dataSize < rdLen)\n-        rdLen = cBuf->dataSize;\n+    if(cBuf->dataSize <= rdLen)\n+        rdLen = cBuf->dataSize - 1;\n     \n     \n     if(cBuf->headOffset <= cBuf->tailOffset)\n"
+  },
+  {
+   "id": "m56",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "inter_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "In the wrapped read path, the first fragment is now measured one byte too short.",
+   "observable_effect": "A read that crosses the wrap point loses the last byte before the end of storage and only returns the remaining bytes.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -170,7 +170,7 @@\n         }\n         else\n         {\n-            size_t frg1Len = cBuf->size - cBuf->headOffset;\n+            size_t frg1Len = cBuf->size - cBuf->headOffset - 1;\n             if(dataOut)\n                 memcpy(dataOut, &cBuf->buffer[cBuf->headOffset], frg1Len);\n             \n"
+  },
+  {
+   "id": "m58",
+   "function": "inter_circularBuffer_read",
+   "reachable_via": "pop",
+   "fault_class": "boundary",
+   "semantic_change": "After a wrapped consuming read, the new head is placed one byte after the remainder that was just kept.",
+   "observable_effect": "A pop that crosses the wrap point skips the first byte of the second fragment, so the next read starts too far ahead.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -180,7 +180,7 @@\n             \n             if(resetHead)\n             {\n-                cBuf->headOffset = frg2len;\n+                cBuf->headOffset = frg2len + 1;\n                 if(cBuf->headOffset > cBuf->tailOffset)\n                 {\n                     cBuf->headOffset = -1;\n"
+  },
+  {
+   "id": "m59",
+   "function": "CircularBufferPop",
+   "reachable_via": "pop",
+   "fault_class": "boundary",
+   "semantic_change": "Popping N bytes now asks the reader helper for only N-1 bytes, so the operation consumes less data than the caller requested.",
+   "observable_effect": "Every non-zero pop returns one fewer byte than requested and leaves one extra byte behind in the buffer.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -199,7 +199,7 @@\n \n size_t CircularBufferPop(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,true);\n+    return inter_circularBuffer_read(cBuf,length ? length - 1 : 0,dataOut,true);\n }\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n"
+  },
+  {
+   "id": "m60",
+   "function": "CircularBufferRead",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "Peeking now asks for one extra byte beyond the caller's request, so the read can expose more data than was requested.",
+   "observable_effect": "A read of N bytes returns N+1 when enough data is available, and the extra byte comes from the byte immediately after the requested span.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -204,7 +204,7 @@\n \n size_t CircularBufferRead(CircularBuffer cBuf, size_t length, void *dataOut)\n {\n-    return inter_circularBuffer_read(cBuf,length,dataOut,false);\n+    return inter_circularBuffer_read(cBuf,length ? length + 1 : 0,dataOut,false);\n }\n \n \n"
+  },
+  {
+   "id": "m61",
+   "function": "CircularBufferPrint",
+   "reachable_via": "print",
+   "fault_class": "condition",
+   "semantic_change": "The printed view now treats the newest occupied slot as empty, so the live range is shortened by one byte in the rendered output.",
+   "observable_effect": "Printing a non-empty contiguous buffer omits its last live byte and shows one extra underscore at the write end.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -232,7 +232,7 @@\n         }\n         else\n         {\n-            if(i>cBuf->tailOffset || i<cBuf->headOffset)\n+            if(i>=cBuf->tailOffset || i<cBuf->headOffset)\n                 c = '_';\n             else\n                 c = b[i];\n"
+  },
+  {
+   "id": "m62",
+   "function": "CircularBufferPrint",
+   "reachable_via": "print",
+   "fault_class": "spec_misread",
+   "semantic_change": "The printer swaps the hexadecimal and character renderings, so the chosen display mode now produces the opposite format.",
+   "observable_effect": "A hex print shows printable characters instead of byte values, and a normal print shows hexadecimal byte codes instead of characters.",
+   "diff": "--- a/src/circular_buffer.c\n+++ b/src/circular_buffer.c\n@@ -238,9 +238,9 @@\n                 c = b[i];\n         }\n         if(hex)\n+            sprintf(str+i*2, \"%c|\",c);\n+        else\n             sprintf(str+i*2, \"%02X|\",c);\n-        else\n-            sprintf(str+i*2, \"%c|\",c);\n     }\n     \n     printf(\"CircularBuffer: %s <size %zu dataSize:%zu>\\n\",str,CircularBufferGetSize(cBuf),CircularBufferGetDataSize(cBuf));\n"
+  }
+ ]
+}

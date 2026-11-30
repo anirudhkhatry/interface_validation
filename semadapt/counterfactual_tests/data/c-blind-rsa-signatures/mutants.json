@@ -1,0 +1,1060 @@
+{
+ "project": "c-blind-rsa-signatures",
+ "baseline": "c_blind_rsa_signatures",
+ "cbench": "c-blind-rsa-signatures",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "brsa_context_init_custom",
+   "reachable_via": "brsa_context_init_custom",
+   "fault_class": "spec_misread",
+   "semantic_change": "When building a signing/verifying context, a caller-supplied salt length of zero is now treated as 'unspecified' and silently replaced by the digest length of the selected hash function, instead of being honoured as an explicit request for a zero-length (deterministic) PSS salt. Only the sentinel value that means 'use the default' should trigger substitution. The difference is visible for any context created with an explicit salt length of 0, including the deterministic-context constructor, which now behaves exactly like the default context.",
+   "observable_effect": "A deterministic context (salt length 0) produces salted PSS signatures; the salt-length byte embedded in the exported SubjectPublicKeyInfo becomes the digest size instead of 0, so the exported SPKI bytes and the derived public-key identifier differ, and signatures produced under a genuinely zero-salt context no longer verify against it.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -125,7 +125,7 @@\n         return -1;\n     }\n     context->evp_md = evp_md;\n-    if (salt_len == BRSA_DEFAULT_SALT_LENGTH) {\n+    if (salt_len == BRSA_DEFAULT_SALT_LENGTH || salt_len == 0) {\n         context->salt_len = (size_t) EVP_MD_size(evp_md);\n     } else {\n         context->salt_len = salt_len;\n"
+  },
+  {
+   "id": "m02",
+   "function": "_blind",
+   "reachable_via": "brsa_blind",
+   "fault_class": "invariant",
+   "semantic_change": "Blinding picks a random value r and computes its modular inverse r^-1; the padded message is multiplied by r^e mod n, so the value that must be handed back to the caller as the blinding secret (the one that cancels the blinding after signing) is r^-1. The mutant hands back r itself and discards/zeroises r^-1 instead. Unblinding therefore multiplies the blind signature by r rather than by r^-1, yielding m^d * r^2 mod n instead of m^d mod n.",
+   "observable_effect": "Blinding still succeeds and the blind signature is well-formed, but finalisation always produces a signature that fails its own PSS verification, so finalize reports an error for every message; no valid signature can ever be produced through the blind path.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -493,7 +493,7 @@\n         return -1;\n     }\n     BN_free(e);\n-    BN_clear(secret_inv);\n+    BN_clear(secret);\n     if (BN_mod_mul(blind_m, m, x, n, bn_ctx) != ERR_LIB_NONE) {\n         BN_free(n);\n         return -1;\n@@ -513,7 +513,7 @@\n                          blind_m) != ERR_LIB_NONE) {\n         return -1;\n     }\n-    if (BN_bn2bin_padded(secret_->secret, (int) secret_->secret_len, secret) != ERR_LIB_NONE) {\n+    if (BN_bn2bin_padded(secret_->secret, (int) secret_->secret_len, secret_inv) != ERR_LIB_NONE) {\n         return -1;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m03",
+   "function": "_check_canonical",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "memory_bound",
+   "semantic_change": "The signer's validity check on an incoming blind message required its encoding to be exactly the modulus size; it now only rejects encodings longer than the modulus, accepting shorter ones. A shorter blind message then flows into the byte-wise comparison against the modulus and into the raw RSA private operation, both of which consume exactly modulus-size bytes, so bytes beyond the end of the supplied buffer are read.",
+   "observable_effect": "Submitting a blind message shorter than the modulus (for example a truncated one) is no longer rejected with an error: the signer either returns a signature derived from out-of-bounds memory or crashes/panics on the over-long read, instead of cleanly reporting a malformed input.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -524,7 +524,7 @@\n {\n     const EVP_PKEY *evp_pkey      = sk->evp_pkey;\n     const size_t    modulus_bytes = _rsa_size(evp_pkey);\n-    if (blind_message->blind_message_len != modulus_bytes) {\n+    if (blind_message->blind_message_len > modulus_bytes) {\n         ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m04",
+   "function": "_finalize",
+   "reachable_via": "brsa_finalize",
+   "fault_class": "error_path",
+   "semantic_change": "After unblinding, the routine verifies the recovered signature against the public key and the message and fails if verification does not hold. The mutant still performs the verification but discards its outcome and always reports success, returning the unblinded value as the signature.",
+   "observable_effect": "Finalisation succeeds and returns a signature even when the blind signature is corrupted, was produced by a different key, or does not correspond to the message/randomizer supplied; the caller only discovers the signature is invalid if it verifies it separately.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -725,10 +725,7 @@\n         brsa_signature_deinit(sig);\n         return -1;\n     }\n-    if (rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len) != 0) {\n-        brsa_signature_deinit(sig);\n-        return -1;\n-    }\n+    rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len);\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "rsassa_pss_verify",
+   "reachable_via": "brsa_verify",
+   "fault_class": "alloc_size",
+   "semantic_change": "The buffer that receives the raw RSA public-key operation output during PSS verification is allocated one byte smaller than the modulus (as if the PSS encoded-message length ceil((modBits-1)/8) were always one less than the modulus size). The public operation still writes a full modulus-sized encoded message, so it writes one byte past the end of that buffer.",
+   "observable_effect": "Verification of an otherwise valid signature writes outside its scratch buffer: depending on the runtime this either corrupts adjacent memory / aborts, or the operation is rejected because the destination is too small, so legitimate signatures fail to verify.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -668,7 +668,7 @@\n         return -1;\n     }\n \n-    const size_t em_len = sig->sig_len;\n+    const size_t em_len = sig->sig_len - 1;\n     uint8_t     *em     = OPENSSL_malloc(em_len);\n     if (em == NULL) {\n         return -1;\n"
+  },
+  {
+   "id": "m06",
+   "function": "brsa_publickey_export_spki",
+   "reachable_via": "brsa_publickey_export_spki",
+   "fault_class": "spec_misread",
+   "semantic_change": "The outer DER SEQUENCE length written into the exported SubjectPublicKeyInfo counts the content that follows the four-byte header (tag byte, long-form length indicator, two length bytes). The mutant subtracts only two bytes from the template size, so the declared length is two bytes larger than the actual content, i.e. it wrongly includes the tag and the long-form indicator in the counted content.",
+   "observable_effect": "The exported SPKI blob is not valid DER: its declared outer length overruns the buffer by two bytes, so any standard parser rejects it, round-tripping it through the SPKI importer or an X.509 parser fails, and the SHA-256-based public-key identifier derived from it changes.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -811,7 +811,7 @@\n     spki_raw.bytes_len = (size_t) ret;\n \n     const size_t   template_len  = sizeof rsassa_pss_s_template;\n-    const size_t   container_len = template_len - 4 + spki_raw.bytes_len;\n+    const size_t   container_len = template_len - 2 + spki_raw.bytes_len;\n     unsigned char *spki_bytes    = OPENSSL_malloc(template_len + spki_raw.bytes_len);\n     if (spki_bytes == NULL) {\n         brsa_serializedkey_deinit(&spki_raw);\n"
+  },
+  {
+   "id": "m07",
+   "function": "brsa_publickey_import_spki",
+   "reachable_via": "brsa_publickey_import_spki",
+   "fault_class": "boundary",
+   "semantic_change": "When locating the raw public key inside a SubjectPublicKeyInfo, the offset past the outer header, the algorithm identifier and the BIT STRING header is computed one byte too small: the leading 'number of unused bits' octet of the BIT STRING is no longer skipped. The key material handed to the raw importer therefore starts one byte early and is one byte longer than the actual key encoding.",
+   "observable_effect": "Importing a well-formed SPKI-encoded public key fails (the raw DER parse of the shifted slice is invalid), so a key exported by this same library can no longer be re-imported from its SPKI form.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -883,10 +883,10 @@\n         return -1;\n     }\n     const size_t alg_len = spki[5];\n-    if (spki_len <= alg_len + 11) {\n-        return -1;\n-    }\n-    return brsa_publickey_import(pk, &spki[alg_len + 11], spki_len - alg_len - 11);\n+    if (spki_len <= alg_len + 10) {\n+        return -1;\n+    }\n+    return brsa_publickey_import(pk, &spki[alg_len + 10], spki_len - alg_len - 10);\n }\n \n int\n"
+  },
+  {
+   "id": "m08",
+   "function": "brsa_blind_message_generate",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "ordering",
+   "semantic_change": "This helper is supposed to fill the caller's message buffer with fresh random bytes and then blind that message. The mutant blinds first and fills the buffer with randomness afterwards, so the blind message commits to whatever the buffer contained on entry while the caller is handed a different, freshly randomised message.",
+   "observable_effect": "The message returned to the caller does not correspond to the blind message that was produced: after the signer signs and the client unblinds, finalisation (and any later verification against the returned message) always fails, even though every individual step reports success up to that point.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -621,10 +621,11 @@\n                             uint8_t *msg, size_t msg_len, BRSABlindingSecret *secret,\n                             BRSAPublicKey *pk)\n {\n+    const int ret = brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n     if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {\n         return -1;\n     }\n-    return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n+    return ret;\n }\n \n int\n"
+  },
+  {
+   "id": "m09",
+   "function": "_rsa_parameters_check",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum modulus size accepted for RSA keys becomes exclusive rather than inclusive: a modulus of exactly the minimum supported bit length (2048 bits) is now rejected as too small, where previously only strictly smaller moduli were rejected.",
+   "observable_effect": "Every operation that validates key parameters \u2014 public key import, blinding, blind signing, finalisation \u2014 fails with an error for 2048-bit keys, including keys just generated by this library at that size.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -224,7 +224,7 @@\n {\n     const int modulus_bits = _rsa_bits(evp_pkey);\n \n-    if (modulus_bits < MIN_MODULUS_BITS) {\n+    if (modulus_bits <= MIN_MODULUS_BITS) {\n         ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DIGEST_TOO_BIG_FOR_RSA_KEY, __FILE__, __LINE__);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m10",
+   "function": "brsa_context_init_default",
+   "reachable_via": "brsa_context_init_default",
+   "fault_class": "spec_misread",
+   "semantic_change": "The default context is built around SHA-256 instead of the specified SHA-384, which changes both the message hash and the MGF1 hash used for PSS padding, as well as the default salt length derived from the digest size (32 instead of 48 bytes).",
+   "observable_effect": "Signatures produced with the default context no longer match the standard test vectors and do not verify against an explicitly SHA-384-configured context; the algorithm OIDs and salt length embedded in the exported SubjectPublicKeyInfo change, so the exported SPKI bytes and the public-key identifier differ from the expected values.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -97,7 +97,7 @@\n void\n brsa_context_init_default(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);\n+    brsa_context_init_custom(context, BRSA_SHA256, BRSA_DEFAULT_SALT_LENGTH);\n }\n \n void\n"
+  },
+  {
+   "id": "m100",
+   "function": "brsa_signature_init",
+   "reachable_via": "brsa_signature_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The final signature object records a length one byte larger than the modulus-derived signature size.",
+   "observable_effect": "Verification sees a signature length that does not match the RSA modulus and rejects signatures produced by the mutated code path.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -395,7 +395,7 @@\n static int\n brsa_signature_init(BRSASignature *sig, size_t sig_len)\n {\n-    sig->sig_len = sig_len;\n+    sig->sig_len = sig_len + 1;\n     if ((sig->sig = OPENSSL_malloc(sig->sig_len)) == NULL) {\n         brsa_signature_deinit(sig);\n         return -1;\n"
+  },
+  {
+   "id": "m101",
+   "function": "brsa_publickey_export_spki",
+   "reachable_via": "brsa_publickey_export_spki",
+   "fault_class": "type_width",
+   "semantic_change": "The encoded salt-length field now takes the high byte of the configured salt length instead of the low byte.",
+   "observable_effect": "Contexts whose salt length is not a multiple of 256 export an SPKI that advertises the wrong salt length.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -821,7 +821,7 @@\n     memcpy(&spki_bytes[template_len], spki_raw.bytes, spki_raw.bytes_len);\n     spki_bytes[2]  = (unsigned char) (container_len >> 8);\n     spki_bytes[3]  = (unsigned char) (container_len & 0xff);\n-    spki_bytes[66] = (unsigned char) (context->salt_len & 0xff);\n+    spki_bytes[66] = (unsigned char) (context->salt_len >> 8);\n     spki_bytes[69] = (unsigned char) ((1 + spki_raw.bytes_len) >> 8);\n     spki_bytes[70] = (unsigned char) ((1 + spki_raw.bytes_len) & 0xff);\n     brsa_serializedkey_deinit(&spki_raw);\n"
+  },
+  {
+   "id": "m102",
+   "function": "brsa_blind_message_generate",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "boundary",
+   "semantic_change": "The freshly generated random message is blinded starting at the second byte, and the first byte is excluded from the message that gets signed.",
+   "observable_effect": "The caller receives a random message buffer that does not correspond to the blind message or later finalized signature, so verification against the returned message fails.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -624,7 +624,8 @@\n     if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {\n         return -1;\n     }\n-    return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n+    return brsa_blind(context, blind_message, secret, NULL, pk, msg + 1,\n+                      msg_len == 0 ? 0 : msg_len - 1);\n }\n \n int\n"
+  },
+  {
+   "id": "m103",
+   "function": "brsa_context_init_custom",
+   "reachable_via": "brsa_context_init_custom",
+   "fault_class": "spec_misread",
+   "semantic_change": "An explicit salt length is no longer stored as the caller requested. Instead, it is treated as an amount to add on top of the hash digest size, so every custom PSS configuration becomes longer than intended.",
+   "observable_effect": "Calls that choose a non-default salt length now produce different signatures and SPKI encodings from the intended configuration, and deterministic mode no longer stays zero-salt.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -128,7 +128,7 @@\n     if (salt_len == BRSA_DEFAULT_SALT_LENGTH) {\n         context->salt_len = (size_t) EVP_MD_size(evp_md);\n     } else {\n-        context->salt_len = salt_len;\n+        context->salt_len = (size_t) EVP_MD_size(evp_md) + salt_len;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m104",
+   "function": "brsa_context_init_default",
+   "reachable_via": "brsa_context_init_default",
+   "fault_class": "spec_misread",
+   "semantic_change": "The default context now requests a zero-length PSS salt instead of the digest-length salt required by the documented default profile.",
+   "observable_effect": "Signatures created with the default context become deterministic and their exported SPKI parameters advertise no salt, so they no longer match the normal default mode.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -97,7 +97,7 @@\n void\n brsa_context_init_default(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);\n+    brsa_context_init_custom(context, BRSA_SHA384, 0);\n }\n \n void\n"
+  },
+  {
+   "id": "m105",
+   "function": "brsa_keypair_generate",
+   "reachable_via": "brsa_keypair_generate",
+   "fault_class": "stale_state",
+   "semantic_change": "After successfully creating a keypair, the generated secret key is immediately torn down whenever a public key output is also requested.",
+   "observable_effect": "Keypair generation still reports success, but the returned secret-key handle has already been invalidated and later secret-key operations fail.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -185,7 +185,9 @@\n     EVP_PKEY_assign(sk->evp_pkey, EVP_PKEY_RSA, rsa);\n \n     if (pk != NULL) {\n-        return brsa_publickey_recover(pk, sk);\n+        const int ret = brsa_publickey_recover(pk, sk);\n+        brsa_secretkey_deinit(sk);\n+        return ret;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "brsa_publickey_import",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "condition",
+   "semantic_change": "The public-key importer stops enforcing the RSA parameter policy after decoding the key.",
+   "observable_effect": "Keys with unsupported sizes or public exponents are now accepted by import and can proceed into later operations instead of being rejected immediately.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -272,10 +272,6 @@\n     }\n     pk->mont_ctx = NULL;\n     if (pk->evp_pkey == NULL) {\n-        brsa_publickey_deinit(pk);\n-        return -1;\n-    }\n-    if (_rsa_parameters_check(pk->evp_pkey) != 0) {\n         brsa_publickey_deinit(pk);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m107",
+   "function": "brsa_publickey_export",
+   "reachable_via": "brsa_publickey_export",
+   "fault_class": "state_update",
+   "semantic_change": "The exporter now wipes the serialized public-key bytes after writing them, as if they were temporary scratch data rather than the value being returned.",
+   "observable_effect": "The call still reports success and a nonzero length, but the caller reads an all-zero public-key encoding instead of the real key bytes.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -304,6 +304,7 @@\n         return -1;\n     }\n     serialized->bytes_len = (size_t) ret;\n+    OPENSSL_cleanse(serialized->bytes, serialized->bytes_len);\n \n     return 0;\n }\n"
+  },
+  {
+   "id": "m108",
+   "function": "brsa_secretkey_export",
+   "reachable_via": "brsa_secretkey_export",
+   "fault_class": "state_update",
+   "semantic_change": "The private-key serializer now clears the returned DER blob after encoding it, instead of preserving the encoded bytes for the caller.",
+   "observable_effect": "Exports still succeed, but the returned secret-key encoding is blanked out and cannot be imported back or compared against the original key.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -215,6 +215,7 @@\n         return -1;\n     }\n     serialized->bytes_len = (size_t) ret;\n+    OPENSSL_cleanse(serialized->bytes, serialized->bytes_len);\n \n     return 0;\n }\n"
+  },
+  {
+   "id": "m109",
+   "function": "brsa_publickey_export_spki",
+   "reachable_via": "brsa_publickey_export_spki",
+   "fault_class": "spec_misread",
+   "semantic_change": "The exported SPKI always advertises SHA-256 as the MGF1 hash, regardless of the hash function selected in the context.",
+   "observable_effect": "SPKI blobs exported from SHA-384 or SHA-512 contexts differ from the intended encoding and can be rejected or hashed differently by consumers.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -831,7 +831,7 @@\n         OPENSSL_free(spki_bytes);\n         return -1;\n     }\n-    X509_ALGOR_set_md(algor_mgf1, context->evp_md);\n+    X509_ALGOR_set_md(algor_mgf1, EVP_sha256());\n     ASN1_STRING *algor_mgf1_s = ASN1_STRING_new();\n     if (algor_mgf1_s == NULL) {\n         OPENSSL_free(spki_bytes);\n"
+  },
+  {
+   "id": "m11",
+   "function": "brsa_blind",
+   "reachable_via": "brsa_blind",
+   "fault_class": "ordering",
+   "semantic_change": "When blinding a message with message randomization enabled, the random per-message prefix (the 'message randomizer' / noise) is now produced *after* the message digest has already been computed, and the digest is computed over the bare message only \u2014 the randomizer is no longer mixed into the hash input. The randomizer is still filled with fresh random bytes and still handed back to the caller, and every other place that hashes a message (the PSS verification performed inside finalize, and the standalone verify entry point) still prepends the randomizer to the message before hashing. The difference is visible only when a caller asks for a randomized blinding: the value that was signed corresponds to H(msg) while verification recomputes H(randomizer || msg).",
+   "observable_effect": "A randomized blind \u2192 blind-sign \u2192 finalize round trip fails: finalize (which verifies the unblinded signature) reports an error instead of returning a signature, and a signature obtained any other way will not verify for the returned randomizer. Non-randomized (no-randomizer) flows are unaffected and continue to succeed.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -573,15 +573,15 @@\n \n     // Compute H(msg)\n \n+    uint8_t msg_hash[MAX_HASH_DIGEST_LENGTH];\n+    if (_hash(context->evp_md, NULL, msg_hash, sizeof msg_hash, msg, msg_len) != 0) {\n+        return -1;\n+    }\n+\n     if (msg_randomizer != NULL) {\n         if (RAND_bytes(msg_randomizer->noise, sizeof msg_randomizer->noise) != ERR_LIB_NONE) {\n             return -1;\n         }\n-    }\n-\n-    uint8_t msg_hash[MAX_HASH_DIGEST_LENGTH];\n-    if (_hash(context->evp_md, msg_randomizer, msg_hash, sizeof msg_hash, msg, msg_len) != 0) {\n-        return -1;\n     }\n \n     // PSS-MGF1 padding\n"
+  },
+  {
+   "id": "m110",
+   "function": "brsa_publickey_import_spki",
+   "reachable_via": "brsa_publickey_import_spki",
+   "fault_class": "boundary",
+   "semantic_change": "The importer compares only a short prefix of the algorithm block before accepting an SPKI blob, instead of checking the full RSASSA-PSS parameter sequence.",
+   "observable_effect": "SPKI inputs that differ in the omitted parameter bytes now import successfully when they should be rejected as mismatched.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -879,7 +879,7 @@\n     if (spki_len > MAX_SERIALIZED_PK_LEN || spki_len <= template_len) {\n         return -1;\n     }\n-    if (memcmp(&rsassa_pss_s_template[6], &spki[6], 18 - 6) != 0) {\n+    if (memcmp(&rsassa_pss_s_template[6], &spki[6], 10 - 6) != 0) {\n         return -1;\n     }\n     const size_t alg_len = spki[5];\n"
+  },
+  {
+   "id": "m111",
+   "function": "brsa_publickey_id",
+   "reachable_via": "brsa_publickey_id",
+   "fault_class": "boundary",
+   "semantic_change": "The key identifier is copied from the tail end of the SHA-256 digest instead of from the leading bytes of that digest.",
+   "observable_effect": "Every computed key ID changes, even when the exported SPKI is unchanged, because the digest bytes that callers see are now the opposite end of the hash.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -913,7 +913,7 @@\n         out_len = sizeof h;\n         memset(id + out_len, 0, id_len - out_len);\n     }\n-    memcpy(id, h, out_len);\n-\n-    return 0;\n-}\n+    memcpy(id, h + (sizeof h - out_len), out_len);\n+\n+    return 0;\n+}\n"
+  },
+  {
+   "id": "m112",
+   "function": "brsa_publickey_recover",
+   "reachable_via": "brsa_publickey_recover",
+   "fault_class": "boundary",
+   "semantic_change": "Recovering a public key now drops the final byte of the DER encoding before re-importing it.",
+   "observable_effect": "Key recovery that should succeed instead fails on valid secret keys because the importer receives a truncated public-key serialization.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -144,7 +144,7 @@\n     }\n     serialized.bytes_len = (size_t) ret;\n \n-    ret = brsa_publickey_import(pk, serialized.bytes, serialized.bytes_len);\n+    ret = brsa_publickey_import(pk, serialized.bytes, serialized.bytes_len - 1);\n     brsa_serializedkey_deinit(&serialized);\n \n     return ret;\n"
+  },
+  {
+   "id": "m113",
+   "function": "brsa_blind_message_generate",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "state_update",
+   "semantic_change": "The helper generates a random message and then immediately overwrites it with zeros before blinding it.",
+   "observable_effect": "The caller receives a zeroed message buffer instead of random bytes, and the blind message is computed from the wrong plaintext.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -624,6 +624,7 @@\n     if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {\n         return -1;\n     }\n+    memset(msg, 0, msg_len);\n     return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n }\n \n"
+  },
+  {
+   "id": "m114",
+   "function": "brsa_blind_sign",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "condition",
+   "semantic_change": "The signer no longer checks that the supplied blind message is canonical before performing the raw RSA private operation.",
+   "observable_effect": "Same-sized but malformed blind messages are now signed instead of being rejected, so a caller can obtain signatures for encodings that should be refused.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -634,9 +634,6 @@\n     (void) context;\n \n     if (_rsa_parameters_check(sk->evp_pkey) != 0) {\n-        return -1;\n-    }\n-    if (_check_canonical(sk, blind_message) != 0) {\n         return -1;\n     }\n \n"
+  },
+  {
+   "id": "m115",
+   "function": "brsa_finalize",
+   "reachable_via": "brsa_finalize",
+   "fault_class": "invariant",
+   "semantic_change": "The finalizer copies the blinded signature straight into the output signature instead of unblinding it with the secret.",
+   "observable_effect": "Finalization now yields the blinded RSA value, which fails verification for ordinary inputs because the blinding factor was never cancelled.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -712,7 +712,7 @@\n     if (n == NULL) {\n         return -1;\n     }\n-    if (BN_mod_mul(z, blind_z, secret, n, bn_ctx) != ERR_LIB_NONE) {\n+    if (BN_copy(z, blind_z) == NULL) {\n         BN_free(n);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m116",
+   "function": "brsa_verify",
+   "reachable_via": "brsa_verify",
+   "fault_class": "spec_misread",
+   "semantic_change": "Verification is now hard-wired to expect a zero-length PSS salt, regardless of the salt length that was configured in the context.",
+   "observable_effect": "Signatures produced with the normal default salt length stop verifying, while deterministic zero-salt signatures still pass.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -682,7 +682,7 @@\n \n     const EVP_MD *evp_md = context->evp_md;\n     if (RSA_verify_PKCS1_PSS_mgf1((RSA *) EVP_PKEY_get0_RSA(pk->evp_pkey), msg_hash, evp_md, evp_md,\n-                                  em, context->salt_len) != ERR_LIB_NONE) {\n+                                  em, 0) != ERR_LIB_NONE) {\n         OPENSSL_free(em);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m117",
+   "function": "_blind",
+   "reachable_via": "_blind",
+   "fault_class": "condition",
+   "semantic_change": "The coprimality check is performed against the message value twice instead of against the message and the modulus.",
+   "observable_effect": "Almost every message is now rejected as non-coprime, so blinding fails for inputs that should have been accepted.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -453,7 +453,7 @@\n         BN_free(n);\n         return -1;\n     }\n-    BN_gcd(gcd, m, n, bn_ctx);\n+    BN_gcd(gcd, m, m, bn_ctx);\n     if (BN_is_one(gcd) == 0) {\n         BN_free(n);\n         return -1;\n"
+  },
+  {
+   "id": "m118",
+   "function": "_finalize",
+   "reachable_via": "_finalize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The unblinding step now squares the secret value itself instead of combining the blinded signature with the secret.",
+   "observable_effect": "The produced signature depends on the blinding secret rather than on the signed message, so verification fails except by coincidence.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -712,7 +712,7 @@\n     if (n == NULL) {\n         return -1;\n     }\n-    if (BN_mod_mul(z, blind_z, secret, n, bn_ctx) != ERR_LIB_NONE) {\n+    if (BN_mod_mul(z, secret, secret, n, bn_ctx) != ERR_LIB_NONE) {\n         BN_free(n);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m119",
+   "function": "brsa_blind_message_init",
+   "reachable_via": "brsa_blind_message_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-message object is initialised with a zero-length buffer instead of a modulus-sized buffer.",
+   "observable_effect": "Blinding later fails because there is no room to serialize the padded message, so callers cannot obtain a usable blind message.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -341,7 +341,7 @@\n static int\n brsa_blind_message_init(BRSABlindMessage *blind_message, size_t modulus_bytes)\n {\n-    blind_message->blind_message_len = modulus_bytes;\n+    blind_message->blind_message_len = 0;\n     if ((blind_message->blind_message = OPENSSL_malloc(blind_message->blind_message_len)) == NULL) {\n         brsa_blind_message_deinit(blind_message);\n         return -1;\n"
+  },
+  {
+   "id": "m12",
+   "function": "brsa_publickey_id",
+   "reachable_via": "brsa_publickey_id",
+   "fault_class": "spec_misread",
+   "semantic_change": "The public key identifier is specified as the SHA-256 digest of the full SubjectPublicKeyInfo encoding of the key \u2014 the encoding that also carries the RSASSA-PSS parameters (hash function, MGF1 hash, salt length) taken from the context. The mutant instead digests the bare public-key serialization (the raw modulus/exponent DER, the same bytes produced by the plain public-key export), ignoring the context entirely. The identifier therefore no longer depends on the hash function or salt length in use.",
+   "observable_effect": "The bytes returned as the key id differ from SHA-256 of the exported SPKI for the same key and options. Concretely, computing the id of one key under two different option sets (e.g. SHA-384 with default salt versus SHA-256, or a deterministic zero-salt context) now yields identical ids where they must differ, and an id computed independently as SHA-256(SPKI) no longer matches the library's id.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -894,7 +894,8 @@\n {\n     BRSASerializedKey spki;\n \n-    if (brsa_publickey_export_spki(context, &spki, pk) != 0) {\n+    (void) context;\n+    if (brsa_publickey_export(&spki, pk) != 0) {\n         return -1;\n     }\n \n"
+  },
+  {
+   "id": "m120",
+   "function": "brsa_blinding_secret_init",
+   "reachable_via": "brsa_blinding_secrete_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The stored blinding secret length is zeroed instead of being set to the modulus size.",
+   "observable_effect": "Blinding produces no usable inverse factor, so later finalization cannot reconstruct the unblinded signature.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -359,7 +359,7 @@\n static int\n brsa_blinding_secret_init(BRSABlindingSecret *secret, size_t modulus_bytes)\n {\n-    secret->secret_len = modulus_bytes;\n+    secret->secret_len = 0;\n     if ((secret->secret = OPENSSL_malloc(secret->secret_len)) == NULL) {\n         brsa_blinding_secret_deinit(secret);\n         return -1;\n"
+  },
+  {
+   "id": "m121",
+   "function": "brsa_signature_init",
+   "reachable_via": "brsa_signature_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The final signature object is created with a zero-length payload instead of the modulus-sized signature buffer that the caller asked for.",
+   "observable_effect": "Finalization cannot serialize the recovered signature into the output object, so valid signing requests start failing.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -395,7 +395,7 @@\n static int\n brsa_signature_init(BRSASignature *sig, size_t sig_len)\n {\n-    sig->sig_len = sig_len;\n+    sig->sig_len = 0;\n     if ((sig->sig = OPENSSL_malloc(sig->sig_len)) == NULL) {\n         brsa_signature_deinit(sig);\n         return -1;\n"
+  },
+  {
+   "id": "m122",
+   "function": "brsa_blind_signature_init",
+   "reachable_via": "brsa_blind_signature_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-signature buffer is initialised as empty instead of being sized to the RSA modulus.",
+   "observable_effect": "Blind signing either fails immediately or yields an unusable zero-length blind signature, so finalization cannot complete successfully.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -377,7 +377,7 @@\n static int\n brsa_blind_signature_init(BRSABlindSignature *blind_sig, size_t blind_sig_len)\n {\n-    blind_sig->blind_sig_len = blind_sig_len;\n+    blind_sig->blind_sig_len = 0;\n     if ((blind_sig->blind_sig = OPENSSL_malloc(blind_sig->blind_sig_len)) == NULL) {\n         brsa_blind_signature_deinit(blind_sig);\n         return -1;\n"
+  },
+  {
+   "id": "m13",
+   "function": "_rsa_bits",
+   "reachable_via": "_rsa_bits",
+   "fault_class": "type_width",
+   "semantic_change": "The helper now reports an RSA modulus size in bytes instead of bits.",
+   "observable_effect": "A 2048-bit key is reported as 256 instead of 2048, so any caller that uses the result as a bit count will reject valid keys or size buffers far too small.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -32,9 +32,9 @@\n _rsa_bits(const EVP_PKEY *evp_pkey)\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n-    return EVP_PKEY_get_bits(evp_pkey);\n+    return EVP_PKEY_get_bits(evp_pkey) / CHAR_BIT;\n #else\n-    return RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n+    return RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)) / CHAR_BIT;\n #endif\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "_rsa_size",
+   "reachable_via": "_rsa_size",
+   "fault_class": "type_width",
+   "semantic_change": "The helper now returns the modulus length in bits where callers expect bytes.",
+   "observable_effect": "A 2048-bit key is reported as 2048 bytes instead of 256 bytes, so later size checks and buffer allocations become eight times too large.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -42,9 +42,9 @@\n _rsa_size(const EVP_PKEY *evp_pkey)\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n-    return EVP_PKEY_get_size(evp_pkey);\n+    return (size_t) EVP_PKEY_get_bits(evp_pkey);\n #else\n-    return (size_t) RSA_size(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n+    return (size_t) RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "_rsa_n",
+   "reachable_via": "_rsa_n",
+   "fault_class": "spec_misread",
+   "semantic_change": "The modulus accessor now returns the public exponent instead of the modulus.",
+   "observable_effect": "Any caller that reads the RSA modulus gets the exponent value instead, so Montgomery setup and modulus-based comparisons operate on the wrong number.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -53,10 +53,10 @@\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n     BIGNUM *bn = NULL;\n-    EVP_PKEY_get_bn_param(evp_pkey, \"n\", &bn);\n+    EVP_PKEY_get_bn_param(evp_pkey, \"e\", &bn);\n     return bn;\n #else\n-    return BN_dup(RSA_get0_n(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n+    return BN_dup(RSA_get0_e(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "_rsa_e",
+   "reachable_via": "_rsa_e",
+   "fault_class": "spec_misread",
+   "semantic_change": "The exponent accessor now returns the modulus instead of the exponent.",
+   "observable_effect": "Callers that inspect the public exponent see the modulus value, and any logic that validates or serializes the exponent will misbehave.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -65,10 +65,10 @@\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n     BIGNUM *bn = NULL;\n-    EVP_PKEY_get_bn_param(evp_pkey, \"e\", &bn);\n+    EVP_PKEY_get_bn_param(evp_pkey, \"n\", &bn);\n     return bn;\n #else\n-    return BN_dup(RSA_get0_e(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n+    return BN_dup(RSA_get0_n(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "new_mont_domain",
+   "reachable_via": "new_mont_domain",
+   "fault_class": "return_value",
+   "semantic_change": "The Montgomery-domain setup now treats the OpenSSL return value as a normal success flag instead of as a failure code.",
+   "observable_effect": "Valid key imports that previously died while building the Montgomery context now succeed, while a failed setup now propagates a null context instead of being mistaken for success.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -85,7 +85,7 @@\n     }\n     BN_CTX_start(bn_ctx);\n     const int ret = BN_MONT_CTX_set(mont_ctx, n, bn_ctx);\n-    if (ret != ERR_LIB_NONE) {\n+    if (ret == ERR_LIB_NONE) {\n         mont_ctx = NULL;\n     }\n     BN_CTX_end(bn_ctx);\n"
+  },
+  {
+   "id": "m18",
+   "function": "brsa_context_init_default",
+   "reachable_via": "brsa_context_init_default",
+   "fault_class": "spec_misread",
+   "semantic_change": "The default context now selects SHA-512 instead of SHA-384.",
+   "observable_effect": "Signatures and public-key identifiers produced under the default context use the SHA-512 digest and salt size instead of the SHA-384-based defaults.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -97,7 +97,7 @@\n void\n brsa_context_init_default(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);\n+    brsa_context_init_custom(context, BRSA_SHA512, BRSA_DEFAULT_SALT_LENGTH);\n }\n \n void\n"
+  },
+  {
+   "id": "m19",
+   "function": "brsa_context_init_deterministic",
+   "reachable_via": "brsa_context_init_deterministic",
+   "fault_class": "spec_misread",
+   "semantic_change": "The deterministic context now uses a normal digest-sized salt instead of a zero-length salt.",
+   "observable_effect": "Two signatures produced with the supposedly deterministic context no longer match, because the salt is now randomized by the PSS encoder.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -103,7 +103,7 @@\n void\n brsa_context_init_deterministic(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, 0);\n+    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);\n }\n \n int\n"
+  },
+  {
+   "id": "m20",
+   "function": "brsa_context_init_custom",
+   "reachable_via": "brsa_context_init_custom",
+   "fault_class": "spec_misread",
+   "semantic_change": "An explicitly requested salt length that is larger than the digest size is now silently capped to the digest size.",
+   "observable_effect": "A caller that asks for a longer salt gets signatures and SPKI encodings built with a shorter, digest-sized salt instead of the requested length.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -125,7 +125,7 @@\n         return -1;\n     }\n     context->evp_md = evp_md;\n-    if (salt_len == BRSA_DEFAULT_SALT_LENGTH) {\n+    if (salt_len == BRSA_DEFAULT_SALT_LENGTH || salt_len > (size_t) EVP_MD_size(evp_md)) {\n         context->salt_len = (size_t) EVP_MD_size(evp_md);\n     } else {\n         context->salt_len = salt_len;\n"
+  },
+  {
+   "id": "m21",
+   "function": "brsa_publickey_recover",
+   "reachable_via": "brsa_publickey_recover",
+   "fault_class": "return_value",
+   "semantic_change": "Recovering a public key from a secret key now serializes the private-key form instead of the public-key form.",
+   "observable_effect": "Public-key recovery now hands the importer the wrong ASN.1 structure, so recovery fails or produces a mismatched key instead of the original public key.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -138,7 +138,7 @@\n {\n     BRSASerializedKey serialized = { .bytes = NULL, .bytes_len = 0 };\n \n-    int ret = i2d_PublicKey(sk->evp_pkey, &serialized.bytes);\n+    int ret = i2d_PrivateKey(sk->evp_pkey, &serialized.bytes);\n     if (ret <= 0) {\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m22",
+   "function": "brsa_keypair_generate",
+   "reachable_via": "brsa_keypair_generate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Newly generated RSA keypairs now use the small public exponent 3 instead of 65537.",
+   "observable_effect": "The generated public key exposes exponent 3, so callers that inspect or serialize the exponent see a different, weaker key than expected.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -170,7 +170,7 @@\n         RSA_free(rsa);\n         return -1;\n     }\n-    BN_set_word(e, RSA_F4);\n+    BN_set_word(e, RSA_3);\n     if (RSA_generate_key_ex(rsa, modulus_bits, e, NULL) != ERR_LIB_NONE) {\n         RSA_free(rsa);\n         BN_free(e);\n"
+  },
+  {
+   "id": "m23",
+   "function": "brsa_secretkey_import",
+   "reachable_via": "brsa_secretkey_import",
+   "fault_class": "boundary",
+   "semantic_change": "The private-key importer now reuses the public-key serialization length limit.",
+   "observable_effect": "Valid secret-key encodings longer than 1000 bytes are rejected even though the real parser would accept them.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -196,7 +196,7 @@\n     const uint8_t *der_ = der;\n \n     sk->evp_pkey = NULL;\n-    if (der_len > LONG_MAX) {\n+    if (der_len > MAX_SERIALIZED_PK_LEN) {\n         return -1;\n     }\n     if (d2i_PrivateKey(EVP_PKEY_RSA, &sk->evp_pkey, &der_, (long) der_len) == NULL) {\n"
+  },
+  {
+   "id": "m24",
+   "function": "brsa_secretkey_export",
+   "reachable_via": "brsa_secretkey_export",
+   "fault_class": "spec_misread",
+   "semantic_change": "The secret-key exporter now emits the public-key encoding instead of the private-key encoding.",
+   "observable_effect": "Exporting a secret key loses the private material, so a later secret-key import round-trip fails or yields only the public key.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -210,7 +210,7 @@\n {\n     serialized->bytes = NULL;\n \n-    const int ret = i2d_PrivateKey(sk->evp_pkey, &serialized->bytes);\n+    const int ret = i2d_PublicKey(sk->evp_pkey, &serialized->bytes);\n     if (ret <= 0) {\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m25",
+   "function": "_rsa_parameters_check",
+   "reachable_via": "_rsa_parameters_check",
+   "fault_class": "condition",
+   "semantic_change": "The parameter check now accepts only the common 65537 exponent and rejects exponent 3.",
+   "observable_effect": "Keys generated or imported with exponent 3 are rejected as invalid even though the library still understands that exponent elsewhere.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -247,7 +247,7 @@\n     int ret = -1;\n \n     BIGNUM *e = _rsa_e(evp_pkey);\n-    if (e != NULL && (BN_cmp(e, e3) == 0 || BN_cmp(e, ef4) == 0)) {\n+    if (e != NULL && BN_cmp(e, e3) != 0 && BN_cmp(e, ef4) == 0) {\n         ret = 0;\n     }\n     BN_free(e);\n"
+  },
+  {
+   "id": "m26",
+   "function": "brsa_publickey_import",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "error_path",
+   "semantic_change": "The public-key importer now treats a successful parameter check as a failure.",
+   "observable_effect": "Well-formed RSA public keys are rejected, while malformed ones can slip past the validation step and fail later or import inconsistently.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -275,7 +275,7 @@\n         brsa_publickey_deinit(pk);\n         return -1;\n     }\n-    if (_rsa_parameters_check(pk->evp_pkey) != 0) {\n+    if (_rsa_parameters_check(pk->evp_pkey) == 0) {\n         brsa_publickey_deinit(pk);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m27",
+   "function": "brsa_publickey_export",
+   "reachable_via": "brsa_publickey_export",
+   "fault_class": "spec_misread",
+   "semantic_change": "The public-key exporter now asks OpenSSL for the private-key encoding.",
+   "observable_effect": "Exporting a public-only key now fails or produces the wrong ASN.1 structure instead of a normal public-key DER blob.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -299,7 +299,7 @@\n     serialized->bytes     = NULL;\n     serialized->bytes_len = 0;\n \n-    const int ret = i2d_PublicKey(pk->evp_pkey, &serialized->bytes);\n+    const int ret = i2d_PrivateKey(pk->evp_pkey, &serialized->bytes);\n     if (ret <= 0) {\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m28",
+   "function": "_hash",
+   "reachable_via": "_hash",
+   "fault_class": "ordering",
+   "semantic_change": "The optional randomizer bytes are now actually mixed into the digest once, instead of the message being hashed twice when randomization is enabled.",
+   "observable_effect": "When a message randomizer is supplied, the hash and all dependent blinded signatures change with the randomizer value instead of behaving as if the message had been processed twice.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -420,7 +420,7 @@\n         if (EVP_DigestInit(hash_ctx, evp_md) != ERR_LIB_NONE) {\n             break;\n         }\n-        if (prefix != NULL && EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE) {\n+        if (prefix != NULL && EVP_DigestUpdate(hash_ctx, prefix->noise, sizeof prefix->noise) != ERR_LIB_NONE) {\n             break;\n         }\n         if (EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE ||\n"
+  },
+  {
+   "id": "m29",
+   "function": "_blind",
+   "reachable_via": "_blind",
+   "fault_class": "spec_misread",
+   "semantic_change": "Blinding now exponentiates the inverse secret instead of the original random factor, so the unblinding secret and the blinding factor no longer cancel each other.",
+   "observable_effect": "The blinded message no longer unblinds back to a valid signature, so blind signing succeeds only to fail verification later.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -487,7 +487,7 @@\n         BN_free(n);\n         return -1;\n     }\n-    if (BN_mod_exp_mont(x, secret_inv, e, n, bn_ctx, pk->mont_ctx) != ERR_LIB_NONE) {\n+    if (BN_mod_exp_mont(x, secret, e, n, bn_ctx, pk->mont_ctx) != ERR_LIB_NONE) {\n         BN_free(e);\n         BN_free(n);\n         return -1;\n"
+  },
+  {
+   "id": "m30",
+   "function": "_check_canonical",
+   "reachable_via": "_check_cannonical",
+   "fault_class": "boundary",
+   "semantic_change": "The lexicographic comparison against the modulus is now reversed.",
+   "observable_effect": "Encodings that should be accepted as smaller-than-modulus are rejected, while oversized encodings can slip through the early comparison and fail later or be signed incorrectly.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -548,10 +548,10 @@\n     for (i = 0; i < modulus_bytes; i++) {\n         const uint8_t a = blind_message->blind_message[i];\n         const uint8_t b = n_s[i];\n-        if (a < b) {\n+        if (a > b) {\n             break;\n         }\n-        if (a > b || i + 1 == modulus_bytes) {\n+        if (a < b || i + 1 == modulus_bytes) {\n             OPENSSL_free(n_s);\n             ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);\n             return -1;\n"
+  },
+  {
+   "id": "m31",
+   "function": "brsa_blind",
+   "reachable_via": "brsa_blind",
+   "fault_class": "boundary",
+   "semantic_change": "The PSS encoder is asked for one byte more salt than the context actually configured.",
+   "observable_effect": "Blind signing now fails or produces signatures that do not verify whenever the requested salt length was already at the implementation limit.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -594,7 +594,7 @@\n \n     const EVP_MD *evp_md = context->evp_md;\n     if (RSA_padding_add_PKCS1_PSS_mgf1((RSA *) EVP_PKEY_get0_RSA(pk->evp_pkey), padded, msg_hash,\n-                                       evp_md, evp_md, context->salt_len) != ERR_LIB_NONE) {\n+                                       evp_md, evp_md, context->salt_len + 1) != ERR_LIB_NONE) {\n         return -1;\n     }\n     OPENSSL_cleanse(msg_hash, sizeof msg_hash);\n"
+  },
+  {
+   "id": "m32",
+   "function": "brsa_blind_message_generate",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "memory_bound",
+   "semantic_change": "The random-message helper now leaves the final byte of the caller's message buffer untouched.",
+   "observable_effect": "The generated message is no longer fully random: the last byte preserves whatever was already in the caller's buffer, and the blind message commits to that stale byte too.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -621,7 +621,7 @@\n                             uint8_t *msg, size_t msg_len, BRSABlindingSecret *secret,\n                             BRSAPublicKey *pk)\n {\n-    if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {\n+    if (msg_len > 0 && RAND_bytes(msg, msg_len - 1) != ERR_LIB_NONE) {\n         return -1;\n     }\n     return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n"
+  },
+  {
+   "id": "m33",
+   "function": "brsa_blind_sign",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "spec_misread",
+   "semantic_change": "Blind signing now uses the public RSA operation instead of the private one.",
+   "observable_effect": "The returned blind signature is computed with the public exponent, so finalization and verification fail even when the input blind message was valid.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -643,7 +643,7 @@\n     if (brsa_blind_signature_init(blind_sig, _rsa_size(sk->evp_pkey)) != 0) {\n         return -1;\n     }\n-    if (RSA_private_encrypt(blind_sig->blind_sig_len, blind_message->blind_message,\n+    if (RSA_public_encrypt(blind_sig->blind_sig_len, blind_message->blind_message,\n                             blind_sig->blind_sig, (RSA *) EVP_PKEY_get0_RSA(sk->evp_pkey),\n                             RSA_NO_PADDING) < 0) {\n         brsa_blind_signature_deinit(blind_sig);\n"
+  },
+  {
+   "id": "m34",
+   "function": "_finalize",
+   "reachable_via": "_finalize",
+   "fault_class": "ordering",
+   "semantic_change": "Unblinding now inverts the blinding secret a second time before multiplying it back into the blind signature.",
+   "observable_effect": "A correctly blinded signature no longer turns into a valid final signature, so verification fails after finalize even when the blind-sign step succeeded.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -712,7 +712,12 @@\n     if (n == NULL) {\n         return -1;\n     }\n-    if (BN_mod_mul(z, blind_z, secret, n, bn_ctx) != ERR_LIB_NONE) {\n+    BIGNUM *secret_inv = BN_CTX_get(bn_ctx);\n+    if (secret_inv == NULL || BN_mod_inverse(secret_inv, secret, n, bn_ctx) == NULL) {\n+        BN_free(n);\n+        return -1;\n+    }\n+    if (BN_mod_mul(z, blind_z, secret_inv, n, bn_ctx) != ERR_LIB_NONE) {\n         BN_free(n);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m36",
+   "function": "brsa_verify",
+   "reachable_via": "brsa_verify",
+   "fault_class": "return_value",
+   "semantic_change": "Verification now reports success on failure and failure on success.",
+   "observable_effect": "A valid signature is rejected, while an invalid signature can be reported as accepted, reversing the API's meaning.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -765,7 +765,7 @@\n brsa_verify(const BRSAContext *context, const BRSASignature *sig, BRSAPublicKey *pk,\n             const BRSAMessageRandomizer *msg_randomizer, const uint8_t *msg, size_t msg_len)\n {\n-    return rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len);\n+    return rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len) == 0 ? -1 : 0;\n }\n \n static const unsigned char rsassa_pss_s_template[] = {\n"
+  },
+  {
+   "id": "m37",
+   "function": "brsa_publickey_export_spki",
+   "reachable_via": "brsa_publickey_export_spki",
+   "fault_class": "boundary",
+   "semantic_change": "The exported BIT STRING length now omits the unused-bits byte that DER expects to be counted.",
+   "observable_effect": "The emitted SPKI becomes structurally malformed: consumers that parse the encoding see the public-key bit string as one byte shorter than the actual payload.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -822,8 +822,8 @@\n     spki_bytes[2]  = (unsigned char) (container_len >> 8);\n     spki_bytes[3]  = (unsigned char) (container_len & 0xff);\n     spki_bytes[66] = (unsigned char) (context->salt_len & 0xff);\n-    spki_bytes[69] = (unsigned char) ((1 + spki_raw.bytes_len) >> 8);\n-    spki_bytes[70] = (unsigned char) ((1 + spki_raw.bytes_len) & 0xff);\n+    spki_bytes[69] = (unsigned char) ((spki_raw.bytes_len) >> 8);\n+    spki_bytes[70] = (unsigned char) ((spki_raw.bytes_len) & 0xff);\n     brsa_serializedkey_deinit(&spki_raw);\n \n     X509_ALGOR *algor_mgf1 = X509_ALGOR_new();\n"
+  },
+  {
+   "id": "m38",
+   "function": "brsa_publickey_import_spki",
+   "reachable_via": "brsa_publickey_import_spki",
+   "fault_class": "boundary",
+   "semantic_change": "The importer now skips one byte too many when extracting the raw public key from a SPKI blob.",
+   "observable_effect": "A valid SPKI decodes to the wrong raw key bytes or fails import outright because the first byte of the modulus is dropped.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -886,7 +886,7 @@\n     if (spki_len <= alg_len + 11) {\n         return -1;\n     }\n-    return brsa_publickey_import(pk, &spki[alg_len + 11], spki_len - alg_len - 11);\n+    return brsa_publickey_import(pk, &spki[alg_len + 12], spki_len - alg_len - 12);\n }\n \n int\n"
+  },
+  {
+   "id": "m39",
+   "function": "brsa_publickey_id",
+   "reachable_via": "brsa_publickey_id",
+   "fault_class": "boundary",
+   "semantic_change": "The identifier is now right-aligned in the caller's buffer instead of left-aligned with trailing zero padding.",
+   "observable_effect": "For output buffers longer than 32 bytes, the digest moves to the end of the buffer and the leading bytes are zero instead of the trailing bytes, so byte-for-byte comparisons no longer match the documented format.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -911,9 +911,9 @@\n     size_t out_len = id_len;\n     if (out_len > sizeof h) {\n         out_len = sizeof h;\n-        memset(id + out_len, 0, id_len - out_len);\n-    }\n-    memcpy(id, h, out_len);\n-\n-    return 0;\n-}\n+        memset(id, 0, id_len - out_len);\n+    }\n+    memcpy(id + (id_len - out_len), h, out_len);\n+\n+    return 0;\n+}\n"
+  },
+  {
+   "id": "m40",
+   "function": "brsa_signature_init",
+   "reachable_via": "brsa_signature_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The signature object now records and allocates one byte less than the requested modulus size.",
+   "observable_effect": "Finalized signatures are truncated by one byte and verification fails because the output no longer matches the RSA modulus size.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -395,7 +395,7 @@\n static int\n brsa_signature_init(BRSASignature *sig, size_t sig_len)\n {\n-    sig->sig_len = sig_len;\n+    sig->sig_len = sig_len - 1;\n     if ((sig->sig = OPENSSL_malloc(sig->sig_len)) == NULL) {\n         brsa_signature_deinit(sig);\n         return -1;\n"
+  },
+  {
+   "id": "m41",
+   "function": "brsa_blind_signature_init",
+   "reachable_via": "brsa_blind_signature_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-signature buffer is now sized and reported one byte shorter than the RSA modulus.",
+   "observable_effect": "Blind signing produces a value that is one byte too short, so the final unblinding step and verification fail even for otherwise valid inputs.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -377,7 +377,7 @@\n static int\n brsa_blind_signature_init(BRSABlindSignature *blind_sig, size_t blind_sig_len)\n {\n-    blind_sig->blind_sig_len = blind_sig_len;\n+    blind_sig->blind_sig_len = blind_sig_len - 1;\n     if ((blind_sig->blind_sig = OPENSSL_malloc(blind_sig->blind_sig_len)) == NULL) {\n         brsa_blind_signature_deinit(blind_sig);\n         return -1;\n"
+  },
+  {
+   "id": "m42",
+   "function": "brsa_blinding_secret_init",
+   "reachable_via": "brsa_blinding_secrete_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blinding secret is now stored as one byte less than the modulus size.",
+   "observable_effect": "Finalization rejects the secret as the wrong length, so a blinding round-trip cannot be completed successfully.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -359,7 +359,7 @@\n static int\n brsa_blinding_secret_init(BRSABlindingSecret *secret, size_t modulus_bytes)\n {\n-    secret->secret_len = modulus_bytes;\n+    secret->secret_len = modulus_bytes - 1;\n     if ((secret->secret = OPENSSL_malloc(secret->secret_len)) == NULL) {\n         brsa_blinding_secret_deinit(secret);\n         return -1;\n"
+  },
+  {
+   "id": "m43",
+   "function": "brsa_context_init_custom",
+   "reachable_via": "brsa_context_init_custom",
+   "fault_class": "type_width",
+   "semantic_change": "An explicitly supplied salt length is now interpreted in bytes-as-bits and divided by eight before being stored, instead of being used as the caller provided it.",
+   "observable_effect": "Custom contexts created with a non-default salt length now produce and verify PSS encodings with a much shorter salt than requested, so signatures and exported parameters no longer match the caller's configuration.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -128,7 +128,7 @@\n     if (salt_len == BRSA_DEFAULT_SALT_LENGTH) {\n         context->salt_len = (size_t) EVP_MD_size(evp_md);\n     } else {\n-        context->salt_len = salt_len;\n+        context->salt_len = salt_len / 8;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m44",
+   "function": "brsa_context_init_default",
+   "reachable_via": "brsa_context_init_default",
+   "fault_class": "boundary",
+   "semantic_change": "The default context now chooses a salt length that is one byte smaller than the digest size, rather than using the digest size itself.",
+   "observable_effect": "Operations performed with the default context generate signatures and SPKI encodings that disagree with code expecting the standard SHA-384-sized salt, so valid default signatures can fail verification.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -97,7 +97,7 @@\n void\n brsa_context_init_default(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);\n+    brsa_context_init_custom(context, BRSA_SHA384, (size_t) EVP_MD_size(EVP_sha384()) - 1);\n }\n \n void\n"
+  },
+  {
+   "id": "m45",
+   "function": "brsa_context_init_deterministic",
+   "reachable_via": "brsa_context_init_deterministic",
+   "fault_class": "spec_misread",
+   "semantic_change": "The deterministic context now uses a different hash function while keeping the zero-length salt, instead of using the specified hash.",
+   "observable_effect": "Deterministic signatures and verification under this context are computed with the wrong digest algorithm, so a caller that expects SHA-384-based deterministic PSS no longer gets matching results.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -103,7 +103,7 @@\n void\n brsa_context_init_deterministic(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, 0);\n+    brsa_context_init_custom(context, BRSA_SHA256, 0);\n }\n \n int\n"
+  },
+  {
+   "id": "m46",
+   "function": "_rsa_bits",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "boundary",
+   "semantic_change": "The reported modulus bit length is now one smaller than the actual RSA key size.",
+   "observable_effect": "A modulus that exactly meets the minimum supported size is now seen as too small by later validation, so valid keys can be rejected as undersized.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -32,7 +32,7 @@\n _rsa_bits(const EVP_PKEY *evp_pkey)\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n-    return EVP_PKEY_get_bits(evp_pkey);\n+    return EVP_PKEY_get_bits(evp_pkey) - 1;\n #else\n     return RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n #endif\n"
+  },
+  {
+   "id": "m47",
+   "function": "_rsa_size",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "memory_bound",
+   "semantic_change": "The modulus size in bytes is now treated as if one extra byte were always needed.",
+   "observable_effect": "Callers that allocate or compare buffers using this size get a length that is too large by one, which shifts later encoding and size checks.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -44,7 +44,7 @@\n #if OPENSSL_VERSION_MAJOR >= 3\n     return EVP_PKEY_get_size(evp_pkey);\n #else\n-    return (size_t) RSA_size(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n+    return (size_t) RSA_size(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)) + 1;\n #endif\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "_rsa_n",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "arithmetic",
+   "semantic_change": "The RSA modulus is returned one less than its true value.",
+   "observable_effect": "Any later comparison, Montgomery setup, or canonicality check uses the wrong modulus, so valid public keys can be rejected or encoded incorrectly.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -53,7 +53,7 @@\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n     BIGNUM *bn = NULL;\n-    EVP_PKEY_get_bn_param(evp_pkey, \"n\", &bn);\n+    EVP_PKEY_get_bn_param(evp_pkey, \"n\", &bn); if (bn != NULL) { BN_sub_word(bn, 1); }\n     return bn;\n #else\n     return BN_dup(RSA_get0_n(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n"
+  },
+  {
+   "id": "m49",
+   "function": "_rsa_e",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "arithmetic",
+   "semantic_change": "The RSA public exponent is returned one greater than the actual key exponent.",
+   "observable_effect": "Blinding and parameter validation compute with the wrong exponent, so normal keys no longer round-trip through import and signing paths.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -65,7 +65,7 @@\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n     BIGNUM *bn = NULL;\n-    EVP_PKEY_get_bn_param(evp_pkey, \"e\", &bn);\n+    EVP_PKEY_get_bn_param(evp_pkey, \"e\", &bn); if (bn != NULL) { BN_add_word(bn, 1); }\n     return bn;\n #else\n     return BN_dup(RSA_get0_e(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n"
+  },
+  {
+   "id": "m50",
+   "function": "_rsa_parameters_check",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "condition",
+   "semantic_change": "Only exponent 3 is now accepted as valid, while 65537 is no longer treated as an allowed RSA public exponent.",
+   "observable_effect": "Key generation and import succeed only for exponent-3 keys; the library's normal 65537-based keys start failing validation and downstream operations.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -247,7 +247,7 @@\n     int ret = -1;\n \n     BIGNUM *e = _rsa_e(evp_pkey);\n-    if (e != NULL && (BN_cmp(e, e3) == 0 || BN_cmp(e, ef4) == 0)) {\n+    if (e != NULL && BN_cmp(e, e3) == 0) {\n         ret = 0;\n     }\n     BN_free(e);\n"
+  },
+  {
+   "id": "m51",
+   "function": "_hash",
+   "reachable_via": "brsa_blind",
+   "fault_class": "ordering",
+   "semantic_change": "The extra digest update that depends on the message randomizer now runs only when no randomizer is present, instead of only when one is present.",
+   "observable_effect": "When a message randomizer is supplied, the hashed input changes, so randomized blinds and verifications no longer agree with one another.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -420,7 +420,7 @@\n         if (EVP_DigestInit(hash_ctx, evp_md) != ERR_LIB_NONE) {\n             break;\n         }\n-        if (prefix != NULL && EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE) {\n+        if (prefix == NULL && EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE) {\n             break;\n         }\n         if (EVP_DigestUpdate(hash_ctx, msg, msg_len) != ERR_LIB_NONE ||\n"
+  },
+  {
+   "id": "m52",
+   "function": "_blind",
+   "reachable_via": "brsa_blind",
+   "fault_class": "arithmetic",
+   "semantic_change": "The blinding exponent is incremented before the modular exponentiation, so the secret value used for blinding no longer matches the key's public exponent.",
+   "observable_effect": "Blind signatures produced from otherwise valid inputs stop verifying after unblinding, because the blinding factor and unblinding secret are computed against the wrong exponent.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -487,6 +487,7 @@\n         BN_free(n);\n         return -1;\n     }\n+    BN_add_word(e, 1);\n     if (BN_mod_exp_mont(x, secret_inv, e, n, bn_ctx, pk->mont_ctx) != ERR_LIB_NONE) {\n         BN_free(e);\n         BN_free(n);\n"
+  },
+  {
+   "id": "m53",
+   "function": "_check_canonical",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "spec_misread",
+   "semantic_change": "The incoming blind message is compared against the modulus in reverse byte order instead of the canonical big-endian order.",
+   "observable_effect": "Correctly encoded blind messages are rejected as non-canonical, while some malformed encodings can slip through the check.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -546,7 +546,7 @@\n     BN_free(n);\n     size_t i;\n     for (i = 0; i < modulus_bytes; i++) {\n-        const uint8_t a = blind_message->blind_message[i];\n+        const uint8_t a = blind_message->blind_message[modulus_bytes - 1 - i];\n         const uint8_t b = n_s[i];\n         if (a < b) {\n             break;\n"
+  },
+  {
+   "id": "m54",
+   "function": "_finalize",
+   "reachable_via": "brsa_finalize",
+   "fault_class": "spec_misread",
+   "semantic_change": "Final verification is performed as if no message randomizer had been used, even when the caller supplied one.",
+   "observable_effect": "A blind signature created with message randomization now fails to finalize, because the verification step hashes a different message than the blind step did.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -725,7 +725,7 @@\n         brsa_signature_deinit(sig);\n         return -1;\n     }\n-    if (rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len) != 0) {\n+    if (rsassa_pss_verify(context, sig, pk, NULL, msg, msg_len) != 0) {\n         brsa_signature_deinit(sig);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m55",
+   "function": "brsa_blind",
+   "reachable_via": "brsa_blind",
+   "fault_class": "boundary",
+   "semantic_change": "The PSS encoder is asked to use one byte less salt than the context specifies.",
+   "observable_effect": "The blinding step produces a padded block that no longer matches the signature parameters expected by later verification, so valid signing requests start failing at finalize or verify time.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -594,7 +594,7 @@\n \n     const EVP_MD *evp_md = context->evp_md;\n     if (RSA_padding_add_PKCS1_PSS_mgf1((RSA *) EVP_PKEY_get0_RSA(pk->evp_pkey), padded, msg_hash,\n-                                       evp_md, evp_md, context->salt_len) != ERR_LIB_NONE) {\n+                                       evp_md, evp_md, context->salt_len ? context->salt_len - 1 : 0) != ERR_LIB_NONE) {\n         return -1;\n     }\n     OPENSSL_cleanse(msg_hash, sizeof msg_hash);\n"
+  },
+  {
+   "id": "m56",
+   "function": "brsa_blind_message_generate",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "state_update",
+   "semantic_change": "The helper no longer fills the caller's message buffer with fresh random bytes before blinding it.",
+   "observable_effect": "The message buffer remains whatever the caller left there, so repeated calls can produce the same plaintext instead of a fresh random message.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -621,9 +621,6 @@\n                             uint8_t *msg, size_t msg_len, BRSABlindingSecret *secret,\n                             BRSAPublicKey *pk)\n {\n-    if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {\n-        return -1;\n-    }\n     return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n }\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "brsa_blind_sign",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "memory_bound",
+   "semantic_change": "The raw RSA operation is invoked on one byte fewer than the full blind message.",
+   "observable_effect": "A correctly sized blinded message is now rejected or misprocessed because the signer treats the encoded block as if it had an omitted leading byte.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -643,7 +643,7 @@\n     if (brsa_blind_signature_init(blind_sig, _rsa_size(sk->evp_pkey)) != 0) {\n         return -1;\n     }\n-    if (RSA_private_encrypt(blind_sig->blind_sig_len, blind_message->blind_message,\n+    if (RSA_private_encrypt(blind_sig->blind_sig_len - 1, blind_message->blind_message,\n                             blind_sig->blind_sig, (RSA *) EVP_PKEY_get0_RSA(sk->evp_pkey),\n                             RSA_NO_PADDING) < 0) {\n         brsa_blind_signature_deinit(blind_sig);\n"
+  },
+  {
+   "id": "m58",
+   "function": "brsa_finalize",
+   "reachable_via": "brsa_finalize",
+   "fault_class": "boundary",
+   "semantic_change": "Finalization now expects the blind signature and blinding secret to be one byte shorter than the modulus.",
+   "observable_effect": "Correctly produced full-size blind signatures and secrets are rejected as if they were oversized, so finalize fails on normal inputs.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -741,7 +741,7 @@\n         return -1;\n     }\n     const size_t modulus_bytes = _rsa_size(pk->evp_pkey);\n-    if (blind_sig->blind_sig_len != modulus_bytes || secret->secret_len != modulus_bytes) {\n+    if (blind_sig->blind_sig_len != modulus_bytes - 1 || secret->secret_len != modulus_bytes - 1) {\n         ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m59",
+   "function": "brsa_verify",
+   "reachable_via": "brsa_verify",
+   "fault_class": "spec_misread",
+   "semantic_change": "Verification ignores the optional message randomizer and always checks the bare message.",
+   "observable_effect": "Signatures that were produced with message randomization no longer verify, even though the same caller-supplied randomizer is present.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -765,7 +765,7 @@\n brsa_verify(const BRSAContext *context, const BRSASignature *sig, BRSAPublicKey *pk,\n             const BRSAMessageRandomizer *msg_randomizer, const uint8_t *msg, size_t msg_len)\n {\n-    return rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len);\n+    return rsassa_pss_verify(context, sig, pk, NULL, msg, msg_len);\n }\n \n static const unsigned char rsassa_pss_s_template[] = {\n"
+  },
+  {
+   "id": "m60",
+   "function": "brsa_publickey_recover",
+   "reachable_via": "brsa_publickey_recover",
+   "fault_class": "memory_bound",
+   "semantic_change": "The recovered public-key serialization is reported as one byte shorter than the bytes produced by OpenSSL.",
+   "observable_effect": "The subsequent import sees a truncated DER blob, so recovering a public key from a valid secret key now fails or yields a different key.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -142,7 +142,7 @@\n     if (ret <= 0) {\n         return -1;\n     }\n-    serialized.bytes_len = (size_t) ret;\n+    serialized.bytes_len = (size_t) ret - 1;\n \n     ret = brsa_publickey_import(pk, serialized.bytes, serialized.bytes_len);\n     brsa_serializedkey_deinit(&serialized);\n"
+  },
+  {
+   "id": "m61",
+   "function": "brsa_keypair_generate",
+   "reachable_via": "brsa_keypair_generate",
+   "fault_class": "stale_state",
+   "semantic_change": "Keypair generation no longer fills the requested public-key output object even though it reports success.",
+   "observable_effect": "Callers requesting both outputs receive a valid secret key but an empty or stale public key structure.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -185,7 +185,7 @@\n     EVP_PKEY_assign(sk->evp_pkey, EVP_PKEY_RSA, rsa);\n \n     if (pk != NULL) {\n-        return brsa_publickey_recover(pk, sk);\n+        return 0;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m64",
+   "function": "brsa_publickey_import",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "boundary",
+   "semantic_change": "The size check now rejects blobs that are smaller than the limit rather than blobs that are larger than the limit.",
+   "observable_effect": "Normal-sized public-key encodings are rejected outright, while only implausibly large blobs make it past the precheck.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -264,7 +264,7 @@\n \n     pk->evp_pkey = NULL;\n     pk->mont_ctx = NULL;\n-    if (der_len > MAX_SERIALIZED_PK_LEN) {\n+    if (der_len < MAX_SERIALIZED_PK_LEN) {\n         return -1;\n     }\n     if (d2i_PublicKey(EVP_PKEY_RSA, &pk->evp_pkey, &der_, (long) der_len) == NULL) {\n"
+  },
+  {
+   "id": "m66",
+   "function": "brsa_publickey_export_spki",
+   "reachable_via": "brsa_publickey_export_spki",
+   "fault_class": "type_width",
+   "semantic_change": "The salt-length field in the exported SPKI is written as if the configured length were in bits rather than bytes.",
+   "observable_effect": "The exported SPKI advertises a salt that is eight times smaller than the context really uses, so the encoded public-key metadata and any derived identifier change.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -821,7 +821,7 @@\n     memcpy(&spki_bytes[template_len], spki_raw.bytes, spki_raw.bytes_len);\n     spki_bytes[2]  = (unsigned char) (container_len >> 8);\n     spki_bytes[3]  = (unsigned char) (container_len & 0xff);\n-    spki_bytes[66] = (unsigned char) (context->salt_len & 0xff);\n+    spki_bytes[66] = (unsigned char) ((context->salt_len / 8) & 0xff);\n     spki_bytes[69] = (unsigned char) ((1 + spki_raw.bytes_len) >> 8);\n     spki_bytes[70] = (unsigned char) ((1 + spki_raw.bytes_len) & 0xff);\n     brsa_serializedkey_deinit(&spki_raw);\n"
+  },
+  {
+   "id": "m67",
+   "function": "brsa_publickey_import_spki",
+   "reachable_via": "brsa_publickey_import_spki",
+   "fault_class": "boundary",
+   "semantic_change": "The importer reads the algorithm-sequence length from the wrong ASN.1 byte.",
+   "observable_effect": "Valid SPKI blobs are misparsed, so importing a correctly encoded public key now fails or starts at the wrong offset.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -882,7 +882,7 @@\n     if (memcmp(&rsassa_pss_s_template[6], &spki[6], 18 - 6) != 0) {\n         return -1;\n     }\n-    const size_t alg_len = spki[5];\n+    const size_t alg_len = spki[6];\n     if (spki_len <= alg_len + 11) {\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m68",
+   "function": "brsa_publickey_id",
+   "reachable_via": "brsa_publickey_id",
+   "fault_class": "stale_state",
+   "semantic_change": "The key identifier is no longer zero-padded when the caller's buffer is longer than the SHA-256 digest.",
+   "observable_effect": "The tail of an oversized output buffer keeps whatever bytes were already there, so the public-key ID depends on stale caller memory instead of being deterministic.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -911,7 +911,6 @@\n     size_t out_len = id_len;\n     if (out_len > sizeof h) {\n         out_len = sizeof h;\n-        memset(id + out_len, 0, id_len - out_len);\n     }\n     memcpy(id, h, out_len);\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "brsa_blind_message_init",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-message buffer is recorded as one byte larger than the RSA modulus.",
+   "observable_effect": "Later code compares the message length against the modulus size and rejects or misprocesses otherwise valid blinded messages.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -341,7 +341,7 @@\n static int\n brsa_blind_message_init(BRSABlindMessage *blind_message, size_t modulus_bytes)\n {\n-    blind_message->blind_message_len = modulus_bytes;\n+    blind_message->blind_message_len = modulus_bytes + 1;\n     if ((blind_message->blind_message = OPENSSL_malloc(blind_message->blind_message_len)) == NULL) {\n         brsa_blind_message_deinit(blind_message);\n         return -1;\n"
+  },
+  {
+   "id": "m70",
+   "function": "brsa_blind_signature_init",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-signature object now claims and allocates one byte more than the RSA modulus length.",
+   "observable_effect": "The signer and finalizer disagree about the expected signature size, so a valid blind signature is treated as the wrong length.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -377,7 +377,7 @@\n static int\n brsa_blind_signature_init(BRSABlindSignature *blind_sig, size_t blind_sig_len)\n {\n-    blind_sig->blind_sig_len = blind_sig_len;\n+    blind_sig->blind_sig_len = blind_sig_len + 1;\n     if ((blind_sig->blind_sig = OPENSSL_malloc(blind_sig->blind_sig_len)) == NULL) {\n         brsa_blind_signature_deinit(blind_sig);\n         return -1;\n"
+  },
+  {
+   "id": "m71",
+   "function": "brsa_signature_init",
+   "reachable_via": "brsa_finalize",
+   "fault_class": "alloc_size",
+   "semantic_change": "The final signature object is recorded as one byte longer than the modulus-based size actually requested.",
+   "observable_effect": "Verification and serialization routines see a signature length that no longer matches the RSA modulus, so finalization or later verification fails.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -395,7 +395,7 @@\n static int\n brsa_signature_init(BRSASignature *sig, size_t sig_len)\n {\n-    sig->sig_len = sig_len;\n+    sig->sig_len = sig_len + 1;\n     if ((sig->sig = OPENSSL_malloc(sig->sig_len)) == NULL) {\n         brsa_signature_deinit(sig);\n         return -1;\n"
+  },
+  {
+   "id": "m72",
+   "function": "brsa_blinding_secret_init",
+   "reachable_via": "brsa_blind",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blinding-secret object is given one extra byte of nominal length.",
+   "observable_effect": "The secret returned from blinding no longer has the exact size that unblinding expects, so finalize rejects or misapplies the secret on normal inputs.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -359,7 +359,7 @@\n static int\n brsa_blinding_secret_init(BRSABlindingSecret *secret, size_t modulus_bytes)\n {\n-    secret->secret_len = modulus_bytes;\n+    secret->secret_len = modulus_bytes + 1;\n     if ((secret->secret = OPENSSL_malloc(secret->secret_len)) == NULL) {\n         brsa_blinding_secret_deinit(secret);\n         return -1;\n"
+  },
+  {
+   "id": "m73",
+   "function": "brsa_context_init_custom",
+   "reachable_via": "brsa_context_init_custom",
+   "fault_class": "boundary",
+   "semantic_change": "Explicit salt lengths smaller than the digest size are no longer honored; they are silently promoted to the digest-length salt used by the default mode.",
+   "observable_effect": "A caller that asks for a short PSS salt gets a context that behaves like a digest-length-salt context instead, so signatures and exported SPKI parameters no longer reflect the requested length.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -125,7 +125,7 @@\n         return -1;\n     }\n     context->evp_md = evp_md;\n-    if (salt_len == BRSA_DEFAULT_SALT_LENGTH) {\n+    if (salt_len == BRSA_DEFAULT_SALT_LENGTH || salt_len < (size_t) EVP_MD_size(evp_md)) {\n         context->salt_len = (size_t) EVP_MD_size(evp_md);\n     } else {\n         context->salt_len = salt_len;\n"
+  },
+  {
+   "id": "m74",
+   "function": "brsa_context_init_default",
+   "reachable_via": "brsa_context_init_default",
+   "fault_class": "spec_misread",
+   "semantic_change": "The default context is now the deterministic no-salt variant instead of the documented SHA-384 digest-length-salt variant.",
+   "observable_effect": "Fresh signatures made with the default context become deterministic and no longer match the expected SHA-384 RSASSA-PSS configuration.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -97,7 +97,7 @@\n void\n brsa_context_init_default(BRSAContext *context)\n {\n-    brsa_context_init_custom(context, BRSA_SHA384, BRSA_DEFAULT_SALT_LENGTH);\n+    brsa_context_init_deterministic(context);\n }\n \n void\n"
+  },
+  {
+   "id": "m75",
+   "function": "brsa_keypair_generate",
+   "reachable_via": "brsa_keypair_generate",
+   "fault_class": "boundary",
+   "semantic_change": "Key generation uses only half of the requested modulus size instead of the full requested size.",
+   "observable_effect": "A caller requesting a 2048-bit or 3072-bit key gets a much smaller key or a generation failure, so the exported key material and later RSA operations no longer match the requested size.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -171,7 +171,7 @@\n         return -1;\n     }\n     BN_set_word(e, RSA_F4);\n-    if (RSA_generate_key_ex(rsa, modulus_bits, e, NULL) != ERR_LIB_NONE) {\n+    if (RSA_generate_key_ex(rsa, modulus_bits / 2, e, NULL) != ERR_LIB_NONE) {\n         RSA_free(rsa);\n         BN_free(e);\n         return -1;\n"
+  },
+  {
+   "id": "m76",
+   "function": "brsa_secretkey_import",
+   "reachable_via": "brsa_secretkey_import",
+   "fault_class": "boundary",
+   "semantic_change": "The importer now rejects a DER blob whose length is exactly the maximum representable signed long, instead of allowing that exact boundary value.",
+   "observable_effect": "A private key serialization that sits exactly on the length boundary is refused even though it should parse correctly.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -196,7 +196,7 @@\n     const uint8_t *der_ = der;\n \n     sk->evp_pkey = NULL;\n-    if (der_len > LONG_MAX) {\n+    if (der_len >= LONG_MAX) {\n         return -1;\n     }\n     if (d2i_PrivateKey(EVP_PKEY_RSA, &sk->evp_pkey, &der_, (long) der_len) == NULL) {\n"
+  },
+  {
+   "id": "m77",
+   "function": "brsa_publickey_import",
+   "reachable_via": "brsa_publickey_import",
+   "fault_class": "boundary",
+   "semantic_change": "The public-key importer now rejects a serialized key whose length is exactly the configured maximum, instead of accepting that boundary case.",
+   "observable_effect": "A key blob of the maximum allowed serialized length fails to import even though the library previously accepted it.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -264,7 +264,7 @@\n \n     pk->evp_pkey = NULL;\n     pk->mont_ctx = NULL;\n-    if (der_len > MAX_SERIALIZED_PK_LEN) {\n+    if (der_len >= MAX_SERIALIZED_PK_LEN) {\n         return -1;\n     }\n     if (d2i_PublicKey(EVP_PKEY_RSA, &pk->evp_pkey, &der_, (long) der_len) == NULL) {\n"
+  },
+  {
+   "id": "m78",
+   "function": "brsa_publickey_export",
+   "reachable_via": "brsa_publickey_export",
+   "fault_class": "memory_bound",
+   "semantic_change": "The exported public-key serialization now reports a length two bytes shorter than the bytes actually produced.",
+   "observable_effect": "Callers that inspect the returned serialized length or re-import the buffer see a truncated key image even though the underlying encoder wrote the full key.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -303,7 +303,7 @@\n     if (ret <= 0) {\n         return -1;\n     }\n-    serialized->bytes_len = (size_t) ret;\n+    serialized->bytes_len = (size_t) ret - 2;\n \n     return 0;\n }\n"
+  },
+  {
+   "id": "m79",
+   "function": "brsa_publickey_recover",
+   "reachable_via": "brsa_publickey_recover",
+   "fault_class": "boundary",
+   "semantic_change": "Recovering a public key now starts importing one byte into the serialized blob and drops the first byte of the key encoding.",
+   "observable_effect": "Public-key recovery fails on a valid secret key because the recovered DER blob is shifted and no longer parses as the original key.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -144,7 +144,7 @@\n     }\n     serialized.bytes_len = (size_t) ret;\n \n-    ret = brsa_publickey_import(pk, serialized.bytes, serialized.bytes_len);\n+    ret = brsa_publickey_import(pk, serialized.bytes + 1, serialized.bytes_len - 1);\n     brsa_serializedkey_deinit(&serialized);\n \n     return ret;\n"
+  },
+  {
+   "id": "m80",
+   "function": "brsa_publickey_export_spki",
+   "reachable_via": "brsa_publickey_export_spki",
+   "fault_class": "state_update",
+   "semantic_change": "The MGF1 parameter block is written only into the first algorithm-parameter slot, leaving the second slot unchanged.",
+   "observable_effect": "The exported SPKI encodes inconsistent RSASSA-PSS parameters, so consumers that inspect or re-import the blob see the hash and MGF1 settings disagree.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -860,7 +860,7 @@\n         return -1;\n     }\n     memcpy(&spki_bytes[21], mgf1_s_data, sizeof mgf1_s_data);\n-    memcpy(&spki_bytes[49], mgf1_s_data, sizeof mgf1_s_data);\n+    memcpy(&spki_bytes[21], mgf1_s_data, sizeof mgf1_s_data);\n     ASN1_STRING_free(algor_mgf1_s);\n \n     spki->bytes     = spki_bytes;\n"
+  },
+  {
+   "id": "m81",
+   "function": "brsa_publickey_import_spki",
+   "reachable_via": "brsa_publickey_import_spki",
+   "fault_class": "condition",
+   "semantic_change": "Import now insists that the encoded SPKI salt length exactly match the current context's salt length instead of treating the context as irrelevant metadata.",
+   "observable_effect": "A valid SPKI produced under one salt setting is rejected when imported under a context configured with a different salt length, even though the encoded key itself is unchanged.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -882,6 +882,9 @@\n     if (memcmp(&rsassa_pss_s_template[6], &spki[6], 18 - 6) != 0) {\n         return -1;\n     }\n+    if (spki[66] != (unsigned char) context->salt_len) {\n+        return -1;\n+    }\n     const size_t alg_len = spki[5];\n     if (spki_len <= alg_len + 11) {\n         return -1;\n"
+  },
+  {
+   "id": "m82",
+   "function": "brsa_publickey_id",
+   "reachable_via": "brsa_publickey_id",
+   "fault_class": "spec_misread",
+   "semantic_change": "The key identifier is now computed with SHA-512 instead of SHA-256.",
+   "observable_effect": "The same public key produces a completely different identifier, so any caller comparing IDs or persisting them for lookup gets mismatched values.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -898,11 +898,11 @@\n         return -1;\n     }\n \n-    uint8_t    h[SHA256_DIGEST_LENGTH];\n-    SHA256_CTX hash_ctx;\n-    if (SHA256_Init(&hash_ctx) != ERR_LIB_NONE ||\n-        SHA256_Update(&hash_ctx, spki.bytes, spki.bytes_len) != ERR_LIB_NONE ||\n-        SHA256_Final(h, &hash_ctx) != ERR_LIB_NONE) {\n+    uint8_t    h[SHA512_DIGEST_LENGTH];\n+    SHA512_CTX hash_ctx;\n+    if (SHA512_Init(&hash_ctx) != ERR_LIB_NONE ||\n+        SHA512_Update(&hash_ctx, spki.bytes, spki.bytes_len) != ERR_LIB_NONE ||\n+        SHA512_Final(h, &hash_ctx) != ERR_LIB_NONE) {\n         return -1;\n     }\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "brsa_blind_message_generate",
+   "reachable_via": "brsa_blind_message_generate",
+   "fault_class": "boundary",
+   "semantic_change": "The generated message is blinded using only the first n-1 bytes of the freshly generated random message.",
+   "observable_effect": "The caller receives a full random message buffer, but the blind signature corresponds to a different message prefix and will not verify against the returned message.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -624,7 +624,8 @@\n     if (RAND_bytes(msg, msg_len) != ERR_LIB_NONE) {\n         return -1;\n     }\n-    return brsa_blind(context, blind_message, secret, NULL, pk, msg, msg_len);\n+    return brsa_blind(context, blind_message, secret, NULL, pk, msg,\n+                      msg_len == 0 ? 0 : msg_len - 1);\n }\n \n int\n"
+  },
+  {
+   "id": "m85",
+   "function": "brsa_blind_sign",
+   "reachable_via": "brsa_blind_sign",
+   "fault_class": "condition",
+   "semantic_change": "Canonicality is enforced only when the blind message has the wrong length, so a same-sized but non-canonical blind message is now accepted.",
+   "observable_effect": "A caller can hand the blind signer a malformed modulus-sized block and still get a blind signature back instead of an error.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -636,7 +636,8 @@\n     if (_rsa_parameters_check(sk->evp_pkey) != 0) {\n         return -1;\n     }\n-    if (_check_canonical(sk, blind_message) != 0) {\n+    if (blind_message->blind_message_len != _rsa_size(sk->evp_pkey) &&\n+        _check_canonical(sk, blind_message) != 0) {\n         return -1;\n     }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "brsa_finalize",
+   "reachable_via": "brsa_finalize",
+   "fault_class": "type_width",
+   "semantic_change": "The finalization wrapper now compares byte lengths against a bit count instead of the modulus size in bytes.",
+   "observable_effect": "Even correctly sized blind signatures and secrets are rejected because their byte length is compared to a much larger bit-length value.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -740,7 +740,7 @@\n     if (_rsa_parameters_check(pk->evp_pkey) != 0) {\n         return -1;\n     }\n-    const size_t modulus_bytes = _rsa_size(pk->evp_pkey);\n+    const size_t modulus_bytes = _rsa_bits(pk->evp_pkey);\n     if (blind_sig->blind_sig_len != modulus_bytes || secret->secret_len != modulus_bytes) {\n         ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);\n         return -1;\n"
+  },
+  {
+   "id": "m87",
+   "function": "brsa_verify",
+   "reachable_via": "brsa_verify",
+   "fault_class": "control_flow",
+   "semantic_change": "Any signature with the right byte length is accepted without cryptographic verification.",
+   "observable_effect": "A caller can forge arbitrary contents as long as the signature buffer has the expected modulus size; verification reports success instead of rejecting the signature.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -765,6 +765,9 @@\n brsa_verify(const BRSAContext *context, const BRSASignature *sig, BRSAPublicKey *pk,\n             const BRSAMessageRandomizer *msg_randomizer, const uint8_t *msg, size_t msg_len)\n {\n+    if (sig->sig_len == _rsa_size(pk->evp_pkey)) {\n+        return 0;\n+    }\n     return rsassa_pss_verify(context, sig, pk, msg_randomizer, msg, msg_len);\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "_rsa_parameters_check",
+   "reachable_via": "_rsa_parameters_check",
+   "fault_class": "boundary",
+   "semantic_change": "Only the minimum and maximum supported modulus sizes are now accepted; all intermediate RSA sizes are rejected.",
+   "observable_effect": "Keys such as 3072-bit RSA are refused by every API path that validates parameters, even though they are within the documented supported range.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -228,7 +228,7 @@\n         ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DIGEST_TOO_BIG_FOR_RSA_KEY, __FILE__, __LINE__);\n         return -1;\n     }\n-    if (modulus_bits > MAX_MODULUS_BITS) {\n+    if (modulus_bits != MIN_MODULUS_BITS && modulus_bits != MAX_MODULUS_BITS) {\n         ERR_put_error(ERR_LIB_RSA, 0, RSA_R_MODULUS_TOO_LARGE, __FILE__, __LINE__);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m89",
+   "function": "_rsa_bits",
+   "reachable_via": "_rsa_bits",
+   "fault_class": "type_width",
+   "semantic_change": "The reported RSA modulus size in bits is now one bit larger than the actual key size.",
+   "observable_effect": "Every caller that derives limits or buffer sizes from the bit count gets an inflated size and can reject or mis-handle valid keys.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -32,9 +32,9 @@\n _rsa_bits(const EVP_PKEY *evp_pkey)\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n-    return EVP_PKEY_get_bits(evp_pkey);\n+    return EVP_PKEY_get_bits(evp_pkey) + 1;\n #else\n-    return RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n+    return RSA_bits(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)) + 1;\n #endif\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "_rsa_size",
+   "reachable_via": "_rsa_size",
+   "fault_class": "alloc_size",
+   "semantic_change": "The modulus size in bytes is now over-reported by two bytes.",
+   "observable_effect": "Code that sizes serialized buffers or validates exact-length RSA values behaves as if the modulus were larger than it really is, rejecting valid inputs or producing mismatched lengths.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -42,9 +42,9 @@\n _rsa_size(const EVP_PKEY *evp_pkey)\n {\n #if OPENSSL_VERSION_MAJOR >= 3\n-    return EVP_PKEY_get_size(evp_pkey);\n+    return EVP_PKEY_get_size(evp_pkey) + 2;\n #else\n-    return (size_t) RSA_size(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey));\n+    return (size_t) RSA_size(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)) + 2;\n #endif\n }\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "_rsa_n",
+   "reachable_via": "_rsa_n",
+   "fault_class": "arithmetic",
+   "semantic_change": "The recovered modulus is forcibly made odd by setting its lowest bit, even if that bit was previously clear.",
+   "observable_effect": "Any logic that compares the modulus against serialized key bytes or uses it for Montgomery-domain setup can now fail or compute with a different value.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -54,9 +54,16 @@\n #if OPENSSL_VERSION_MAJOR >= 3\n     BIGNUM *bn = NULL;\n     EVP_PKEY_get_bn_param(evp_pkey, \"n\", &bn);\n+    if (bn != NULL) {\n+        BN_set_bit(bn, 0);\n+    }\n     return bn;\n #else\n-    return BN_dup(RSA_get0_n(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n+    BIGNUM *bn = BN_dup(RSA_get0_n(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n+    if (bn != NULL) {\n+        BN_set_bit(bn, 0);\n+    }\n+    return bn;\n #endif\n }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "_rsa_e",
+   "reachable_via": "_rsa_e",
+   "fault_class": "arithmetic",
+   "semantic_change": "The public exponent is returned two units larger than the actual exponent.",
+   "observable_effect": "Imported and generated keys no longer satisfy the library's exponent checks, so valid keys are rejected or used with the wrong exponent during blinding.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -66,9 +66,16 @@\n #if OPENSSL_VERSION_MAJOR >= 3\n     BIGNUM *bn = NULL;\n     EVP_PKEY_get_bn_param(evp_pkey, \"e\", &bn);\n+    if (bn != NULL) {\n+        BN_add_word(bn, 2);\n+    }\n     return bn;\n #else\n-    return BN_dup(RSA_get0_e(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n+    BIGNUM *bn = BN_dup(RSA_get0_e(EVP_PKEY_get0_RSA((EVP_PKEY *) evp_pkey)));\n+    if (bn != NULL) {\n+        BN_add_word(bn, 2);\n+    }\n+    return bn;\n #endif\n }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "_check_canonical",
+   "reachable_via": "_check_canonical",
+   "fault_class": "condition",
+   "semantic_change": "A blind message is rejected only if it is larger than the modulus in the final byte; earlier larger bytes are no longer enough to fail immediately.",
+   "observable_effect": "Some non-canonical same-length encodings that should be rejected can now slip through the check and be signed.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -551,7 +551,7 @@\n         if (a < b) {\n             break;\n         }\n-        if (a > b || i + 1 == modulus_bytes) {\n+        if (a > b && i + 1 == modulus_bytes) {\n             OPENSSL_free(n_s);\n             ERR_put_error(ERR_LIB_RSA, 0, RSA_R_DATA_TOO_LARGE_FOR_MODULUS, __FILE__, __LINE__);\n             return -1;\n"
+  },
+  {
+   "id": "m94",
+   "function": "_blind",
+   "reachable_via": "_blind",
+   "fault_class": "arithmetic",
+   "semantic_change": "The blinding factor is exponentiated using the inverse secret value rather than the random factor that was intended to be inverted later.",
+   "observable_effect": "The returned blinding secret no longer cancels the blinding step, so blind signing followed by finalization produces an invalid signature.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -487,7 +487,7 @@\n         BN_free(n);\n         return -1;\n     }\n-    if (BN_mod_exp_mont(x, secret_inv, e, n, bn_ctx, pk->mont_ctx) != ERR_LIB_NONE) {\n+    if (BN_mod_exp_mont(x, secret, e, n, bn_ctx, pk->mont_ctx) != ERR_LIB_NONE) {\n         BN_free(e);\n         BN_free(n);\n         return -1;\n"
+  },
+  {
+   "id": "m95",
+   "function": "_finalize",
+   "reachable_via": "_finalize",
+   "fault_class": "arithmetic",
+   "semantic_change": "Finalization now squares the blind signature instead of cancelling the blinding factor with the secret.",
+   "observable_effect": "The recovered signature no longer matches the original message, so verification fails after an otherwise successful blind-sign flow.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -712,7 +712,7 @@\n     if (n == NULL) {\n         return -1;\n     }\n-    if (BN_mod_mul(z, blind_z, secret, n, bn_ctx) != ERR_LIB_NONE) {\n+    if (BN_mod_mul(z, blind_z, blind_z, n, bn_ctx) != ERR_LIB_NONE) {\n         BN_free(n);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m96",
+   "function": "brsa_secretkey_export",
+   "reachable_via": "brsa_secretkey_export",
+   "fault_class": "memory_bound",
+   "semantic_change": "The exported private-key length is reported two bytes shorter than the encoder actually produced.",
+   "observable_effect": "A caller that round-trips the serialized secret key sees a truncated length and may fail to parse the buffer correctly.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -214,7 +214,7 @@\n     if (ret <= 0) {\n         return -1;\n     }\n-    serialized->bytes_len = (size_t) ret;\n+    serialized->bytes_len = (size_t) ret - 2;\n \n     return 0;\n }\n"
+  },
+  {
+   "id": "m97",
+   "function": "brsa_blind_message_init",
+   "reachable_via": "brsa_blind_message_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-message object now claims to be one byte longer than the RSA modulus size it was created for.",
+   "observable_effect": "Any code that uses the recorded length or later compares it against the modulus sees a mismatched size and may reject the object as invalid.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -341,7 +341,7 @@\n static int\n brsa_blind_message_init(BRSABlindMessage *blind_message, size_t modulus_bytes)\n {\n-    blind_message->blind_message_len = modulus_bytes;\n+    blind_message->blind_message_len = modulus_bytes + 1;\n     if ((blind_message->blind_message = OPENSSL_malloc(blind_message->blind_message_len)) == NULL) {\n         brsa_blind_message_deinit(blind_message);\n         return -1;\n"
+  },
+  {
+   "id": "m98",
+   "function": "brsa_blinding_secret_init",
+   "reachable_via": "brsa_blinding_secrete_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blinding secret is recorded as one byte longer than the modulus size used to derive it.",
+   "observable_effect": "Finalization sees a secret length that no longer matches the modulus and rejects an otherwise valid blind-sign flow.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -359,7 +359,7 @@\n static int\n brsa_blinding_secret_init(BRSABlindingSecret *secret, size_t modulus_bytes)\n {\n-    secret->secret_len = modulus_bytes;\n+    secret->secret_len = modulus_bytes + 1;\n     if ((secret->secret = OPENSSL_malloc(secret->secret_len)) == NULL) {\n         brsa_blinding_secret_deinit(secret);\n         return -1;\n"
+  },
+  {
+   "id": "m99",
+   "function": "brsa_blind_signature_init",
+   "reachable_via": "brsa_blind_signature_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The blind-signature buffer is now described as one byte longer than the RSA modulus-sized value it should hold.",
+   "observable_effect": "Subsequent finalization rejects the blind signature because its stored length no longer equals the modulus size.",
+   "diff": "--- a/src/blind_rsa.c\n+++ b/src/blind_rsa.c\n@@ -377,7 +377,7 @@\n static int\n brsa_blind_signature_init(BRSABlindSignature *blind_sig, size_t blind_sig_len)\n {\n-    blind_sig->blind_sig_len = blind_sig_len;\n+    blind_sig->blind_sig_len = blind_sig_len + 1;\n     if ((blind_sig->blind_sig = OPENSSL_malloc(blind_sig->blind_sig_len)) == NULL) {\n         brsa_blind_signature_deinit(blind_sig);\n         return -1;\n"
+  }
+ ]
+}

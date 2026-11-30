@@ -1,0 +1,979 @@
+{
+ "project": "utf8",
+ "baseline": "utf8",
+ "cbench": "utf8",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "spec_misread",
+   "semantic_change": "The rule that rejects UTF-16 surrogate code points encoded in UTF-8 now covers only the high-surrogate half of the range (U+D800 through U+DBFF) instead of the whole surrogate block U+D800 through U+DFFF. Three-byte sequences whose decoded code point lies in U+DC00..U+DFFF (lead byte 0xED with a second byte in 0xB0..0xBF) are reported as valid characters with the decoder advancing three bytes, instead of being reported as invalid at the sequence start.",
+   "observable_effect": "Validating the bytes ED B0 80 (or any ED B0..BF xx sequence) reports the string as valid UTF-8; string construction accepts it, and lossy conversion copies it through verbatim instead of substituting replacement characters. Sequences in the high half (ED A0 80) are still rejected, so only half of the surrogate block changes verdict.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -49,7 +49,7 @@\n         // 1110(1101) 10(100000) 10(000000) ED A0 80 to 1110(1101) 10(111111) 10(111111) ED BF BF\n         if ((uint8_t)str[offset + 0] == 0b11101101 &&\n             (uint8_t)str[offset + 1] >= 0b10100000 &&\n-            (uint8_t)str[offset + 1] <= 0b10111111)\n+            (uint8_t)str[offset + 1] <= 0b10101111)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 3 };\n"
+  },
+  {
+   "id": "m02",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8, make_utf8_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 'valid up to' figure returned by whole-string validation is now the number of complete characters scanned rather than the number of bytes scanned. On success it is the character count of the string; on failure it is the count of characters before the bad byte rather than that byte's index. Because string construction copies this figure into the string's byte length, a successfully constructed string reports its character count as its byte length.",
+   "observable_effect": "For any string containing multi-byte characters the two figures diverge: validating \"h\u00e9llo\" (6 bytes, 5 characters) reports valid-up-to 5 instead of 6, and a string made from it reports byte length 5, so slicing near the end and any byte-length-based operation are short. For invalid input, the reported prefix position no longer points at the offending byte. Pure-ASCII strings are unaffected.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -81,15 +81,19 @@\n     if (str == NULL) return (utf8_validity) { .valid = false, .valid_upto = 0 };\n \n     size_t offset = 0;\n+    size_t char_count = 0;\n     utf8_char_validity char_validity;\n \n     while (str[offset] != '\\0') {\n         char_validity = validate_utf8_char(str, offset);\n-        if (char_validity.valid) offset = char_validity.next_offset;\n-        else return (utf8_validity) { .valid = false, .valid_upto = offset };\n-    }\n-\n-    return (utf8_validity) { .valid = true, .valid_upto = offset };\n+        if (char_validity.valid) {\n+            offset = char_validity.next_offset;\n+            char_count++;\n+        }\n+        else return (utf8_validity) { .valid = false, .valid_upto = char_count };\n+    }\n+\n+    return (utf8_validity) { .valid = true, .valid_upto = char_count };\n }\n \n utf8_string make_utf8_string(const char* str) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "error_path",
+   "semantic_change": "Constructing a checked string from raw bytes no longer treats a validation failure as a failure. Instead of reporting 'not a string' when the input contains malformed UTF-8, it silently returns a string consisting of the longest valid prefix (the bytes before the first invalid one). Only a null input still yields the empty/absent result.",
+   "observable_effect": "Given bytes such as \"ab\\xFFcd\", construction succeeds and yields a two-byte string \"ab\" instead of signalling that the input is not valid UTF-8. A caller checking for the failure result never sees it, and data after the malformed byte is silently dropped.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,8 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n-    return (utf8_string) { .str = NULL, .byte_len = 0 };\n+    return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n }\n \n owned_utf8_string make_utf8_string_lossy(const char* str) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lossy conversion now emits one replacement character U+FFFD per malformed *sequence* rather than one per malformed *byte*: after substituting a replacement for an invalid leading byte it also discards every immediately following continuation byte (a byte whose top two bits are 10) without emitting anything for them.",
+   "observable_effect": "Input bytes E0 80 80 produce a single U+FFFD (3 output bytes) instead of three U+FFFD (9 output bytes); input \"a\\xE2\\x28\\xA1b\" loses the trailing A1's replacement. The resulting string's byte length and character count are smaller than expected whenever an invalid byte is followed by continuation bytes. Inputs whose invalid bytes are all standalone (e.g. a lone 0xFF between ASCII) are unaffected.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -133,6 +133,8 @@\n             buffer[buffer_offset++] = 0xBF;\n             buffer[buffer_offset++] = 0xBD;\n             offset++;\n+            // one replacement character per malformed sequence: swallow its trailing bytes\n+            while (offset < len && ((uint8_t)str[offset] & 0b11000000) == 0b10000000) offset++;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "memory_bound",
+   "semantic_change": "Slicing clamps only the start index to the string's length; the end of the slice is no longer clamped. A requested length that runs past the end of the source string produces a slice whose end lies beyond the source, so the character-boundary test is applied to a byte outside the string and the returned slice reports a length that extends past the source's own bytes.",
+   "observable_effect": "Slicing a 5-byte string from index 2 with length 10 returns a 10-byte slice starting at offset 2 (reading 7 bytes beyond the string) instead of the 3-byte tail; whether it returns anything at all now depends on the value of an out-of-range byte. Slices that fit entirely inside the string behave as before.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -165,7 +165,6 @@\n     if (start_byte_index > ustr.byte_len) start_byte_index = ustr.byte_len;\n \n     size_t excl_end_byte_index = start_byte_index + byte_len;\n-    if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n \n     if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n         return (utf8_string) { .str = ustr.str + start_byte_index, .byte_len = excl_end_byte_index - start_byte_index };\n"
+  },
+  {
+   "id": "m06",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char, nth_utf8_char, unicode_code_point",
+   "fault_class": "ordering",
+   "semantic_change": "The character handed back by the iterator is described by the position the iterator holds *after* it has been advanced instead of the boundary it held before. The reported byte length is still that of the character just consumed, but the reported text location is the start of the following character. Iteration order, the number of characters produced, and the length of each are unchanged; only the bytes each returned character points at are shifted forward by one character.",
+   "observable_effect": "Decoding the first character of \"abc\" yields 'b'; decoding the n-th character yields the bytes of the (n+1)-th. For the final character the reported location is the end of the string, so its bytes are whatever follows the text. Character counts stay correct, so only code that inspects a returned character's contents (decoding it to a code point, or comparing its text) sees the fault.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -177,8 +177,6 @@\n     if (*iter->str == '\\0') return (utf8_char) { .str = iter->str, .byte_len = 0 };\n \n     // iter->str is at the current char's starting byte (char boundary).\n-    const char* curr_boundary = iter->str;\n-\n     iter->str++;\n     uint8_t byte_len = 1;\n \n@@ -188,7 +186,7 @@\n         byte_len++;\n     }\n \n-    return (utf8_char) { .str = curr_boundary, .byte_len = byte_len };\n+    return (utf8_char) { .str = iter->str, .byte_len = byte_len };\n }\n \n utf8_char nth_utf8_char(utf8_string ustr, size_t char_index) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "nth_utf8_char",
+   "reachable_via": "nth_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "Character lookup by index is now one-based instead of zero-based: index 1 selects the first character, index 2 the second, and so on. Index 0 matches no position, so the search runs off the end of the string and reports 'no such character'.",
+   "observable_effect": "For the string \"abc\", asking for index 0 returns nothing instead of 'a', index 1 returns 'a' instead of 'b', and index 2 returns 'b'. Asking for the last valid zero-based index returns the next-to-last character, and the old last index now yields nothing.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -195,7 +195,8 @@\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n     utf8_char ch;\n-    while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {}\n+    size_t position = 0;\n+    while ((ch = next_utf8_char(&iter)).byte_len != 0 && ++position != char_index) {}\n \n     if (ch.byte_len == 0) return (utf8_char) { .str = NULL, .byte_len = 0 };\n     return ch;\n"
+  },
+  {
+   "id": "m08",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Decoding a character to its Unicode scalar value now assembles the payload as if each trailing byte contributed a whole 8 bits rather than the 6 payload bits it actually carries: the accumulated value is shifted left by 8 bits per following byte instead of 6 (8/16/24 in place of 6/12/18). The masks that extract the payload bits are unchanged, so the extracted bits are correct but are placed at the wrong positions.",
+   "observable_effect": "Every non-ASCII character decodes to a much larger, wrong number: '\u00e9' (U+00E9) decodes to 0x0329 instead of 0xE9, '\u20ac' (U+20AC) decodes to 0x22AC-style garbage rather than 0x20AC, and four-byte emoji decode to values far above U+10FFFF. Single-byte ASCII characters still decode correctly.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -213,16 +213,16 @@\n     switch (uchar.byte_len) {\n     case 1: return uchar.str[0] & 0b01111111;\n     case 2: return\n-        (uchar.str[0] & 0b00011111) << 6 |\n+        (uchar.str[0] & 0b00011111) << 8 |\n         (uchar.str[1] & 0b00111111);\n     case 3: return\n-        (uchar.str[0] & 0b00001111) << 12 |\n-        (uchar.str[1] & 0b00111111) << 6 |\n+        (uchar.str[0] & 0b00001111) << 16 |\n+        (uchar.str[1] & 0b00111111) << 8 |\n         (uchar.str[2] & 0b00111111);\n     case 4: return\n-        (uchar.str[0] & 0b00000111) << 18 |\n-        (uchar.str[1] & 0b00111111) << 12 |\n-        (uchar.str[2] & 0b00111111) << 6 |\n+        (uchar.str[0] & 0b00000111) << 24 |\n+        (uchar.str[1] & 0b00111111) << 16 |\n+        (uchar.str[2] & 0b00111111) << 8 |\n         (uchar.str[3] & 0b00111111);\n     }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "utf8_char_count",
+   "reachable_via": "utf8_char_count",
+   "fault_class": "condition",
+   "semantic_change": "The loop that counts characters treats a one-byte (ASCII) character as the end-of-iteration signal, not just the true end of the string: counting stops at the first character whose encoded length is one byte, and that character and everything after it are not counted.",
+   "observable_effect": "The character count of \"abc\" is 0; the count of \"\u00e9a \u00e9\" is 1 (it stops at the 'a'); only strings made entirely of multi-byte characters count correctly.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -205,7 +205,7 @@\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n     size_t count = 0;\n-    while (next_utf8_char(&iter).byte_len > 0) count++;\n+    while (next_utf8_char(&iter).byte_len > 1) count++;\n     return count;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "is_utf8_char_boundary",
+   "reachable_via": "is_utf8_char_boundary, slice_utf8_string, next_utf8_char, nth_utf8_char, utf8_char_count",
+   "fault_class": "boundary",
+   "semantic_change": "The test for 'is this byte the start of a character' excludes the byte value 0x7F: the single-byte range is treated as 0x00..0x7E instead of 0x00..0x7F, so a DEL byte is misclassified as a continuation byte rather than a character boundary.",
+   "observable_effect": "Directly querying the boundary predicate on a 0x7F byte answers 'no' instead of 'yes'. Iteration glues a 0x7F byte onto the preceding character, so \"a\\x7F\" counts as one character of length 2 rather than two characters, and slicing a string at an offset where a 0x7F byte begins returns the empty/absent result instead of the requested slice.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -158,7 +158,7 @@\n }\n \n bool is_utf8_char_boundary(const char* str) {\n-    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11000000;\n+    return (uint8_t)*str < 0b01111111 || (uint8_t)*str >= 0b11000000;\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n"
+  },
+  {
+   "id": "m100",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final byte of a four-byte sequence is treated as a full byte instead of as six payload bits.",
+   "observable_effect": "Four-byte code points decode to the wrong scalar value because the last continuation byte leaks its top bits into the result.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -223,7 +223,7 @@\n         (uchar.str[0] & 0b00000111) << 18 |\n         (uchar.str[1] & 0b00111111) << 12 |\n         (uchar.str[2] & 0b00111111) << 6 |\n-        (uchar.str[3] & 0b00111111);\n+        uchar.str[3];\n     }\n \n     return 0; // unreachable\n"
+  },
+  {
+   "id": "m101",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The four-byte UTF-8 check now treats the very top of Unicode as out of range. Before, a 4-byte sequence for the highest valid scalar value was accepted; now that boundary value is rejected as invalid UTF-8.",
+   "observable_effect": "A string containing U+10FFFF is rejected by validation, even though every byte sequence below that point is still treated the same.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -69,6 +69,10 @@\n         // 11110(000) 10(010000) 10(000000) 10(000000)\n         if (((uint8_t)str[offset + 0] & 0b00000111) == 0b00000000 &&\n             ((uint8_t)str[offset + 1] & 0b00111111) < 0b00010000)\n+            return (utf8_char_validity) { .valid = false, .next_offset = offset };\n+\n+        if ((uint8_t)str[offset + 0] == 0b11110100 &&\n+            (uint8_t)str[offset + 1] >= 0b10001111)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 4 };\n"
+  },
+  {
+   "id": "m102",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "return_value",
+   "semantic_change": "On malformed input, whole-string validation no longer reports where it stopped scanning. Before, the returned progress field pointed at the first bad byte; now it is always zero on failure.",
+   "observable_effect": "Any invalid UTF-8 string now comes back with valid_upto equal to 0, even if many leading bytes were valid.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -86,7 +86,7 @@\n     while (str[offset] != '\\0') {\n         char_validity = validate_utf8_char(str, offset);\n         if (char_validity.valid) offset = char_validity.next_offset;\n-        else return (utf8_validity) { .valid = false, .valid_upto = offset };\n+        else return (utf8_validity) { .valid = false, .valid_upto = 0 };\n     }\n \n     return (utf8_validity) { .valid = true, .valid_upto = offset };\n"
+  },
+  {
+   "id": "m103",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "stale_state",
+   "semantic_change": "When checked construction fails, the returned view no longer resets its recorded length. Before, failure produced a null string with length zero; now the length field preserves how many bytes validation got through.",
+   "observable_effect": "Invalid input produces a null string paired with a nonzero byte_len whenever the bad byte is not the first byte.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -95,7 +95,7 @@\n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n     if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n-    return (utf8_string) { .str = NULL, .byte_len = 0 };\n+    return (utf8_string) { .str = NULL, .byte_len = validity.valid_upto };\n }\n \n owned_utf8_string make_utf8_string_lossy(const char* str) {\n"
+  },
+  {
+   "id": "m104",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "memory_bound",
+   "semantic_change": "The lossy copier now copies one byte past each valid character and counts that extra byte in the output length. Before, it copied exactly the character bytes; now every copied character also pulls in the first byte of the next character or the terminator.",
+   "observable_effect": "Lossy conversion of a mixed string produces corrupted bytes and a longer reported byte_len, even when the input contains no malformed UTF-8.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -120,8 +120,8 @@\n         if (char_validity.valid) {\n             // Copy valid UTF-8 character sequence to the buffer\n             size_t char_len = char_validity.next_offset - offset;\n-            memcpy(buffer + buffer_offset, str + offset, char_len);\n-            buffer_offset += char_len;\n+            memcpy(buffer + buffer_offset, str + offset, char_len + 1);\n+            buffer_offset += char_len + 1;\n             offset = char_validity.next_offset;\n         } else {\n             // Insert the UTF-8 bytes for U+FFFD (\ufffd)\n"
+  },
+  {
+   "id": "m105",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "memory_bound",
+   "semantic_change": "A slice that begins on a valid character boundary is shifted forward by one byte before being returned. Before, a boundary start was included as requested; now the first byte of any non-empty slice is dropped.",
+   "observable_effect": "Slicing from the start of a valid UTF-8 string returns a view missing its first byte, and one-byte slices at a boundary can collapse to empty.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -167,8 +167,10 @@\n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n \n-    if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n+    if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index)) {\n+        if (byte_len > 0 && start_byte_index < ustr.byte_len) start_byte_index++;\n         return (utf8_string) { .str = ustr.str + start_byte_index, .byte_len = excl_end_byte_index - start_byte_index };\n+    }\n \n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "memory_bound",
+   "semantic_change": "The iterator now reports only the continuation-byte count, not the full encoded length of the character. Before, the returned span length included the leading byte; now ASCII characters come back as zero-length and multibyte characters are one byte short.",
+   "observable_effect": "Calling next_utf8_char on an ASCII string returns a utf8_char with byte_len 0, so callers that use zero length as an end sentinel stop immediately.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -180,7 +180,7 @@\n     const char* curr_boundary = iter->str;\n \n     iter->str++;\n-    uint8_t byte_len = 1;\n+    uint8_t byte_len = 0;\n \n     // find the next char's starting byte (next char boundary) and set the iter->str to that.\n     while (!is_utf8_char_boundary(iter->str)) {\n"
+  },
+  {
+   "id": "m107",
+   "function": "free_owned_utf8_string",
+   "reachable_via": "free_owned_utf8_string",
+   "fault_class": "edge_case",
+   "semantic_change": "The destructor now skips empty owned strings entirely. Before, any owned buffer was released and the record was cleared; now zero-length owned strings keep their pointer and length unchanged after the call.",
+   "observable_effect": "Freeing an empty owned UTF-8 string leaves the struct looking live, with the pointer still set and byte_len still zero.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -146,7 +146,7 @@\n }\n \n void free_owned_utf8_string(owned_utf8_string* owned_str) {\n-    if (owned_str->str) {\n+    if (owned_str->str && owned_str->byte_len > 0) {\n         free(owned_str->str);\n         owned_str->str = NULL;\n         owned_str->byte_len = 0;\n"
+  },
+  {
+   "id": "m108",
+   "function": "utf8_char_count",
+   "reachable_via": "utf8_char_count",
+   "fault_class": "spec_misread",
+   "semantic_change": "The counter now adds each character's encoded byte length instead of adding one per character. Before, the result was the number of UTF-8 characters; now it is the total number of bytes consumed by those characters.",
+   "observable_effect": "Any string containing multibyte UTF-8 characters reports a count that is too high by the size of those characters in bytes.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -205,7 +205,8 @@\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n     size_t count = 0;\n-    while (next_utf8_char(&iter).byte_len > 0) count++;\n+    utf8_char ch;\n+    while ((ch = next_utf8_char(&iter)).byte_len > 0) count += ch.byte_len;\n     return count;\n }\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Four-byte code points are decoded with the top payload chunk shifted one bit too far to the right. Before, those four UTF-8 bytes reconstructed the intended scalar value; now every supplementary-plane code point decodes to a different number.",
+   "observable_effect": "Any emoji or other 4-byte character yields the wrong Unicode scalar value when passed to unicode_code_point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -220,7 +220,7 @@\n         (uchar.str[1] & 0b00111111) << 6 |\n         (uchar.str[2] & 0b00111111);\n     case 4: return\n-        (uchar.str[0] & 0b00000111) << 18 |\n+        (uchar.str[0] & 0b00000111) << 17 |\n         (uchar.str[1] & 0b00111111) << 12 |\n         (uchar.str[2] & 0b00111111) << 6 |\n         (uchar.str[3] & 0b00111111);\n"
+  },
+  {
+   "id": "m11",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8",
+   "fault_class": "condition",
+   "semantic_change": "Overlong two-byte sequences are no longer rejected; they are treated as valid two-byte characters and consume both bytes.",
+   "observable_effect": "Inputs like the two-byte encodings of ASCII code points now validate successfully instead of being reported invalid.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -24,7 +24,7 @@\n         // 110(00001) 10(111111)\n         // 110(00010) 10(000000)\n         if (((uint8_t)str[offset] & 0b00011111) < 0b00000010)\n-            return (utf8_char_validity) { .valid = false, .next_offset = offset };\n+            return (utf8_char_validity) { .valid = true, .next_offset = offset + 2 };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 2 };\n     }\n"
+  },
+  {
+   "id": "m12",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8",
+   "fault_class": "condition",
+   "semantic_change": "All three-byte sequences starting with E0 are rejected, not just the overlong ones.",
+   "observable_effect": "Valid characters in the U+0800..U+0FFF range now fail validation even though their UTF-8 form is correct.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -32,7 +32,8 @@\n     // Three-byte UTF-8 characters have the form 1110xxxx 10xxxxxx 10xxxxxx\n     if (((uint8_t)str[offset + 0] & 0b11110000) == 0b11100000 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000) {\n+        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000 &&\n+        (uint8_t)str[offset + 0] != 0b11100000) {\n \n         // Check for overlong encoding\n         // 110(xxxxx) 10(xxxxxx)\n"
+  },
+  {
+   "id": "m13",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8",
+   "fault_class": "condition",
+   "semantic_change": "All three-byte sequences starting with ED are rejected, rather than only the surrogate range within that block.",
+   "observable_effect": "Valid characters encoded with ED as the leading byte are rejected along with the actual UTF-16 surrogate code points.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -32,7 +32,8 @@\n     // Three-byte UTF-8 characters have the form 1110xxxx 10xxxxxx 10xxxxxx\n     if (((uint8_t)str[offset + 0] & 0b11110000) == 0b11100000 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000) {\n+        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000 &&\n+        (uint8_t)str[offset + 0] != 0b11101101) {\n \n         // Check for overlong encoding\n         // 110(xxxxx) 10(xxxxxx)\n"
+  },
+  {
+   "id": "m14",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "All four-byte sequences starting with F0 are rejected, not just the overlong ones.",
+   "observable_effect": "Valid supplementary-plane characters in the U+10000..U+3FFFF range are now treated as invalid UTF-8.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -59,7 +59,8 @@\n     if (((uint8_t)str[offset + 0] & 0b11111000) == 0b11110000 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n         ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 3] & 0b11000000) == 0b10000000) {\n+        ((uint8_t)str[offset + 3] & 0b11000000) == 0b10000000 &&\n+        (uint8_t)str[offset + 0] != 0b11110000) {\n \n         // Check for overlong encoding\n         // 1110(xxxx) 10(xxxxxx) 10(xxxxxx)\n"
+  },
+  {
+   "id": "m15",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "All four-byte sequences starting with F4 are rejected, even when they encode valid code points in the top Unicode plane.",
+   "observable_effect": "Characters in U+100000..U+10FFFF now fail validation.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -59,7 +59,8 @@\n     if (((uint8_t)str[offset + 0] & 0b11111000) == 0b11110000 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n         ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 3] & 0b11000000) == 0b10000000) {\n+        ((uint8_t)str[offset + 3] & 0b11000000) == 0b10000000 &&\n+        (uint8_t)str[offset + 0] != 0b11110100) {\n \n         // Check for overlong encoding\n         // 1110(xxxx) 10(xxxxxx) 10(xxxxxx)\n"
+  },
+  {
+   "id": "m16",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "return_value",
+   "semantic_change": "A missing input is treated as a valid empty string instead of a validation failure.",
+   "observable_effect": "Calling whole-string validation with no string now reports success rather than failure.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -78,7 +78,7 @@\n }\n \n utf8_validity validate_utf8(const char* str) {\n-    if (str == NULL) return (utf8_validity) { .valid = false, .valid_upto = 0 };\n+    if (str == NULL) return (utf8_validity) { .valid = true, .valid_upto = 0 };\n \n     size_t offset = 0;\n     utf8_char_validity char_validity;\n"
+  },
+  {
+   "id": "m17",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "memory_bound",
+   "semantic_change": "The validator stops one byte early and never examines the final byte of the string.",
+   "observable_effect": "A malformed last byte can be missed, and one-byte inputs are reported as having validated length zero.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -83,7 +83,7 @@\n     size_t offset = 0;\n     utf8_char_validity char_validity;\n \n-    while (str[offset] != '\\0') {\n+    while (str[offset] != '\\0' && str[offset + 1] != '\\0') {\n         char_validity = validate_utf8_char(str, offset);\n         if (char_validity.valid) offset = char_validity.next_offset;\n         else return (utf8_validity) { .valid = false, .valid_upto = offset };\n"
+  },
+  {
+   "id": "m18",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "return_value",
+   "semantic_change": "On the first invalid byte, the reported progress points after the bad byte instead of at it.",
+   "observable_effect": "Callers that use the failure position to locate the malformed byte now get an index one past the actual error.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -86,7 +86,7 @@\n     while (str[offset] != '\\0') {\n         char_validity = validate_utf8_char(str, offset);\n         if (char_validity.valid) offset = char_validity.next_offset;\n-        else return (utf8_validity) { .valid = false, .valid_upto = offset };\n+        else return (utf8_validity) { .valid = false, .valid_upto = offset + 1 };\n     }\n \n     return (utf8_validity) { .valid = true, .valid_upto = offset };\n"
+  },
+  {
+   "id": "m19",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "return_value",
+   "semantic_change": "On success, the returned length includes the terminating NUL byte as if it were part of the UTF-8 content.",
+   "observable_effect": "Checked strings report one extra byte of payload, which can make later slicing or copying include the terminator.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -89,7 +89,7 @@\n         else return (utf8_validity) { .valid = false, .valid_upto = offset };\n     }\n \n-    return (utf8_validity) { .valid = true, .valid_upto = offset };\n+    return (utf8_validity) { .valid = true, .valid_upto = offset + 1 };\n }\n \n utf8_string make_utf8_string(const char* str) {\n"
+  },
+  {
+   "id": "m20",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "edge_case",
+   "semantic_change": "A valid empty string is no longer accepted as a string.",
+   "observable_effect": "Passing an empty C string now yields a null string result instead of a zero-length UTF-8 string.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,7 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n+    if (validity.valid && validity.valid_upto > 0) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n \n"
+  },
+  {
+   "id": "m21",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "A successfully validated string is reported as one byte longer than it really is.",
+   "observable_effect": "Consumers of the checked-string view can read or slice one byte past the intended logical end.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,7 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n+    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto + 1 };\n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "alloc_size",
+   "semantic_change": "The lossy buffer is sized as though it did not need space for the trailing terminator.",
+   "observable_effect": "On long enough inputs, the function can no longer guarantee room for the final NUL byte and may overrun or fail where the original would succeed.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -104,7 +104,7 @@\n     size_t len = strlen(str);\n \n     // Worst case scenario: every byte is invalid and is replaced with 3 bytes for U+FFFD\n-    size_t worst_case_size = len * 3 + 1;\n+    size_t worst_case_size = len * 3;\n \n     // Allocate buffer for the lossy UTF-8 string\n     char* buffer = (char*)malloc(worst_case_size);\n"
+  },
+  {
+   "id": "m23",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "return_value",
+   "semantic_change": "Malformed bytes are replaced by an ASCII question mark instead of the Unicode replacement character.",
+   "observable_effect": "The lossy output bytes differ for every invalid byte, producing '?' where the original would emit the three-byte replacement sequence.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -129,9 +129,7 @@\n             //      = (1111) (111111) (111101)\n             //      = 1110(1111) 10(111111) 10(111101)\n             //      = EF BF BD\n-            buffer[buffer_offset++] = 0xEF;\n-            buffer[buffer_offset++] = 0xBF;\n-            buffer[buffer_offset++] = 0xBD;\n+            buffer[buffer_offset++] = '?';\n             offset++;\n         }\n     }\n"
+  },
+  {
+   "id": "m24",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "condition",
+   "semantic_change": "Malformed bytes are dropped entirely instead of being replaced.",
+   "observable_effect": "Inputs containing invalid UTF-8 become shorter in the lossy output because the bad bytes disappear rather than being marked with a replacement character.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -124,14 +124,6 @@\n             buffer_offset += char_len;\n             offset = char_validity.next_offset;\n         } else {\n-            // Insert the UTF-8 bytes for U+FFFD (\ufffd)\n-            // FFFD = 1111111111111101\n-            //      = (1111) (111111) (111101)\n-            //      = 1110(1111) 10(111111) 10(111101)\n-            //      = EF BF BD\n-            buffer[buffer_offset++] = 0xEF;\n-            buffer[buffer_offset++] = 0xBF;\n-            buffer[buffer_offset++] = 0xBD;\n             offset++;\n         }\n     }\n"
+  },
+  {
+   "id": "m25",
+   "function": "as_utf8_string",
+   "reachable_via": "as_utf8_string",
+   "fault_class": "stale_state",
+   "semantic_change": "The borrowed view reports character count where it should report byte count.",
+   "observable_effect": "Multibyte strings come back with a length that is too small, so later slicing or copying uses the wrong number of bytes.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -142,7 +142,7 @@\n }\n \n utf8_string as_utf8_string(const owned_utf8_string* owned_str) {\n-    return (utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len };\n+    return (utf8_string) { .str = owned_str->str, .byte_len = utf8_char_count((utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len }) };\n }\n \n void free_owned_utf8_string(owned_utf8_string* owned_str) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "as_utf8_string",
+   "reachable_via": "as_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "The borrowed view drops the final byte of the owned string.",
+   "observable_effect": "Every non-empty owned string is exposed one byte shorter than the data that was actually allocated and populated.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -142,7 +142,7 @@\n }\n \n utf8_string as_utf8_string(const owned_utf8_string* owned_str) {\n-    return (utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len };\n+    return (utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len ? owned_str->byte_len - 1 : 0 };\n }\n \n void free_owned_utf8_string(owned_utf8_string* owned_str) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "free_owned_utf8_string",
+   "reachable_via": "free_owned_utf8_string",
+   "fault_class": "stale_state",
+   "semantic_change": "Freeing an owned string no longer clears its recorded length.",
+   "observable_effect": "After release, the struct still advertises the old byte length even though its pointer has been nulled out.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -149,7 +149,6 @@\n     if (owned_str->str) {\n         free(owned_str->str);\n         owned_str->str = NULL;\n-        owned_str->byte_len = 0;\n     }\n }\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "is_utf8_char_boundary",
+   "reachable_via": "is_utf8_char_boundary",
+   "fault_class": "boundary",
+   "semantic_change": "Every byte below 0xC0 is treated as a character boundary, so continuation bytes are misclassified as starts and lead bytes are not.",
+   "observable_effect": "Multibyte strings are split incorrectly by boundary-sensitive operations such as iteration and slicing.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -158,7 +158,7 @@\n }\n \n bool is_utf8_char_boundary(const char* str) {\n-    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11000000;\n+    return (uint8_t)*str < 0b11000000;\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "make_utf8_char_iter",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "state_update",
+   "semantic_change": "The iterator starts at the second byte instead of the beginning of the string.",
+   "observable_effect": "The first character is skipped for every non-empty string.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -154,7 +154,7 @@\n }\n \n utf8_char_iter make_utf8_char_iter(utf8_string ustr) {\n-    return (utf8_char_iter) { .str = ustr.str };\n+    return (utf8_char_iter) { .str = ustr.byte_len ? ustr.str + 1 : ustr.str };\n }\n \n bool is_utf8_char_boundary(const char* str) {\n"
+  },
+  {
+   "id": "m30",
+   "function": "make_utf8_char_iter",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "state_update",
+   "semantic_change": "The iterator is initialised at the end of the string instead of the start.",
+   "observable_effect": "Iteration immediately reports end-of-string and yields no characters at all.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -154,7 +154,7 @@\n }\n \n utf8_char_iter make_utf8_char_iter(utf8_string ustr) {\n-    return (utf8_char_iter) { .str = ustr.str };\n+    return (utf8_char_iter) { .str = ustr.str + ustr.byte_len };\n }\n \n bool is_utf8_char_boundary(const char* str) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "ordering",
+   "semantic_change": "The iterator advances by only one byte for a multibyte character instead of skipping to the next character boundary.",
+   "observable_effect": "A multibyte character is split across multiple iterator steps, so later calls start in the middle of the same character.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -182,12 +182,6 @@\n     iter->str++;\n     uint8_t byte_len = 1;\n \n-    // find the next char's starting byte (next char boundary) and set the iter->str to that.\n-    while (!is_utf8_char_boundary(iter->str)) {\n-        iter->str++;\n-        byte_len++;\n-    }\n-\n     return (utf8_char) { .str = curr_boundary, .byte_len = byte_len };\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "nth_utf8_char",
+   "reachable_via": "nth_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "Every lookup is shifted forward by one character before traversal begins.",
+   "observable_effect": "Index 0 returns the second character, index 1 returns the third, and out-of-range requests are reported one step late.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -193,6 +193,7 @@\n \n utf8_char nth_utf8_char(utf8_string ustr, size_t char_index) {\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n+    char_index++;\n \n     utf8_char ch;\n     while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {}\n"
+  },
+  {
+   "id": "m33",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "memory_bound",
+   "semantic_change": "The requested slice length is treated as inclusive, so the computed end lands one byte too far to the right.",
+   "observable_effect": "Slices come back one byte longer than requested, and requests that should end exactly at a boundary can now cross into the next byte.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -164,7 +164,7 @@\n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n     if (start_byte_index > ustr.byte_len) start_byte_index = ustr.byte_len;\n \n-    size_t excl_end_byte_index = start_byte_index + byte_len;\n+    size_t excl_end_byte_index = start_byte_index + byte_len + 1;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n \n     if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n"
+  },
+  {
+   "id": "m34",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "boundary",
+   "semantic_change": "A slice that starts past the end is clamped to the last byte instead of becoming empty.",
+   "observable_effect": "Out-of-range slice requests now return the final byte of the string rather than a null slice.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -162,7 +162,7 @@\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n-    if (start_byte_index > ustr.byte_len) start_byte_index = ustr.byte_len;\n+    if (start_byte_index > ustr.byte_len) start_byte_index = ustr.byte_len ? ustr.byte_len - 1 : 0;\n \n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n"
+  },
+  {
+   "id": "m35",
+   "function": "utf8_char_count",
+   "reachable_via": "utf8_char_count",
+   "fault_class": "condition",
+   "semantic_change": "Only multibyte characters are counted; single-byte characters are ignored.",
+   "observable_effect": "ASCII text reports a count of zero, and mixed text undercounts by the number of one-byte characters.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -205,7 +205,7 @@\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n     size_t count = 0;\n-    while (next_utf8_char(&iter).byte_len > 0) count++;\n+    while (next_utf8_char(&iter).byte_len > 1) count++;\n     return count;\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "utf8_char_count",
+   "reachable_via": "utf8_char_count",
+   "fault_class": "condition",
+   "semantic_change": "Counting stops as soon as the first multibyte character is encountered.",
+   "observable_effect": "The result becomes the length of the initial ASCII prefix rather than the total number of characters.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -205,7 +205,7 @@\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n     size_t count = 0;\n-    while (next_utf8_char(&iter).byte_len > 0) count++;\n+    while (next_utf8_char(&iter).byte_len == 1) count++;\n     return count;\n }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Single-byte characters keep only six payload bits instead of seven.",
+   "observable_effect": "Characters in the range 0x40..0x7F decode to the wrong code point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -211,7 +211,7 @@\n \n uint32_t unicode_code_point(utf8_char uchar) {\n     switch (uchar.byte_len) {\n-    case 1: return uchar.str[0] & 0b01111111;\n+    case 1: return uchar.str[0] & 0b00111111;\n     case 2: return\n         (uchar.str[0] & 0b00011111) << 6 |\n         (uchar.str[1] & 0b00111111);\n"
+  },
+  {
+   "id": "m38",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two payload chunks are assembled in the wrong order.",
+   "observable_effect": "Every two-byte character decodes to the wrong Unicode scalar value.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -213,8 +213,8 @@\n     switch (uchar.byte_len) {\n     case 1: return uchar.str[0] & 0b01111111;\n     case 2: return\n-        (uchar.str[0] & 0b00011111) << 6 |\n-        (uchar.str[1] & 0b00111111);\n+        (uchar.str[1] & 0b00111111) << 6 |\n+        (uchar.str[0] & 0b00011111);\n     case 3: return\n         (uchar.str[0] & 0b00001111) << 12 |\n         (uchar.str[1] & 0b00111111) << 6 |\n"
+  },
+  {
+   "id": "m39",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "type_width",
+   "semantic_change": "Three-byte characters are decoded as though the final continuation byte did not exist.",
+   "observable_effect": "Any character encoded in three bytes yields a smaller, incorrect code point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -217,8 +217,7 @@\n         (uchar.str[1] & 0b00111111);\n     case 3: return\n         (uchar.str[0] & 0b00001111) << 12 |\n-        (uchar.str[1] & 0b00111111) << 6 |\n-        (uchar.str[2] & 0b00111111);\n+        (uchar.str[1] & 0b00111111) << 6;\n     case 4: return\n         (uchar.str[0] & 0b00000111) << 18 |\n         (uchar.str[1] & 0b00111111) << 12 |\n"
+  },
+  {
+   "id": "m40",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Four-byte characters are decoded as though they were only three bytes wide.",
+   "observable_effect": "Supplementary-plane characters map to the wrong scalar value and lose their low-order payload byte.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -220,10 +220,9 @@\n         (uchar.str[1] & 0b00111111) << 6 |\n         (uchar.str[2] & 0b00111111);\n     case 4: return\n-        (uchar.str[0] & 0b00000111) << 18 |\n-        (uchar.str[1] & 0b00111111) << 12 |\n-        (uchar.str[2] & 0b00111111) << 6 |\n-        (uchar.str[3] & 0b00111111);\n+        (uchar.str[0] & 0b00000111) << 12 |\n+        (uchar.str[1] & 0b00111111) << 6 |\n+        (uchar.str[2] & 0b00111111);\n     }\n \n     return 0; // unreachable\n"
+  },
+  {
+   "id": "m41",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "condition",
+   "semantic_change": "Bytes in the continuation-byte range are now treated as if they were standalone one-byte characters, instead of being rejected as malformed UTF-8 starts.",
+   "observable_effect": "Calling character validation on a byte with the 10xxxxxx pattern returns success and advances by one byte instead of reporting invalid input.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -10,7 +10,8 @@\n \n utf8_char_validity validate_utf8_char(const char* str, size_t offset) {\n     // Single-byte UTF-8 characters have the form 0xxxxxxx\n-    if (((uint8_t)str[offset] & 0b10000000) == 0b00000000)\n+    if (((uint8_t)str[offset] & 0b10000000) == 0b00000000 ||\n+        ((uint8_t)str[offset] & 0b11000000) == 0b10000000)\n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 1 };\n \n     // Two-byte UTF-8 characters have the form 110xxxxx 10xxxxxx\n"
+  },
+  {
+   "id": "m42",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The overlong check for two-byte characters now rejects only the completely zero payload, so some overlong two-byte encodings are no longer caught.",
+   "observable_effect": "Malformed two-byte encodings such as ones that should decode to ASCII are accepted as valid characters when they should fail validation.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -23,7 +23,7 @@\n         // 110(xxxxx) 10(xxxxxx)\n         // 110(00001) 10(111111)\n         // 110(00010) 10(000000)\n-        if (((uint8_t)str[offset] & 0b00011111) < 0b00000010)\n+        if (((uint8_t)str[offset] & 0b00011111) < 0b00000001)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 2 };\n"
+  },
+  {
+   "id": "m43",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "condition",
+   "semantic_change": "The two-byte character check now looks only at the lead byte, so any following byte is accepted as the second byte of the character.",
+   "observable_effect": "Malformed two-byte sequences with a non-continuation trailing byte are reported as valid UTF-8 characters.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -14,8 +14,7 @@\n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 1 };\n \n     // Two-byte UTF-8 characters have the form 110xxxxx 10xxxxxx\n-    if (((uint8_t)str[offset + 0] & 0b11100000) == 0b11000000 &&\n-        ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000) {\n+    if (((uint8_t)str[offset + 0] & 0b11100000) == 0b11000000) {\n \n         // Check for overlong encoding\n         // 0(xxxxxxx)\n"
+  },
+  {
+   "id": "m44",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The three-byte overlong check now misses part of the invalid range, so some values encoded with E0 and a low middle payload slip through.",
+   "observable_effect": "Three-byte encodings that should be rejected as overlong are accepted when the middle continuation byte is in the upper half of the invalid span.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -41,7 +41,7 @@\n         // 1110(0000) 10(011111) 10(111111)\n         // 1110(0000) 10(100000) 10(000000)\n         if (((uint8_t)str[offset + 0] & 0b00001111) == 0b00000000 &&\n-            ((uint8_t)str[offset + 1] & 0b00111111) < 0b00100000)\n+            ((uint8_t)str[offset + 1] & 0b00111111) < 0b00010000)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         // Reject UTF-16 surrogates\n"
+  },
+  {
+   "id": "m45",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "condition",
+   "semantic_change": "Only the low-surrogate half of the encoded surrogate range is rejected now, so the high-surrogate half is mistaken for a normal Unicode scalar value.",
+   "observable_effect": "UTF-8 encodings of code points in the upper half of the surrogate block are accepted instead of being rejected.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -48,7 +48,7 @@\n         // U+D800 to U+DFFF\n         // 1110(1101) 10(100000) 10(000000) ED A0 80 to 1110(1101) 10(111111) 10(111111) ED BF BF\n         if ((uint8_t)str[offset + 0] == 0b11101101 &&\n-            (uint8_t)str[offset + 1] >= 0b10100000 &&\n+            (uint8_t)str[offset + 1] >= 0b10110000 &&\n             (uint8_t)str[offset + 1] <= 0b10111111)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "condition",
+   "semantic_change": "The three-byte form now only checks the first continuation byte, so the third byte is no longer required to have continuation-byte shape.",
+   "observable_effect": "Malformed three-byte sequences with a non-continuation third byte validate successfully instead of failing.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -31,8 +31,7 @@\n \n     // Three-byte UTF-8 characters have the form 1110xxxx 10xxxxxx 10xxxxxx\n     if (((uint8_t)str[offset + 0] & 0b11110000) == 0b11100000 &&\n-        ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000) {\n+        ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000) {\n \n         // Check for overlong encoding\n         // 110(xxxxx) 10(xxxxxx)\n"
+  },
+  {
+   "id": "m47",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The four-byte overlong check now misses part of the invalid range, so some too-short four-byte encodings are accepted as valid characters.",
+   "observable_effect": "Encodings that should have been rejected for using more bytes than necessary are now treated as valid four-byte characters.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -68,7 +68,7 @@\n         // 11110(000) 10(001111) 10(111111) 10(111111)\n         // 11110(000) 10(010000) 10(000000) 10(000000)\n         if (((uint8_t)str[offset + 0] & 0b00000111) == 0b00000000 &&\n-            ((uint8_t)str[offset + 1] & 0b00111111) < 0b00010000)\n+            ((uint8_t)str[offset + 1] & 0b00111111) < 0b00001000)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 4 };\n"
+  },
+  {
+   "id": "m48",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "condition",
+   "semantic_change": "The four-byte form no longer insists on a valid fourth continuation byte, so malformed tails are accepted as part of a valid character.",
+   "observable_effect": "A four-byte sequence with a non-continuation final byte is reported as valid instead of invalid.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -58,8 +58,7 @@\n     // Four-byte UTF-8 characters have the form 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx\n     if (((uint8_t)str[offset + 0] & 0b11111000) == 0b11110000 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000 &&\n-        ((uint8_t)str[offset + 3] & 0b11000000) == 0b10000000) {\n+        ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000) {\n \n         // Check for overlong encoding\n         // 1110(xxxx) 10(xxxxxx) 10(xxxxxx)\n"
+  },
+  {
+   "id": "m49",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "return_value",
+   "semantic_change": "The validator now reports the last valid byte index instead of the byte count on success, so every non-empty string comes back one byte short.",
+   "observable_effect": "A valid string of n bytes is reported with valid_upto equal to n-1 rather than n.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -89,7 +89,7 @@\n         else return (utf8_validity) { .valid = false, .valid_upto = offset };\n     }\n \n-    return (utf8_validity) { .valid = true, .valid_upto = offset };\n+    return (utf8_validity) { .valid = true, .valid_upto = offset > 0 ? offset - 1 : 0 };\n }\n \n utf8_string make_utf8_string(const char* str) {\n"
+  },
+  {
+   "id": "m50",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "error_path",
+   "semantic_change": "Malformed bytes are no longer fatal in whole-string validation; the scan skips over them and keeps going, so some invalid strings are reported as valid.",
+   "observable_effect": "Inputs containing isolated invalid bytes can succeed validation instead of stopping at the first malformed position.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -86,7 +86,7 @@\n     while (str[offset] != '\\0') {\n         char_validity = validate_utf8_char(str, offset);\n         if (char_validity.valid) offset = char_validity.next_offset;\n-        else return (utf8_validity) { .valid = false, .valid_upto = offset };\n+        else offset++;\n     }\n \n     return (utf8_validity) { .valid = true, .valid_upto = offset };\n"
+  },
+  {
+   "id": "m51",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "A successfully validated string is now recorded with one byte less than its true UTF-8 length, as if the returned length were inclusive rather than exclusive.",
+   "observable_effect": "Non-empty valid strings lose their final byte from the borrowed slice length even though the original bytes are unchanged.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,7 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n+    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto == 0 ? 0 : validity.valid_upto - 1 };\n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "A successfully validated string now starts one byte later than the source data, while still claiming the full validated length.",
+   "observable_effect": "The resulting borrowed string begins with the second byte of the original input instead of the first, even though its reported length still matches the whole validated string.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,7 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n+    if (validity.valid) return (utf8_string) { .str = validity.valid_upto > 0 ? str + 1 : str, .byte_len = validity.valid_upto };\n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "return_value",
+   "semantic_change": "Malformed bytes are preserved verbatim instead of being replaced with the Unicode replacement character.",
+   "observable_effect": "The lossy result still contains the original invalid byte sequence rather than U+FFFD markers.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -129,9 +129,7 @@\n             //      = (1111) (111111) (111101)\n             //      = 1110(1111) 10(111111) 10(111101)\n             //      = EF BF BD\n-            buffer[buffer_offset++] = 0xEF;\n-            buffer[buffer_offset++] = 0xBF;\n-            buffer[buffer_offset++] = 0xBD;\n+            buffer[buffer_offset++] = str[offset];\n             offset++;\n         }\n     }\n"
+  },
+  {
+   "id": "m54",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "control_flow",
+   "semantic_change": "Each malformed byte is now treated as though it consumed two bytes of input, so lossy conversion skips an extra source byte after every invalid byte.",
+   "observable_effect": "A bad byte followed by a valid byte causes that following byte to disappear from the lossy output.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -132,7 +132,7 @@\n             buffer[buffer_offset++] = 0xEF;\n             buffer[buffer_offset++] = 0xBF;\n             buffer[buffer_offset++] = 0xBD;\n-            offset++;\n+            offset += 2;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "return_value",
+   "semantic_change": "Malformed bytes are still replaced, but the replacement is the wrong Unicode scalar value, so the output bytes differ from the expected replacement character.",
+   "observable_effect": "Every invalid byte produces EF BF BE instead of EF BF BD in the returned owned string.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -131,7 +131,7 @@\n             //      = EF BF BD\n             buffer[buffer_offset++] = 0xEF;\n             buffer[buffer_offset++] = 0xBF;\n-            buffer[buffer_offset++] = 0xBD;\n+            buffer[buffer_offset++] = 0xBE;\n             offset++;\n         }\n     }\n"
+  },
+  {
+   "id": "m56",
+   "function": "as_utf8_string",
+   "reachable_via": "as_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "The borrowed view now starts one byte into the owned data and reports one byte less, so it discards the first byte of every non-empty string.",
+   "observable_effect": "A caller sees the second byte as the first byte when converting an owned string into a borrowed one.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -142,7 +142,7 @@\n }\n \n utf8_string as_utf8_string(const owned_utf8_string* owned_str) {\n-    return (utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len };\n+    return (utf8_string) { .str = owned_str->byte_len > 0 ? owned_str->str + 1 : owned_str->str, .byte_len = owned_str->byte_len - (owned_str->byte_len > 0) };\n }\n \n void free_owned_utf8_string(owned_utf8_string* owned_str) {\n"
+  },
+  {
+   "id": "m57",
+   "function": "as_utf8_string",
+   "reachable_via": "as_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "The borrowed view now claims one extra byte beyond the owned payload, as if the terminator were part of the UTF-8 content.",
+   "observable_effect": "The reported length exceeds the actual byte length of the owned string by one.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -142,7 +142,7 @@\n }\n \n utf8_string as_utf8_string(const owned_utf8_string* owned_str) {\n-    return (utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len };\n+    return (utf8_string) { .str = owned_str->str, .byte_len = owned_str->byte_len + 1 };\n }\n \n void free_owned_utf8_string(owned_utf8_string* owned_str) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "free_owned_utf8_string",
+   "reachable_via": "free_owned_utf8_string",
+   "fault_class": "stale_state",
+   "semantic_change": "Freeing an owned string no longer clears the stored pointer, so the ownership record still looks live after the buffer has been released.",
+   "observable_effect": "Calling the destructor twice can try to free the same allocation again instead of seeing an emptied owned string after the first call.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -148,7 +148,6 @@\n void free_owned_utf8_string(owned_utf8_string* owned_str) {\n     if (owned_str->str) {\n         free(owned_str->str);\n-        owned_str->str = NULL;\n         owned_str->byte_len = 0;\n     }\n }\n"
+  },
+  {
+   "id": "m59",
+   "function": "is_utf8_char_boundary",
+   "reachable_via": "is_utf8_char_boundary",
+   "fault_class": "boundary",
+   "semantic_change": "The byte values C0 and C1 are no longer recognized as character boundaries, so they are misclassified as continuation bytes.",
+   "observable_effect": "A caller asking whether a byte starts a character gets false for 0xC0 and 0xC1 even though they are not continuation bytes.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -158,7 +158,7 @@\n }\n \n bool is_utf8_char_boundary(const char* str) {\n-    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11000000;\n+    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11000010;\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n"
+  },
+  {
+   "id": "m60",
+   "function": "is_utf8_char_boundary",
+   "reachable_via": "is_utf8_char_boundary",
+   "fault_class": "boundary",
+   "semantic_change": "The starts of two-byte UTF-8 characters are no longer recognized as boundaries, so only ASCII and longer lead bytes count.",
+   "observable_effect": "Bytes in the C2..DF range stop being reported as valid character starts.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -158,7 +158,7 @@\n }\n \n bool is_utf8_char_boundary(const char* str) {\n-    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11000000;\n+    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11100000;\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n"
+  },
+  {
+   "id": "m61",
+   "function": "make_utf8_char_iter",
+   "reachable_via": "make_utf8_char_iter",
+   "fault_class": "state_update",
+   "semantic_change": "The iterator now starts at the last byte of a non-empty string instead of the first byte, so iteration begins at the tail.",
+   "observable_effect": "The first call to next-char on a non-empty string yields the final byte or trailing fragment rather than the leading character.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -154,7 +154,7 @@\n }\n \n utf8_char_iter make_utf8_char_iter(utf8_string ustr) {\n-    return (utf8_char_iter) { .str = ustr.str };\n+    return (utf8_char_iter) { .str = ustr.byte_len > 0 ? ustr.str + ustr.byte_len - 1 : ustr.str };\n }\n \n bool is_utf8_char_boundary(const char* str) {\n"
+  },
+  {
+   "id": "m62",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "ordering",
+   "semantic_change": "After consuming a character, the iterator advances one byte too far, so the next call starts after the following byte instead of at the next boundary.",
+   "observable_effect": "Iteration skips bytes between returned characters and can jump past the first byte of the next character.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -187,6 +187,7 @@\n         iter->str++;\n         byte_len++;\n     }\n+    iter->str++;\n \n     return (utf8_char) { .str = curr_boundary, .byte_len = byte_len };\n }\n"
+  },
+  {
+   "id": "m63",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "memory_bound",
+   "semantic_change": "The returned character length now includes one extra byte beyond the current character, so the iterator hands back a span that runs past the boundary.",
+   "observable_effect": "Character slices can swallow the first byte of the following character instead of ending exactly at the current character boundary.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -188,7 +188,7 @@\n         byte_len++;\n     }\n \n-    return (utf8_char) { .str = curr_boundary, .byte_len = byte_len };\n+    return (utf8_char) { .str = curr_boundary, .byte_len = byte_len + 1 };\n }\n \n utf8_char nth_utf8_char(utf8_string ustr, size_t char_index) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "nth_utf8_char",
+   "reachable_via": "nth_utf8_char",
+   "fault_class": "control_flow",
+   "semantic_change": "Character lookup now counts from the end of the string, so index 0 returns the last character, index 1 the one before it, and so on.",
+   "observable_effect": "Calls that used to fetch the first or second character now return characters from the tail instead.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -192,12 +192,16 @@\n }\n \n utf8_char nth_utf8_char(utf8_string ustr, size_t char_index) {\n+    size_t count = utf8_char_count(ustr);\n+    if (char_index >= count) return (utf8_char) { .str = NULL, .byte_len = 0 };\n+\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n-\n-    utf8_char ch;\n-    while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {}\n-\n-    if (ch.byte_len == 0) return (utf8_char) { .str = NULL, .byte_len = 0 };\n+    utf8_char ch = next_utf8_char(&iter);\n+\n+    while (count-- > char_index + 1) {\n+        ch = next_utf8_char(&iter);\n+    }\n+\n     return ch;\n }\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "nth_utf8_char",
+   "reachable_via": "nth_utf8_char",
+   "fault_class": "return_value",
+   "semantic_change": "Out-of-range lookup now clamps to the last character instead of reporting that the requested character does not exist.",
+   "observable_effect": "A character index beyond the end of the string returns a real character instead of a null result.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -195,9 +195,12 @@\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n     utf8_char ch;\n-    while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {}\n-\n-    if (ch.byte_len == 0) return (utf8_char) { .str = NULL, .byte_len = 0 };\n+    utf8_char prev = (utf8_char) { .str = NULL, .byte_len = 0 };\n+    while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {\n+        prev = ch;\n+    }\n+\n+    if (ch.byte_len == 0) return prev;\n     return ch;\n }\n \n"
+  },
+  {
+   "id": "m66",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "boundary",
+   "semantic_change": "A slice whose end lands exactly on the string length is now rejected instead of being accepted as a full-prefix slice.",
+   "observable_effect": "Requesting a slice that reaches the terminator returns an empty slice instead of the expected non-empty prefix.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -167,7 +167,7 @@\n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n \n-    if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n+    if (is_utf8_char_boundary(ustr.str + start_byte_index) && excl_end_byte_index < ustr.byte_len && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n         return (utf8_string) { .str = ustr.str + start_byte_index, .byte_len = excl_end_byte_index - start_byte_index };\n \n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n"
+  },
+  {
+   "id": "m67",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "boundary",
+   "semantic_change": "When the requested end falls in the middle of a character, the slice is shortened back to the previous boundary instead of being rejected outright.",
+   "observable_effect": "A slice that should fail because it cuts through a multi-byte character now returns a shorter boundary-aligned prefix.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -166,6 +166,8 @@\n \n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n+    while (excl_end_byte_index > start_byte_index && !is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n+        excl_end_byte_index--;\n \n     if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n         return (utf8_string) { .str = ustr.str + start_byte_index, .byte_len = excl_end_byte_index - start_byte_index };\n"
+  },
+  {
+   "id": "m68",
+   "function": "utf8_char_count",
+   "reachable_via": "utf8_char_count",
+   "fault_class": "return_value",
+   "semantic_change": "Counting now starts at one for any non-empty string, so the terminator is effectively counted as an extra character.",
+   "observable_effect": "Every non-empty string reports one more character than it actually contains.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -204,7 +204,7 @@\n size_t utf8_char_count(utf8_string ustr) {\n     utf8_char_iter iter = make_utf8_char_iter(ustr);\n \n-    size_t count = 0;\n+    size_t count = ustr.byte_len > 0 ? 1 : 0;\n     while (next_utf8_char(&iter).byte_len > 0) count++;\n     return count;\n }\n"
+  },
+  {
+   "id": "m69",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Two-byte characters are reconstructed with one extra bit of shift in the leading payload, so their decoded scalar values are too large.",
+   "observable_effect": "Any two-byte UTF-8 character maps to the wrong Unicode code point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -213,7 +213,7 @@\n     switch (uchar.byte_len) {\n     case 1: return uchar.str[0] & 0b01111111;\n     case 2: return\n-        (uchar.str[0] & 0b00011111) << 6 |\n+        (uchar.str[0] & 0b00011111) << 7 |\n         (uchar.str[1] & 0b00111111);\n     case 3: return\n         (uchar.str[0] & 0b00001111) << 12 |\n"
+  },
+  {
+   "id": "m70",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Three-byte characters are reconstructed with their payload chunks shifted one bit too far, so the decoded values are inflated.",
+   "observable_effect": "Any three-byte UTF-8 character produces a code point different from the correct Unicode scalar value.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -216,8 +216,8 @@\n         (uchar.str[0] & 0b00011111) << 6 |\n         (uchar.str[1] & 0b00111111);\n     case 3: return\n-        (uchar.str[0] & 0b00001111) << 12 |\n-        (uchar.str[1] & 0b00111111) << 6 |\n+        (uchar.str[0] & 0b00001111) << 13 |\n+        (uchar.str[1] & 0b00111111) << 7 |\n         (uchar.str[2] & 0b00111111);\n     case 4: return\n         (uchar.str[0] & 0b00000111) << 18 |\n"
+  },
+  {
+   "id": "m71",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum accepted value for a two-byte UTF-8 sequence is raised. Code points in the U+0080..U+00FF range are now treated as overlong and rejected, even though they are valid two-byte characters.",
+   "observable_effect": "Inputs containing bytes such as C2 80 now fail validation instead of being accepted, so validate_utf8 returns invalid and make_utf8_string refuses strings that were previously valid.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -23,7 +23,7 @@\n         // 110(xxxxx) 10(xxxxxx)\n         // 110(00001) 10(111111)\n         // 110(00010) 10(000000)\n-        if (((uint8_t)str[offset] & 0b00011111) < 0b00000010)\n+        if (((uint8_t)str[offset] & 0b00011111) < 0b00000100)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 2 };\n"
+  },
+  {
+   "id": "m72",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The three-byte form now excludes lead bytes E0 and E1, so a large prefix of otherwise valid BMP code points is rejected as if three-byte UTF-8 started later.",
+   "observable_effect": "Strings containing valid three-byte characters in the U+0800..U+1FFF range are now reported invalid by validate_utf8 and are replaced or rejected by the higher-level constructors.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -31,6 +31,7 @@\n \n     // Three-byte UTF-8 characters have the form 1110xxxx 10xxxxxx 10xxxxxx\n     if (((uint8_t)str[offset + 0] & 0b11110000) == 0b11100000 &&\n+        (uint8_t)str[offset + 0] >= 0b11100010 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n         ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000) {\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The four-byte form now excludes lead bytes F0 and F1, so plane-1 code points that require four bytes are no longer accepted.",
+   "observable_effect": "Valid four-byte sequences beginning with F0 or F1 are rejected by validate_utf8_char, causing whole-string validation to fail and lossy conversion to substitute replacements.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -57,6 +57,7 @@\n \n     // Four-byte UTF-8 characters have the form 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx\n     if (((uint8_t)str[offset + 0] & 0b11111000) == 0b11110000 &&\n+        (uint8_t)str[offset + 0] >= 0b11110010 &&\n         ((uint8_t)str[offset + 1] & 0b11000000) == 0b10000000 &&\n         ((uint8_t)str[offset + 2] & 0b11000000) == 0b10000000 &&\n         ((uint8_t)str[offset + 3] & 0b11000000) == 0b10000000) {\n"
+  },
+  {
+   "id": "m74",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "condition",
+   "semantic_change": "The surrogate rejection test is broadened from the ED block to the entire upper-BMP three-byte range starting at ED, so many non-surrogate characters are rejected as if they were surrogates.",
+   "observable_effect": "Three-byte characters in the EE and EF ranges with a middle byte in A0..BF now fail validation instead of being accepted.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -47,7 +47,7 @@\n         // Reject UTF-16 surrogates\n         // U+D800 to U+DFFF\n         // 1110(1101) 10(100000) 10(000000) ED A0 80 to 1110(1101) 10(111111) 10(111111) ED BF BF\n-        if ((uint8_t)str[offset + 0] == 0b11101101 &&\n+        if ((uint8_t)str[offset + 0] >= 0b11101101 &&\n             (uint8_t)str[offset + 1] >= 0b10100000 &&\n             (uint8_t)str[offset + 1] <= 0b10111111)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n"
+  },
+  {
+   "id": "m75",
+   "function": "validate_utf8_char",
+   "reachable_via": "validate_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum accepted four-byte value is raised so that the entire F0 block is treated as overlong, not just the true overlong prefix.",
+   "observable_effect": "Byte sequences that encode U+10000 through U+3FFFF with an F0 lead byte are now rejected, so higher-level validation and constructors fail on inputs that were previously accepted.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -68,7 +68,7 @@\n         // 11110(000) 10(001111) 10(111111) 10(111111)\n         // 11110(000) 10(010000) 10(000000) 10(000000)\n         if (((uint8_t)str[offset + 0] & 0b00000111) == 0b00000000 &&\n-            ((uint8_t)str[offset + 1] & 0b00111111) < 0b00010000)\n+            ((uint8_t)str[offset + 1] & 0b00111111) < 0b00100000)\n             return (utf8_char_validity) { .valid = false, .next_offset = offset };\n \n         return (utf8_char_validity) { .valid = true, .next_offset = offset + 4 };\n"
+  },
+  {
+   "id": "m76",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty input is treated as a validation failure instead of as a valid empty UTF-8 string.",
+   "observable_effect": "Calling validate_utf8 on \"\" now returns invalid with valid_upto 0, and make_utf8_string refuses the empty string.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -78,7 +78,7 @@\n }\n \n utf8_validity validate_utf8(const char* str) {\n-    if (str == NULL) return (utf8_validity) { .valid = false, .valid_upto = 0 };\n+    if (str == NULL || *str == '\\0') return (utf8_validity) { .valid = false, .valid_upto = 0 };\n \n     size_t offset = 0;\n     utf8_char_validity char_validity;\n"
+  },
+  {
+   "id": "m77",
+   "function": "validate_utf8",
+   "reachable_via": "validate_utf8",
+   "fault_class": "return_value",
+   "semantic_change": "On the first invalid byte, the reported progress is backed up by one byte instead of pointing at the failing byte itself.",
+   "observable_effect": "For malformed strings, callers get a smaller valid_upto value than before, so a prefix extractor based on that field truncates one byte earlier.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -86,7 +86,7 @@\n     while (str[offset] != '\\0') {\n         char_validity = validate_utf8_char(str, offset);\n         if (char_validity.valid) offset = char_validity.next_offset;\n-        else return (utf8_validity) { .valid = false, .valid_upto = offset };\n+        else return (utf8_validity) { .valid = false, .valid_upto = offset > 0 ? offset - 1 : 0 };\n     }\n \n     return (utf8_validity) { .valid = true, .valid_upto = offset };\n"
+  },
+  {
+   "id": "m78",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "return_value",
+   "semantic_change": "A successfully validated string now reports twice its actual byte length.",
+   "observable_effect": "Any caller that uses the returned length for slicing or iteration can walk past the true end of the UTF-8 data, so multibyte strings are misreported and downstream APIs observe the wrong extent.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,7 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n+    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto * 2 };\n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "make_utf8_string",
+   "reachable_via": "make_utf8_string",
+   "fault_class": "edge_case",
+   "semantic_change": "A valid empty string is rejected by the checked constructor even though it is valid UTF-8.",
+   "observable_effect": "make_utf8_string(\"\") now returns a null string instead of a zero-length valid string, so callers lose the ability to represent empty UTF-8 content.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -94,7 +94,7 @@\n \n utf8_string make_utf8_string(const char* str) {\n     utf8_validity validity = validate_utf8(str);\n-    if (validity.valid) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n+    if (validity.valid && validity.valid_upto > 0) return (utf8_string) { .str = str, .byte_len = validity.valid_upto };\n     return (utf8_string) { .str = NULL, .byte_len = 0 };\n }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "control_flow",
+   "semantic_change": "Lossy conversion stops at the first malformed byte instead of substituting a replacement character and continuing.",
+   "observable_effect": "Any invalid byte truncates the returned owned string at that point, so the caller gets only the valid prefix rather than a full lossy rendition.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -124,11 +124,8 @@\n             buffer_offset += char_len;\n             offset = char_validity.next_offset;\n         } else {\n-            // Insert the UTF-8 bytes for U+FFFD (\ufffd)\n-            // FFFD = 1111111111111101\n-            //      = (1111) (111111) (111101)\n-            //      = 1110(1111) 10(111111) 10(111101)\n-            //      = EF BF BD\n+            buffer[buffer_offset++] = '\\0';\n+            break;\n             buffer[buffer_offset++] = 0xEF;\n             buffer[buffer_offset++] = 0xBF;\n             buffer[buffer_offset++] = 0xBD;\n"
+  },
+  {
+   "id": "m82",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "return_value",
+   "semantic_change": "Each malformed byte now expands to two replacement characters instead of one.",
+   "observable_effect": "The lossy output becomes longer than expected whenever invalid bytes are present, so byte_len and the serialized UTF-8 bytes no longer match the specification.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -132,6 +132,9 @@\n             buffer[buffer_offset++] = 0xEF;\n             buffer[buffer_offset++] = 0xBF;\n             buffer[buffer_offset++] = 0xBD;\n+            buffer[buffer_offset++] = 0xEF;\n+            buffer[buffer_offset++] = 0xBF;\n+            buffer[buffer_offset++] = 0xBD;\n             offset++;\n         }\n     }\n"
+  },
+  {
+   "id": "m83",
+   "function": "make_utf8_string_lossy",
+   "reachable_via": "make_utf8_string_lossy",
+   "fault_class": "memory_bound",
+   "semantic_change": "Every valid multibyte character is copied as only its first byte, as if one input byte were one complete character.",
+   "observable_effect": "Multibyte characters in the lossy output become broken fragments that are then reinterpreted as invalid tail bytes, so the returned string differs byte-for-byte from the original valid input.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -119,7 +119,7 @@\n \n         if (char_validity.valid) {\n             // Copy valid UTF-8 character sequence to the buffer\n-            size_t char_len = char_validity.next_offset - offset;\n+            size_t char_len = 1;\n             memcpy(buffer + buffer_offset, str + offset, char_len);\n             buffer_offset += char_len;\n             offset = char_validity.next_offset;\n"
+  },
+  {
+   "id": "m84",
+   "function": "is_utf8_char_boundary",
+   "reachable_via": "is_utf8_char_boundary",
+   "fault_class": "boundary",
+   "semantic_change": "Bytes that start three- and four-byte UTF-8 sequences are no longer recognised as character boundaries.",
+   "observable_effect": "Direct boundary checks on E0..FF lead bytes now return false, and iterators or slices that rely on boundary detection fail on otherwise valid multibyte strings.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -158,7 +158,7 @@\n }\n \n bool is_utf8_char_boundary(const char* str) {\n-    return (uint8_t)*str <= 0b01111111 || (uint8_t)*str >= 0b11000000;\n+    return (uint8_t)*str <= 0b01111111 || ((uint8_t)*str >= 0b11000000 && (uint8_t)*str < 0b11100000);\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n"
+  },
+  {
+   "id": "m85",
+   "function": "make_utf8_char_iter",
+   "reachable_via": "make_utf8_char_iter",
+   "fault_class": "state_update",
+   "semantic_change": "The iterator is initialised after consuming the first character instead of at the beginning of the string.",
+   "observable_effect": "Iteration skips the first character of every non-empty string, so next_utf8_char, nth_utf8_char, and utf8_char_count observe a shorter sequence than the input actually contains.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -154,7 +154,10 @@\n }\n \n utf8_char_iter make_utf8_char_iter(utf8_string ustr) {\n-    return (utf8_char_iter) { .str = ustr.str };\n+    utf8_char_iter iter = (utf8_char_iter) { .str = ustr.str };\n+    if (iter.str && *iter.str != '\\0')\n+        next_utf8_char(&iter);\n+    return iter;\n }\n \n bool is_utf8_char_boundary(const char* str) {\n"
+  },
+  {
+   "id": "m86",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "ordering",
+   "semantic_change": "After returning an ASCII character, the iterator skips the first byte of the following character instead of landing on it.",
+   "observable_effect": "On mixed strings such as ASCII followed by multibyte text, every ASCII character can cause the next character to be skipped or broken, so iteration and character counting diverge from the source bytes.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -188,6 +188,8 @@\n         byte_len++;\n     }\n \n+    if (byte_len == 1 && *iter->str != '\\0') iter->str++;\n+\n     return (utf8_char) { .str = curr_boundary, .byte_len = byte_len };\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "next_utf8_char",
+   "reachable_via": "next_utf8_char",
+   "fault_class": "memory_bound",
+   "semantic_change": "Multibyte characters are reported with a length that is one byte too small.",
+   "observable_effect": "Callers that trust the returned byte_len read only a prefix of each multibyte character, so unicode_code_point and downstream slicing see corrupted or truncated data.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -188,6 +188,8 @@\n         byte_len++;\n     }\n \n+    if (byte_len > 1) byte_len--;\n+\n     return (utf8_char) { .str = curr_boundary, .byte_len = byte_len };\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "nth_utf8_char",
+   "reachable_via": "nth_utf8_char",
+   "fault_class": "boundary",
+   "semantic_change": "Character lookup is reinterpreted as byte indexing into the underlying buffer.",
+   "observable_effect": "For multibyte strings, asking for the nth character can return the middle of a code point instead of the nth code point, so the returned utf8_char no longer matches the logical character order.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -192,13 +192,8 @@\n }\n \n utf8_char nth_utf8_char(utf8_string ustr, size_t char_index) {\n-    utf8_char_iter iter = make_utf8_char_iter(ustr);\n-\n-    utf8_char ch;\n-    while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {}\n-\n-    if (ch.byte_len == 0) return (utf8_char) { .str = NULL, .byte_len = 0 };\n-    return ch;\n+    if (char_index < ustr.byte_len) return (utf8_char) { .str = ustr.str + char_index, .byte_len = 1 };\n+    return (utf8_char) { .str = NULL, .byte_len = 0 };\n }\n \n size_t utf8_char_count(utf8_string ustr) {\n"
+  },
+  {
+   "id": "m89",
+   "function": "nth_utf8_char",
+   "reachable_via": "nth_utf8_char",
+   "fault_class": "return_value",
+   "semantic_change": "Out-of-range lookup returns the first byte of the string instead of reporting that no such character exists.",
+   "observable_effect": "Requests past the end no longer yield a null utf8_char; callers get a seemingly valid one-byte character taken from the start of the string.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -197,7 +197,7 @@\n     utf8_char ch;\n     while ((ch = next_utf8_char(&iter)).byte_len != 0 && char_index-- != 0) {}\n \n-    if (ch.byte_len == 0) return (utf8_char) { .str = NULL, .byte_len = 0 };\n+    if (ch.byte_len == 0) return (utf8_char) { .str = ustr.str, .byte_len = 1 };\n     return ch;\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "boundary",
+   "semantic_change": "A start index past the end of the string now snaps back to the beginning instead of producing an empty slice at the end.",
+   "observable_effect": "Requests like slice_utf8_string(ustr, len + 5, 1) now return the first byte of the string rather than an empty result.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -162,7 +162,7 @@\n }\n \n utf8_string slice_utf8_string(utf8_string ustr, size_t start_byte_index, size_t byte_len) {\n-    if (start_byte_index > ustr.byte_len) start_byte_index = ustr.byte_len;\n+    if (start_byte_index > ustr.byte_len) start_byte_index = 0;\n \n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n"
+  },
+  {
+   "id": "m91",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "boundary",
+   "semantic_change": "A slice that starts in the middle of a character is rounded forward to the next character boundary instead of being rejected.",
+   "observable_effect": "Calls that used to return an invalid empty slice now return a later suffix of the string, so the visible prefix changes whenever the requested start lands inside a multibyte code point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -167,6 +167,8 @@\n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n \n+    while (start_byte_index < ustr.byte_len && !is_utf8_char_boundary(ustr.str + start_byte_index))\n+        start_byte_index++;\n     if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n         return (utf8_string) { .str = ustr.str + start_byte_index, .byte_len = excl_end_byte_index - start_byte_index };\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "slice_utf8_string",
+   "reachable_via": "slice_utf8_string",
+   "fault_class": "boundary",
+   "semantic_change": "A slice whose end falls inside a character is extended forward to the next boundary instead of being rejected.",
+   "observable_effect": "Requests that previously failed on an in-character end index now return a longer slice that includes extra bytes, so callers observe a different suffix than requested.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -167,6 +167,8 @@\n     size_t excl_end_byte_index = start_byte_index + byte_len;\n     if (excl_end_byte_index > ustr.byte_len) excl_end_byte_index = ustr.byte_len;\n \n+    while (excl_end_byte_index < ustr.byte_len && !is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n+        excl_end_byte_index++;\n     if (is_utf8_char_boundary(ustr.str + start_byte_index) && is_utf8_char_boundary(ustr.str + excl_end_byte_index))\n         return (utf8_string) { .str = ustr.str + start_byte_index, .byte_len = excl_end_byte_index - start_byte_index };\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "utf8_char_count",
+   "reachable_via": "utf8_char_count",
+   "fault_class": "return_value",
+   "semantic_change": "The terminating NUL is counted as an extra character.",
+   "observable_effect": "Every non-empty string reports one more character than it really contains, and even the empty string counts as one character.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -206,7 +206,7 @@\n \n     size_t count = 0;\n     while (next_utf8_char(&iter).byte_len > 0) count++;\n-    return count;\n+    return count + 1;\n }\n \n uint32_t unicode_code_point(utf8_char uchar) {\n"
+  },
+  {
+   "id": "m94",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "Single-byte characters are decoded using only six payload bits instead of seven.",
+   "observable_effect": "ASCII bytes 0x40..0x7F decode to the wrong code points, so even plain ASCII text round-trips to the wrong Unicode scalar values.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -211,7 +211,7 @@\n \n uint32_t unicode_code_point(utf8_char uchar) {\n     switch (uchar.byte_len) {\n-    case 1: return uchar.str[0] & 0b01111111;\n+    case 1: return uchar.str[0] & 0b00111111;\n     case 2: return\n         (uchar.str[0] & 0b00011111) << 6 |\n         (uchar.str[1] & 0b00111111);\n"
+  },
+  {
+   "id": "m95",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The low continuation byte is no longer masked down to its six payload bits before decoding.",
+   "observable_effect": "Two-byte characters decode to values that are too large whenever the continuation byte has high bits set, so the returned scalar differs from the original code point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -214,7 +214,7 @@\n     case 1: return uchar.str[0] & 0b01111111;\n     case 2: return\n         (uchar.str[0] & 0b00011111) << 6 |\n-        (uchar.str[1] & 0b00111111);\n+        uchar.str[1];\n     case 3: return\n         (uchar.str[0] & 0b00001111) << 12 |\n         (uchar.str[1] & 0b00111111) << 6 |\n"
+  },
+  {
+   "id": "m96",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The middle continuation byte is used as a full byte instead of as a six-bit payload chunk.",
+   "observable_effect": "Three-byte characters decode to the wrong scalar value whenever the middle byte has high bits set, because those marker bits contaminate the reconstructed code point.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -217,7 +217,7 @@\n         (uchar.str[1] & 0b00111111);\n     case 3: return\n         (uchar.str[0] & 0b00001111) << 12 |\n-        (uchar.str[1] & 0b00111111) << 6 |\n+        uchar.str[1] << 6 |\n         (uchar.str[2] & 0b00111111);\n     case 4: return\n         (uchar.str[0] & 0b00000111) << 18 |\n"
+  },
+  {
+   "id": "m97",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final continuation byte is used as a full byte instead of as a six-bit payload chunk.",
+   "observable_effect": "Three-byte characters decode to inflated values because the low byte contributes its continuation marker bits to the result.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -218,7 +218,7 @@\n     case 3: return\n         (uchar.str[0] & 0b00001111) << 12 |\n         (uchar.str[1] & 0b00111111) << 6 |\n-        (uchar.str[2] & 0b00111111);\n+        uchar.str[2];\n     case 4: return\n         (uchar.str[0] & 0b00000111) << 18 |\n         (uchar.str[1] & 0b00111111) << 12 |\n"
+  },
+  {
+   "id": "m98",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second continuation byte of a four-byte sequence is treated as a full byte instead of as six payload bits.",
+   "observable_effect": "Four-byte code points decode to values that are too large whenever the second continuation byte has high bits set, so the reported Unicode scalar differs from the input.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -221,7 +221,7 @@\n         (uchar.str[2] & 0b00111111);\n     case 4: return\n         (uchar.str[0] & 0b00000111) << 18 |\n-        (uchar.str[1] & 0b00111111) << 12 |\n+        uchar.str[1] << 12 |\n         (uchar.str[2] & 0b00111111) << 6 |\n         (uchar.str[3] & 0b00111111);\n     }\n"
+  },
+  {
+   "id": "m99",
+   "function": "unicode_code_point",
+   "reachable_via": "unicode_code_point",
+   "fault_class": "arithmetic",
+   "semantic_change": "The third continuation byte of a four-byte sequence is treated as a full byte instead of as six payload bits.",
+   "observable_effect": "Four-byte code points decode incorrectly whenever the third byte carries marker bits into the result.",
+   "diff": "--- a/src/utf8.c\n+++ b/src/utf8.c\n@@ -222,7 +222,7 @@\n     case 4: return\n         (uchar.str[0] & 0b00000111) << 18 |\n         (uchar.str[1] & 0b00111111) << 12 |\n-        (uchar.str[2] & 0b00111111) << 6 |\n+        uchar.str[2] << 6 |\n         (uchar.str[3] & 0b00111111);\n     }\n \n"
+  }
+ ]
+}

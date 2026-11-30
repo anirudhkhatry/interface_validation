@@ -1,0 +1,943 @@
+{
+ "project": "blt",
+ "baseline": "blt",
+ "cbench": "blt",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "to_mask",
+   "reachable_via": "blt_put / blt_get / blt_first",
+   "fault_class": "spec_misread",
+   "semantic_change": "When two keys are compared and the first differing byte is found, the 'critical bit' of that byte is selected as the *least* significant differing bit instead of the *most* significant differing bit. Every node created by an insertion therefore keys off the wrong bit of the differing byte, and every descent uses that same wrong bit. The structural invariant that all keys below a node agree on every bit above the node's critical bit is destroyed, so descents can be routed into the wrong subtree.",
+   "observable_effect": "With three or more keys that differ in the low bits of the same byte (e.g. inserting \"a\", \"b\", \"c\" in that order), a subsequent lookup for a key that is definitely stored returns not-found, and the iteration order produced by first/next/last is no longer lexicographic.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -41,11 +41,8 @@\n // the leading bit of x.\n static inline uint8_t to_mask(uint8_t x) {\n   // SWAR trick that sets every bit after the leading bit to 1.\n-  x |= x >> 1;\n-  x |= x >> 2;\n-  x |= x >> 4;\n-  // Zero all the bits after the leading bit then invert.\n-  return x & ~(x >> 1);\n+  // Isolate the lowest set bit: the first place the two keys differ.\n+  return (uint8_t)(x & -x);\n   if (0) {\n     // Alternative that performs better when there are few set bits.\n     // Zero all bits except leading bit with a bit-twiddling trick.\n"
+  },
+  {
+   "id": "m02",
+   "function": "blt_get",
+   "reachable_via": "blt_get / blt_delete",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookup and deletion both guard against inspecting a byte of the search key that lies beyond the key. The guard is changed from 'the node's byte index is past the end of the key' to 'the node's byte index is at or past the end of the key', i.e. the terminating position of the key is treated as not belonging to the key. A node whose distinguishing byte is exactly the search key's length now makes the search abandon immediately and report the key as absent.",
+   "observable_effect": "When one stored key is a proper prefix of another (e.g. \"ab\" and \"abc\" are both present), looking up the shorter key returns not-found and deleting it returns failure and leaves the tree unchanged, even though the key was inserted and is still enumerated by iteration/size.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -278,7 +278,7 @@\n   int keylen = strlen(key);\n   blt_node_ptr p = blt->root, p0 = 0;\n   while (p->is_internal) {\n-    if (p->byte > keylen) return 0;\n+    if (p->byte >= keylen) return 0;\n     p0 = p;\n     p = follow(p, key);\n   }\n@@ -328,7 +328,7 @@\n   while (p->is_internal) {\n     // We could shave off a few percent by skipping checks like the\n     // following, but buffer overreads are bad form.\n-    if (p->byte > keylen) return 0;\n+    if (p->byte >= keylen) return 0;\n     p = follow(p, key);\n   }\n   BLT_IT *r = (BLT_IT *)p;\n"
+  },
+  {
+   "id": "m03",
+   "function": "blt_allprefixed",
+   "reachable_via": "blt_allprefixed",
+   "fault_class": "boundary",
+   "semantic_change": "The prefix enumeration first walks down to locate the subtree that contains exactly the keys sharing the given prefix. That subtree is now recorded one level too high: the remembered node is the last internal node whose distinguishing byte still lies inside the prefix, instead of the child that was actually followed from it. Enumeration therefore starts at that node and also visits the branch that was *not* taken.",
+   "observable_effect": "A prefix query reports extra keys that do not start with the requested prefix \u2014 e.g. with \"ab\" and \"ac\" stored, enumerating the prefix \"ab\" yields both \"ab\" and \"ac\". The callback is invoked for keys outside the prefix range; early termination by the callback also happens on the wrong element.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -303,8 +303,8 @@\n     if (p->byte >= keylen) {\n       p = p->kid;\n     } else {\n+      top = p;\n       p = follow(p, key);\n-      top = p;\n     }\n   }\n   if (strncmp(key, ((BLT_IT *)p)->key, keylen)) return 1;\n"
+  },
+  {
+   "id": "m04",
+   "function": "blt_setp",
+   "reachable_via": "blt_set / blt_put / blt_get",
+   "fault_class": "spec_misread",
+   "semantic_change": "When an insertion splits a node into two siblings, the side on which the *new* key is placed is decided by testing the critical bit of the *existing* (already stored) key instead of the critical bit of the key being inserted. Since the two keys differ exactly at that bit, the two children end up swapped: the new key is stored on the branch reserved for keys whose critical bit is clear when it is actually set, and vice versa.",
+   "observable_effect": "Immediately after inserting a second key, lookups become inconsistent with the stored data: retrieving one of the two keys returns not-found (the descent lands on the other key's leaf), deletion of it fails, and the iteration order of the two keys is reversed relative to their lexicographic order.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -227,7 +227,7 @@\n       x = to_mask(x);\n       BLT_IT *leaf = (BLT_IT *)n;\n       blt_node_ptr other = n;\n-      if (*c & x) leaf++; else other++;\n+      if (*pc & x) leaf++; else other++;\n \n       leaf->key = strdup(key);\n       leaf->data = 0;\n"
+  },
+  {
+   "id": "m05",
+   "function": "blt_overhead",
+   "reachable_via": "blt_overhead",
+   "fault_class": "alloc_size",
+   "semantic_change": "The memory-overhead accounting assumes each internal node costs one node-sized block, but internal nodes are created in sibling *pairs* (both children are allocated together in one block of two node records). The reported overhead therefore counts half of the per-split allocation.",
+   "observable_effect": "The overhead figure reported for any non-empty tree with at least two keys is smaller than the memory actually allocated \u2014 for n keys it under-reports by (n-1) node records; only the empty and single-key trees report the correct value.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -102,7 +102,7 @@\n   if (blt->empty) return n;\n   void add(blt_node_ptr p) {\n     if (p->is_internal) {\n-      n += 2 * sizeof(struct blt_node_s);\n+      n += sizeof(struct blt_node_s);\n       add(p->kid);\n       add(p->kid + 1);\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "blt_next",
+   "reachable_via": "blt_next (iteration from blt_first)",
+   "fault_class": "control_flow",
+   "semantic_change": "Finding the successor of an element works by walking down to its leaf and remembering the branch point where the walk last stepped to the lower side; the successor is the smallest key of the upper sibling at that branch point. The mutant remembers the *first* (shallowest) such branch point instead of the *last* (deepest) one, so the successor is taken from a much larger subtree.",
+   "observable_effect": "Whenever the path to an element steps to the lower side more than once, next() skips over all the keys between the element and the minimum of the shallow sibling subtree. Forward iteration over three or more keys (e.g. \"aa\", \"ab\", \"b\": next(\"aa\") yields \"b\" instead of \"ab\") visits fewer elements than the tree contains, though the last element still correctly yields nothing.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -139,7 +139,7 @@\n   blt_node_ptr p = blt->root, other = 0;\n   while (p->is_internal) {\n     if (!(it->key[p->byte] & p->mask)) {\n-      other = p->kid + 1;\n+      if (!other) other = p->kid + 1;\n       p = p->kid;\n     } else {\n       p = p->kid + 1;\n"
+  },
+  {
+   "id": "m07",
+   "function": "blt_ceilfloor",
+   "reachable_via": "blt_ceil / blt_floor",
+   "fault_class": "edge_case",
+   "semantic_change": "For an absent search key, the nearest-neighbour query collects candidate subtrees while walking down the tree, and then must also consider the subtree hanging at the point where the search key's own critical bit diverges from the tree \u2014 that whole subtree lies entirely on one side of the key and is usually the nearest candidate. That final consideration is dropped, so only candidates recorded at ancestors above the divergence point are used.",
+   "observable_effect": "Ceiling/floor queries for keys that are not stored return nothing (or a key that is farther away than the true neighbour) in the common case where the answer is the closest subtree at the divergence point \u2014 e.g. with \"a\" and \"c\" stored, ceil(\"b\") returns nothing instead of \"c\". Queries for keys that are present are unaffected.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -196,8 +196,6 @@\n         if (dir == way) other = q + 1 - way;\n         p = q + dir;\n       }\n-      int ndir = !!(x & key[byte]);\n-      if (ndir == way) other = p;\n       return blt_firstlast(other, way);\n     }\n     if (!*c) return (BLT_IT *)p;\n"
+  },
+  {
+   "id": "m08",
+   "function": "cbt_insert_with",
+   "reachable_via": "cbt_put_at / cbt_first / cbt_next / cbt_forall / cbt_last",
+   "fault_class": "invariant",
+   "semantic_change": "When a new leaf is spliced into the ordered doubly-linked list that backs iteration, its neighbour in the sibling subtree is located by descending to the wrong extreme of that subtree: the predecessor is taken as the *smallest* key of the left sibling subtree instead of its largest, and the successor as the *largest* key of the right sibling subtree instead of its smallest. The new leaf is then linked next to that wrong neighbour, and the head/tail-of-list bookkeeping is updated from it.",
+   "observable_effect": "As soon as an insertion attaches next to a subtree containing more than one key, the iteration order returned by first/next (and forall) is no longer sorted \u2014 e.g. inserting \"a\", \"b\", \"z\" yields the order a, z, b \u2014 and the reported last element can be wrong. Membership lookups still succeed, so only order-sensitive observations differ.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -273,7 +273,7 @@\n     pnode->left = t1;\n     pnode->right = (cbt_node_ptr) pleaf;\n     // The rightmost child of the left subtree must be the predecessor.\n-    for (t = pnode->left; t->crit != EXT; t = t->right);\n+    for (t = pnode->left; t->crit != EXT; t = t->left);\n     cbt_leaf_ptr leaf = (cbt_leaf_ptr) t;\n     pleaf->next = leaf->next;\n     pleaf->prev = leaf;\n@@ -285,7 +285,7 @@\n     pnode->left = (cbt_node_ptr) pleaf;\n     pnode->right = t1;\n     // The leftmost child of the right subtree must be the successor.\n-    for (t = pnode->right; t->crit != EXT; t = t->left);\n+    for (t = pnode->right; t->crit != EXT; t = t->right);\n     cbt_leaf_ptr leaf = (cbt_leaf_ptr) t;\n     pleaf->prev = leaf->prev;\n     pleaf->next = leaf;\n"
+  },
+  {
+   "id": "m09",
+   "function": "blt_size",
+   "reachable_via": "blt_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The per-element counter used to compute the number of stored keys is decremented instead of incremented for each element visited, so the reported size is the negation of the true count.",
+   "observable_effect": "For a tree holding n keys, the size query returns -n instead of n (0 for the empty tree).",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -341,7 +341,7 @@\n \n int blt_size(BLT *blt) {\n   int r = 0;\n-  void f(BLT_IT *it) { r++; }\n+  void f(BLT_IT *it) { r--; }\n   blt_forall(blt, f);\n   return r;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "cbt_next",
+   "reachable_via": "cbt_next (iteration from cbt_first / cbt_last)",
+   "fault_class": "return_value",
+   "semantic_change": "Advancing an iterator returns the previous element in key order rather than the following one.",
+   "observable_effect": "Iterating forward from the first element stops immediately (the first element has no predecessor); starting from any later element walks backwards toward the smallest key instead of forward toward the largest.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -195,7 +195,7 @@\n int cbt_size(cbt_t cbt) { return cbt->count; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n-cbt_it cbt_next(cbt_it it) { return it->next; }\n+cbt_it cbt_next(cbt_it it) { return it->prev; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n char *cbt_key(cbt_it it) { return it->key; }\n"
+  },
+  {
+   "id": "m100",
+   "function": "bm_read_keys",
+   "reachable_via": "bm_read_keys",
+   "fault_class": "control_flow",
+   "semantic_change": "The shuffle loop now runs one step farther and swaps the first two keys as well.",
+   "observable_effect": "The order handed to the callback changes for every input list with at least two keys.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -36,7 +36,7 @@\n     if (m == max) max *= 2, key = realloc(key, sizeof(*key) * max);\n   }\n   // Randomize order of array.\n-  for (int i = m-1; i>1; i--) {\n+  for (int i = m-1; i>0; i--) {\n     int j = random() % i;\n     char *tmp = key[i];\n     key[i] = key[j];\n"
+  },
+  {
+   "id": "m101",
+   "function": "cmp_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "memory_bound",
+   "semantic_change": "Encoded-key comparison now inspects one byte beyond the declared payload.",
+   "observable_effect": "Two encoded keys can compare differently depending on whatever byte happens to follow their stored data, and exact comparisons may read past the intended end.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -143,7 +143,7 @@\n \n static int cmp_enc(cbt_t cbt, const void *key0, const void *key1) {\n   int len = getlen_enc(0, key0);\n-  return getlen_enc(0, key1) != len ? 1 : memcmp(key0, key1, len + 2);\n+  return getlen_enc(0, key1) != len ? 1 : memcmp(key0, key1, len + 3);\n }\n \n static void *dup_enc(cbt_t cbt, const void *key) {\n"
+  },
+  {
+   "id": "m102",
+   "function": "getcrit_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "memory_bound",
+   "semantic_change": "The critical-bit search is allowed to step one byte beyond the encoded payload before it stops.",
+   "observable_effect": "Splits for encoded keys can be chosen using an unrelated byte after the logical end of the key, and some comparisons may overread memory.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -156,7 +156,7 @@\n static int getcrit_enc(cbt_t cbt, const void *key0, const void *key1) {\n   int n = getlen_enc(0, key0), n1 = getlen_enc(0, key1);\n   if (n > n1) n = n1;\n-  const char *cp0 = key0, *limit = key0 + n + 2, *cp1 = key1;\n+  const char *cp0 = key0, *limit = key0 + n + 3, *cp1 = key1;\n \n   for(;;) {\n     if (cp0 == limit) return 0;\n"
+  },
+  {
+   "id": "m103",
+   "function": "bm_read_keys",
+   "reachable_via": "bm_read_keys",
+   "fault_class": "boundary",
+   "semantic_change": "The callback is told there is one fewer parsed key than the reader actually collected. On non-empty input, the final line is silently omitted from the caller's view because the count is treated as the last valid index rather than the number of elements.",
+   "observable_effect": "A consumer that iterates the reported key count will miss the last input line, and a single-line input will look empty to the callback.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -42,5 +42,5 @@\n     key[i] = key[j];\n     key[j] = tmp;\n   }\n-  cb(key, m);\n+  cb(key, m ? m - 1 : 0);\n }\n"
+  },
+  {
+   "id": "m104",
+   "function": "bm_report",
+   "reachable_via": "bm_report",
+   "fault_class": "arithmetic",
+   "semantic_change": "The elapsed-time calculation uses the start timestamp minus the end timestamp instead of the end minus the start. Every report therefore prints a negative or otherwise nonsensical duration rather than the time spent since the previous measurement.",
+   "observable_effect": "Benchmark output shows inverted elapsed times, especially obvious when the run spans a second boundary.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -15,8 +15,8 @@\n void bm_report(char *msg) {\n   clock_gettime(CLOCK_MONOTONIC, bm_tp + 1);\n   printf(\"%s: %ld.%09lds\\n\", msg,\n-      bm_tp[1].tv_sec - bm_tp[0].tv_sec - (bm_tp[1].tv_nsec < bm_tp[0].tv_nsec),\n-      bm_tp[1].tv_nsec - bm_tp[0].tv_nsec\n+      bm_tp[0].tv_sec - bm_tp[1].tv_sec - (bm_tp[1].tv_nsec < bm_tp[0].tv_nsec),\n+      bm_tp[0].tv_nsec - bm_tp[1].tv_nsec\n           + (bm_tp[1].tv_nsec < bm_tp[0].tv_nsec) * 1000000000L);\n   clock_gettime(CLOCK_MONOTONIC, bm_tp);\n }\n"
+  },
+  {
+   "id": "m105",
+   "function": "getlen_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "type_width",
+   "semantic_change": "Encoded key lengths are read from only the low byte of the two-byte header. Lengths at or above 256 are truncated to the wrong size, so later comparisons and copies operate on a shorter key than the caller declared.",
+   "observable_effect": "With encoded keys longer than 255 bytes, lookups and inserts disagree about the true length, causing distinct keys to collide or long keys to be truncated during duplication.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -138,7 +138,7 @@\n \n static int getlen_enc(cbt_t unused, const void *key) {\n   const uint8_t *u = (const uint8_t *) key;\n-  return *u + (u[1] << 8);\n+  return *u;\n }\n \n static int cmp_enc(cbt_t cbt, const void *key0, const void *key1) {\n"
+  },
+  {
+   "id": "m106",
+   "function": "cmp_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "spec_misread",
+   "semantic_change": "Encoded keys are compared only over their shared payload prefix. The declared lengths are no longer required to match, so a shorter key that is a prefix of a longer one is treated as equal to it.",
+   "observable_effect": "In an encoded-key tree, inserting or querying two keys with the same prefix but different total lengths collapses them into one logical entry.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -143,7 +143,9 @@\n \n static int cmp_enc(cbt_t cbt, const void *key0, const void *key1) {\n   int len = getlen_enc(0, key0);\n-  return getlen_enc(0, key1) != len ? 1 : memcmp(key0, key1, len + 2);\n+  int len1 = getlen_enc(0, key1);\n+  if (len1 < len) len = len1;\n+  return memcmp((const uint8_t *) key0 + 2, (const uint8_t *) key1 + 2, len);\n }\n \n static void *dup_enc(cbt_t cbt, const void *key) {\n"
+  },
+  {
+   "id": "m107",
+   "function": "cbt_put_at",
+   "reachable_via": "cbt_put_at",
+   "fault_class": "state_update",
+   "semantic_change": "The insertion helper hands the previous payload back to the tree logic instead of the caller's new payload. A new key gets a null value, and an existing key keeps its old value instead of being updated.",
+   "observable_effect": "Calling the keyed put operation does not install the supplied payload; reading the key afterwards yields the previous value or null for a fresh insertion.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -311,7 +311,7 @@\n }\n \n cbt_it cbt_put_at(cbt_t cbt, void *data, const void *key) {\n-  void *returndata(void *p) { return data; }\n+  void *returndata(void *p) { return p; }\n   return cbt_put_with(cbt, returndata, key);\n }\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "cbt_forall",
+   "reachable_via": "cbt_forall",
+   "fault_class": "ordering",
+   "semantic_change": "Iteration over the ordered list starts at the tail and walks backward. Callbacks see the same elements, but in reverse order instead of the forward order the structure maintains.",
+   "observable_effect": "A caller that records iteration order observes the sequence reversed relative to normal traversal.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -378,7 +378,7 @@\n \n void cbt_forall(cbt_t cbt, void (*fn)(cbt_it)) {\n   cbt_leaf_ptr p;\n-  for (p = cbt->first; p; p = p->next) fn(p);\n+  for (p = cbt->last; p; p = p->prev) fn(p);\n }\n \n void cbt_forall_at(cbt_t cbt, void (*fn)(void *data, const void *key)) {\n"
+  },
+  {
+   "id": "m109",
+   "function": "cbt_insert_with",
+   "reachable_via": "cbt_put_with",
+   "fault_class": "invariant",
+   "semantic_change": "A key that already exists is still counted as though a new entry had been added. Re-inserting the same key updates the payload in place, but the cached element count grows anyway.",
+   "observable_effect": "Repeated puts of the same key make `cbt_size` increase even though iteration still visits only one copy of that key.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -254,6 +254,7 @@\n   int res = cbt->getcrit(cbt, key, leaf->key);\n   if (!res) {\n     leaf->data = fn(leaf->data);\n+    cbt->count++;\n     return *it = leaf, 0;\n   }\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "blt_delete",
+   "reachable_via": "blt_delete",
+   "fault_class": "boundary",
+   "semantic_change": "Deletion walks down the tree to a single candidate leaf and then must verify that the candidate is exactly the requested key before removing it. The verification is weakened from a full key comparison to a comparison of only the first `len(requested key)` characters, i.e. the stored key is accepted as a match whenever the requested key is a prefix of it (the terminator is no longer part of the comparison). Consequently, deleting a key that is not in the map but is a proper prefix of some stored key can remove that longer stored key instead, reporting success. The difference is visible whenever the descent for an absent key lands on a leaf whose stored key begins with the requested key.",
+   "observable_effect": "With the map containing \"abc\" and \"abd\", deleting \"ab\" returns success (true) and removes one of the stored entries: a subsequent lookup of that entry fails and the reported size drops by one, where correct behaviour is to return failure (false) and leave the map untouched.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -283,7 +283,7 @@\n     p = follow(p, key);\n   }\n   BLT_IT *leaf = (BLT_IT *)p;\n-  if (strcmp(key, leaf->key)) return 0;\n+  if (strncmp(key, leaf->key, keylen)) return 0;\n   free(leaf->key);\n   if (!p0) {\n     blt->empty = 1;\n"
+  },
+  {
+   "id": "m110",
+   "function": "cbt_remove_all",
+   "reachable_via": "cbt_remove_all",
+   "fault_class": "control_flow",
+   "semantic_change": "The bulk-clear operation exits early on a populated tree, so the clear logic never runs when there is actually something to remove. Only an already empty tree reaches the real clearing path, which has no effect.",
+   "observable_effect": "After calling remove-all on a non-empty ordered tree, the entries are still present and the size is unchanged.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -373,7 +373,8 @@\n }\n \n void cbt_remove_all(cbt_t cbt) {\n-  if (cbt->root) cbt_remove_all_with(cbt, 0);\n+  if (cbt->root) return;\n+  cbt_remove_all_with(cbt, 0);\n }\n \n void cbt_forall(cbt_t cbt, void (*fn)(cbt_it)) {\n"
+  },
+  {
+   "id": "m12",
+   "function": "blt_put_if_absent",
+   "reachable_via": "blt_put_if_absent",
+   "fault_class": "spec_misread",
+   "semantic_change": "The conditional-insert operation now always stores the supplied value at the key, whether or not the key was already present, while still reporting presence exactly as before. Previously the value was written only when the key was newly created, leaving an existing entry's value untouched. The difference is visible on any conditional insert for a key that already has a value: the old value is replaced instead of preserved, even though the call reports 'already present'.",
+   "observable_effect": "After storing a value V under key K and then conditionally inserting value W under the same key K, looking up K yields W instead of V; the conditional insert still reports that the key was already present.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -269,7 +269,7 @@\n int blt_put_if_absent(BLT *blt, char *key, void *data) {\n   int is_new;\n   BLT_IT *it = blt_setp(blt, key, &is_new);\n-  if (is_new) it->data = data;\n+  it->data = data;\n   return !is_new;\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "blt_new",
+   "reachable_via": "blt_new / blt_empty",
+   "fault_class": "state_update",
+   "semantic_change": "A newly allocated tree is initialised as if it already contained elements, so callers do not enter the empty-tree case after construction.",
+   "observable_effect": "A fresh tree reports non-empty through the public emptiness check, and later operations may take the populated-tree path even before any insertions.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -78,7 +78,7 @@\n \n BLT *blt_new() {\n   BLT *blt = malloc(sizeof(*blt));\n-  blt->empty = 1;\n+  blt->empty = 0;\n   return blt;\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "blt_empty",
+   "reachable_via": "blt_empty",
+   "fault_class": "return_value",
+   "semantic_change": "The emptiness predicate is inverted, so the API reports that populated trees are empty and empty trees are non-empty.",
+   "observable_effect": "Callers observing the tree state through the emptiness query get the opposite answer from the actual contents.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -336,7 +336,7 @@\n }\n \n int blt_empty(BLT *blt) {\n-  return blt->empty;\n+  return !blt->empty;\n }\n \n int blt_size(BLT *blt) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "blt_first",
+   "reachable_via": "blt_first",
+   "fault_class": "boundary",
+   "semantic_change": "The first-element query walks to the end of the order instead of the beginning when the tree is non-empty.",
+   "observable_effect": "Iteration starting from the first element begins at the last stored key rather than the smallest one.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -128,7 +128,7 @@\n }\n \n BLT_IT *blt_first(BLT *blt) {\n-  return blt->empty ? 0 : blt_firstlast(blt->root, 0);\n+  return blt->empty ? 0 : blt_firstlast(blt->root, 1);\n }\n \n BLT_IT *blt_last (BLT *blt) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "blt_last",
+   "reachable_via": "blt_last",
+   "fault_class": "boundary",
+   "semantic_change": "The last-element query walks to the start of the order instead of the end when the tree is non-empty.",
+   "observable_effect": "Callers asking for the largest key receive the smallest one instead.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -132,7 +132,7 @@\n }\n \n BLT_IT *blt_last (BLT *blt) {\n-  return blt->empty ? 0 : blt_firstlast(blt->root, 1);\n+  return blt->empty ? 0 : blt_firstlast(blt->root, 0);\n }\n \n BLT_IT *blt_next(BLT *blt, BLT_IT *it) {\n"
+  },
+  {
+   "id": "m17",
+   "function": "blt_next",
+   "reachable_via": "blt_next",
+   "fault_class": "control_flow",
+   "semantic_change": "While searching for the successor, the code remembers the subtree that was already followed rather than the opposite sibling subtree.",
+   "observable_effect": "Advancing from an element can return that same branch or a key from the wrong side of the split instead of the next larger key.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -139,7 +139,7 @@\n   blt_node_ptr p = blt->root, other = 0;\n   while (p->is_internal) {\n     if (!(it->key[p->byte] & p->mask)) {\n-      other = p->kid + 1;\n+      other = p->kid;\n       p = p->kid;\n     } else {\n       p = p->kid + 1;\n"
+  },
+  {
+   "id": "m18",
+   "function": "blt_prev",
+   "reachable_via": "blt_prev",
+   "fault_class": "control_flow",
+   "semantic_change": "The predecessor search remembers the sibling on the wrong side, so it returns from the branch that should have been skipped.",
+   "observable_effect": "Moving backward in key order can yield the next larger element or another unrelated key instead of the previous one.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -153,7 +153,7 @@\n   blt_node_ptr p = blt->root, other = 0;\n   while (p->is_internal) {\n     if (it->key[p->byte] & p->mask) {\n-      other = p->kid;\n+      other = p->kid + 1;\n       p = p->kid + 1;\n     } else {\n       p = p->kid;\n"
+  },
+  {
+   "id": "m19",
+   "function": "confident_get",
+   "reachable_via": "blt_get / blt_set / blt_delete / blt_ceil / blt_floor / blt_allprefixed",
+   "fault_class": "boundary",
+   "semantic_change": "When the search key runs out before the current critical byte, the walk now takes the upper child instead of the arbitrary lower child.",
+   "observable_effect": "Lookups and updates for keys that are shorter than some stored key follow the wrong fallback path and can land on the wrong leaf.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -171,7 +171,7 @@\n   while (p->is_internal) {\n     // When p->byte >= keylen, key is absent, but we must return something.\n     // Either kid works; we pick 0 each time.\n-    p = p->byte < keylen && (key[p->byte] & p->mask) ? p->kid + 1 : p->kid;\n+    p = p->byte < keylen && (key[p->byte] & p->mask) ? p->kid + 1 : p->kid + 1;\n   }\n   return (void *)p;\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "blt_get",
+   "reachable_via": "blt_get",
+   "fault_class": "boundary",
+   "semantic_change": "Exact lookup now accepts any stored key that merely begins with the query string.",
+   "observable_effect": "A shorter prefix can be returned as a successful get even when the full key is different.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -332,7 +332,7 @@\n     p = follow(p, key);\n   }\n   BLT_IT *r = (BLT_IT *)p;\n-  return strcmp(key, r->key) ? 0 : r;\n+  return strncmp(key, r->key, strlen(key)) ? 0 : r;\n }\n \n int blt_empty(BLT *blt) {\n"
+  },
+  {
+   "id": "m21",
+   "function": "blt_delete",
+   "reachable_via": "blt_delete",
+   "fault_class": "invariant",
+   "semantic_change": "When removing a leaf, the parent is updated from the child that is being deleted instead of from the surviving sibling.",
+   "observable_effect": "After a deletion the removed key can still be found, while the key that should have remained may disappear from the tree.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -290,7 +290,7 @@\n     return 1;\n   }\n   blt_node_ptr q = p0->kid;\n-  *p0 = *(p == q ? q + 1 : q);\n+  *p0 = *(p == q ? q : q + 1);\n   free(q);\n   return 1;\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "blt_allprefixed",
+   "reachable_via": "blt_allprefixed",
+   "fault_class": "control_flow",
+   "semantic_change": "Prefix enumeration starts from the single leaf found by the initial search instead of the subtree that contains all matching keys.",
+   "observable_effect": "Only one branch, often just one element, is visited even when several stored keys share the requested prefix.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -318,7 +318,7 @@\n     }\n     return fun((BLT_IT *)p);\n   }\n-  return traverse(top);\n+  return traverse(p);\n }\n \n BLT_IT *blt_get(BLT *blt, char *key) {\n"
+  },
+  {
+   "id": "m23",
+   "function": "blt_ceilfloor",
+   "reachable_via": "blt_ceil / blt_floor",
+   "fault_class": "boundary",
+   "semantic_change": "When a search key falls between stored keys, the nearest-neighbour choice is taken from the opposite side of the split.",
+   "observable_effect": "Ceiling queries can return the floor and floor queries can return the ceiling for keys that are not stored exactly.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -198,7 +198,7 @@\n       }\n       int ndir = !!(x & key[byte]);\n       if (ndir == way) other = p;\n-      return blt_firstlast(other, way);\n+      return blt_firstlast(other, 1 - way);\n     }\n     if (!*c) return (BLT_IT *)p;\n   }\n"
+  },
+  {
+   "id": "m24",
+   "function": "blt_setp",
+   "reachable_via": "blt_put_if_absent / blt_setp",
+   "fault_class": "state_update",
+   "semantic_change": "An existing key is reported as newly created, even though no new node was allocated.",
+   "observable_effect": "Conditional insertion reports the wrong success status and can overwrite a value that should have been left untouched.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -252,7 +252,7 @@\n       return leaf;\n     }\n     if (!*c) {\n-      if (is_new) *is_new = 0;\n+      if (is_new) *is_new = 1;\n       return p;\n     }\n   }\n"
+  },
+  {
+   "id": "m25",
+   "function": "blt_put",
+   "reachable_via": "blt_put",
+   "fault_class": "state_update",
+   "semantic_change": "Updating a key only writes the value when the slot is currently empty, so later puts do not replace an existing payload.",
+   "observable_effect": "A second call to put for the same key leaves the original value in place instead of storing the new one.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -262,7 +262,7 @@\n \n BLT_IT *blt_put(BLT *blt, char *key, void *data) {\n   BLT_IT *it = blt_set(blt, key);\n-  it->data = data;\n+  if (!it->data) it->data = data;\n   return it;\n }\n \n"
+  },
+  {
+   "id": "m26",
+   "function": "blt_overhead",
+   "reachable_via": "blt_overhead",
+   "fault_class": "arithmetic",
+   "semantic_change": "The space estimate now descends only into the left child of each internal node, so right-hand subtrees contribute no reported cost.",
+   "observable_effect": "Trees with any right subtree are reported as using less memory than they really do.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -104,7 +104,6 @@\n     if (p->is_internal) {\n       n += 2 * sizeof(struct blt_node_s);\n       add(p->kid);\n-      add(p->kid + 1);\n     }\n   }\n   add(blt->root);\n"
+  },
+  {
+   "id": "m27",
+   "function": "blt_size",
+   "reachable_via": "blt_size",
+   "fault_class": "state_update",
+   "semantic_change": "The size counter only counts entries whose associated value pointer is non-null.",
+   "observable_effect": "Keys inserted with the default null payload are not counted, so the reported size is smaller than the number of stored keys.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -341,7 +341,7 @@\n \n int blt_size(BLT *blt) {\n   int r = 0;\n-  void f(BLT_IT *it) { r++; }\n+  void f(BLT_IT *it) { if (it->data) r++; }\n   blt_forall(blt, f);\n   return r;\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "cbt_new_u",
+   "reachable_via": "cbt_new_u / cbt_insert / cbt_has / cbt_get_at",
+   "fault_class": "memory_bound",
+   "semantic_change": "Fixed-size keys are treated as one byte longer than the caller specified, so comparisons and copies read and duplicate an extra byte past the intended payload length.",
+   "observable_effect": "Keys that should compare equal or unequal by exactly their declared size are misclassified, and the implementation can read beyond the user-supplied key bytes.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -128,7 +128,7 @@\n cbt_t cbt_new_u(int len) {\n   cbt_t res = malloc(sizeof(*res));\n   cbt_init(res);\n-  res->len = len;\n+  res->len = len + 1;\n   res->cmp = cmp_u;\n   res->getlen = getlen_u;\n   res->dup = dup_u;\n"
+  },
+  {
+   "id": "m29",
+   "function": "cbt_at",
+   "reachable_via": "cbt_at / cbt_has / cbt_get_at",
+   "fault_class": "boundary",
+   "semantic_change": "When the search key is shorter than the current critical position, the lookup follows the wrong side of the subtree.",
+   "observable_effect": "Searching with a prefix key can land on an unrelated leaf instead of the only subtree that is guaranteed to contain the relevant comparison string.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -212,7 +212,7 @@\n   for (;;) {\n     if (EXT == p->crit) break;\n     if (len < p->crit) {\n-      do p = p->left; while (EXT != p->crit);\n+      do p = p->right; while (EXT != p->crit);\n       break;\n     }\n     p = testbit(key, p->crit) ? p->right : p->left;\n"
+  },
+  {
+   "id": "m31",
+   "function": "cbt_has",
+   "reachable_via": "cbt_has",
+   "fault_class": "return_value",
+   "semantic_change": "Presence is reported as absence and absence is reported as presence.",
+   "observable_effect": "Callers get the opposite boolean answer for whether a key exists in the tree.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -221,7 +221,7 @@\n   return 0;\n }\n \n-int cbt_has(cbt_t cbt, const void *key) { return cbt_at(cbt, key) != 0; }\n+int cbt_has(cbt_t cbt, const void *key) { return cbt_at(cbt, key) == 0; }\n \n void *cbt_get_at(cbt_t cbt, const void *key) {\n   cbt_leaf_ptr p = cbt_at(cbt, key);\n"
+  },
+  {
+   "id": "m32",
+   "function": "cbt_first",
+   "reachable_via": "cbt_first",
+   "fault_class": "boundary",
+   "semantic_change": "The first iterator in key order is taken from the end of the linked list instead of the beginning.",
+   "observable_effect": "Iteration started with the first element begins at the largest key rather than the smallest one.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -193,7 +193,7 @@\n }\n \n int cbt_size(cbt_t cbt) { return cbt->count; }\n-cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n+cbt_it cbt_first(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n"
+  },
+  {
+   "id": "m33",
+   "function": "cbt_last",
+   "reachable_via": "cbt_last",
+   "fault_class": "boundary",
+   "semantic_change": "The last iterator in key order is taken from the front of the linked list instead of the tail.",
+   "observable_effect": "Callers asking for the last entry get the smallest key instead of the largest.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -194,7 +194,7 @@\n \n int cbt_size(cbt_t cbt) { return cbt->count; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n-cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n+cbt_it cbt_last(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n"
+  },
+  {
+   "id": "m34",
+   "function": "cbt_next",
+   "reachable_via": "cbt_next",
+   "fault_class": "return_value",
+   "semantic_change": "Advancing an iterator moves to the previous element instead of the following one.",
+   "observable_effect": "Forward iteration runs backward through the list.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -195,7 +195,7 @@\n int cbt_size(cbt_t cbt) { return cbt->count; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n-cbt_it cbt_next(cbt_it it) { return it->next; }\n+cbt_it cbt_next(cbt_it it) { return it->prev; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n char *cbt_key(cbt_it it) { return it->key; }\n"
+  },
+  {
+   "id": "m35",
+   "function": "cbt_key",
+   "reachable_via": "cbt_key",
+   "fault_class": "spec_misread",
+   "semantic_change": "The exposed key pointer skips the first byte of the stored key, as if the key encoding carried an unreported prefix.",
+   "observable_effect": "Reading the key through the API returns a shifted string or byte sequence rather than the exact stored key.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -198,7 +198,7 @@\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n-char *cbt_key(cbt_it it) { return it->key; }\n+char *cbt_key(cbt_it it) { return it->key + 1; }\n \n static int testbit(const void *key, int bit) {\n   // The most significant bit is 0, and the least 7.\n"
+  },
+  {
+   "id": "m36",
+   "function": "cbt_put",
+   "reachable_via": "cbt_put",
+   "fault_class": "state_update",
+   "semantic_change": "Updating an entry only works once; later puts leave an existing payload unchanged.",
+   "observable_effect": "Overwriting the data of an existing iterator has no effect unless the old value was null.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -196,7 +196,7 @@\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n-void cbt_put(cbt_it it, void *data) { it->data = data; }\n+void cbt_put(cbt_it it, void *data) { if (!it->data) it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n char *cbt_key(cbt_it it) { return it->key; }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "cbt_put_at",
+   "reachable_via": "cbt_put_at",
+   "fault_class": "state_update",
+   "semantic_change": "The helper that should supply the new value instead hands back the old payload, so keyed updates become no-ops.",
+   "observable_effect": "Putting a value by key leaves the previous value in place, and inserting a new key stores a null payload instead of the caller's data.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -311,7 +311,7 @@\n }\n \n cbt_it cbt_put_at(cbt_t cbt, void *data, const void *key) {\n-  void *returndata(void *p) { return data; }\n+  void *returndata(void *p) { return p; }\n   return cbt_put_with(cbt, returndata, key);\n }\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "cbt_remove",
+   "reachable_via": "cbt_remove",
+   "fault_class": "return_value",
+   "semantic_change": "Removing an entry deletes it from the structure but discards the payload instead of returning it to the caller.",
+   "observable_effect": "The remove operation always yields a null result even when the removed item had a non-null data pointer.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -345,7 +345,7 @@\n   if (p->prev) p->prev->next = p->next;\n   else cbt->first = p->next;\n   free(p->key);\n-  void *data = p->data;\n+  void *data = 0;\n   free(p);\n   return data;\n }\n"
+  },
+  {
+   "id": "m39",
+   "function": "cbt_remove_all_with",
+   "reachable_via": "cbt_remove_all_with",
+   "fault_class": "ordering",
+   "semantic_change": "The cleanup callback receives the key and data in the wrong order.",
+   "observable_effect": "A callback that records or frees the arguments sees swapped values for every removed entry.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -353,7 +353,7 @@\n static void clear_recurse(cbt_node_ptr t, void (*fn)(void *, const void *)) {\n   if (EXT == t->crit) {\n     cbt_leaf_ptr p = (cbt_leaf_ptr) t;\n-    if (fn) fn(p->data, p->key);\n+    if (fn) fn(p->key, p->data);\n     free(p->key);\n     free(p);\n     return;\n"
+  },
+  {
+   "id": "m40",
+   "function": "cbt_overhead",
+   "reachable_via": "cbt_overhead",
+   "fault_class": "arithmetic",
+   "semantic_change": "Leaf storage is priced as if it were only an internal-node header, so the reported footprint is systematically too small.",
+   "observable_effect": "Any tree with stored keys reports less overhead than the real allocation footprint.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -391,7 +391,7 @@\n   if (!cbt->root) return n;\n   void add(cbt_node_ptr p) {\n     if (p->crit == EXT) {\n-      n += sizeof(struct cbt_leaf_s);\n+      n += sizeof(struct cbt_node_s);\n     } else {\n       n += sizeof(struct cbt_node_s);\n       add(p->left);\n"
+  },
+  {
+   "id": "m42",
+   "function": "bm_read_keys",
+   "reachable_via": "bm_read_keys",
+   "fault_class": "memory_bound",
+   "semantic_change": "The key array is grown to one slot less than the number of elements the code believes it can hold.",
+   "observable_effect": "When enough input keys are read, the writer overruns the allocated array and later keys may be misplaced or the program may fail.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -33,7 +33,7 @@\n     if (len == -1) perror(\"getline\"), exit(1);\n     if (s[len - 1] == '\\n') s[len - 1] = 0;\n     key[m++] = s;\n-    if (m == max) max *= 2, key = realloc(key, sizeof(*key) * max);\n+    if (m == max) max *= 2, key = realloc(key, sizeof(*key) * (max - 1));\n   }\n   // Randomize order of array.\n   for (int i = m-1; i>1; i--) {\n"
+  },
+  {
+   "id": "m43",
+   "function": "follow",
+   "reachable_via": "blt_get",
+   "fault_class": "condition",
+   "semantic_change": "The branch decision now compares the byte value against the mask threshold instead of testing the masked bit. Paths are chosen by byte magnitude rather than the selected bit, so many lookups and insertions descend into the wrong child on ordinary keys.",
+   "observable_effect": "Lookups, inserts, and deletions can land on the wrong leaf for keys whose byte value is on the wrong side of the mask threshold, producing incorrect matches and tree structure.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -68,7 +68,7 @@\n typedef struct blt_node_s *blt_node_ptr;\n \n static inline blt_node_ptr follow(blt_node_ptr p, char *key) {\n-  return key[p->byte] & p->mask ? p->kid + 1 : p->kid;\n+  return key[p->byte] >= p->mask ? p->kid + 1 : p->kid;\n }\n \n struct BLT {\n"
+  },
+  {
+   "id": "m44",
+   "function": "blt_allprefixed",
+   "reachable_via": "blt_allprefixed",
+   "fault_class": "boundary",
+   "semantic_change": "The prefix length now includes the terminating NUL byte. Enumeration therefore only accepts exact-string matches instead of all keys that merely start with the requested prefix.",
+   "observable_effect": "A prefix query like `ab` stops returning keys such as `abc`; only the exact key `ab` survives the prefix check.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -298,7 +298,7 @@\n int blt_allprefixed(BLT *blt, char *key, int (*fun)(BLT_IT *)) {\n   if (blt->empty) return 1;\n   blt_node_ptr p = blt->root, top = p;\n-  int keylen = strlen(key);\n+  int keylen = strlen(key) + 1;\n   while (p->is_internal) {\n     if (p->byte >= keylen) {\n       p = p->kid;\n"
+  },
+  {
+   "id": "m45",
+   "function": "blt_delete",
+   "reachable_via": "blt_delete",
+   "fault_class": "boundary",
+   "semantic_change": "Deletion now treats a node whose critical byte is exactly at the end of the query string as already beyond the key. Keys that are prefixes of longer stored keys can no longer be removed when their distinguishing byte lands on the terminator.",
+   "observable_effect": "Deleting a stored key that sits at a prefix boundary can fail even though the key is present, leaving the tree unchanged.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -278,7 +278,7 @@\n   int keylen = strlen(key);\n   blt_node_ptr p = blt->root, p0 = 0;\n   while (p->is_internal) {\n-    if (p->byte > keylen) return 0;\n+    if (p->byte >= keylen) return 0;\n     p0 = p;\n     p = follow(p, key);\n   }\n"
+  },
+  {
+   "id": "m46",
+   "function": "blt_get",
+   "reachable_via": "blt_get",
+   "fault_class": "condition",
+   "semantic_change": "Exact lookup no longer means exact equality. Any stored key that is not lexicographically greater than the query is returned, so absent smaller queries can be reported as present.",
+   "observable_effect": "Looking up a missing key can return a different stored key instead of `NULL`, especially when the stored key sorts after the query.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -332,7 +332,7 @@\n     p = follow(p, key);\n   }\n   BLT_IT *r = (BLT_IT *)p;\n-  return strcmp(key, r->key) ? 0 : r;\n+  return strcmp(key, r->key) > 0 ? 0 : r;\n }\n \n int blt_empty(BLT *blt) {\n"
+  },
+  {
+   "id": "m47",
+   "function": "blt_overhead",
+   "reachable_via": "blt_overhead",
+   "fault_class": "alloc_size",
+   "semantic_change": "The embedded root storage is charged as though it were an extra allocated node block. Empty trees and every non-empty tree therefore report one node's worth of overhead too much.",
+   "observable_effect": "The reported memory overhead is inflated by a fixed node-sized amount even when no elements are stored.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -98,7 +98,7 @@\n }\n \n size_t blt_overhead(BLT *blt) {\n-  size_t n = sizeof(BLT);\n+  size_t n = sizeof(BLT) + sizeof(struct blt_node_s);\n   if (blt->empty) return n;\n   void add(blt_node_ptr p) {\n     if (p->is_internal) {\n"
+  },
+  {
+   "id": "m48",
+   "function": "blt_put_if_absent",
+   "reachable_via": "blt_put_if_absent",
+   "fault_class": "return_value",
+   "semantic_change": "The success convention is inverted. The function now returns the \u2018new key\u2019 flag directly instead of returning whether the key was already present.",
+   "observable_effect": "Callers that rely on the return value to tell whether the key already existed see the opposite answer from before.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -270,7 +270,7 @@\n   int is_new;\n   BLT_IT *it = blt_setp(blt, key, &is_new);\n   if (is_new) it->data = data;\n-  return !is_new;\n+  return is_new;\n }\n \n int blt_delete(BLT *blt, char *key) {\n"
+  },
+  {
+   "id": "m49",
+   "function": "blt_setp",
+   "reachable_via": "blt_setp",
+   "fault_class": "boundary",
+   "semantic_change": "Nodes whose critical position is exactly equal to the new key's split position are now treated as if they were above it. Insertion can stop one level too early and splice the new split above the wrong ancestor.",
+   "observable_effect": "Inserting keys that split at the same byte and bit position as an existing node can reshape the tree incorrectly and misplace later lookups.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -237,7 +237,7 @@\n       int byte = c - key;\n       blt_node_ptr p = (blt_node_ptr) blt->root;\n       while(p->is_internal) {\n-        if ((byte << 8) + p->mask < (p->byte << 8) + x) break;\n+        if ((byte << 8) + p->mask <= (p->byte << 8) + x) break;\n         p = follow(p, key);\n       }\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "blt_size",
+   "reachable_via": "blt_size",
+   "fault_class": "edge_case",
+   "semantic_change": "The count now ignores keys whose first byte is zero. Empty-string keys are no longer counted even though they are valid entries.",
+   "observable_effect": "A tree containing the empty string reports a size that is one too small.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -341,7 +341,7 @@\n \n int blt_size(BLT *blt) {\n   int r = 0;\n-  void f(BLT_IT *it) { r++; }\n+  void f(BLT_IT *it) { if (it->key[0]) r++; }\n   blt_forall(blt, f);\n   return r;\n }\n"
+  },
+  {
+   "id": "m51",
+   "function": "bm_init",
+   "reachable_via": "bm_init",
+   "fault_class": "state_update",
+   "semantic_change": "Initialization now captures the current time but then erases the seconds component of the baseline. Later reports measure against a time near the Unix epoch instead of against startup.",
+   "observable_effect": "The first reported duration becomes wildly too large, even when only a tiny amount of real time has elapsed.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -10,6 +10,7 @@\n \n void bm_init() {\n   clock_gettime(CLOCK_MONOTONIC, bm_tp);\n+  bm_tp[0].tv_sec = 0;\n }\n \n void bm_report(char *msg) {\n"
+  },
+  {
+   "id": "m52",
+   "function": "bm_read_keys",
+   "reachable_via": "bm_read_keys",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a line ends in a newline, the byte before the newline is cleared instead of the newline itself. As a result, each non-empty input line loses its final character, and single-character lines are mishandled entirely.",
+   "observable_effect": "Read keys are truncated by one character before the callback sees them, so later key-based operations use the wrong strings.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -31,7 +31,7 @@\n     ssize_t len = getline(&s, &n, stdin);\n     if (feof(stdin)) break;\n     if (len == -1) perror(\"getline\"), exit(1);\n-    if (s[len - 1] == '\\n') s[len - 1] = 0;\n+    if (len > 1 && s[len - 1] == '\\n') s[len - 2] = 0;\n     key[m++] = s;\n     if (m == max) max *= 2, key = realloc(key, sizeof(*key) * max);\n   }\n"
+  },
+  {
+   "id": "m53",
+   "function": "getcrit",
+   "reachable_via": "cbt_put_with",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equal keys are no longer reported as equal. A duplicate insertion now looks like a real split point instead of a no-op update.",
+   "observable_effect": "Inserting the same key twice creates an extra entry instead of updating the existing one.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -56,7 +56,7 @@\n   int bit;\n \n   while(*c0 == *c1) {\n-    if (!*c0) return 0;\n+    if (!*c0) return 1;\n     c0++, c1++;\n   }\n \n"
+  },
+  {
+   "id": "m54",
+   "function": "getlen_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "memory_bound",
+   "semantic_change": "The encoded length now counts the two-byte length header as part of the payload length. Every encoded key is treated as longer than it really is, so comparisons and copies read past the intended payload.",
+   "observable_effect": "Encoded-key lookups and insertions start comparing or copying two extra bytes, which can make distinct keys collide or expose garbage past the logical end.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -138,7 +138,7 @@\n \n static int getlen_enc(cbt_t unused, const void *key) {\n   const uint8_t *u = (const uint8_t *) key;\n-  return *u + (u[1] << 8);\n+  return *u + (u[1] << 8) + 2;\n }\n \n static int cmp_enc(cbt_t cbt, const void *key0, const void *key1) {\n"
+  },
+  {
+   "id": "m55",
+   "function": "getlen_u",
+   "reachable_via": "cbt_new_u",
+   "fault_class": "boundary",
+   "semantic_change": "Fixed-width keys are now measured as one byte shorter than the caller specified. The last byte of each key is ignored by comparisons and duplication.",
+   "observable_effect": "Two binary keys that differ only in their final byte compare equal, and stored keys are copied back one byte short.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -123,7 +123,7 @@\n   return res;\n }\n \n-static int getlen_u(cbt_t cbt, const void *unused) { return cbt->len; }\n+static int getlen_u(cbt_t cbt, const void *unused) { return cbt->len ? cbt->len - 1 : 0; }\n \n cbt_t cbt_new_u(int len) {\n   cbt_t res = malloc(sizeof(*res));\n"
+  },
+  {
+   "id": "m56",
+   "function": "cmp_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "memory_bound",
+   "semantic_change": "The bytewise comparison stops two bytes too early. The trailing bytes of the encoded payload are ignored when deciding whether two keys are equal.",
+   "observable_effect": "Distinct encoded keys that only differ in their last one or two bytes can be treated as the same key.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -143,7 +143,7 @@\n \n static int cmp_enc(cbt_t cbt, const void *key0, const void *key1) {\n   int len = getlen_enc(0, key0);\n-  return getlen_enc(0, key1) != len ? 1 : memcmp(key0, key1, len + 2);\n+  return getlen_enc(0, key1) != len ? 1 : memcmp(key0, key1, len);\n }\n \n static void *dup_enc(cbt_t cbt, const void *key) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "cbt_new_enc",
+   "reachable_via": "cbt_new_enc",
+   "fault_class": "spec_misread",
+   "semantic_change": "The encoded-key constructor now measures keys as if they were ordinary NUL-terminated strings. Binary keys that contain embedded zero bytes or lack a terminator are no longer interpreted with their declared length.",
+   "observable_effect": "Encoded lookups and inserts can stop early at a zero byte or run with the wrong key length, so valid encoded keys are misclassified or truncated.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -179,7 +179,7 @@\n   cbt_init(res);\n   res->len = 0;\n   res->cmp = cmp_enc;\n-  res->getlen = getlen_enc;\n+  res->getlen = getlen;\n   res->dup = dup_enc;\n   res->getcrit = getcrit_enc;\n   return res;\n"
+  },
+  {
+   "id": "m59",
+   "function": "cbt_new_u",
+   "reachable_via": "cbt_new_u",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fixed-length binary constructor now uses string comparison instead of bytewise comparison. Embedded zero bytes terminate comparisons early, so binary keys are no longer compared over their full declared width.",
+   "observable_effect": "Two binary keys that differ after a NUL byte can compare equal, and operations on fixed-width keys become sensitive to accidental string terminators.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -129,7 +129,7 @@\n   cbt_t res = malloc(sizeof(*res));\n   cbt_init(res);\n   res->len = len;\n-  res->cmp = cmp_u;\n+  res->cmp = cmp;\n   res->getlen = getlen_u;\n   res->dup = dup_u;\n   res->getcrit = getcrit_u;\n"
+  },
+  {
+   "id": "m60",
+   "function": "cbt_at",
+   "reachable_via": "cbt_at",
+   "fault_class": "boundary",
+   "semantic_change": "The lookup bit index now extends one bit too far. Keys are judged as though they had an extra trailing bit beyond their logical end, shifting the boundary between the searched key and the leftmost subtree.",
+   "observable_effect": "Exact matches and prefix-adjacent keys can be misrouted at the end of the key, causing lookups to miss or land on the wrong leaf.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -207,7 +207,7 @@\n \n cbt_it cbt_at(cbt_t cbt, const void *key) {\n   if (!cbt->root) return 0;\n-  int len = (cbt->getlen(cbt, key) << 3) - 1;\n+  int len = (cbt->getlen(cbt, key) << 3);\n   cbt_node_ptr p = cbt->root;\n   for (;;) {\n     if (EXT == p->crit) break;\n"
+  },
+  {
+   "id": "m61",
+   "function": "cbt_forall",
+   "reachable_via": "cbt_forall",
+   "fault_class": "edge_case",
+   "semantic_change": "Iteration starts at the second element instead of the first. The head of the list is silently skipped whenever the structure is non-empty.",
+   "observable_effect": "Callbacks see one fewer element than the container actually holds, and the first stored item is never visited.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -378,7 +378,7 @@\n \n void cbt_forall(cbt_t cbt, void (*fn)(cbt_it)) {\n   cbt_leaf_ptr p;\n-  for (p = cbt->first; p; p = p->next) fn(p);\n+  for (p = cbt->first ? cbt->first->next : 0; p; p = p->next) fn(p);\n }\n \n void cbt_forall_at(cbt_t cbt, void (*fn)(void *data, const void *key)) {\n"
+  },
+  {
+   "id": "m62",
+   "function": "cbt_forall_at",
+   "reachable_via": "cbt_forall_at",
+   "fault_class": "ordering",
+   "semantic_change": "The callback argument order is reversed. Callers receive the stored key where the payload should be, and the payload where the key should be.",
+   "observable_effect": "A traversal callback that records its inputs sees swapped data and keys for every visited entry.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -383,7 +383,7 @@\n \n void cbt_forall_at(cbt_t cbt, void (*fn)(void *data, const void *key)) {\n   cbt_leaf_ptr p;\n-  for (p = cbt->first; p; p = p->next) fn(p->data, p->key);\n+  for (p = cbt->first; p; p = p->next) fn(p->key, p->data);\n }\n \n size_t cbt_overhead(cbt_t cbt) {\n"
+  },
+  {
+   "id": "m63",
+   "function": "cbt_get",
+   "reachable_via": "cbt_get",
+   "fault_class": "return_value",
+   "semantic_change": "The value accessor now returns the stored key object instead of the stored payload.",
+   "observable_effect": "Callers retrieving a value get back the key bytes, so reading or comparing the returned pointer yields the wrong content.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -197,7 +197,7 @@\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n-void *cbt_get(cbt_it it) { return it->data; }\n+void *cbt_get(cbt_it it) { return it->key; }\n char *cbt_key(cbt_it it) { return it->key; }\n \n static int testbit(const void *key, int bit) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "cbt_get_at",
+   "reachable_via": "cbt_get_at",
+   "fault_class": "edge_case",
+   "semantic_change": "The lookup-by-key accessor returns the key object itself for the last element in order instead of the stored payload. Only the boundary element is misreported.",
+   "observable_effect": "Querying the final key in the ordered set yields the key bytes rather than the associated value.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -226,7 +226,7 @@\n void *cbt_get_at(cbt_t cbt, const void *key) {\n   cbt_leaf_ptr p = cbt_at(cbt, key);\n   if (!p) return 0;\n-  return p->data;\n+  return p->next ? p->data : p->key;\n }\n \n int cbt_insert_with(cbt_it *it, cbt_t cbt, void *(*fn)(void *), const void *key) {\n"
+  },
+  {
+   "id": "m65",
+   "function": "cbt_has",
+   "reachable_via": "cbt_has",
+   "fault_class": "return_value",
+   "semantic_change": "Presence is now judged by whether the stored payload is non-null rather than whether the key exists. Keys mapped to a null value are treated as absent.",
+   "observable_effect": "A key whose associated value is null will make the presence test return false even though the entry is in the container.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -221,7 +221,7 @@\n   return 0;\n }\n \n-int cbt_has(cbt_t cbt, const void *key) { return cbt_at(cbt, key) != 0; }\n+int cbt_has(cbt_t cbt, const void *key) { return cbt_get_at(cbt, key) != 0; }\n \n void *cbt_get_at(cbt_t cbt, const void *key) {\n   cbt_leaf_ptr p = cbt_at(cbt, key);\n"
+  },
+  {
+   "id": "m66",
+   "function": "cbt_key",
+   "reachable_via": "cbt_key",
+   "fault_class": "return_value",
+   "semantic_change": "The key accessor now exposes the payload pointer instead of the stored key string.",
+   "observable_effect": "Code that reads the key sees whatever bytes happen to be stored as data, not the actual key.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -198,7 +198,7 @@\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n-char *cbt_key(cbt_it it) { return it->key; }\n+char *cbt_key(cbt_it it) { return it->data; }\n \n static int testbit(const void *key, int bit) {\n   // The most significant bit is 0, and the least 7.\n"
+  },
+  {
+   "id": "m67",
+   "function": "cbt_next",
+   "reachable_via": "cbt_next",
+   "fault_class": "control_flow",
+   "semantic_change": "Advancing an iterator now skips an extra element each time. The traversal jumps two nodes at a time instead of moving to the immediate successor.",
+   "observable_effect": "Iterating with repeated `cbt_next` visits only every other entry and reaches the end early.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -195,7 +195,7 @@\n int cbt_size(cbt_t cbt) { return cbt->count; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n-cbt_it cbt_next(cbt_it it) { return it->next; }\n+cbt_it cbt_next(cbt_it it) { return it->next ? it->next->next : 0; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n char *cbt_key(cbt_it it) { return it->key; }\n"
+  },
+  {
+   "id": "m68",
+   "function": "cbt_overhead",
+   "reachable_via": "cbt_overhead",
+   "fault_class": "alloc_size",
+   "semantic_change": "Leaf and internal storage are priced as if they were the other kind of node. The accounting reports the wrong footprint for both leaves and internal splits.",
+   "observable_effect": "The reported overhead is systematically wrong whenever the tree contains either leaves or internal nodes, not just in one special case.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -391,9 +391,9 @@\n   if (!cbt->root) return n;\n   void add(cbt_node_ptr p) {\n     if (p->crit == EXT) {\n+      n += sizeof(struct cbt_node_s);\n+    } else {\n       n += sizeof(struct cbt_leaf_s);\n-    } else {\n-      n += sizeof(struct cbt_node_s);\n       add(p->left);\n       add(p->right);\n     }\n"
+  },
+  {
+   "id": "m69",
+   "function": "cbt_put",
+   "reachable_via": "cbt_put",
+   "fault_class": "state_update",
+   "semantic_change": "The payload setter writes into the key field instead of the data field. Updating a value therefore overwrites the entry's identity rather than its stored payload.",
+   "observable_effect": "After a put, later key-based operations can see the wrong key text while the value remains unchanged or becomes unreachable.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -196,7 +196,7 @@\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n-void cbt_put(cbt_it it, void *data) { it->data = data; }\n+void cbt_put(cbt_it it, void *data) { it->key = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n char *cbt_key(cbt_it it) { return it->key; }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "cbt_put_at",
+   "reachable_via": "cbt_put_at",
+   "fault_class": "condition",
+   "semantic_change": "New keys are created with null payloads, while only already-present keys receive the caller's data. The operation has been inverted from insert-or-update to update-or-null-insert.",
+   "observable_effect": "Inserting a missing key via the keyed setter produces an entry whose value is null instead of the supplied value.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -311,7 +311,7 @@\n }\n \n cbt_it cbt_put_at(cbt_t cbt, void *data, const void *key) {\n-  void *returndata(void *p) { return data; }\n+  void *returndata(void *p) { return p ? data : 0; }\n   return cbt_put_with(cbt, returndata, key);\n }\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "cbt_remove_all_with",
+   "reachable_via": "cbt_remove_all_with",
+   "fault_class": "stale_state",
+   "semantic_change": "The tree is cleared but the element count is left behind. Summaries that depend on the cached count continue to report the old size after the structure has been emptied.",
+   "observable_effect": "After clearing, `cbt_size` still returns the pre-clear count even though iteration yields no entries.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -367,7 +367,6 @@\n   if (cbt->root) {\n     clear_recurse(cbt->root, fn);\n     cbt->root = 0;\n-    cbt->count = 0;\n     cbt->first = cbt->last = 0;\n   }\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "cbt_size",
+   "reachable_via": "cbt_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "A non-empty container is counted as though it had one extra element. The size summary adds a sentinel-like bonus item whenever the tree exists.",
+   "observable_effect": "Any non-empty tree reports a size one larger than the number of stored entries.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -192,7 +192,7 @@\n   free(cbt);\n }\n \n-int cbt_size(cbt_t cbt) { return cbt->count; }\n+int cbt_size(cbt_t cbt) { return cbt->count + (cbt->root != 0); }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n"
+  },
+  {
+   "id": "m74",
+   "function": "blt_delete",
+   "reachable_via": "blt_delete",
+   "fault_class": "invariant",
+   "semantic_change": "When a leaf is removed, the parent now copies the deleted side instead of the surviving sibling whenever the removed node was the left child.",
+   "observable_effect": "Deleting some keys leaves the old key in place or replaces the parent with the wrong subtree, so a successful delete no longer actually removes the requested entry.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -290,7 +290,7 @@\n     return 1;\n   }\n   blt_node_ptr q = p0->kid;\n-  *p0 = *(p == q ? q + 1 : q);\n+  *p0 = *q;\n   free(q);\n   return 1;\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "blt_get",
+   "reachable_via": "blt_get",
+   "fault_class": "boundary",
+   "semantic_change": "Exact lookup now accepts any query that begins with a stored key, instead of requiring the full strings to match.",
+   "observable_effect": "A longer query can be reported as present when it merely shares the stored key as a prefix, so lookups can return the wrong entry for non-equal keys.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -332,7 +332,7 @@\n     p = follow(p, key);\n   }\n   BLT_IT *r = (BLT_IT *)p;\n-  return strcmp(key, r->key) ? 0 : r;\n+  return strncmp(key, r->key, strlen(r->key)) ? 0 : r;\n }\n \n int blt_empty(BLT *blt) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "blt_first",
+   "reachable_via": "blt_first",
+   "fault_class": "edge_case",
+   "semantic_change": "A tree with exactly one stored key is now treated as if it had no first element.",
+   "observable_effect": "After inserting a single key, asking for the first element returns nothing instead of that sole entry.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -128,7 +128,7 @@\n }\n \n BLT_IT *blt_first(BLT *blt) {\n-  return blt->empty ? 0 : blt_firstlast(blt->root, 0);\n+  return blt->empty || !blt->root->is_internal ? 0 : blt_firstlast(blt->root, 0);\n }\n \n BLT_IT *blt_last (BLT *blt) {\n"
+  },
+  {
+   "id": "m77",
+   "function": "blt_last",
+   "reachable_via": "blt_last",
+   "fault_class": "edge_case",
+   "semantic_change": "A tree containing exactly one key now has no reported last element.",
+   "observable_effect": "The last-element query returns nothing for a singleton tree, even though that element should be both first and last.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -132,7 +132,7 @@\n }\n \n BLT_IT *blt_last (BLT *blt) {\n-  return blt->empty ? 0 : blt_firstlast(blt->root, 1);\n+  return blt->empty || !blt->root->is_internal ? 0 : blt_firstlast(blt->root, 1);\n }\n \n BLT_IT *blt_next(BLT *blt, BLT_IT *it) {\n"
+  },
+  {
+   "id": "m78",
+   "function": "blt_next",
+   "reachable_via": "blt_next",
+   "fault_class": "control_flow",
+   "semantic_change": "When an element has no successor, the iterator now wraps back to the smallest key instead of ending.",
+   "observable_effect": "Advancing past the maximum key no longer returns null; it jumps back to the beginning and can make ordered traversal loop forever.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -146,7 +146,7 @@\n     }\n   }\n   assert(!strcmp(((BLT_IT *)p)->key, it->key));\n-  return blt_firstlast(other, 0);\n+  return other ? blt_firstlast(other, 0) : blt_first(blt);\n }\n \n BLT_IT *blt_prev(BLT *blt, BLT_IT *it) {\n"
+  },
+  {
+   "id": "m79",
+   "function": "blt_prev",
+   "reachable_via": "blt_prev",
+   "fault_class": "control_flow",
+   "semantic_change": "When an element has no predecessor, the iterator now wraps to the largest key instead of ending.",
+   "observable_effect": "Moving backward from the minimum key no longer returns null; it jumps to the end of the order and can cycle indefinitely.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -160,7 +160,7 @@\n     }\n   }\n   assert(!strcmp(((BLT_IT *)p)->key, it->key));\n-  return blt_firstlast(other, 1);\n+  return other ? blt_firstlast(other, 1) : blt_last(blt);\n }\n \n // Walk down the tree as if the key is there.\n"
+  },
+  {
+   "id": "m80",
+   "function": "blt_ceilfloor",
+   "reachable_via": "blt_ceil",
+   "fault_class": "condition",
+   "semantic_change": "An exact match is no longer considered a valid answer for nearest-key queries.",
+   "observable_effect": "Looking up the ceil or floor of a key that is present now returns no result instead of the key itself.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -200,7 +200,7 @@\n       if (ndir == way) other = p;\n       return blt_firstlast(other, way);\n     }\n-    if (!*c) return (BLT_IT *)p;\n+    if (!*c) return 0;\n   }\n }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "blt_size",
+   "reachable_via": "blt_size",
+   "fault_class": "state_update",
+   "semantic_change": "The size summary now counts only entries whose payload pointer is non-null.",
+   "observable_effect": "Keys stored with a null value are still present, but they are no longer included in the reported size.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -341,7 +341,7 @@\n \n int blt_size(BLT *blt) {\n   int r = 0;\n-  void f(BLT_IT *it) { r++; }\n+  void f(BLT_IT *it) { r += !!it->data; }\n   blt_forall(blt, f);\n   return r;\n }\n"
+  },
+  {
+   "id": "m82",
+   "function": "blt_overhead",
+   "reachable_via": "blt_overhead",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each split is now charged as though it consumed one extra node-sized block.",
+   "observable_effect": "The reported memory overhead grows too quickly as the tree accumulates internal nodes.",
+   "diff": "--- a/src/blt.c\n+++ b/src/blt.c\n@@ -102,7 +102,7 @@\n   if (blt->empty) return n;\n   void add(blt_node_ptr p) {\n     if (p->is_internal) {\n-      n += 2 * sizeof(struct blt_node_s);\n+      n += 3 * sizeof(struct blt_node_s);\n       add(p->kid);\n       add(p->kid + 1);\n     }\n"
+  },
+  {
+   "id": "m84",
+   "function": "cbt_at",
+   "reachable_via": "cbt_at",
+   "fault_class": "condition",
+   "semantic_change": "The exact-match check is inverted, so a leaf is now reported as found precisely when it does not match the requested key.",
+   "observable_effect": "Presence and lookup operations can succeed for the wrong key and fail for the right one.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -217,7 +217,7 @@\n     }\n     p = testbit(key, p->crit) ? p->right : p->left;\n   }\n-  if (!cbt->cmp(cbt, ((cbt_leaf_ptr) p)->key, key)) return (cbt_leaf_ptr) p;\n+  if (cbt->cmp(cbt, ((cbt_leaf_ptr) p)->key, key)) return (cbt_leaf_ptr) p;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m85",
+   "function": "cbt_first",
+   "reachable_via": "cbt_first",
+   "fault_class": "edge_case",
+   "semantic_change": "The first-iterator query now skips the head of the linked list and returns the second element when one exists.",
+   "observable_effect": "Iteration begins at the wrong element, so the smallest key is silently omitted from traversal.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -193,7 +193,7 @@\n }\n \n int cbt_size(cbt_t cbt) { return cbt->count; }\n-cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n+cbt_it cbt_first(cbt_t cbt) { return cbt->first ? cbt->first->next : 0; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n"
+  },
+  {
+   "id": "m86",
+   "function": "cbt_last",
+   "reachable_via": "cbt_last",
+   "fault_class": "edge_case",
+   "semantic_change": "The last-iterator query now returns the penultimate element when one exists.",
+   "observable_effect": "The maximum key is skipped whenever the tree contains at least two items.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -194,7 +194,7 @@\n \n int cbt_size(cbt_t cbt) { return cbt->count; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n-cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n+cbt_it cbt_last(cbt_t cbt) { return cbt->last ? cbt->last->prev : 0; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n"
+  },
+  {
+   "id": "m87",
+   "function": "cbt_next",
+   "reachable_via": "cbt_next",
+   "fault_class": "control_flow",
+   "semantic_change": "Advancing from the final element no longer ends iteration; it returns the same element again.",
+   "observable_effect": "A caller that walks until null can get stuck on the last item forever.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -195,7 +195,7 @@\n int cbt_size(cbt_t cbt) { return cbt->count; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n-cbt_it cbt_next(cbt_it it) { return it->next; }\n+cbt_it cbt_next(cbt_it it) { return it->next ? it->next : it; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n char *cbt_key(cbt_it it) { return it->key; }\n"
+  },
+  {
+   "id": "m88",
+   "function": "cbt_get",
+   "reachable_via": "cbt_get",
+   "fault_class": "return_value",
+   "semantic_change": "A null payload is now replaced by the stored key pointer when reading the value.",
+   "observable_effect": "Keys that legitimately carry a null value are reported as if they held their own key string instead.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -197,7 +197,7 @@\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n-void *cbt_get(cbt_it it) { return it->data; }\n+void *cbt_get(cbt_it it) { return it->data ? it->data : it->key; }\n char *cbt_key(cbt_it it) { return it->key; }\n \n static int testbit(const void *key, int bit) {\n"
+  },
+  {
+   "id": "m89",
+   "function": "cbt_get_at",
+   "reachable_via": "cbt_get_at",
+   "fault_class": "boundary",
+   "semantic_change": "The value returned for a found key now comes from its predecessor in order instead of the matching entry.",
+   "observable_effect": "Lookups can return the wrong payload, and the first element in order becomes unreadable because it has no predecessor.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -226,7 +226,7 @@\n void *cbt_get_at(cbt_t cbt, const void *key) {\n   cbt_leaf_ptr p = cbt_at(cbt, key);\n   if (!p) return 0;\n-  return p->data;\n+  return p->prev ? p->prev->data : 0;\n }\n \n int cbt_insert_with(cbt_it *it, cbt_t cbt, void *(*fn)(void *), const void *key) {\n"
+  },
+  {
+   "id": "m90",
+   "function": "cbt_insert_with",
+   "reachable_via": "cbt_put_with",
+   "fault_class": "state_update",
+   "semantic_change": "When a key already exists, the update function is now applied as if the old payload were absent.",
+   "observable_effect": "Duplicate insertion no longer combines the new operation with the current stored value, so updates lose information that should have been preserved.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -253,7 +253,7 @@\n   cbt_leaf_ptr leaf = (cbt_leaf_ptr) t;\n   int res = cbt->getcrit(cbt, key, leaf->key);\n   if (!res) {\n-    leaf->data = fn(leaf->data);\n+    leaf->data = fn(0);\n     return *it = leaf, 0;\n   }\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "cbt_remove",
+   "reachable_via": "cbt_remove",
+   "fault_class": "return_value",
+   "semantic_change": "Removing an entry now returns the key object instead of the stored payload, and it no longer releases that key separately.",
+   "observable_effect": "Callers receive the wrong pointer from removal, so code that expects the removed value instead gets the key string.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -344,8 +344,7 @@\n   else cbt->last = p->prev;\n   if (p->prev) p->prev->next = p->next;\n   else cbt->first = p->next;\n-  free(p->key);\n-  void *data = p->data;\n+  void *data = p->key;\n   free(p);\n   return data;\n }\n"
+  },
+  {
+   "id": "m92",
+   "function": "clear_recurse",
+   "reachable_via": "cbt_remove_all_with",
+   "fault_class": "ordering",
+   "semantic_change": "The cleanup walk now visits the right subtree before the left subtree.",
+   "observable_effect": "The callback supplied to full-tree removal observes keys in the wrong order, even though all entries are still visited.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -358,8 +358,8 @@\n     free(p);\n     return;\n   }\n+  clear_recurse(t->right, fn);\n   clear_recurse(t->left, fn);\n-  clear_recurse(t->right, fn);\n   free(t);\n }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "cbt_forall",
+   "reachable_via": "cbt_forall",
+   "fault_class": "edge_case",
+   "semantic_change": "The traversal now stops one element early and never visits the tail.",
+   "observable_effect": "Any callback run over the tree misses the last key in order.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -378,7 +378,7 @@\n \n void cbt_forall(cbt_t cbt, void (*fn)(cbt_it)) {\n   cbt_leaf_ptr p;\n-  for (p = cbt->first; p; p = p->next) fn(p);\n+  for (p = cbt->first; p && p->next; p = p->next) fn(p);\n }\n \n void cbt_forall_at(cbt_t cbt, void (*fn)(void *data, const void *key)) {\n"
+  },
+  {
+   "id": "m94",
+   "function": "cbt_forall_at",
+   "reachable_via": "cbt_forall_at",
+   "fault_class": "edge_case",
+   "semantic_change": "The key/data callback now skips the final entry in the ordered list.",
+   "observable_effect": "The last stored key never reaches the visitor function, so bulk processing silently drops one element.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -383,7 +383,7 @@\n \n void cbt_forall_at(cbt_t cbt, void (*fn)(void *data, const void *key)) {\n   cbt_leaf_ptr p;\n-  for (p = cbt->first; p; p = p->next) fn(p->data, p->key);\n+  for (p = cbt->first; p && p->next; p = p->next) fn(p->data, p->key);\n }\n \n size_t cbt_overhead(cbt_t cbt) {\n"
+  },
+  {
+   "id": "m95",
+   "function": "cbt_overhead",
+   "reachable_via": "cbt_overhead",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each leaf is now charged as if it also contained a full internal-node header.",
+   "observable_effect": "The reported memory footprint of the tree is too large for every stored key.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -391,7 +391,7 @@\n   if (!cbt->root) return n;\n   void add(cbt_node_ptr p) {\n     if (p->crit == EXT) {\n-      n += sizeof(struct cbt_leaf_s);\n+      n += sizeof(struct cbt_leaf_s) + sizeof(struct cbt_node_s);\n     } else {\n       n += sizeof(struct cbt_node_s);\n       add(p->left);\n"
+  },
+  {
+   "id": "m96",
+   "function": "cbt_size",
+   "reachable_via": "cbt_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported element count is now one smaller than the true count whenever the tree is non-empty.",
+   "observable_effect": "A tree with one entry reports size zero, and every larger tree is undercounted by exactly one.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -192,7 +192,7 @@\n   free(cbt);\n }\n \n-int cbt_size(cbt_t cbt) { return cbt->count; }\n+int cbt_size(cbt_t cbt) { return cbt->count ? cbt->count - 1 : 0; }\n cbt_it cbt_first(cbt_t cbt) { return cbt->first; }\n cbt_it cbt_last(cbt_t cbt) { return cbt->last; }\n cbt_it cbt_next(cbt_it it) { return it->next; }\n"
+  },
+  {
+   "id": "m97",
+   "function": "cbt_key",
+   "reachable_via": "cbt_key",
+   "fault_class": "return_value",
+   "semantic_change": "The exposed key for an iterator now comes from the previous element when there is one.",
+   "observable_effect": "Reading an iterator's key can yield the wrong string, especially for any element other than the first.",
+   "diff": "--- a/src/cbt.c\n+++ b/src/cbt.c\n@@ -198,7 +198,7 @@\n cbt_it cbt_next(cbt_it it) { return it->next; }\n void cbt_put(cbt_it it, void *data) { it->data = data; }\n void *cbt_get(cbt_it it) { return it->data; }\n-char *cbt_key(cbt_it it) { return it->key; }\n+char *cbt_key(cbt_it it) { return it->prev ? it->prev->key : it->key; }\n \n static int testbit(const void *key, int bit) {\n   // The most significant bit is 0, and the least 7.\n"
+  },
+  {
+   "id": "m99",
+   "function": "bm_report",
+   "reachable_via": "bm_report",
+   "fault_class": "arithmetic",
+   "semantic_change": "The carry/borrow adjustment for elapsed time now fires in the wrong direction when nanoseconds are compared.",
+   "observable_effect": "The reported duration is wrong whenever the later timestamp has larger nanoseconds, producing obviously distorted seconds and nanoseconds.",
+   "diff": "--- a/src/bm.c\n+++ b/src/bm.c\n@@ -15,9 +15,9 @@\n void bm_report(char *msg) {\n   clock_gettime(CLOCK_MONOTONIC, bm_tp + 1);\n   printf(\"%s: %ld.%09lds\\n\", msg,\n-      bm_tp[1].tv_sec - bm_tp[0].tv_sec - (bm_tp[1].tv_nsec < bm_tp[0].tv_nsec),\n+      bm_tp[1].tv_sec - bm_tp[0].tv_sec - (bm_tp[1].tv_nsec > bm_tp[0].tv_nsec),\n       bm_tp[1].tv_nsec - bm_tp[0].tv_nsec\n-          + (bm_tp[1].tv_nsec < bm_tp[0].tv_nsec) * 1000000000L);\n+          + (bm_tp[1].tv_nsec > bm_tp[0].tv_nsec) * 1000000000L);\n   clock_gettime(CLOCK_MONOTONIC, bm_tp);\n }\n \n"
+  }
+ ]
+}

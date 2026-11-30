@@ -1,0 +1,1069 @@
+{
+ "project": "mdb",
+ "baseline": "mdb",
+ "cbench": "mdb",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "mdb_open / mdb_create",
+   "reachable_via": "create",
+   "fault_class": "spec_misread",
+   "semantic_change": "An index record consists of four fields: a next-record pointer, a fixed-width key field, a value pointer and a value length. The size reserved for one index record (used when the index file is extended to make room for a new record) is now computed as key-field width + one pointer + one length, i.e. it omits the value pointer and is 4 bytes (one pointer) too small. Both the database-creation path and the database-open path compute it the same wrong way, so the mistake is consistent. Reading and writing of individual fields still uses the true field offsets, so every index record appended after the first one begins one pointer-width before the true end of the record before it, and its next-pointer field lands on top of the preceding record's value-length field.",
+   "observable_effect": "After writing two or more distinct keys, reading back an earlier key returns a value of the wrong length \u2014 typically an empty value, because the following record's zero next-pointer overwrote the earlier record's stored value length. The reported index-file size also grows by one pointer-width less per record than it should.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -89,7 +89,7 @@\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n \n   db->index_record_size = db->options.key_size_max\n-                          + MDB_PTR_SIZE * 2\n+                          + MDB_PTR_SIZE\n                           + MDB_DATALEN_SIZE;\n \n   if (ferror(db->fp_superblock)) {\n@@ -136,7 +136,7 @@\n   db->options.data_size_max = options.data_size_max;\n \n   db->index_record_size = db->options.key_size_max\n-                          + MDB_PTR_SIZE * 2\n+                          + MDB_PTR_SIZE\n                           + MDB_DATALEN_SIZE;\n \n   strcpy(pathbuf, options.db_name);\n"
+  },
+  {
+   "id": "m02",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The guard that rejects a too-small destination buffer when reading a value no longer accounts for the string terminator that the read always appends after the payload. A buffer whose capacity is exactly the value length is now accepted, the payload fills it completely, and the terminator is then written one position past the end of the buffer.",
+   "observable_effect": "Reading a value of length N into a buffer of capacity exactly N returns success (and writes N+1 bytes) instead of returning the 'buffer size too small' error; only buffers strictly smaller than N are rejected.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -435,7 +435,7 @@\n static mdb_status_t mdb_read_data(mdb_int_t *db, mdb_ptr_t valptr,\n                                   mdb_size_t valsize, char *valbuf,\n                                   mdb_size_t bufsiz) {\n-  if (bufsiz < valsize + 1) {\n+  if (bufsiz < valsize) {\n     return mdb_status(MDB_ERR_BUFSIZ, \"value buffer size too small\");\n   }\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "Deletion walks the collision chain of the key's bucket but no longer remembers the predecessor of the node it finds: the 'previous link' stays fixed at the bucket's head slot for the whole walk. When the record is unlinked, the successor of the deleted record is therefore written into the bucket head instead of into the actual predecessor's next-link, so every entry that preceded the deleted one in that chain is silently dropped from the chain (while its index and data records remain allocated).",
+   "observable_effect": "If two or more keys share a hash bucket, deleting one that is not the first in the chain also makes all the keys ahead of it in that chain unreadable: a subsequent read of those keys reports 'key not found', and a subsequent write of them creates a second record rather than updating. Deleting the first key of a chain still behaves correctly.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -311,7 +311,6 @@\n     if (strcmp(index->key, key) == 0) {\n       break;\n     }\n-    save_ptr = ptr;\n     ptr = index->next_ptr;\n   }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "mdb_index_free",
+   "reachable_via": "delete",
+   "fault_class": "stale_state",
+   "semantic_change": "Releasing an index record now only pushes it onto the free list; it no longer erases the key bytes stored in that record. The writer of an index record only writes as many key characters as the key actually has and relies on the rest of the fixed-width key field already being all zeros, and the reader terminates the key at the full field width. So a recycled record keeps the tail of the previously deleted key.",
+   "observable_effect": "Delete a key, then write a new, strictly shorter key (which reuses the freed index slot): the stored key becomes the new key with the tail of the old key appended, so reading, updating or deleting the new key reports 'key not found', even though the write reported success.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -585,13 +585,6 @@\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to ptr\");\n   }\n \n-  for (size_t i = 0; i < db->options.key_size_max; i++) {\n-    char zero = '\\0';\n-    if (fwrite(&zero, 1, 1, db->fp_index) < 1) {\n-      return mdb_status(MDB_ERR_WRITE, \"cannot clean key part of index\");\n-    }\n-  }\n-\n   if (fflush(db->fp_index) != 0) {\n     return mdb_status(MDB_ERR_FLUSH, \"fflush failed\");\n   }\n"
+  },
+  {
+   "id": "m05",
+   "function": "mdb_read_index",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "When an index record is loaded, the key field is read in full but the string terminator is now placed on the last character of the field instead of just after it, as if the configured maximum key size were the size of the buffer including its terminator rather than the number of key characters that fit. Keys shorter than the maximum are unaffected; a key that occupies the whole field loses its final character on every read.",
+   "observable_effect": "A key whose length is exactly the configured maximum can be written, but reading, re-writing or deleting it afterwards reports 'key not found' because the in-memory key compared against the caller's key is one character short.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -371,7 +371,7 @@\n       != db->options.key_size_max) {\n     return mdb_status(MDB_ERR_READ, \"cannot read key\");\n   }\n-  index->key[db->options.key_size_max] = '\\0';\n+  index->key[db->options.key_size_max - 1] = '\\0';\n   if (fread(&(index->value_ptr), MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read value ptr\");\n   }\n"
+  },
+  {
+   "id": "m06",
+   "function": "mdb_write_index",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "When an index record is stored, the value pointer and value length are written immediately after the characters of the key instead of at the fixed offset that follows the whole fixed-width key field. The key field is a fixed-size slot, and every reader still fetches the value pointer and length from the fixed offset, so for any key shorter than the maximum the two fields are written inside the key slot and the real value-pointer/value-length positions keep whatever was there before (zeros for a fresh record).",
+   "observable_effect": "Writing a key shorter than the configured maximum and then reading it back yields the wrong value: typically an empty value read from offset 0 of the data file, and the stored key itself appears corrupted by the binary pointer bytes. Only a key of exactly the maximum length behaves correctly.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -405,7 +405,7 @@\n   if (fwrite(keybuf, 1, key_len, db->fp_index) < key_len) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write key part of index\");\n   }\n-  size_t value_ptr_pos = idxptr + MDB_PTR_SIZE + db->options.key_size_max;\n+  size_t value_ptr_pos = idxptr + MDB_PTR_SIZE + key_len;\n   if (fseek(db->fp_index, (long)value_ptr_pos, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value part of index\");\n   }\n"
+  },
+  {
+   "id": "m07",
+   "function": "mdb_data_free",
+   "reachable_via": "delete",
+   "fault_class": "memory_bound",
+   "semantic_change": "Releasing a value region in the data store zeroes one byte more than the stored value length, as if the length recorded in the index excluded a stored terminator byte. Data records are packed adjacently in the data store, so the extra cleared byte falls on the first byte of whatever record follows the released one.",
+   "observable_effect": "Deleting (or overwriting) a value that is immediately followed in the data store by another live value silently corrupts that neighbour: reading the neighbouring key afterwards returns a value whose first byte has been replaced by a zero byte (an empty or truncated string), while its recorded length is unchanged.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -605,7 +605,7 @@\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to data record\");\n   }\n   uint8_t zero = '\\0';\n-  for (size_t i = 0; i < valsize; i++) {\n+  for (size_t i = 0; i < valsize + 1; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_data) != 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot write empty data\");\n     }\n"
+  },
+  {
+   "id": "m08",
+   "function": "mdb_index_size",
+   "reachable_via": "index_size",
+   "fault_class": "type_width",
+   "semantic_change": "The index-size query now reports a count of index records (total index storage divided by the size of one index record, truncated) instead of the number of bytes occupied by the index storage. The data-size query is unchanged and still reports bytes, so the two queries no longer use the same unit.",
+   "observable_effect": "Immediately after creation the index size is reported as a small number (bucket-table bytes divided by the record stride, often 0) instead of the byte length of the index file, and it increases by 1 rather than by one record's worth of bytes for each new key written.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -339,7 +339,7 @@\n size_t mdb_index_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_index, 0, SEEK_END);\n-  return ftell(db->fp_index);\n+  return (size_t)ftell(db->fp_index) / db->index_record_size;\n }\n \n size_t mdb_data_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m09",
+   "function": "mdb_read_bucket",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "Reading the head-of-chain pointer for a hash bucket now indexes the bucket table without skipping the free-list head slot that occupies the first pointer-sized entry of the index storage: bucket k is read from slot k instead of slot k+1. Everything that writes bucket heads still uses slot k+1, so readers and writers disagree by one slot.",
+   "observable_effect": "Reads never find any key: every lookup reads the previous bucket's slot (bucket 0 reads the free-list head), so after writing a key, reading it back reports 'key not found', and writing the same key twice appends a second record instead of updating the first.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -350,7 +350,7 @@\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n                                     mdb_ptr_t *ptr) {\n-  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 1)), SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * bucket), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to bucket\");\n   }\n   if (fread(ptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m10",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "The key-length limit is now treated as exclusive rather than inclusive: a key whose length equals the configured maximum key size is rejected with the 'key size too large' error instead of being accepted and stored.",
+   "observable_effect": "Writing a key of exactly the configured maximum length fails with the key-size error; keys one character shorter still succeed.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -224,7 +224,7 @@\n   mdb_int_t *db = (mdb_int_t*)handle;\n   mdb_size_t bucket = mdb_hash(key) % db->options.hash_buckets;\n   mdb_size_t key_size = strlen(key);\n-  if (key_size > db->options.key_size_max) {\n+  if (key_size >= db->options.key_size_max) {\n     return mdb_status(MDB_ERR_KEY_SIZE, \"key size too large\");\n   }\n   mdb_size_t value_size = strlen(value);\n"
+  },
+  {
+   "id": "m100",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "spec_misread",
+   "semantic_change": "Reopening a database increments the stored item-capacity field after parsing it from disk.",
+   "observable_effect": "A reopened handle reports one more item of capacity than the value that was actually saved.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -87,6 +87,7 @@\n   fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n+  db->options.items_max++;\n \n   db->index_record_size = db->options.key_size_max\n                           + MDB_PTR_SIZE * 2\n"
+  },
+  {
+   "id": "m101",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "edge_case",
+   "semantic_change": "An existing key is only updated in place when the new value has the same length as the old one.",
+   "observable_effect": "Changing a value to a different length leaves the old record in place and creates a duplicate instead of replacing it.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -249,7 +249,7 @@\n     ptr = index->next_ptr;\n   }\n \n-  if (ptr == 0) {\n+  if (ptr == 0 || index->value_size != value_size) {\n     mdb_ptr_t index_ptr;\n     mdb_status_t index_alloc_status = mdb_index_alloc(db, &index_ptr);\n     STAT_CHECK_RET(index_alloc_status, {;});\n"
+  },
+  {
+   "id": "m102",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "edge_case",
+   "semantic_change": "A record whose stored value length is zero is treated as if it were not present.",
+   "observable_effect": "Deleting an empty-value entry reports missing-key and leaves the entry behind.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -319,6 +319,10 @@\n     return mdb_status(MDB_NO_KEY, NULL);\n   }\n \n+  if (index->value_size == 0) {\n+    return mdb_status(MDB_NO_KEY, NULL);\n+  }\n+\n   mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n                                                 index->value_size);\n   STAT_CHECK_RET(data_free_status, {;});\n"
+  },
+  {
+   "id": "m103",
+   "function": "mdb_read_nextptr",
+   "reachable_via": "write",
+   "fault_class": "stale_state",
+   "semantic_change": "The free-list head at slot zero is treated as if it always pointed to zero instead of reading the real head pointer from disk.",
+   "observable_effect": "Freed index slots stop being reused, so later writes keep growing the index file even when free records exist.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -423,6 +423,10 @@\n \n static mdb_status_t mdb_read_nextptr(mdb_int_t *db, mdb_ptr_t idxptr,\n                                      mdb_ptr_t *nextptr) {\n+  if (idxptr == 0) {\n+    *nextptr = 0;\n+    return mdb_status(MDB_OK, NULL);\n+  }\n   if (fseek(db->fp_index, (long)idxptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to ptr\");\n   }\n"
+  },
+  {
+   "id": "m104",
+   "function": "mdb_write_nextptr",
+   "reachable_via": "delete",
+   "fault_class": "error_path",
+   "semantic_change": "Clearing a link to zero becomes a no-op.",
+   "observable_effect": "Deleting the last node in a chain no longer disconnects it, so the bucket keeps pointing at a freed record.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -450,6 +450,9 @@\n \n static mdb_status_t mdb_write_nextptr(mdb_int_t *db, mdb_ptr_t ptr,\n                                       mdb_ptr_t nextptr) {\n+  if (nextptr == 0) {\n+    return mdb_status(MDB_OK, NULL);\n+  }\n   if (fseek(db->fp_index, (long)ptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n   }\n"
+  },
+  {
+   "id": "m105",
+   "function": "mdb_hash",
+   "reachable_via": "read",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each character is weighted as if positions started at two instead of zero.",
+   "observable_effect": "Keys are routed to different buckets than before, so collisions and lookups change for the same database contents.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -654,7 +654,7 @@\n static uint32_t mdb_hash(const char *key) {\n   uint32_t ret = 0;\n   for (uint32_t i = 0; *key != '\\0'; ++key, ++i) {\n-    ret += (uint32_t)*key * i;\n+    ret += (uint32_t)*key * (i + 2);\n   }\n   return ret;\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "mdb_stretch_index_file",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "A newly stretched index record is reported one byte into the appended space instead of at its first byte.",
+   "observable_effect": "The first insertion that grows the index starts writing at the wrong address, so the record cannot be read back cleanly.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -480,7 +480,7 @@\n   if (fseek(db->fp_index, 0, SEEK_END) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to end of index file\");\n   }\n-  *ptr = (mdb_ptr_t)ftell(db->fp_index);\n+  *ptr = (mdb_ptr_t)ftell(db->fp_index) + 1;\n \n   unsigned char zero = '\\0';\n   for (size_t i = 0; i < db->index_record_size; i++) {\n"
+  },
+  {
+   "id": "m107",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "A reclaimed data span is considered usable with one byte less slack than before.",
+   "observable_effect": "Exactly sized free holes are now reused too aggressively, so later scans can confuse adjacent records and return the wrong free space.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -541,7 +541,7 @@\n \n     /// @todo currently we rely on the extra padding to keep correct results.\n     /// refactor and remove this padding sometime.\n-    if (end_ptr - start_ptr >= valsize + 2) {\n+    if (end_ptr - start_ptr >= valsize + 1) {\n       *ptr = start_ptr + 1;\n       return mdb_status(MDB_OK, NULL);\n     }\n"
+  },
+  {
+   "id": "m108",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "spec_misread",
+   "semantic_change": "The stored maximum data length is reduced by one when a database is reopened.",
+   "observable_effect": "Values that were valid when written become too large after reopen if they were exactly at the saved limit.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -85,6 +85,9 @@\n   fscanf(db->fp_superblock, \"%s\", db->db_name);\n   fscanf(db->fp_superblock, \"%hu\", &(db->options.key_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n+  if (db->options.data_size_max > 0) {\n+    db->options.data_size_max--;\n+  }\n   fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Space for a new value is allocated in the data store by scanning it for a run of zero bytes left behind by freed values. Previously a run was only accepted if it was at least two bytes longer than the requested value, and the value was then placed one byte inside the run, so that at least one zero byte remained as a separator both before and after the newly written value. Now a run is accepted as soon as it is merely as long as the requested value, and the value is placed at the very beginning of the run. The difference shows up whenever the freed gap is between zero and two bytes larger than the value being stored: previously the gap was rejected and the value appended at the end of the data store, now the value is written into the gap and its last bytes overwrite the first bytes of the record that immediately follows the gap (and its first byte consumes the separator that marks the start of the gap).",
+   "observable_effect": "Store a key with a long value, then a second key with a short value, then delete the first key and store a third key whose value length exactly equals the length of the freed region. Reading the second key now returns a value whose leading bytes have been overwritten with bytes of the third value instead of the original contents, and the reported data-store size stays at the old size instead of growing to accommodate a newly appended record.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -541,8 +541,8 @@\n \n     /// @todo currently we rely on the extra padding to keep correct results.\n     /// refactor and remove this padding sometime.\n-    if (end_ptr - start_ptr >= valsize + 2) {\n-      *ptr = start_ptr + 1;\n+    if (end_ptr - start_ptr >= valsize) {\n+      *ptr = start_ptr;\n       return mdb_status(MDB_OK, NULL);\n     }\n   }\n"
+  },
+  {
+   "id": "m110",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "condition",
+   "semantic_change": "Key equality is decided using only the first character instead of the full string.",
+   "observable_effect": "Different keys that share an initial letter are treated as the same entry, so reads can return the wrong stored value.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -210,7 +210,7 @@\n   while (ptr != 0) {\n     mdb_status_t read_status = mdb_read_index(db, ptr, index);\n     STAT_CHECK_RET(read_status, {;});\n-    if (strcmp(index->key, key) == 0) {\n+    if (index->key[0] == key[0]) {\n       return mdb_read_data(db, index->value_ptr, index->value_size, buf,\n                            bufsiz);\n     }\n"
+  },
+  {
+   "id": "m111",
+   "function": "mdb_index_alloc",
+   "reachable_via": "write",
+   "fault_class": "state_update",
+   "semantic_change": "A newly stretched index slot is returned one byte after the true start of the appended record.",
+   "observable_effect": "The first insertion that grows the index writes data into the wrong address, so the record cannot be traversed or read back consistently.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -511,7 +511,10 @@\n     *ptr = freeptr;\n     return mdb_status(MDB_OK, NULL);\n   } else {\n-    return mdb_stretch_index_file(db, ptr);\n+    mdb_status_t stretch_status = mdb_stretch_index_file(db, ptr);\n+    STAT_CHECK_RET(stretch_status, {;});\n+    (*ptr)++;\n+    return mdb_status(MDB_OK, NULL);\n   }\n }\n \n"
+  },
+  {
+   "id": "m112",
+   "function": "mdb_get_options",
+   "reachable_via": "get_options",
+   "fault_class": "return_value",
+   "semantic_change": "The returned options snapshot underreports the maximum data size by one.",
+   "observable_effect": "Callers asking for options see a smaller value capacity than the database was configured with.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -333,7 +333,11 @@\n \n mdb_options_t mdb_get_options(mdb_t handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  return db->options;\n+  mdb_options_t options = db->options;\n+  if (options.data_size_max > 0) {\n+    options.data_size_max--;\n+  }\n+  return options;\n }\n \n size_t mdb_index_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m113",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "condition",
+   "semantic_change": "An existing database is opened as read-only instead of read-write, so later attempts to update, insert into, or delete from that database fail when the code reaches an index-file write.",
+   "observable_effect": "Opening succeeds, but a subsequent write or delete through the handle starts returning an error because the index file cannot be modified.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -99,7 +99,7 @@\n \n   strcpy(pathbuf, path);\n   strcat(pathbuf, \".db.index\");\n-  db->fp_index = fopen(pathbuf, \"rb+\");\n+  db->fp_index = fopen(pathbuf, \"rb\");\n   if (db->fp_index == NULL) {\n     mdb_free(db);\n     return mdb_status(MDB_ERR_OPEN_FILE, \"cannot open index file as readwrite\");\n"
+  },
+  {
+   "id": "m115",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "error_path",
+   "semantic_change": "A successful key match no longer propagates the result of reading the value bytes, so buffer-size or seek failures inside the value read are reported as success.",
+   "observable_effect": "A read with an undersized buffer or a damaged data file returns OK instead of an error, even though the value could not be delivered correctly.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -211,8 +211,9 @@\n     mdb_status_t read_status = mdb_read_index(db, ptr, index);\n     STAT_CHECK_RET(read_status, {;});\n     if (strcmp(index->key, key) == 0) {\n-      return mdb_read_data(db, index->value_ptr, index->value_size, buf,\n-                           bufsiz);\n+      (void)mdb_read_data(db, index->value_ptr, index->value_size, buf,\n+                          bufsiz);\n+      return mdb_status(MDB_OK, NULL);\n     }\n     ptr = index->next_ptr;\n   }\n"
+  },
+  {
+   "id": "m116",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "state_update",
+   "semantic_change": "An update stores the new payload at a freshly allocated location but leaves the record pointing at the old payload location, so the replacement bytes are never the ones returned by later reads.",
+   "observable_effect": "Updating an existing key appears to succeed, but reading that key still yields the old value or the zeroed-out freed bytes instead of the replacement text.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -287,7 +287,8 @@\n     mdb_status_t data_write_status = mdb_write_data(db, value_ptr, value,\n                                                     value_size);\n     STAT_CHECK_RET(data_write_status, {;});\n-    mdb_status_t index_write_status = mdb_write_index(db, ptr, key, value_ptr,\n+    mdb_status_t index_write_status = mdb_write_index(db, ptr, key,\n+                                                      index->value_ptr,\n                                                       value_size);\n     STAT_CHECK_RET(index_write_status, {;});\n     return mdb_status(MDB_OK, NULL);\n"
+  },
+  {
+   "id": "m117",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "state_update",
+   "semantic_change": "Deletion unlinks the index record but does not release the value bytes it pointed to, so the payload area remains occupied after the key is removed.",
+   "observable_effect": "After deleting a key, data_size does not shrink and the old payload space is not made available for reuse.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -319,9 +319,7 @@\n     return mdb_status(MDB_NO_KEY, NULL);\n   }\n \n-  mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n-                                                index->value_size);\n-  STAT_CHECK_RET(data_free_status, {;});\n+  /* payload storage is left in place */\n   mdb_status_t index_free_status = mdb_index_free(db, ptr);\n   STAT_CHECK_RET(index_free_status, {;});\n   mdb_status_t nextptr_update_status = mdb_write_nextptr(db, save_ptr,\n"
+  },
+  {
+   "id": "m118",
+   "function": "mdb_get_options",
+   "reachable_via": "get_options",
+   "fault_class": "return_value",
+   "semantic_change": "The accessor reports one more hash bucket than the database was configured to use, instead of returning the exact stored options snapshot.",
+   "observable_effect": "A caller comparing the returned options to what was created or reopened sees a bucket count that is off by one.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -333,7 +333,9 @@\n \n mdb_options_t mdb_get_options(mdb_t handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  return db->options;\n+  mdb_options_t options = db->options;\n+  options.hash_buckets += 1;\n+  return options;\n }\n \n size_t mdb_index_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m119",
+   "function": "mdb_index_size",
+   "reachable_via": "index_size",
+   "fault_class": "return_value",
+   "semantic_change": "The index-size query stops first moving to the end of the file and instead reports whatever position the stream already happened to be at.",
+   "observable_effect": "If the file pointer is not already at the end, index_size returns a smaller or unrelated number instead of the true file length.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -338,7 +338,6 @@\n \n size_t mdb_index_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  (void)fseek(db->fp_index, 0, SEEK_END);\n   return ftell(db->fp_index);\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "alloc_size",
+   "semantic_change": "When a new database is created, the header of the index storage consists of one slot holding the head of the free list followed by one slot per hash bucket. The creation step now treats the configured bucket count as the total number of header slots including the free-list head, so it emits the free-list slot plus only bucket_count minus one bucket slots. The header is therefore one slot short: the slot belonging to the last bucket is never reserved. Every other operation still addresses bucket k at slot k+1, so the last bucket's head pointer lies past the end of the freshly created index storage.",
+   "observable_effect": "Immediately after creating a database, the reported index-storage size is one pointer smaller than it should be (bucket_count pointer slots instead of bucket_count+1). Reading or writing a key that hashes to the highest-numbered bucket of an otherwise empty database fails with a read error while fetching the bucket head, instead of reporting 'key not found' or storing the record; once index records have been appended, that bucket's head slot overlaps the first index record, so keys in that bucket become cross-linked with another bucket's chain.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -172,7 +172,7 @@\n     mdb_free(db);\n     return mdb_status(MDB_ERR_WRITE, \"write error when writing freeptr\");\n   }\n-  for (size_t i = 0; i < options.hash_buckets; i++) {\n+  for (size_t i = 1; i < options.hash_buckets; i++) {\n     if (fwrite(&zero_ptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n       mdb_free(db);\n       return mdb_status(MDB_ERR_WRITE, \"write error when writing hash buckets\");\n"
+  },
+  {
+   "id": "m120",
+   "function": "mdb_data_size",
+   "reachable_via": "data_size",
+   "fault_class": "return_value",
+   "semantic_change": "The data-size query returns the stream's current offset instead of first seeking to the end and measuring the file length.",
+   "observable_effect": "A caller can see a data_size result that depends on the most recent read or write position rather than on the actual number of bytes in the file.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -344,7 +344,6 @@\n \n size_t mdb_data_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  (void)fseek(db->fp_data, 0, SEEK_END);\n   return ftell(db->fp_data);\n }\n \n"
+  },
+  {
+   "id": "m121",
+   "function": "mdb_status",
+   "reachable_via": "all status-returning APIs",
+   "fault_class": "return_value",
+   "semantic_change": "Non-success status codes are shifted upward before being returned, so the library no longer preserves the exact code chosen by the caller or inner helper.",
+   "observable_effect": "Any error reported through the public API carries the wrong numeric code even though the operation failed for the same reason.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -618,6 +618,9 @@\n \n static mdb_status_t mdb_status(uint8_t code, const char *desc) {\n   mdb_status_t s;\n+  if (code != MDB_OK) {\n+    code++;\n+  }\n   s.code = code;\n   s.desc = desc;\n   return s;\n"
+  },
+  {
+   "id": "m122",
+   "function": "mdb_hash",
+   "reachable_via": "read/write/delete",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash function drops the positional weighting and becomes a plain sum of character codes, so key order no longer affects bucket choice the way it used to.",
+   "observable_effect": "Keys that differ only by character order can land in the same bucket or in different buckets than before, changing collision patterns and lookup paths.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -654,7 +654,7 @@\n static uint32_t mdb_hash(const char *key) {\n   uint32_t ret = 0;\n   for (uint32_t i = 0; *key != '\\0'; ++key, ++i) {\n-    ret += (uint32_t)*key * i;\n+    ret += (uint32_t)*key;\n   }\n   return ret;\n }\n"
+  },
+  {
+   "id": "m123",
+   "function": "mdb_read_bucket",
+   "reachable_via": "read/write/delete",
+   "fault_class": "boundary",
+   "semantic_change": "Bucket lookup always reads the first index slot instead of the requested bucket slot, so every hash bucket consults the free-list head record.",
+   "observable_effect": "Lookups and updates start from the wrong chain, causing many keys to appear missing or to follow unrelated records.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -350,7 +350,7 @@\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n                                     mdb_ptr_t *ptr) {\n-  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 1)), SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, 0L, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to bucket\");\n   }\n   if (fread(ptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m124",
+   "function": "mdb_read_index",
+   "reachable_via": "read/write/delete",
+   "fault_class": "boundary",
+   "semantic_change": "The fixed-width key field is loaded starting at the second byte of the buffer, so the first stored key character is lost during deserialization.",
+   "observable_effect": "Records that are otherwise present fail to match their keys because the in-memory key text no longer matches what was written.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -367,8 +367,8 @@\n   if (fread(&(index->next_ptr), MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read next ptr\");\n   }\n-  if (fread(index->key, 1, db->options.key_size_max, db->fp_index)\n-      != db->options.key_size_max) {\n+  if (fread(index->key + 1, 1, db->options.key_size_max - 1, db->fp_index)\n+      != db->options.key_size_max - 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read key\");\n   }\n   index->key[db->options.key_size_max] = '\\0';\n"
+  },
+  {
+   "id": "m125",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "A value read consumes the size of the pointer variable instead of the stored payload length, so reads are truncated or can spill past the intended record.",
+   "observable_effect": "Longer stored values are cut off after a machine-word-sized prefix, and shorter values can drag in unrelated bytes from the data file.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -441,7 +441,7 @@\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value\");\n   }\n-  if (fread(valbuf, 1, valsize, db->fp_data) != valsize) {\n+  if (fread(valbuf, 1, sizeof(valbuf), db->fp_data) != sizeof(valbuf)) {\n     return mdb_status(MDB_ERR_READ, \"cannot read data\");\n   }\n   valbuf[valsize] = '\\0';\n"
+  },
+  {
+   "id": "m126",
+   "function": "mdb_write_index",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serialized value length includes one extra byte as though the stored payload already carried a terminator, so the index overstates the payload by one.",
+   "observable_effect": "Later reads expect one byte more than was actually written, which can expose trailing garbage or make value reads fail on the last byte.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -412,7 +412,8 @@\n   if (fwrite(&valptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to value part of index\");\n   }\n-  if (fwrite(&valsize, MDB_DATALEN_SIZE, 1, db->fp_index) < 1) {\n+  mdb_size_t stored_size = valsize + 1;\n+  if (fwrite(&stored_size, MDB_DATALEN_SIZE, 1, db->fp_index) < 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to value part of index\");\n   }\n   if (fflush(db->fp_index) != 0) {\n"
+  },
+  {
+   "id": "m127",
+   "function": "mdb_write_data",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "A stored value is written using the size of the pointer parameter rather than the payload length, so the data file receives a fixed word-sized chunk instead of the full string.",
+   "observable_effect": "Values shorter than a machine word pick up extra bytes from adjacent memory, while longer values are truncated to the pointer width.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -467,7 +467,7 @@\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value\");\n   }\n-  if (fwrite(valbuf, 1, valsize, db->fp_data) < valsize) {\n+  if (fwrite(valbuf, 1, sizeof(valbuf), db->fp_data) < sizeof(valbuf)) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write data\");\n   }\n   if (fflush(db->fp_data) != 0) {\n"
+  },
+  {
+   "id": "m128",
+   "function": "mdb_read_nextptr",
+   "reachable_via": "write/delete and free-list reuse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The link reader fetches the pointer-sized field where the record stores its value location instead of the field where the next-record link is kept.",
+   "observable_effect": "Collision-chain traversal and free-list traversal jump to value offsets rather than record addresses, so lookups and reuse of freed slots break.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -423,7 +423,7 @@\n \n static mdb_status_t mdb_read_nextptr(mdb_int_t *db, mdb_ptr_t idxptr,\n                                      mdb_ptr_t *nextptr) {\n-  if (fseek(db->fp_index, (long)idxptr, SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(idxptr + MDB_PTR_SIZE + db->options.key_size_max), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to ptr\");\n   }\n   if (fread(nextptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m129",
+   "function": "mdb_write_nextptr",
+   "reachable_via": "write/delete and free-list reuse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The link writer stores the next-record pointer in the value-pointer field instead of the head-of-record link field, so link updates corrupt the record's payload metadata.",
+   "observable_effect": "After inserting or deleting records, later reads can return the wrong value pointer or fail because the chain metadata overwrote the payload location.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -450,7 +450,7 @@\n \n static mdb_status_t mdb_write_nextptr(mdb_int_t *db, mdb_ptr_t ptr,\n                                       mdb_ptr_t nextptr) {\n-  if (fseek(db->fp_index, (long)ptr, SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(ptr + MDB_PTR_SIZE + db->options.key_size_max), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n   }\n   if (fwrite(&nextptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "mdb_open",
+   "reachable_via": "open, write, index_size",
+   "fault_class": "alloc_size",
+   "semantic_change": "After opening an existing database, the size reserved for each newly allocated index entry is computed from the maximum value size instead of the maximum key size. The difference is visible when a database is opened and then extended with new keys, especially when the maximum value size is larger than the maximum key size.",
+   "observable_effect": "Inserting records after reopening can make the index file grow using the wrong stride, so index_size reports a larger or otherwise inconsistent index file size compared with a database that was only written before reopening.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -88,7 +88,7 @@\n   fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n \n-  db->index_record_size = db->options.key_size_max\n+  db->index_record_size = db->options.data_size_max\n                           + MDB_PTR_SIZE * 2\n                           + MDB_DATALEN_SIZE;\n \n"
+  },
+  {
+   "id": "m130",
+   "function": "mdb_stretch_index_file",
+   "reachable_via": "write",
+   "fault_class": "state_update",
+   "semantic_change": "The allocator reports the end of the newly appended zero-filled region instead of its start, so callers write new records at the wrong offset.",
+   "observable_effect": "The first insertion into a freshly stretched index area lands past the reserved slot and makes subsequent lookups or size checks disagree with the intended layout.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -480,9 +480,14 @@\n   if (fseek(db->fp_index, 0, SEEK_END) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to end of index file\");\n   }\n+\n+  unsigned char zero = '\\0';\n+  for (size_t i = 0; i < db->index_record_size; i++) {\n+    if (fwrite(&zero, 1, 1, db->fp_index) < 1) {\n+      return mdb_status(MDB_ERR_WRITE, \"cannot stretch index file\");\n+    }\n+  }\n   *ptr = (mdb_ptr_t)ftell(db->fp_index);\n-\n-  unsigned char zero = '\\0';\n   for (size_t i = 0; i < db->index_record_size; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_index) < 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot stretch index file\");\n"
+  },
+  {
+   "id": "m14",
+   "function": "mdb_create",
+   "reachable_via": "create, open, get_options",
+   "fault_class": "spec_misread",
+   "semantic_change": "Database creation writes the hash-bucket count and maximum-item count in the opposite order in the persistent metadata. A handle returned directly from creation still has the requested options, but reopening the same database interprets those two fields swapped.",
+   "observable_effect": "After creating, closing, and reopening a database whose hash bucket count differs from its item limit, get_options reports the two values exchanged, and later reads or writes use the wrong bucket count.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -151,8 +151,8 @@\n   fprintf(db->fp_superblock, \"%s\\n\", db->db_name);\n   fprintf(db->fp_superblock, \"%hu\\n\", db->options.key_size_max);\n   fprintf(db->fp_superblock, \"%u\\n\", db->options.data_size_max);\n+  fprintf(db->fp_superblock, \"%u\\n\", db->options.items_max);\n   fprintf(db->fp_superblock, \"%u\\n\", db->options.hash_buckets);\n-  fprintf(db->fp_superblock, \"%u\\n\", db->options.items_max);\n \n   if (ferror(db->fp_superblock)) {\n     mdb_free(db);\n"
+  },
+  {
+   "id": "m15",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "edge_case",
+   "semantic_change": "Reading a key now checks only the first entry in the key's hash bucket. If that entry belongs to a different colliding key, the read reports that the requested key is absent instead of walking the rest of the collision chain.",
+   "observable_effect": "Two keys that hash to the same bucket can both be written successfully, but reading the later chained key fails with a no-key status whenever it is not the first entry in the bucket.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -214,7 +214,7 @@\n       return mdb_read_data(db, index->value_ptr, index->value_size, buf,\n                            bufsiz);\n     }\n-    ptr = index->next_ptr;\n+    return mdb_status(MDB_NO_KEY, \"Key not found\");\n   }\n \n   return mdb_status(MDB_NO_KEY, \"Key not found\");\n"
+  },
+  {
+   "id": "m16",
+   "function": "mdb_write",
+   "reachable_via": "write, read",
+   "fault_class": "edge_case",
+   "semantic_change": "Writing a key that already exists no longer updates the existing record. Instead, the search skips past matching records and appends a new duplicate record at the end of the bucket chain.",
+   "observable_effect": "After writing key K with value A and then writing K with value B, a read of K still returns A because the old record remains first in the chain and the new duplicate is hidden behind it.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -243,7 +243,9 @@\n     mdb_status_t index_read_status = mdb_read_index(db, ptr, index);\n     STAT_CHECK_RET(index_read_status, {;});\n     if (strcmp(index->key, key) == 0) {\n-      break;\n+      save_ptr = ptr;\n+      ptr = index->next_ptr;\n+      continue;\n     }\n     save_ptr = ptr;\n     ptr = index->next_ptr;\n"
+  },
+  {
+   "id": "m17",
+   "function": "mdb_delete",
+   "reachable_via": "delete, read, write",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting a record repoints the previous link to the record being removed instead of to the removed record's successor. The freed slot remains reachable from the bucket chain, and any records after it in the collision chain are cut off.",
+   "observable_effect": "Deleting one key from a bucket can make other colliding keys unreadable, and later writes may reuse the freed slot while old bucket links still point at it.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -325,7 +325,7 @@\n   mdb_status_t index_free_status = mdb_index_free(db, ptr);\n   STAT_CHECK_RET(index_free_status, {;});\n   mdb_status_t nextptr_update_status = mdb_write_nextptr(db, save_ptr,\n-                                                         index->next_ptr);\n+                                                         ptr);\n   STAT_CHECK_RET(nextptr_update_status, {;});\n \n   return mdb_status(MDB_OK, NULL);\n"
+  },
+  {
+   "id": "m18",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The read buffer check now requires space only for the stored value bytes, not for the extra terminator written after them. When the caller provides a buffer exactly as long as the value, the operation succeeds instead of reporting that the buffer is too small.",
+   "observable_effect": "Reading a value of length N into a buffer of size N returns success and writes the terminator past the end of the caller's buffer, whereas the correct behaviour is to return a buffer-size error.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -435,7 +435,7 @@\n static mdb_status_t mdb_read_data(mdb_int_t *db, mdb_ptr_t valptr,\n                                   mdb_size_t valsize, char *valbuf,\n                                   mdb_size_t bufsiz) {\n-  if (bufsiz < valsize + 1) {\n+  if (bufsiz < valsize) {\n     return mdb_status(MDB_ERR_BUFSIZ, \"value buffer size too small\");\n   }\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n"
+  },
+  {
+   "id": "m19",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write, data_size",
+   "fault_class": "alloc_size",
+   "semantic_change": "When appending a new value to the data file, allocation reserves one extra byte as though the stored value included a terminator. The logical value length stored in the index remains unchanged.",
+   "observable_effect": "Each newly appended value makes data_size grow by one byte more than the value length, leaving persistent padding that callers can observe through data_size.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -549,7 +549,7 @@\n \n   mdb_ptr_t end_ptr = (mdb_ptr_t)ftell(db->fp_data);\n   unsigned char zero = '\\0';\n-  for (size_t i = 0; i < valsize; i++) {\n+  for (size_t i = 0; i < valsize + 1; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_data) < 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot stretch data file\");\n     }\n"
+  },
+  {
+   "id": "m20",
+   "function": "mdb_index_alloc",
+   "reachable_via": "delete, write, read",
+   "fault_class": "state_update",
+   "semantic_change": "Allocating an index record from the free list returns the first free slot but does not advance the free-list head to the next free slot. The same freed slot is therefore handed out repeatedly on later insertions.",
+   "observable_effect": "After deleting a key and then writing two new keys, the second new write can overwrite the index entry used by the first new write, making the first key unreadable or causing bucket links to point at the wrong record.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -500,12 +500,6 @@\n   STAT_CHECK_RET(freeptr_read_status, {;});\n \n   if (freeptr != 0) {\n-    mdb_ptr_t new_freeptr;\n-    mdb_status_t nextptr_read_stat =\n-        mdb_read_nextptr(db, freeptr, &new_freeptr);\n-    STAT_CHECK_RET(nextptr_read_stat, {;});\n-    mdb_status_t freeptr_update_stat = mdb_write_nextptr(db, 0, new_freeptr);\n-    STAT_CHECK_RET(freeptr_update_stat, {;});\n     mdb_status_t freeptr_cleanup_stat = mdb_write_nextptr(db, freeptr, 0);\n     STAT_CHECK_RET(freeptr_cleanup_stat, {;});\n     *ptr = freeptr;\n"
+  },
+  {
+   "id": "m21",
+   "function": "mdb_read_bucket",
+   "reachable_via": "read, write, delete",
+   "fault_class": "arithmetic",
+   "semantic_change": "Bucket lookup reads the slot before the requested bucket instead of the requested bucket's slot. Bucket zero underflows to an invalid location, and other buckets consult the previous bucket's chain.",
+   "observable_effect": "Operations on keys in bucket zero can fail with read or seek errors, while operations on other buckets may miss existing keys or use records from a neighbouring bucket.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -350,7 +350,7 @@\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n                                     mdb_ptr_t *ptr) {\n-  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 1)), SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket - 1)), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to bucket\");\n   }\n   if (fread(ptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m22",
+   "function": "mdb_data_size",
+   "reachable_via": "data_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported data-file size is increased by one byte after measuring the actual end position.",
+   "observable_effect": "data_size reports 1 for an empty data file and always reports one byte more than the number of bytes actually allocated for stored values.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -345,7 +345,7 @@\n size_t mdb_data_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_data, 0, SEEK_END);\n-  return ftell(db->fp_data);\n+  return ftell(db->fp_data) + 1;\n }\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n"
+  },
+  {
+   "id": "m23",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "spec_misread",
+   "semantic_change": "The superblock reader now consumes the value-size line into the key-size field and the key-size line into the value-size field. Reopening a database therefore restores the wrong size limits.",
+   "observable_effect": "After reopening, keys and values are accepted or rejected at the wrong lengths, so later read and write calls behave differently from the original library.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -83,8 +83,8 @@\n   }\n \n   fscanf(db->fp_superblock, \"%s\", db->db_name);\n+  fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n   fscanf(db->fp_superblock, \"%hu\", &(db->options.key_size_max));\n-  fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The in-memory copy of the maximum item count is taken from the bucket count instead of the caller's requested item limit. The handle returned by creation now reports the wrong capacity summary.",
+   "observable_effect": "A caller that inspects the options after creating a database sees the bucket count where the item limit should be, and any logic based on that limit uses the wrong number.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -130,7 +130,7 @@\n   }\n \n   strcpy(db->options.db_name, options.db_name);\n-  db->options.items_max = options.items_max;\n+  db->options.items_max = options.hash_buckets;\n   db->options.hash_buckets = options.hash_buckets;\n   db->options.key_size_max = options.key_size_max;\n   db->options.data_size_max = options.data_size_max;\n"
+  },
+  {
+   "id": "m26",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The in-memory copy of the maximum value size is taken from the key-size limit instead of the caller's requested value-size limit. The created handle now advertises and uses the wrong data capacity.",
+   "observable_effect": "After creation, writes are rejected or accepted based on the key limit rather than the value limit, so values that should fit may fail or be truncated later.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -133,7 +133,7 @@\n   db->options.items_max = options.items_max;\n   db->options.hash_buckets = options.hash_buckets;\n   db->options.key_size_max = options.key_size_max;\n-  db->options.data_size_max = options.data_size_max;\n+  db->options.data_size_max = options.key_size_max;\n \n   db->index_record_size = db->options.key_size_max\n                           + MDB_PTR_SIZE * 2\n"
+  },
+  {
+   "id": "m27",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "boundary",
+   "semantic_change": "The index-file header is initialized with a one-based free-list pointer instead of the zero sentinel used everywhere else. The first allocation now treats the database as if slot 1 were already a valid free record.",
+   "observable_effect": "A freshly created database does not behave like an empty one: the first write may follow a bogus free-list pointer or fail when it tries to reuse a non-existent record.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -167,7 +167,7 @@\n     return mdb_status(MDB_ERR_OPEN_FILE, \"cannot open index file as readwrite\");\n   }\n \n-  mdb_ptr_t zero_ptr = 0;\n+  mdb_ptr_t zero_ptr = 1;\n   if (fwrite(&zero_ptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n     mdb_free(db);\n     return mdb_status(MDB_ERR_WRITE, \"write error when writing freeptr\");\n"
+  },
+  {
+   "id": "m28",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "edge_case",
+   "semantic_change": "A matching record is no longer treated as a successful lookup; the search skips past it and keeps scanning. Exact hits are therefore ignored instead of returning the stored value.",
+   "observable_effect": "Reading a key that exists now reports it as missing unless a later duplicate happens to match instead.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -211,8 +211,8 @@\n     mdb_status_t read_status = mdb_read_index(db, ptr, index);\n     STAT_CHECK_RET(read_status, {;});\n     if (strcmp(index->key, key) == 0) {\n-      return mdb_read_data(db, index->value_ptr, index->value_size, buf,\n-                           bufsiz);\n+      ptr = index->next_ptr;\n+      continue;\n     }\n     ptr = index->next_ptr;\n   }\n"
+  },
+  {
+   "id": "m29",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "return_value",
+   "semantic_change": "A lookup that does not find a key now reports success instead of absence. The output buffer is left unchanged, but the status no longer tells the caller that the key was missing.",
+   "observable_effect": "Calling read on an absent key returns a success status where the original library returned a not-found error.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -217,7 +217,7 @@\n     ptr = index->next_ptr;\n   }\n \n-  return mdb_status(MDB_NO_KEY, \"Key not found\");\n+  return mdb_status(MDB_OK, NULL);\n }\n \n mdb_status_t mdb_write(mdb_t handle, const char *key, const char *value) {\n"
+  },
+  {
+   "id": "m30",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "invariant",
+   "semantic_change": "The new record updates its own next pointer instead of linking itself from the bucket or predecessor link. The inserted entry is therefore not spliced into the chain that lookup walks.",
+   "observable_effect": "After inserting a key into an empty or non-empty bucket, later reads cannot reach that new record through normal lookup.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -270,7 +270,7 @@\n                      (void)mdb_data_free(db, value_ptr, value_size);\n                      (void)mdb_index_free(db, index_ptr);\n                    });\n-    mdb_status_t ptr_update_status = mdb_write_nextptr(db, save_ptr, index_ptr);\n+    mdb_status_t ptr_update_status = mdb_write_nextptr(db, index_ptr, save_ptr);\n     STAT_CHECK_RET(ptr_update_status, {\n                      (void)mdb_data_free(db, value_ptr, value_size);\n                      (void)mdb_index_free(db, index_ptr);\n"
+  },
+  {
+   "id": "m31",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "stale_state",
+   "semantic_change": "Updating an existing key no longer releases the old value storage before writing the replacement. The old bytes remain allocated in the data file instead of being returned to the free space scan.",
+   "observable_effect": "Repeated updates keep consuming data-file space, and size-related queries grow when they should stay stable.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -278,9 +278,7 @@\n     return mdb_status(MDB_OK, NULL);\n   } else {\n     /// @todo errors are only handled roughly here, needs refinement\n-    mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n-                                                  index->value_size);\n-    STAT_CHECK_RET(data_free_status, {;});\n+    (void)0;\n     mdb_ptr_t value_ptr;\n     mdb_status_t data_alloc_status = mdb_data_alloc(db, value_size, &value_ptr);\n     STAT_CHECK_RET(data_alloc_status, {;});\n"
+  },
+  {
+   "id": "m33",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "An updated record keeps the old stored value length instead of the new one. Later reads use the stale length, so shorter replacements leave trailing garbage and longer replacements are truncated.",
+   "observable_effect": "After overwriting an existing key, read returns the wrong-length value and may expose bytes from the old contents.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -288,7 +288,7 @@\n                                                     value_size);\n     STAT_CHECK_RET(data_write_status, {;});\n     mdb_status_t index_write_status = mdb_write_index(db, ptr, key, value_ptr,\n-                                                      value_size);\n+                                                      index->value_size);\n     STAT_CHECK_RET(index_write_status, {;});\n     return mdb_status(MDB_OK, NULL);\n   }\n"
+  },
+  {
+   "id": "m35",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "return_value",
+   "semantic_change": "Deleting a key that is not present now reports success. The database state is unchanged, but the caller gets no indication that nothing was removed.",
+   "observable_effect": "A delete of an absent key returns success where the original library returned a not-found error.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -316,7 +316,7 @@\n   }\n \n   if (ptr == 0) {\n-    return mdb_status(MDB_NO_KEY, NULL);\n+    return mdb_status(MDB_OK, NULL);\n   }\n \n   mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n"
+  },
+  {
+   "id": "m36",
+   "function": "mdb_index_size",
+   "reachable_via": "index_size",
+   "fault_class": "boundary",
+   "semantic_change": "The reported index size now counts one extra pointer-sized header slot. The query overstates the actual file length by a fixed amount.",
+   "observable_effect": "Calling the index-size query after any operation returns a value larger than the true byte length of the index file.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -339,7 +339,7 @@\n size_t mdb_index_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_index, 0, SEEK_END);\n-  return ftell(db->fp_index);\n+  return ftell(db->fp_index) + MDB_PTR_SIZE;\n }\n \n size_t mdb_data_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "mdb_data_size",
+   "reachable_via": "data_size",
+   "fault_class": "boundary",
+   "semantic_change": "The reported data-file size now omits the final byte whenever the file is nonempty. The query undercounts by one instead of reporting the true byte length.",
+   "observable_effect": "After any write that makes the data file nonempty, the size query reports one byte less than the real file size.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -345,7 +345,7 @@\n size_t mdb_data_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_data, 0, SEEK_END);\n-  return ftell(db->fp_data);\n+  return ftell(db->fp_data) ? ftell(db->fp_data) - 1 : 0;\n }\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n"
+  },
+  {
+   "id": "m39",
+   "function": "mdb_write_nextptr",
+   "reachable_via": "write/delete",
+   "fault_class": "spec_misread",
+   "semantic_change": "The link writer now stores the next pointer one pointer-sized field too late. Chain updates overwrite the wrong bytes in the record instead of updating the link field.",
+   "observable_effect": "Inserts and deletes leave bucket chains malformed, so later reads stop finding records that should still be reachable.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -450,7 +450,7 @@\n \n static mdb_status_t mdb_write_nextptr(mdb_int_t *db, mdb_ptr_t ptr,\n                                       mdb_ptr_t nextptr) {\n-  if (fseek(db->fp_index, (long)ptr, SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(ptr + MDB_PTR_SIZE), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n   }\n   if (fwrite(&nextptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n"
+  },
+  {
+   "id": "m41",
+   "function": "mdb_stretch_index_file",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "The file extension loop now writes one byte fewer than a full index record. Newly allocated record space is short by a byte and can overlap the next record boundary.",
+   "observable_effect": "Inserting enough keys to extend the index file produces malformed records or incorrect index size growth.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -483,7 +483,7 @@\n   *ptr = (mdb_ptr_t)ftell(db->fp_index);\n \n   unsigned char zero = '\\0';\n-  for (size_t i = 0; i < db->index_record_size; i++) {\n+  for (size_t i = 0; i + 1 < db->index_record_size; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_index) < 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot stretch index file\");\n     }\n"
+  },
+  {
+   "id": "m42",
+   "function": "mdb_index_alloc",
+   "reachable_via": "write/delete",
+   "fault_class": "state_update",
+   "semantic_change": "When a free index record is popped, the allocator returns the successor slot instead of the slot that was removed from the free list. The first free record is skipped and never reused.",
+   "observable_effect": "After deleting a record and inserting a new one, the allocator leaves holes in the free list and the index file grows sooner than it should.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -508,7 +508,7 @@\n     STAT_CHECK_RET(freeptr_update_stat, {;});\n     mdb_status_t freeptr_cleanup_stat = mdb_write_nextptr(db, freeptr, 0);\n     STAT_CHECK_RET(freeptr_cleanup_stat, {;});\n-    *ptr = freeptr;\n+    *ptr = new_freeptr;\n     return mdb_status(MDB_OK, NULL);\n   } else {\n     return mdb_stretch_index_file(db, ptr);\n"
+  },
+  {
+   "id": "m43",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "A reused free data run is handed out starting on the separator byte instead of after it. The caller's value now overwrites the byte that marks the start of the reusable region.",
+   "observable_effect": "Values written into recycled space come back shifted by one byte and the allocator's free-space scan becomes unreliable.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -542,7 +542,7 @@\n     /// @todo currently we rely on the extra padding to keep correct results.\n     /// refactor and remove this padding sometime.\n     if (end_ptr - start_ptr >= valsize + 2) {\n-      *ptr = start_ptr + 1;\n+      *ptr = start_ptr;\n       return mdb_status(MDB_OK, NULL);\n     }\n   }\n"
+  },
+  {
+   "id": "m44",
+   "function": "mdb_index_free",
+   "reachable_via": "delete",
+   "fault_class": "stale_state",
+   "semantic_change": "Freeing an index record no longer preserves the existing free-list head. Every freed slot is linked to zero instead of to the previous free chain, so the chain is truncated on each delete.",
+   "observable_effect": "After several deletes, only the most recently freed index slot can be reused; older deleted slots are effectively lost and the index file grows again.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -565,10 +565,7 @@\n   if (fseek(db->fp_index, 0, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n   }\n-  mdb_t freeptr;\n-  if (fread(&freeptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n-    return mdb_status(MDB_ERR_READ, \"cannot read free ptr\");\n-  }\n+  mdb_t freeptr = 0;\n \n   if (fseek(db->fp_index, 0, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n"
+  },
+  {
+   "id": "m46",
+   "function": "mdb_alloc",
+   "reachable_via": "create/open",
+   "fault_class": "alloc_size",
+   "semantic_change": "The database-name buffer is allocated without room for the terminating NUL byte. A name of maximum length no longer fits safely as a C string.",
+   "observable_effect": "Creating or opening a database with a long name can overflow the name buffer or produce a non-terminated stored name.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -628,7 +628,7 @@\n   if (!ret) {\n     return NULL;\n   }\n-  ret->db_name = (char*)malloc(DB_NAME_MAX + 1);\n+  ret->db_name = (char*)malloc(DB_NAME_MAX);\n   if (!ret->db_name) {\n     free(ret);\n     return NULL;\n"
+  },
+  {
+   "id": "m47",
+   "function": "mdb_status",
+   "reachable_via": "open,create,read,write,delete",
+   "fault_class": "error_path",
+   "semantic_change": "A status created without a description is now treated as an error code. Successful operations that pass a null description are reported as failures instead of successes.",
+   "observable_effect": "Calls that should return a successful status now come back as an error whenever their description argument is null.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -618,7 +618,7 @@\n \n static mdb_status_t mdb_status(uint8_t code, const char *desc) {\n   mdb_status_t s;\n-  s.code = code;\n+  s.code = desc == NULL ? MDB_ERR_ALLOC : code;\n   s.desc = desc;\n   return s;\n }\n"
+  },
+  {
+   "id": "m48",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final superblock field is stored into the bucket-count field instead of the item-count field. Reopening a database restores the wrong bucket capacity and leaves the item limit stale.",
+   "observable_effect": "After reopening, the handle reports and uses the wrong bucket count, so later reads and writes hash keys differently from the original database.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -86,7 +86,7 @@\n   fscanf(db->fp_superblock, \"%hu\", &(db->options.key_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n-  fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n+  fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n \n   db->index_record_size = db->options.key_size_max\n                           + MDB_PTR_SIZE * 2\n"
+  },
+  {
+   "id": "m49",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bucket-count field is stored into the item-count field instead of the bucket-count field. Reopened databases therefore preserve the wrong capacity metadata.",
+   "observable_effect": "A reopened handle exposes a bucket count that does not match the file, which changes how keys are distributed and how many items the caller thinks fit.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -85,7 +85,7 @@\n   fscanf(db->fp_superblock, \"%s\", db->db_name);\n   fscanf(db->fp_superblock, \"%hu\", &(db->options.key_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n-  fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n+  fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n \n   db->index_record_size = db->options.key_size_max\n"
+  },
+  {
+   "id": "m50",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "The string terminator is written at the end of the caller's buffer instead of immediately after the payload. The returned string can contain garbage between the payload and the terminator.",
+   "observable_effect": "Reading a value into a buffer larger than the value length returns a string with extra stale bytes instead of a tight NUL-terminated copy.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -444,7 +444,7 @@\n   if (fread(valbuf, 1, valsize, db->fp_data) != valsize) {\n     return mdb_status(MDB_ERR_READ, \"cannot read data\");\n   }\n-  valbuf[valsize] = '\\0';\n+  valbuf[bufsiz - 1] = '\\0';\n   return mdb_status(MDB_OK, NULL);\n }\n \n"
+  },
+  {
+   "id": "m51",
+   "function": "mdb_hash",
+   "reachable_via": "read,write,delete",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first character now contributes to the hash instead of being multiplied by zero. Keys that previously landed in the same bucket may now be distributed differently.",
+   "observable_effect": "The collision pattern changes, so operations that depend on specific bucket sharing behave differently on some key pairs.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -653,7 +653,7 @@\n \n static uint32_t mdb_hash(const char *key) {\n   uint32_t ret = 0;\n-  for (uint32_t i = 0; *key != '\\0'; ++key, ++i) {\n+  for (uint32_t i = 1; *key != '\\0'; ++key, ++i) {\n     ret += (uint32_t)*key * i;\n   }\n   return ret;\n"
+  },
+  {
+   "id": "m52",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The maximum key length copied into the new handle comes from the value-size limit instead of the caller's key-size limit. The created database therefore enforces the wrong key bound from the start.",
+   "observable_effect": "After creation, key length checks accept or reject names according to the value limit, not the requested key limit.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -132,7 +132,7 @@\n   strcpy(db->options.db_name, options.db_name);\n   db->options.items_max = options.items_max;\n   db->options.hash_buckets = options.hash_buckets;\n-  db->options.key_size_max = options.key_size_max;\n+  db->options.key_size_max = options.data_size_max;\n   db->options.data_size_max = options.data_size_max;\n \n   db->index_record_size = db->options.key_size_max\n"
+  },
+  {
+   "id": "m53",
+   "function": "mdb_get_options",
+   "reachable_via": "get_options",
+   "fault_class": "spec_misread",
+   "semantic_change": "The options accessor now reports the maximum key length and maximum value length as if they were the opposite fields, so callers see the wrong capacity limits after opening or creating a database.",
+   "observable_effect": "A caller that inspects the options sees swapped key-size and value-size limits instead of the configured ones.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -333,7 +333,11 @@\n \n mdb_options_t mdb_get_options(mdb_t handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  return db->options;\n+  mdb_options_t opts = db->options;\n+  uint16_t tmp = opts.key_size_max;\n+  opts.key_size_max = opts.data_size_max;\n+  opts.data_size_max = tmp;\n+  return opts;\n }\n \n size_t mdb_index_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m54",
+   "function": "mdb_index_size",
+   "reachable_via": "index_size",
+   "fault_class": "boundary",
+   "semantic_change": "The index-size query now omits the fixed pointer-sized header slot at the start of the index file, so it reports one pointer less than the real storage used.",
+   "observable_effect": "After creating or extending the database, the reported index size is smaller than the actual file size by one pointer width.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -339,7 +339,7 @@\n size_t mdb_index_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_index, 0, SEEK_END);\n-  return ftell(db->fp_index);\n+  return ftell(db->fp_index) - MDB_PTR_SIZE;\n }\n \n size_t mdb_data_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m55",
+   "function": "mdb_data_size",
+   "reachable_via": "data_size",
+   "fault_class": "boundary",
+   "semantic_change": "The data-size query now counts an extra byte beyond the end of the file, as though every data file had a trailing padding byte that is not actually present.",
+   "observable_effect": "The reported data size is one byte larger than the real file length for every database, including an empty one.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -345,7 +345,7 @@\n size_t mdb_data_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_data, 0, SEEK_END);\n-  return ftell(db->fp_data);\n+  return ftell(db->fp_data) + 1;\n }\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n"
+  },
+  {
+   "id": "m56",
+   "function": "mdb_hash",
+   "reachable_via": "write",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash now weights every character as if positions started at one instead of zero, so the same key is routed to different buckets.",
+   "observable_effect": "Keys that previously collided or separated into specific buckets now hash differently, changing which chain is searched and updated.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -654,7 +654,7 @@\n static uint32_t mdb_hash(const char *key) {\n   uint32_t ret = 0;\n   for (uint32_t i = 0; *key != '\\0'; ++key, ++i) {\n-    ret += (uint32_t)*key * i;\n+    ret += (uint32_t)*key * (i + 1);\n   }\n   return ret;\n }\n"
+  },
+  {
+   "id": "m57",
+   "function": "mdb_hash",
+   "reachable_via": "write",
+   "fault_class": "edge_case",
+   "semantic_change": "The hash loop now stops one character early, so the final character of each key no longer contributes to the bucket choice.",
+   "observable_effect": "Keys that differ only in their last character are routed to the same bucket instead of being distinguished by the hash.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -653,7 +653,7 @@\n \n static uint32_t mdb_hash(const char *key) {\n   uint32_t ret = 0;\n-  for (uint32_t i = 0; *key != '\\0'; ++key, ++i) {\n+  for (uint32_t i = 0; key[1] != '\\0'; ++key, ++i) {\n     ret += (uint32_t)*key * i;\n   }\n   return ret;\n"
+  },
+  {
+   "id": "m58",
+   "function": "mdb_read_bucket",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "Bucket lookup now consults the slot after the intended bucket head, so every search starts from the wrong chain.",
+   "observable_effect": "Reads and writes go to the wrong hash bucket, causing existing keys to be missed and new keys to be inserted into unrelated chains.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -350,7 +350,7 @@\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n                                     mdb_ptr_t *ptr) {\n-  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 1)), SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 2)), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to bucket\");\n   }\n   if (fread(ptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m59",
+   "function": "mdb_read_index",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "Index keys are now read one character short, so the stored key text is truncated before comparison and return.",
+   "observable_effect": "Lookups for keys at the configured maximum length, and any key whose last character matters, can fail even though the record exists.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -367,11 +367,13 @@\n   if (fread(&(index->next_ptr), MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read next ptr\");\n   }\n-  if (fread(index->key, 1, db->options.key_size_max, db->fp_index)\n-      != db->options.key_size_max) {\n+  if (fread(index->key, 1,\n+            db->options.key_size_max ? db->options.key_size_max - 1 : 0,\n+            db->fp_index)\n+      != (db->options.key_size_max ? db->options.key_size_max - 1 : 0)) {\n     return mdb_status(MDB_ERR_READ, \"cannot read key\");\n   }\n-  index->key[db->options.key_size_max] = '\\0';\n+  index->key[db->options.key_size_max ? db->options.key_size_max - 1 : 0] = '\\0';\n   if (fread(&(index->value_ptr), MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read value ptr\");\n   }\n"
+  },
+  {
+   "id": "m60",
+   "function": "mdb_read_index",
+   "reachable_via": "read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The value pointer and value length are loaded in the wrong order, so the consumer interprets the serialized fields backwards.",
+   "observable_effect": "Reads attempt to seek to the stored length and use the stored pointer as a length, which either returns the wrong bytes or fails outright.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -372,11 +372,11 @@\n     return mdb_status(MDB_ERR_READ, \"cannot read key\");\n   }\n   index->key[db->options.key_size_max] = '\\0';\n+  if (fread(&(index->value_size), MDB_DATALEN_SIZE, 1, db->fp_index) != 1) {\n+    return mdb_status(MDB_ERR_READ, \"cannot read value length\");\n+  }\n   if (fread(&(index->value_ptr), MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read value ptr\");\n-  }\n-  if (fread(&(index->value_size), MDB_DATALEN_SIZE, 1, db->fp_index) != 1) {\n-    return mdb_status(MDB_ERR_READ, \"cannot read value length\");\n   }\n   return mdb_status(MDB_OK, NULL);\n }\n"
+  },
+  {
+   "id": "m62",
+   "function": "mdb_write_index",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "The pointer and length fields are serialized in the opposite order from what readers expect.",
+   "observable_effect": "Values written after this change cannot be read back correctly because the reader interprets the bytes as the wrong field types.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -409,10 +409,10 @@\n   if (fseek(db->fp_index, (long)value_ptr_pos, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value part of index\");\n   }\n+  if (fwrite(&valsize, MDB_DATALEN_SIZE, 1, db->fp_index) < 1) {\n+    return mdb_status(MDB_ERR_WRITE, \"cannot write to value part of index\");\n+  }\n   if (fwrite(&valptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n-    return mdb_status(MDB_ERR_WRITE, \"cannot write to value part of index\");\n-  }\n-  if (fwrite(&valsize, MDB_DATALEN_SIZE, 1, db->fp_index) < 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to value part of index\");\n   }\n   if (fflush(db->fp_index) != 0) {\n"
+  },
+  {
+   "id": "m63",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "Value reads now start one byte after the recorded payload address, so the first byte of every returned string is dropped.",
+   "observable_effect": "Reading any non-empty value returns text shifted left by one character, with the initial character missing.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -438,7 +438,7 @@\n   if (bufsiz < valsize + 1) {\n     return mdb_status(MDB_ERR_BUFSIZ, \"value buffer size too small\");\n   }\n-  if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n+  if (fseek(db->fp_data, (long)(valptr + 1), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value\");\n   }\n   if (fread(valbuf, 1, valsize, db->fp_data) != valsize) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "The terminating zero is written one byte too early, so the returned string loses its final character whenever the value is non-empty.",
+   "observable_effect": "Reads of non-empty values return a truncated string even though the full payload was successfully fetched.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -444,7 +444,7 @@\n   if (fread(valbuf, 1, valsize, db->fp_data) != valsize) {\n     return mdb_status(MDB_ERR_READ, \"cannot read data\");\n   }\n-  valbuf[valsize] = '\\0';\n+  valbuf[valsize ? valsize - 1 : 0] = '\\0';\n   return mdb_status(MDB_OK, NULL);\n }\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "mdb_write_data",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "The writer now persists the terminating zero as part of the stored value, so every value occupies one byte more in the data file than the logical length recorded in the index.",
+   "observable_effect": "The data file grows faster than expected and freed spans no longer line up with the sizes that were actually requested.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -467,7 +467,7 @@\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value\");\n   }\n-  if (fwrite(valbuf, 1, valsize, db->fp_data) < valsize) {\n+  if (fwrite(valbuf, 1, valsize + 1, db->fp_data) < valsize + 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write data\");\n   }\n   if (fflush(db->fp_data) != 0) {\n"
+  },
+  {
+   "id": "m66",
+   "function": "mdb_stretch_index_file",
+   "reachable_via": "write",
+   "fault_class": "alloc_size",
+   "semantic_change": "Extending the index file now reserves one extra pointer-sized chunk for every new record, so each appended index entry consumes more space than the record format actually uses.",
+   "observable_effect": "After enough insertions, the index file becomes larger than expected and index_size reports growth in oversized steps.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -483,7 +483,7 @@\n   *ptr = (mdb_ptr_t)ftell(db->fp_index);\n \n   unsigned char zero = '\\0';\n-  for (size_t i = 0; i < db->index_record_size; i++) {\n+  for (size_t i = 0; i < db->index_record_size + MDB_PTR_SIZE; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_index) < 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot stretch index file\");\n     }\n"
+  },
+  {
+   "id": "m67",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "A free data run is no longer reused when it fits exactly, only when it is strictly larger than the requested payload plus padding.",
+   "observable_effect": "After deleting a value and then writing another of the same size, the allocator needlessly appends new data instead of reusing the freed span.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -541,7 +541,7 @@\n \n     /// @todo currently we rely on the extra padding to keep correct results.\n     /// refactor and remove this padding sometime.\n-    if (end_ptr - start_ptr >= valsize + 2) {\n+    if (end_ptr - start_ptr > valsize + 2) {\n       *ptr = start_ptr + 1;\n       return mdb_status(MDB_OK, NULL);\n     }\n"
+  },
+  {
+   "id": "m68",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "A reused free run now starts one byte too far into the available span, leaving the leading separator byte behind and shifting the payload forward.",
+   "observable_effect": "Values written into reclaimed space are misaligned within the file, which changes later free-space scanning and can corrupt adjacent records.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -542,7 +542,7 @@\n     /// @todo currently we rely on the extra padding to keep correct results.\n     /// refactor and remove this padding sometime.\n     if (end_ptr - start_ptr >= valsize + 2) {\n-      *ptr = start_ptr + 1;\n+      *ptr = start_ptr + 2;\n       return mdb_status(MDB_OK, NULL);\n     }\n   }\n"
+  },
+  {
+   "id": "m69",
+   "function": "mdb_index_free",
+   "reachable_via": "delete",
+   "fault_class": "state_update",
+   "semantic_change": "Freeing an index record no longer installs the deleted slot at the head of the free list, so the freed entry is written but never made reusable.",
+   "observable_effect": "Repeated delete-then-insert cycles keep stretching the index file instead of reusing freed records, so index_size grows when it should stay stable.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -573,7 +573,7 @@\n   if (fseek(db->fp_index, 0, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n   }\n-  if (fwrite(&ptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n+  if (fwrite(&freeptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to head of index file\");\n   }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "mdb_data_free",
+   "reachable_via": "delete",
+   "fault_class": "memory_bound",
+   "semantic_change": "Releasing a value now clears two bytes past the end of the stored payload instead of stopping exactly at the payload length.",
+   "observable_effect": "Deleting a record can erase the first byte of the following record or its separator, changing later reads and free-space reuse.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -605,7 +605,7 @@\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to data record\");\n   }\n   uint8_t zero = '\\0';\n-  for (size_t i = 0; i < valsize; i++) {\n+  for (size_t i = 0; i < valsize + 2; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_data) != 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot write empty data\");\n     }\n"
+  },
+  {
+   "id": "m71",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "When the deleted record is the only node in its bucket chain, the predecessor link is no longer cleared, so the bucket still points at the freed record.",
+   "observable_effect": "Deleting the sole key in a bucket leaves that key reachable as a dangling head until something else overwrites the slot.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -324,9 +324,11 @@\n   STAT_CHECK_RET(data_free_status, {;});\n   mdb_status_t index_free_status = mdb_index_free(db, ptr);\n   STAT_CHECK_RET(index_free_status, {;});\n-  mdb_status_t nextptr_update_status = mdb_write_nextptr(db, save_ptr,\n-                                                         index->next_ptr);\n-  STAT_CHECK_RET(nextptr_update_status, {;});\n+  if (index->next_ptr != 0) {\n+    mdb_status_t nextptr_update_status = mdb_write_nextptr(db, save_ptr,\n+                                                           index->next_ptr);\n+    STAT_CHECK_RET(nextptr_update_status, {;});\n+  }\n \n   return mdb_status(MDB_OK, NULL);\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "spec_misread",
+   "semantic_change": "The deleted value is cleared using the key length instead of the stored payload length, so the freed region does not match the actual value span.",
+   "observable_effect": "After deleting a record, later allocations can reuse the wrong amount of space and leave part of the old payload behind.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -320,7 +320,7 @@\n   }\n \n   mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n-                                                index->value_size);\n+                                                strlen(index->key));\n   STAT_CHECK_RET(data_free_status, {;});\n   mdb_status_t index_free_status = mdb_index_free(db, ptr);\n   STAT_CHECK_RET(index_free_status, {;});\n"
+  },
+  {
+   "id": "m73",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "Successful reads now request one byte fewer than the stored payload length, so the last payload byte is omitted from the returned string.",
+   "observable_effect": "Any non-empty value is returned truncated by one character even though the key lookup succeeds.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -211,8 +211,9 @@\n     mdb_status_t read_status = mdb_read_index(db, ptr, index);\n     STAT_CHECK_RET(read_status, {;});\n     if (strcmp(index->key, key) == 0) {\n-      return mdb_read_data(db, index->value_ptr, index->value_size, buf,\n-                           bufsiz);\n+      return mdb_read_data(db, index->value_ptr,\n+                           index->value_size ? index->value_size - 1 : 0,\n+                           buf, bufsiz);\n     }\n     ptr = index->next_ptr;\n   }\n"
+  },
+  {
+   "id": "m75",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "An updated value is now written back into the just-freed slot instead of being moved into freshly allocated storage.",
+   "observable_effect": "Updates no longer relocate values to a new data run, so larger replacements can overwrite adjacent bytes and the data file stops reflecting the allocator's free-space decisions.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -281,9 +281,7 @@\n     mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n                                                   index->value_size);\n     STAT_CHECK_RET(data_free_status, {;});\n-    mdb_ptr_t value_ptr;\n-    mdb_status_t data_alloc_status = mdb_data_alloc(db, value_size, &value_ptr);\n-    STAT_CHECK_RET(data_alloc_status, {;});\n+    mdb_ptr_t value_ptr = index->value_ptr;\n     mdb_status_t data_write_status = mdb_write_data(db, value_ptr, value,\n                                                     value_size);\n     STAT_CHECK_RET(data_write_status, {;});\n"
+  },
+  {
+   "id": "m76",
+   "function": "mdb_open",
+   "reachable_via": "open",
+   "fault_class": "spec_misread",
+   "semantic_change": "Reopening a database now assumes there is one more hash bucket than the superblock recorded, so bucket selection uses the wrong modulus.",
+   "observable_effect": "After reopen, reads and writes are routed to different chains than the ones that were created on disk, causing misses and misplaced inserts.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -86,6 +86,7 @@\n   fscanf(db->fp_superblock, \"%hu\", &(db->options.key_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.data_size_max));\n   fscanf(db->fp_superblock, \"%u\", &(db->options.hash_buckets));\n+  db->options.hash_buckets++;\n   fscanf(db->fp_superblock, \"%u\", &(db->options.items_max));\n \n   db->index_record_size = db->options.key_size_max\n"
+  },
+  {
+   "id": "m78",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The superblock now serializes the value-size limit before the key-size limit, so a later open interprets the two size fields in the wrong places.",
+   "observable_effect": "A database created by this version reopens with the key and value limits crossed, changing how long keys and values are accepted.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -149,8 +149,8 @@\n   }\n \n   fprintf(db->fp_superblock, \"%s\\n\", db->db_name);\n+  fprintf(db->fp_superblock, \"%u\\n\", db->options.data_size_max);\n   fprintf(db->fp_superblock, \"%hu\\n\", db->options.key_size_max);\n-  fprintf(db->fp_superblock, \"%u\\n\", db->options.data_size_max);\n   fprintf(db->fp_superblock, \"%u\\n\", db->options.hash_buckets);\n   fprintf(db->fp_superblock, \"%u\\n\", db->options.items_max);\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "mdb_status",
+   "reachable_via": "mdb_status",
+   "fault_class": "error_path",
+   "semantic_change": "Any status that carries a human-readable description is now forced to look successful, so real errors are reported as OK whenever they have a message attached.",
+   "observable_effect": "Failing open/read/write/delete operations can return success codes instead of errors, especially on the normal error-reporting paths that include descriptions.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -618,6 +618,9 @@\n \n static mdb_status_t mdb_status(uint8_t code, const char *desc) {\n   mdb_status_t s;\n+  if (desc != NULL) {\n+    code = MDB_OK;\n+  }\n   s.code = code;\n   s.desc = desc;\n   return s;\n"
+  },
+  {
+   "id": "m81",
+   "function": "mdb_read_nextptr",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Nonzero link pointers are now shifted up by one after being read, so every chain traversal follows the wrong record address.",
+   "observable_effect": "Lookups and free-list walks jump to the wrong slot whenever they follow a link, which breaks reads, updates, and reuse of freed records.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -429,6 +429,9 @@\n   if (fread(nextptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n     return mdb_status(MDB_ERR_READ, \"cannot read next ptr\");\n   }\n+  if (*nextptr != 0) {\n+    *nextptr += 1;\n+  }\n   return mdb_status(MDB_OK, NULL);\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "mdb_write_nextptr",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Link pointers are now serialized one higher than intended, so the on-disk chain no longer points to the exact record addresses that the rest of the code uses.",
+   "observable_effect": "Any insertion or deletion that updates a chain writes a link value that future traversals interpret as the wrong record, corrupting lookups and free-list reuse.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -453,7 +453,11 @@\n   if (fseek(db->fp_index, (long)ptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to head of index file\");\n   }\n-  if (fwrite(&nextptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n+  mdb_ptr_t stored_nextptr = nextptr;\n+  if (stored_nextptr != 0) {\n+    stored_nextptr += 1;\n+  }\n+  if (fwrite(&stored_nextptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to head of index file\");\n   }\n   if (fflush(db->fp_index) != 0) {\n"
+  },
+  {
+   "id": "m83",
+   "function": "mdb_status",
+   "reachable_via": "delete",
+   "fault_class": "error_path",
+   "semantic_change": "A status created without a human-readable description is normalized to success instead of preserving the requested code.",
+   "observable_effect": "Operations that return a status with a null description, especially absence cases, are reported as OK even though nothing succeeded.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -618,6 +618,9 @@\n \n static mdb_status_t mdb_status(uint8_t code, const char *desc) {\n   mdb_status_t s;\n+  if (desc == NULL) {\n+    code = MDB_OK;\n+  }\n   s.code = code;\n   s.desc = desc;\n   return s;\n"
+  },
+  {
+   "id": "m84",
+   "function": "mdb_get_options",
+   "reachable_via": "get_options",
+   "fault_class": "spec_misread",
+   "semantic_change": "The returned options snapshot swaps the bucket count and item-capacity fields before handing them to the caller.",
+   "observable_effect": "Callers reading options see the wrong capacity limits, and a reopened database reports those two fields reversed.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -333,7 +333,10 @@\n \n mdb_options_t mdb_get_options(mdb_t handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  return db->options;\n+  mdb_options_t options = db->options;\n+  options.hash_buckets = db->options.items_max;\n+  options.items_max = db->options.hash_buckets;\n+  return options;\n }\n \n size_t mdb_index_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m85",
+   "function": "mdb_index_size",
+   "reachable_via": "index_size",
+   "fault_class": "boundary",
+   "semantic_change": "The index-size query adds one full record's worth of bytes to the measured file length.",
+   "observable_effect": "After any insert, index_size overreports by a fixed record-sized amount instead of matching the true file size.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -339,7 +339,7 @@\n size_t mdb_index_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n   (void)fseek(db->fp_index, 0, SEEK_END);\n-  return ftell(db->fp_index);\n+  return ftell(db->fp_index) + db->index_record_size;\n }\n \n size_t mdb_data_size(mdb_t *handle) {\n"
+  },
+  {
+   "id": "m86",
+   "function": "mdb_data_size",
+   "reachable_via": "data_size",
+   "fault_class": "return_value",
+   "semantic_change": "The data-size query measures the file offset from the beginning instead of the file length.",
+   "observable_effect": "It reports zero even after values have been written, so callers think the data file is empty.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -344,7 +344,7 @@\n \n size_t mdb_data_size(mdb_t *handle) {\n   mdb_int_t *db = (mdb_int_t*)handle;\n-  (void)fseek(db->fp_data, 0, SEEK_END);\n+  (void)fseek(db->fp_data, 0, SEEK_SET);\n   return ftell(db->fp_data);\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "mdb_read",
+   "reachable_via": "read",
+   "fault_class": "edge_case",
+   "semantic_change": "A matched key whose stored value length is zero is treated as if the key were absent.",
+   "observable_effect": "Keys that were written with an empty string now return a missing-key status instead of an empty string.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -211,6 +211,9 @@\n     mdb_status_t read_status = mdb_read_index(db, ptr, index);\n     STAT_CHECK_RET(read_status, {;});\n     if (strcmp(index->key, key) == 0) {\n+      if (index->value_size == 0) {\n+        break;\n+      }\n       return mdb_read_data(db, index->value_ptr, index->value_size, buf,\n                            bufsiz);\n     }\n"
+  },
+  {
+   "id": "m88",
+   "function": "mdb_write",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "Zero-length values are rejected as if they exceeded the configured maximum size.",
+   "observable_effect": "Writing an empty string now fails with a value-size error even though the database previously accepted it.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -228,7 +228,7 @@\n     return mdb_status(MDB_ERR_KEY_SIZE, \"key size too large\");\n   }\n   mdb_size_t value_size = strlen(value);\n-  if (value_size > db->options.data_size_max) {\n+  if (value_size == 0 || value_size > db->options.data_size_max) {\n     return mdb_status(MDB_ERR_VALUE_SIZE, \"value size too large\");\n   }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "mdb_delete",
+   "reachable_via": "delete",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion releases the record's next-link target instead of the deleted record's stored payload.",
+   "observable_effect": "Deleting a node in a collision chain corrupts the following record's data, which then reads back as zeroed or wrong bytes.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -319,7 +319,7 @@\n     return mdb_status(MDB_NO_KEY, NULL);\n   }\n \n-  mdb_status_t data_free_status = mdb_data_free(db, index->value_ptr,\n+  mdb_status_t data_free_status = mdb_data_free(db, index->next_ptr,\n                                                 index->value_size);\n   STAT_CHECK_RET(data_free_status, {;});\n   mdb_status_t index_free_status = mdb_index_free(db, ptr);\n"
+  },
+  {
+   "id": "m90",
+   "function": "mdb_read_bucket",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "Bucket lookup skips one extra header slot and reads the wrong bucket head.",
+   "observable_effect": "Reads, writes, and deletes follow the wrong collision chain for each bucket, so existing keys stop being found in the expected place.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -350,7 +350,7 @@\n \n static mdb_status_t mdb_read_bucket(mdb_int_t *db, uint32_t bucket,\n                                     mdb_ptr_t *ptr) {\n-  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 1)), SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(MDB_PTR_SIZE * (bucket + 2)), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to bucket\");\n   }\n   if (fread(ptr, MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m91",
+   "function": "mdb_read_index",
+   "reachable_via": "read",
+   "fault_class": "boundary",
+   "semantic_change": "An index record is loaded starting one byte late, so every field is decoded from misaligned bytes.",
+   "observable_effect": "Key comparison and link traversal become corrupt for records reached through a chain, which breaks lookups and deletions.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -361,7 +361,7 @@\n \n static mdb_status_t mdb_read_index(mdb_int_t *db, mdb_ptr_t idxptr,\n                                    mdb_index_t *index) {\n-  if (fseek(db->fp_index, (long)idxptr, SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(idxptr + 1), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to ptr\");\n   }\n   if (fread(&(index->next_ptr), MDB_PTR_SIZE, 1, db->fp_index) != 1) {\n"
+  },
+  {
+   "id": "m92",
+   "function": "mdb_write_index",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "The key is written one byte later than the fixed-width key field expects, shifting the serialized record layout.",
+   "observable_effect": "Inserted or updated keys no longer round-trip correctly because later readers fetch the pointer and length from the wrong bytes.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -398,7 +398,7 @@\n static mdb_status_t mdb_write_index(mdb_int_t *db, mdb_ptr_t idxptr,\n                                     const char *keybuf, mdb_ptr_t valptr,\n                                     mdb_size_t valsize) {\n-  if (fseek(db->fp_index, (long)(idxptr + MDB_PTR_SIZE), SEEK_SET) != 0) {\n+  if (fseek(db->fp_index, (long)(idxptr + MDB_PTR_SIZE + 1), SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to ptr\");\n   }\n   size_t key_len = strlen(keybuf);\n"
+  },
+  {
+   "id": "m93",
+   "function": "mdb_read_data",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The destination buffer must now be larger than the payload-plus-terminator by one extra byte.",
+   "observable_effect": "A buffer of exactly value_length+1 bytes is rejected even though it should have been sufficient for the returned string.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -435,7 +435,7 @@\n static mdb_status_t mdb_read_data(mdb_int_t *db, mdb_ptr_t valptr,\n                                   mdb_size_t valsize, char *valbuf,\n                                   mdb_size_t bufsiz) {\n-  if (bufsiz < valsize + 1) {\n+  if (bufsiz <= valsize + 1) {\n     return mdb_status(MDB_ERR_BUFSIZ, \"value buffer size too small\");\n   }\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n"
+  },
+  {
+   "id": "m94",
+   "function": "mdb_write_data",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "The payload writer stores one byte fewer than the declared value length whenever the value is non-empty.",
+   "observable_effect": "Every non-empty value comes back missing its last byte after being written and read again.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -467,7 +467,11 @@\n   if (fseek(db->fp_data, (long)valptr, SEEK_SET) != 0) {\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to value\");\n   }\n-  if (fwrite(valbuf, 1, valsize, db->fp_data) < valsize) {\n+  size_t write_len = valsize;\n+  if (write_len != 0) {\n+    write_len--;\n+  }\n+  if (fwrite(valbuf, 1, write_len, db->fp_data) < write_len) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write data\");\n   }\n   if (fflush(db->fp_data) != 0) {\n"
+  },
+  {
+   "id": "m95",
+   "function": "mdb_index_alloc",
+   "reachable_via": "write",
+   "fault_class": "state_update",
+   "semantic_change": "A recycled index slot is returned but its next-link is rewritten to keep pointing into the free list.",
+   "observable_effect": "Reused slots remain chained to other freed slots, so later allocations can walk stale links and produce duplicate or corrupt records.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -506,7 +506,7 @@\n     STAT_CHECK_RET(nextptr_read_stat, {;});\n     mdb_status_t freeptr_update_stat = mdb_write_nextptr(db, 0, new_freeptr);\n     STAT_CHECK_RET(freeptr_update_stat, {;});\n-    mdb_status_t freeptr_cleanup_stat = mdb_write_nextptr(db, freeptr, 0);\n+    mdb_status_t freeptr_cleanup_stat = mdb_write_nextptr(db, freeptr, new_freeptr);\n     STAT_CHECK_RET(freeptr_cleanup_stat, {;});\n     *ptr = freeptr;\n     return mdb_status(MDB_OK, NULL);\n"
+  },
+  {
+   "id": "m96",
+   "function": "mdb_data_alloc",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "A reused free span is allocated from its tail rather than from its start.",
+   "observable_effect": "Reusing free space writes values at the wrong offset inside the hole, leaving stale bytes at the front and shifting the payload relative to the recorded start.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -542,7 +542,7 @@\n     /// @todo currently we rely on the extra padding to keep correct results.\n     /// refactor and remove this padding sometime.\n     if (end_ptr - start_ptr >= valsize + 2) {\n-      *ptr = start_ptr + 1;\n+      *ptr = end_ptr - valsize;\n       return mdb_status(MDB_OK, NULL);\n     }\n   }\n"
+  },
+  {
+   "id": "m97",
+   "function": "mdb_index_free",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "Freeing an index record stores the record's own address as the next free slot instead of the previous free-list head.",
+   "observable_effect": "The free list becomes self-referential and later insertions keep handing out the same record or fail to advance the free list.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -581,7 +581,7 @@\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to ptr\");\n   }\n \n-  if (fwrite(&freeptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n+  if (fwrite(&ptr, MDB_PTR_SIZE, 1, db->fp_index) < 1) {\n     return mdb_status(MDB_ERR_WRITE, \"cannot write to ptr\");\n   }\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "mdb_data_free",
+   "reachable_via": "delete",
+   "fault_class": "memory_bound",
+   "semantic_change": "A released value leaves its last byte uncleared instead of zeroing the whole span.",
+   "observable_effect": "Freed data ranges keep one nonzero byte, so the allocator no longer recognizes an otherwise exact-fit hole.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -605,7 +605,7 @@\n     return mdb_status(MDB_ERR_SEEK, \"cannot seek to data record\");\n   }\n   uint8_t zero = '\\0';\n-  for (size_t i = 0; i < valsize; i++) {\n+  for (size_t i = 0; i + 1 < valsize; i++) {\n     if (fwrite(&zero, 1, 1, db->fp_data) != 1) {\n       return mdb_status(MDB_ERR_WRITE, \"cannot write empty data\");\n     }\n"
+  },
+  {
+   "id": "m99",
+   "function": "mdb_create",
+   "reachable_via": "create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The item-count field written to the persistent header is one too large.",
+   "observable_effect": "Reopening the database or inspecting options after creation reports one extra item of capacity.",
+   "diff": "--- a/mdb.c\n+++ b/mdb.c\n@@ -152,7 +152,7 @@\n   fprintf(db->fp_superblock, \"%hu\\n\", db->options.key_size_max);\n   fprintf(db->fp_superblock, \"%u\\n\", db->options.data_size_max);\n   fprintf(db->fp_superblock, \"%u\\n\", db->options.hash_buckets);\n-  fprintf(db->fp_superblock, \"%u\\n\", db->options.items_max);\n+  fprintf(db->fp_superblock, \"%u\\n\", db->options.items_max + 1);\n \n   if (ferror(db->fp_superblock)) {\n     mdb_free(db);\n"
+  }
+ ]
+}

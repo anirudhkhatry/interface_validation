@@ -1,0 +1,988 @@
+{
+ "project": "bigint",
+ "baseline": "bigint",
+ "cbench": "bigint",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "bigint_remove_leading_zeros",
+   "reachable_via": "remove_leading_zeros",
+   "fault_class": "edge_case",
+   "semantic_change": "Normalisation of a number strips every leading zero digit unconditionally. Previously the all-zeros case was special-cased so that the number was left holding exactly one digit, the digit 0. Now, when every digit is zero, all of them are removed and the number is left with a digit count of zero (an empty digit sequence). Any number whose digits are all zero is affected; every other value normalises as before.",
+   "observable_effect": "After normalising a zero value, its length is 0 instead of 1. The zero test (`is_zero`) reports false for zero, `gt_zero` reports true for zero, `gezero`/`lezero` change, printing a normalised zero produces an empty string instead of \"0\", and comparisons against a freshly constructed zero (which still has one digit) report inequality.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -62,11 +62,6 @@\n \n     // If there are leading zeros, memmove the digits\n     if (leading_zeros > 0) {\n-        if (leading_zeros >= n->size) {\n-            n->size = 1;\n-            n->digits[0] = 0;\n-            return;\n-        }\n         n->size -= leading_zeros;\n         memmove(n->digits, n->digits + leading_zeros, n->size * sizeof(int64_t));\n     }\n"
+  },
+  {
+   "id": "m02",
+   "function": "bigint_sub",
+   "reachable_via": "sub",
+   "fault_class": "edge_case",
+   "semantic_change": "In the subtraction of two non-negative values, the sign of the result is decided by testing whether the first operand is less than or equal to the second, instead of strictly less than. When the two operands are equal the magnitude computed is zero but the result is flagged negative, producing a 'negative zero'.",
+   "observable_effect": "Subtracting a non-negative number from itself yields a value that prints as \"-0\" and compares unequal to a plain zero, and reports as negative to the sign predicates.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -289,7 +289,7 @@\n     result.size = a.size > b.size ? a.size : b.size;\n     result.digits = malloc(result.size * sizeof(int64_t));\n     \n-    bool is_negative = bigint_lt(a, b);\n+    bool is_negative = bigint_le(a, b);\n \n \n     // Subtract the digits\n"
+  },
+  {
+   "id": "m03",
+   "function": "bigint_is_64_bit",
+   "reachable_via": "is_64_bit",
+   "fault_class": "spec_misread",
+   "semantic_change": "The predicate that decides whether a big number is small enough to be handled in machine 64-bit arithmetic is changed from 'fewer than 10 decimal digits' to 'fewer than 19 decimal digits'. The intent of the original limit is that the *product* of two such numbers still fits in a signed 64-bit integer; the mutated limit only considers whether the number itself fits. Every operation that takes a machine-integer fast path when both operands pass this predicate (multiplication, division, remainder, modular exponentiation) now takes that fast path for operands of 10 to 18 digits.",
+   "observable_effect": "The predicate itself answers true for numbers of 10 to 18 digits where it previously answered false. Multiplying two such numbers now goes through machine arithmetic and overflows, giving a wrapped (or trapping) result instead of the correct product; modular exponentiation with a large modulus is similarly corrupted.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -33,17 +33,17 @@\n \n bool bigint_is_64_bit(bigint n) {\n     if (n.is_negative) {\n-        if (n.size > 10) {\n+        if (n.size > 19) {\n             return false;\n         }\n-        if (n.size < 10) {\n+        if (n.size < 19) {\n             return true;\n         }\n     } else {\n-        if (n.size > 10) {\n+        if (n.size > 19) {\n             return false;\n         }\n-        if (n.size < 10) {\n+        if (n.size < 19) {\n             return true;\n         }\n     }\n"
+  },
+  {
+   "id": "m04",
+   "function": "bigint_divmod",
+   "reachable_via": "divmod",
+   "fault_class": "ordering",
+   "semantic_change": "In the repeated-subtraction division loop, the quotient counter is incremented before checking whether the subtraction pushed the running remainder below zero, instead of only after a subtraction that succeeded. The final, overshooting subtraction (the one that is then undone by adding the divisor back) is therefore also counted.",
+   "observable_effect": "Whenever the division is not exact and the slow (non machine-integer) path is used \u2014 i.e. operands large enough to bypass the fast path \u2014 the quotient returned is exactly one larger than the true quotient, while the remainder is still correct. For example a large numerator divided by 3 with remainder 1 reports a quotient one too high, and quotient*divisor + remainder no longer equals the numerator.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -466,10 +466,10 @@\n         tmp1 = numerator;\n         numerator = bigint_sub(numerator, denominator);\n         bigint_delete(tmp1);\n+        bigint_inc(&quotient);\n         if (bigint_ltzero(numerator)) {\n             break;\n         }\n-        bigint_inc(&quotient);\n     }\n     if (bigint_ltzero(numerator)) {\n         tmp1 = numerator;\n"
+  },
+  {
+   "id": "m05",
+   "function": "bigint_fast_pow",
+   "reachable_via": "fast_pow",
+   "fault_class": "ordering",
+   "semantic_change": "In square-and-multiply modular exponentiation, the running base is squared at the *start* of each iteration rather than at the end, so the multiply that handles a set bit of the exponent uses the base raised to twice the intended power. Effectively each set bit of the exponent contributes base^(2^(k+1)) instead of base^(2^k), i.e. the result becomes base^(2*exponent) mod m rather than base^exponent mod m.",
+   "observable_effect": "Modular exponentiation returns the wrong residue for every exponent greater than zero (except degenerate moduli). For instance 3^3 mod 1000 returns 729 instead of 27, and 2^10 mod 1000 returns the residue of 2^20 instead.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -545,11 +545,11 @@\n         int64_t mod = bigint_to_int(m);\n         base %= mod;\n         while (exp > 0) {\n+            base = (base * base) % mod;\n             if (exp % 2 == 1) {\n                 result = (result * base) % mod;\n             }\n             exp = exp >> 1;\n-            base = (base * base) % mod;\n         }\n         return bigint_from_int(result);\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "bigint_sqrt",
+   "reachable_via": "sqrt",
+   "fault_class": "boundary",
+   "semantic_change": "The binary search for the integer square root treats its search interval as closed on the upper end: when the midpoint squared is not smaller than the target, the upper bound is moved to midpoint-1 instead of to the midpoint itself. Since the midpoint is still a valid candidate answer (the search looks for the smallest x with x*x >= n), discarding it makes the search settle one position too high on the lower bound, returning a value smaller than the true root for inputs where the answer is first reached exactly at a midpoint.",
+   "observable_effect": "The integer square root is too small for some inputs: sqrt(4) returns 1 instead of 2. Because primality testing uses this bound as the trial-division limit, some composites whose smallest factor equals the root can also be misreported as prime.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -749,7 +749,7 @@\n             bigint_delete(tmp2);\n         } else {\n             tmp2 = high;\n-            high = bigint_copy(mid);\n+            high = bigint_sub(mid, one);\n             bigint_delete(tmp2);\n         }\n         bigint_delete(tmp1);\n"
+  },
+  {
+   "id": "m07",
+   "function": "bigint_is_prime",
+   "reachable_via": "is_prime",
+   "fault_class": "boundary",
+   "semantic_change": "The trial-division loop in the primality test now stops strictly before the integer square root instead of including it, so a candidate divisor equal to the square root is never tried.",
+   "observable_effect": "Perfect squares of primes that survive the earlier small-factor screens are reported as prime; for example 49 is reported prime.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -806,7 +806,7 @@\n \n     bigint sqrt_n = bigint_sqrt(n);\n     \n-    for (tmp1 = bigint_from_string(\"2\"); bigint_le(tmp1, sqrt_n); bigint_inc(&tmp1)) {\n+    for (tmp1 = bigint_from_string(\"2\"); bigint_lt(tmp1, sqrt_n); bigint_inc(&tmp1)) {\n         tmp2 = bigint_mod(n, tmp1);\n         if (bigint_eqzero(tmp2)) {\n             bigint_delete(tmp1);\n"
+  },
+  {
+   "id": "m08",
+   "function": "bigint_from_int",
+   "reachable_via": "from_int",
+   "fault_class": "alloc_size",
+   "semantic_change": "When building a big number from a machine integer, the digit count is computed as 'one per non-zero division step' starting from zero, rather than starting from one. For every non-zero input the count comes out the same as before, but the value zero now yields a number with a digit count of zero and an empty digit buffer instead of a single digit holding 0.",
+   "observable_effect": "Constructing zero from a machine integer produces a degenerate value: it prints as the empty string, its zero test reports false, and it compares unequal to a zero built any other way. Every non-zero input behaves exactly as before.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -80,7 +80,7 @@\n     } else {\n         result.is_negative = false;\n     }\n-    result.size = 1;\n+    result.size = 0;\n     int64_t m = n;\n     while (m > 0) {\n         m /= 10;\n"
+  },
+  {
+   "id": "m09",
+   "function": "bigint_pow",
+   "reachable_via": "pow",
+   "fault_class": "boundary",
+   "semantic_change": "Repeated-multiplication exponentiation seeds its accumulator with the base instead of with one, while still performing one multiplication per unit of the exponent. The exponent is therefore effectively one larger: the function computes base^(exponent+1) for every positive exponent. The exponent-zero case still returns one, and a negative exponent still returns zero.",
+   "observable_effect": "Raising to any positive power gives an extra factor of the base: 2^3 returns 16 instead of 8, 5^1 returns 25 instead of 5.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -519,10 +519,11 @@\n         result = bigint_from_string(\"0\");\n         return result;\n     }\n-    result = bigint_from_string(\"1\");\n     if (bigint_eqzero(b)) {\n-        return result;\n-    }\n+        result = bigint_from_string(\"1\");\n+        return result;\n+    }\n+    result = bigint_copy(a);\n     b = bigint_copy(b);\n     while (!bigint_eqzero(b)) {\n         tmp = result;\n"
+  },
+  {
+   "id": "m10",
+   "function": "bigint_is_even",
+   "reachable_via": "is_even",
+   "fault_class": "spec_misread",
+   "semantic_change": "Both parity predicates inspect the digit stored at position 0 of the digit sequence instead of the digit at the last position. The digits are stored most-significant first, so position 0 is the leading digit, not the units digit; parity is therefore decided by the most significant decimal digit of the number.",
+   "observable_effect": "Parity is wrong for any number whose leading digit and units digit differ in parity: 23 is reported even, 32 is reported odd. Single-digit numbers are unaffected. Primality testing, which screens out even numbers first, then rejects numbers such as 23 outright and accepts even numbers such as 32 into the trial-division stage.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -764,11 +764,11 @@\n }\n \n bool bigint_is_even(bigint n) {\n-    return n.digits[n.size - 1] % 2 == 0;\n+    return n.digits[0] % 2 == 0;\n }\n \n bool bigint_is_odd(bigint n) {\n-    return n.digits[n.size - 1] % 2 == 1;\n+    return n.digits[0] % 2 == 1;\n }\n \n bool bigint_is_prime(bigint n) {\n"
+  },
+  {
+   "id": "m100",
+   "function": "bigint_is_even",
+   "reachable_via": "is_even",
+   "fault_class": "spec_misread",
+   "semantic_change": "Evenness is now decided from the number of stored digits rather than from the units digit, so parity changes when the representation length changes.",
+   "observable_effect": "12 becomes odd because it has two digits, while 7 becomes odd as well despite ending in 7.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -764,7 +764,7 @@\n }\n \n bool bigint_is_even(bigint n) {\n-    return n.digits[n.size - 1] % 2 == 0;\n+    return n.size % 2 == 0;\n }\n \n bool bigint_is_odd(bigint n) {\n"
+  },
+  {
+   "id": "m101",
+   "function": "bigint_from_int",
+   "reachable_via": "from_int",
+   "fault_class": "invariant",
+   "semantic_change": "Nonzero machine integers are no longer canonicalized after construction, so the bigint keeps an extra leading zero digit in its stored decimal form.",
+   "observable_effect": "Formatting or printing a nonzero value created by from_int can now show a zero-padded result such as 07 instead of 7.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -92,7 +92,6 @@\n         result.digits[result.size - i - 1] = m % 10;\n         m /= 10;\n     }\n-    bigint_remove_leading_zeros(&result);\n     return result;\n }\n \n"
+  },
+  {
+   "id": "m102",
+   "function": "bigint_to_int",
+   "reachable_via": "to_int",
+   "fault_class": "ordering",
+   "semantic_change": "The decimal digits are consumed in the opposite order during conversion back to a machine integer, so the stored sequence is interpreted as least-significant-first instead of most-significant-first.",
+   "observable_effect": "A value like 123 converts back as 321, and any multi-digit bigint can round-trip to the wrong integer.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -98,7 +98,7 @@\n \n int64_t bigint_to_int(bigint n) {\n     int64_t result = 0;\n-    for (size_t i = 0; i < n.size; i++) {\n+    for (size_t i = n.size; i-- > 0;) {\n         result *= 10;\n         result += n.digits[i];\n     }\n"
+  },
+  {
+   "id": "m103",
+   "function": "bigint_add",
+   "reachable_via": "add",
+   "fault_class": "alloc_size",
+   "semantic_change": "The sum is allocated using the shorter input's digit count instead of the longer one, so adding numbers of unequal length processes only the low-order part of the larger operand.",
+   "observable_effect": "Adding a multi-digit value to a shorter one now drops the high-order digits of the longer addend, so 100 + 1 can come back as 1 instead of 101.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -341,7 +341,7 @@\n     } else {\n         result.is_negative = false;\n     }\n-    result.size = a.size > b.size ? a.size : b.size;\n+    result.size = a.size < b.size ? a.size : b.size;\n     result.digits = malloc(result.size * sizeof(int64_t));\n     \n \n"
+  },
+  {
+   "id": "m104",
+   "function": "bigint_mul",
+   "reachable_via": "mul",
+   "fault_class": "memory_bound",
+   "semantic_change": "The product buffer is one decimal slot too short, so multiplications that need the full combined width no longer have room for the topmost carry.",
+   "observable_effect": "Some products come back truncated or one digit too small, instead of returning the full decimal product.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -400,7 +400,7 @@\n \n \n     bigint result;\n-    result.size = a.size + b.size;\n+    result.size = a.size + b.size - 1;\n     result.digits = malloc(result.size * sizeof(int64_t));\n     \n     // Multiply the digits\n"
+  },
+  {
+   "id": "m105",
+   "function": "bigint_sub",
+   "reachable_via": "sub",
+   "fault_class": "state_update",
+   "semantic_change": "Once a borrow is created, it is never cleared again, so every more-significant digit after the first borrow is decremented as well.",
+   "observable_effect": "Subtractions that borrow in a low decimal place can corrupt later digits too, so values like 1010 - 1 no longer produce the correct middle digits.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -308,8 +308,6 @@\n         if (diff < 0) {\n             diff += 10;\n             carry = -1;\n-        } else {\n-            carry = 0;\n         }\n         result.digits[result.size - i - 1] = diff;\n     }\n"
+  },
+  {
+   "id": "m106",
+   "function": "bigint_div",
+   "reachable_via": "div",
+   "fault_class": "boundary",
+   "semantic_change": "The small-number division path now rounds mixed-sign, non-exact quotients down instead of truncating toward zero.",
+   "observable_effect": "A case like -3 / 2 now returns -2 instead of -1, so callers can observe a different quotient on negative inputs.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -444,6 +444,9 @@\n     if (bigint_is_64_bit(numerator) && bigint_is_64_bit(denominator)) {\n         int64_t quotient = bigint_to_int(numerator) / bigint_to_int(denominator);\n         int64_t rem = bigint_to_int(numerator) % bigint_to_int(denominator);\n+        if (rem != 0 && (numerator.is_negative != denominator.is_negative)) {\n+            quotient -= 1;\n+        }\n         *remainder = bigint_from_int(rem);\n         return bigint_from_int(quotient);\n     }\n"
+  },
+  {
+   "id": "m107",
+   "function": "bigint_divmod",
+   "reachable_via": "divmod",
+   "fault_class": "condition",
+   "semantic_change": "The sign of the quotient and remainder is now treated as negative whenever either operand is negative, instead of only when exactly one operand is negative.",
+   "observable_effect": "Dividing two negative values no longer yields a positive quotient; the sign handling for cases like -6 divided by -3 is wrong.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -450,7 +450,7 @@\n \n     bigint quotient = bigint_from_string(\"0\");\n     \n-    bool negative = numerator.is_negative != denominator.is_negative;\n+    bool negative = numerator.is_negative || denominator.is_negative;\n     numerator.is_negative = false;\n     denominator.is_negative = false;\n     \n"
+  },
+  {
+   "id": "m108",
+   "function": "bigint_fast_pow",
+   "reachable_via": "fast_pow",
+   "fault_class": "arithmetic",
+   "semantic_change": "When the exponentiation routine recombines the recursive subproblem, it adds the partial results instead of multiplying them.",
+   "observable_effect": "For exponents large enough to reach the recursive combine step, the returned power is completely different from the intended modular exponentiation result.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -639,7 +639,7 @@\n \n     tmp1 = result;\n     tmp2 = subpart;\n-    result = bigint_mul(result, subpart);\n+    result = bigint_add(result, subpart);\n     bigint_delete(tmp1);\n     bigint_delete(tmp2);\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "bigint_modinv",
+   "reachable_via": "modinv",
+   "fault_class": "error_path",
+   "semantic_change": "When the extended Euclidean loop fails to produce an inverse, the function now returns the last coefficient it computed instead of the zero failure sentinel.",
+   "observable_effect": "Non-coprime inputs no longer come back as 0; they yield a spurious bigint value that looks like a result even though no modular inverse exists.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -718,16 +718,7 @@\n         bigint_delete(one);\n         return result;\n     }\n-    bigint_delete(a);\n-    bigint_delete(m);\n-    bigint_delete(m0);\n-    bigint_delete(y);\n-    bigint_delete(x);\n-    bigint_delete(q);\n-    bigint_delete(t);\n-    bigint_delete(temp);\n-    bigint_delete(one);\n-    return bigint_from_int(0);\n+    return bigint_copy(y);\n }\n \n bigint bigint_sqrt(bigint n) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "bigint_zero",
+   "reachable_via": "zero",
+   "fault_class": "state_update",
+   "semantic_change": "The zero constructor now marks the returned value as negative instead of nonnegative. The magnitude is still zero, but the sign bit no longer matches the ordinary zero convention.",
+   "observable_effect": "Printing the result shows a leading minus sign, and it no longer compares equal to a separately constructed nonnegative zero because the sign differs.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -22,7 +22,7 @@\n \n bigint bigint_zero() {\n     bigint result;\n-    result.is_negative = false;\n+    result.is_negative = true;\n     result.size = 1;\n     result.digits = malloc(sizeof(int64_t));\n     result.digits[0] = 0;\n"
+  },
+  {
+   "id": "m110",
+   "function": "bigint_sqrt",
+   "reachable_via": "sqrt",
+   "fault_class": "boundary",
+   "semantic_change": "A midpoint square that exactly matches the target is now treated as still too small, so perfect squares advance the lower bound past the true root.",
+   "observable_effect": "Perfect squares round up by one instead of staying exact, so sqrt(16) can return 5 rather than 4.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -743,7 +743,7 @@\n         bigint_delete(tmp1);\n         bigint_delete(tmp2);\n         tmp1 = bigint_mul(mid, mid);\n-        if (bigint_lt(tmp1, n)) {\n+        if (bigint_le(tmp1, n)) {\n             tmp2 = low;\n             low = bigint_add(mid, one);\n             bigint_delete(tmp2);\n"
+  },
+  {
+   "id": "m111",
+   "function": "bigint_is_prime",
+   "reachable_via": "is_prime",
+   "fault_class": "condition",
+   "semantic_change": "The digit-sum shortcut now rejects numbers whose digit sum leaves remainder 1 modulo 3, instead of rejecting the numbers whose digit sum is actually divisible by 3.",
+   "observable_effect": "Primes such as 7 or 13 can be misclassified as composite, while true multiples of 3 are no longer caught by this shortcut.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -794,7 +794,7 @@\n \n     tmp1 = bigint_from_string(\"3\");\n     tmp2 = bigint_mod(sum, tmp1);\n-    if (bigint_eqzero(tmp2)) {\n+    if (bigint_eq(tmp2, bigint_from_int(1))) {\n         bigint_delete(tmp1);\n         bigint_delete(tmp2);\n         bigint_delete(sum);\n"
+  },
+  {
+   "id": "m112",
+   "function": "bigint_from_string",
+   "reachable_via": "from_str",
+   "fault_class": "edge_case",
+   "semantic_change": "Any decimal text that starts with a zero and contains more digits is collapsed to the value zero instead of being parsed as its actual magnitude.",
+   "observable_effect": "A string like 0123 now produces 0 rather than 123, so callers can detect the mistake immediately through construction and formatting.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -121,6 +121,13 @@\n         n++;\n     } else {\n         result.is_negative = false;\n+    }\n+\n+    if (n[0] == '0' && strlen(n) > 1) {\n+        result.size = 1;\n+        result.digits = malloc(sizeof(int64_t));\n+        result.digits[0] = 0;\n+        return result;\n     }\n \n     // Determine the size of the number\n"
+  },
+  {
+   "id": "m12",
+   "function": "bigint_from_string",
+   "reachable_via": "from_str",
+   "fault_class": "spec_misread",
+   "semantic_change": "A leading minus sign is still skipped in the text, but it no longer sets the sign of the constructed number. Signed decimal input is therefore parsed as if it were unsigned.",
+   "observable_effect": "Parsing \"-123\" yields the positive value 123, so later comparisons and formatting treat an explicitly negative string as positive.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -117,7 +117,7 @@\n     \n     // Determine if the number is negative\n     if (n[0] == '-') {\n-        result.is_negative = true;\n+        result.is_negative = false;\n         n++;\n     } else {\n         result.is_negative = false;\n"
+  },
+  {
+   "id": "m13",
+   "function": "bigint_copy",
+   "reachable_via": "copy",
+   "fault_class": "memory_bound",
+   "semantic_change": "The deep copy stops short of duplicating the final digit, and the last slot is forced to zero instead. Any copied value with a nonzero units digit loses that digit.",
+   "observable_effect": "Copying 12 produces 10, copying 5 produces 0, and any later print or to_int call on the copy reflects the truncated value.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -143,7 +143,8 @@\n     result.is_negative = n.is_negative;\n     result.size = n.size;\n     result.digits = malloc(result.size * sizeof(int64_t));\n-    memcpy(result.digits, n.digits, result.size * sizeof(int64_t));\n+    memcpy(result.digits, n.digits, (result.size - 1) * sizeof(int64_t));\n+    result.digits[result.size - 1] = 0;\n     return result;\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "bigint_print",
+   "reachable_via": "print",
+   "fault_class": "ordering",
+   "semantic_change": "Decimal rendering walks the digit array in reverse order, so the most-significant digit becomes the least-significant one in the output text.",
+   "observable_effect": "A value like 123 prints as 321, which is directly visible to callers that format the number.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -155,8 +155,8 @@\n         printf(\"-\");\n     }\n     for (size_t i = 0; i < n.size; i++) {\n-        assert(n.digits[i] >= 0 && n.digits[i] <= 9);\n-        printf(\"%lld\", n.digits[i]);\n+        assert(n.digits[n.size - i - 1] >= 0 && n.digits[n.size - i - 1] <= 9);\n+        printf(\"%lld\", n.digits[n.size - i - 1]);\n     }\n }\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "bigint_abs",
+   "reachable_via": "abs",
+   "fault_class": "condition",
+   "semantic_change": "The absolute-value operation only normalizes numbers that were already nonnegative, leaving negative inputs negative.",
+   "observable_effect": "Calling abs on a negative bigint still prints with a minus sign and still compares as negative in later predicates.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -238,7 +238,9 @@\n }\n \n bigint bigint_abs(bigint n) {\n-    n.is_negative = false;\n+    if (!n.is_negative) {\n+        n.is_negative = false;\n+    }\n     return n;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "bigint_eq",
+   "reachable_via": "eq",
+   "fault_class": "condition",
+   "semantic_change": "Equality now checks only sign and length after normalization, not the actual digit contents.",
+   "observable_effect": "Two same-length positive numbers such as 12 and 34 compare equal even though their digits differ.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -189,11 +189,6 @@\n     }\n     if (a.is_negative != b.is_negative) {\n         return false;\n-    }\n-    for (size_t i = 0; i < a.size; i++) {\n-        if (a.digits[i] != b.digits[i]) {\n-            return false;\n-        }\n     }\n     return true;\n }\n"
+  },
+  {
+   "id": "m17",
+   "function": "bigint_gt",
+   "reachable_via": "gt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The comparison now orders numbers by absolute magnitude only, ignoring the sign flag entirely.",
+   "observable_effect": "Negative values can compare greater than positive values whenever their digit length or magnitude is larger.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -165,17 +165,17 @@\n     bigint_remove_leading_zeros(&a);\n     bigint_remove_leading_zeros(&b);\n     if (a.size > b.size) {\n-        return !a.is_negative;\n+        return true;\n     }\n     if (a.size < b.size) {\n-        return a.is_negative;\n+        return false;\n     }\n     for (size_t i = 0; i < a.size; i++) {\n         if (a.digits[i] > b.digits[i]) {\n-            return !a.is_negative;\n+            return true;\n         }\n         if (a.digits[i] < b.digits[i]) {\n-            return a.is_negative;\n+            return false;\n         }\n     }\n     return false;\n"
+  },
+  {
+   "id": "m18",
+   "function": "bigint_ge",
+   "reachable_via": "ge",
+   "fault_class": "boundary",
+   "semantic_change": "Greater-or-equal is narrowed to strict greater-than, so exact ties are no longer accepted.",
+   "observable_effect": "Two equal bigints report false from ge even though they still compare equal under eq.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -243,7 +243,7 @@\n }\n \n bool bigint_ge(bigint a, bigint b) {\n-    return bigint_gt(a, b) || bigint_eq(a, b);\n+    return bigint_gt(a, b);\n }\n \n bool bigint_lt(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m19",
+   "function": "bigint_lt",
+   "reachable_via": "lt",
+   "fault_class": "boundary",
+   "semantic_change": "Less-than now means 'not greater-than', so equality is treated as if it were less-than as well.",
+   "observable_effect": "For equal inputs, lt returns true instead of false, making the ordering non-strict at the tie boundary.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -247,7 +247,7 @@\n }\n \n bool bigint_lt(bigint a, bigint b) {\n-    return !bigint_ge(a, b);\n+    return !bigint_gt(a, b);\n }\n \n bool bigint_le(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m20",
+   "function": "bigint_le",
+   "reachable_via": "le",
+   "fault_class": "condition",
+   "semantic_change": "Less-or-equal has been rewritten as greater-or-equal, so the direction of the ordering test is reversed for unequal values.",
+   "observable_effect": "A value smaller than another now reports false from le, while a larger value reports true.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -251,7 +251,7 @@\n }\n \n bool bigint_le(bigint a, bigint b) {\n-    return !bigint_gt(a, b);\n+    return bigint_eq(a, b) || bigint_gt(a, b);\n }\n \n \n"
+  },
+  {
+   "id": "m21",
+   "function": "bigint_eqzero",
+   "reachable_via": "is_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "The zero test now rejects negative zero even when its magnitude is exactly zero.",
+   "observable_effect": "A zero produced with a negative sign, such as one returned from certain arithmetic paths, no longer counts as zero under is_zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -200,7 +200,7 @@\n \n bool bigint_eqzero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n-    if (n.size == 1 && n.digits[0] == 0) {\n+    if (n.size == 1 && n.digits[0] == 0 && !n.is_negative) {\n         return true;\n     }\n     return false;\n"
+  },
+  {
+   "id": "m22",
+   "function": "bigint_ltzero",
+   "reachable_via": "lt_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "The negative-or-zero check no longer special-cases zero, so a negative zero is classified as negative.",
+   "observable_effect": "A value with magnitude zero but a negative sign, such as a remainder from exact negative division, now reports true from lt_zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -208,9 +208,6 @@\n \n bool bigint_ltzero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n-    if (n.size == 1 && n.digits[0] == 0) {\n-        return false;\n-    }\n     return n.is_negative;\n }\n bool bigint_gtzero(bigint n) {\n"
+  },
+  {
+   "id": "m23",
+   "function": "bigint_gtzero",
+   "reachable_via": "gt_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "The greater-than-zero predicate no longer excludes zero itself, so any nonnegative zero is treated as positive.",
+   "observable_effect": "Calling gt_zero on zero() returns true instead of false.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -215,9 +215,6 @@\n }\n bool bigint_gtzero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n-    if (n.size == 1 && n.digits[0] == 0) {\n-        return false;\n-    }\n     return !n.is_negative;\n }\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "bigint_lezero",
+   "reachable_via": "lezero",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero is no longer considered less-than-or-equal-to zero, even though the magnitude test still recognizes it as zero.",
+   "observable_effect": "lezero(zero()) returns false, which breaks the expected ordering at the exact zero boundary.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -224,7 +224,7 @@\n bool bigint_lezero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n     if (n.size == 1 && n.digits[0] == 0) {\n-        return true;\n+        return false;\n     }\n     return n.is_negative;\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "bigint_gezero",
+   "reachable_via": "gezero",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero is no longer accepted by the greater-or-equal-to-zero predicate, even though positive numbers still are.",
+   "observable_effect": "gezero(zero()) now returns false while any positive number still returns true.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -232,7 +232,7 @@\n bool bigint_gezero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n     if (n.size == 1 && n.digits[0] == 0) {\n-        return true;\n+        return false;\n     }\n     return !n.is_negative;\n }\n"
+  },
+  {
+   "id": "m26",
+   "function": "bigint_remove_leading_zeros",
+   "reachable_via": "remove_leading_zeros",
+   "fault_class": "memory_bound",
+   "semantic_change": "Normalization now leaves one leading zero behind instead of removing the entire run of leading zeros.",
+   "observable_effect": "A value like 0005 normalizes to 05, so printing and equality treat it as a two-digit number with a spurious leading zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -67,8 +67,8 @@\n             n->digits[0] = 0;\n             return;\n         }\n-        n->size -= leading_zeros;\n-        memmove(n->digits, n->digits + leading_zeros, n->size * sizeof(int64_t));\n+        n->size -= leading_zeros - 1;\n+        memmove(n->digits, n->digits + leading_zeros - 1, n->size * sizeof(int64_t));\n     }\n }\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "bigint_add",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Adding two negative numbers now produces a nonnegative result, while the magnitude calculation still adds the digits normally.",
+   "observable_effect": "For inputs like -2 and -3, add returns 5 instead of -5, so the sign of the sum is wrong even though the digits are right.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -329,7 +329,7 @@\n bigint bigint_add(bigint a, bigint b) {\n     bigint result;\n     if (a.is_negative && b.is_negative) {\n-        result.is_negative = true;\n+        result.is_negative = false;\n     } else if (a.is_negative) {\n         a.is_negative = false;\n         result = bigint_sub(b, a);\n"
+  },
+  {
+   "id": "m28",
+   "function": "bigint_sub",
+   "reachable_via": "sub",
+   "fault_class": "condition",
+   "semantic_change": "The sign of a nonnegative subtraction result is decided from the wrong comparison, so larger-minus-smaller becomes negative and smaller-minus-larger becomes positive.",
+   "observable_effect": "Subtracting 3 from 5 yields -2, while subtracting 5 from 3 yields +2.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -289,7 +289,7 @@\n     result.size = a.size > b.size ? a.size : b.size;\n     result.digits = malloc(result.size * sizeof(int64_t));\n     \n-    bool is_negative = bigint_lt(a, b);\n+    bool is_negative = bigint_gt(a, b);\n \n \n     // Subtract the digits\n"
+  },
+  {
+   "id": "m31",
+   "function": "bigint_mul",
+   "reachable_via": "mul",
+   "fault_class": "arithmetic",
+   "semantic_change": "The machine-word fast path for multiplication uses addition instead of multiplication when both operands are considered small.",
+   "observable_effect": "2 * 3 returns 5 through the small-number path, so ordinary multiplication is visibly wrong on common inputs.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -395,7 +395,7 @@\n \n bigint bigint_mul(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n-        return bigint_from_int(bigint_to_int(a) * bigint_to_int(b));\n+        return bigint_from_int(bigint_to_int(a) + bigint_to_int(b));\n     }\n \n \n"
+  },
+  {
+   "id": "m32",
+   "function": "bigint_div",
+   "reachable_via": "div",
+   "fault_class": "return_value",
+   "semantic_change": "Division now returns the remainder in both the small-number and big-number paths.",
+   "observable_effect": "For inputs like 7 and 3, div returns 1 instead of 2, so quotient and remainder are swapped from the caller's point of view.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -492,13 +492,13 @@\n \n bigint bigint_div(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n-        return bigint_from_int(bigint_to_int(a) / bigint_to_int(b));\n+        return bigint_from_int(bigint_to_int(a) % bigint_to_int(b));\n     }\n \n     bigint remainder;\n     bigint result = bigint_divmod(a, b, &remainder);\n-    bigint_delete(remainder);\n-    return result;\n+    bigint_delete(result);\n+    return remainder;\n }\n \n bigint bigint_mod(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m33",
+   "function": "bigint_divmod",
+   "reachable_via": "divmod",
+   "fault_class": "state_update",
+   "semantic_change": "Negative results still get a negative quotient, but the remainder is left with its existing sign instead of being marked negative.",
+   "observable_effect": "Exact division of a negative numerator yields a zero remainder that is now treated as nonnegative instead of negative.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -484,7 +484,6 @@\n \n     if (negative) {\n         quotient.is_negative = true;\n-        remainder->is_negative = true;\n     }\n \n     return quotient;\n"
+  },
+  {
+   "id": "m34",
+   "function": "bigint_mod",
+   "reachable_via": "mod",
+   "fault_class": "return_value",
+   "semantic_change": "Modulo now returns the quotient in both the small-number and big-number paths.",
+   "observable_effect": "For 7 mod 3 the function returns 2 instead of 1, so the caller receives the division quotient rather than the remainder.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -503,14 +503,15 @@\n \n bigint bigint_mod(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n-        bigint result = bigint_from_int(bigint_to_int(a) % bigint_to_int(b));\n+        bigint result = bigint_from_int(bigint_to_int(a) / bigint_to_int(b));\n         // printf(\"Computing %lld %% %lld = %lld\\n\", bigint_to_int(a), bigint_to_int(b), bigint_to_int(result));\n         return result;\n     }\n \n     bigint remainder;\n-    bigint_delete(bigint_divmod(a, b, &remainder));\n-    return remainder;\n+    bigint result = bigint_divmod(a, b, &remainder);\n+    bigint_delete(remainder);\n+    return result;\n }\n \n bigint bigint_pow(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m35",
+   "function": "bigint_pow",
+   "reachable_via": "pow",
+   "fault_class": "edge_case",
+   "semantic_change": "Exponent zero now returns zero instead of the multiplicative identity.",
+   "observable_effect": "pow(anything, 0) yields 0 rather than 1, so the identity case is visibly broken.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -521,7 +521,7 @@\n     }\n     result = bigint_from_string(\"1\");\n     if (bigint_eqzero(b)) {\n-        return result;\n+        return bigint_from_string(\"0\");\n     }\n     b = bigint_copy(b);\n     while (!bigint_eqzero(b)) {\n"
+  },
+  {
+   "id": "m36",
+   "function": "bigint_fast_pow",
+   "reachable_via": "fast_pow",
+   "fault_class": "state_update",
+   "semantic_change": "The modular-exponentiation accumulator starts from the multiplicative identity instead of the reduced base, so the base factor is missing from the first stage of the computation.",
+   "observable_effect": "fast_pow(a, 1, m) returns 1 instead of a mod m, and larger exponents are undercounted by one multiplication factor.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -569,7 +569,7 @@\n     // printf(\"Computing %lld ^ %lld mod %lld\\n\", bigint_to_int(a), bigint_to_int(b), bigint_to_int(m));\n     b = bigint_copy(b);\n     a = bigint_mod(a, m);\n-    result = bigint_copy(a);\n+    result = bigint_from_string(\"1\");\n     bigint b_save = bigint_copy(b);\n     bigint_dec(&b);\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "bigint_modinv",
+   "reachable_via": "modinv",
+   "fault_class": "condition",
+   "semantic_change": "The inverse is only accepted when the Euclidean algorithm finishes with zero instead of one, so the success condition is inverted away from the actual modular-inverse case.",
+   "observable_effect": "Inputs that do have an inverse now fall through to the zero return path, while the intended successful case is rejected.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -700,7 +700,7 @@\n         bigint_delete(tmp1);\n     }\n \n-    if (bigint_eq(m, one)) {\n+    if (bigint_eqzero(m)) {\n         bigint result = bigint_mod(y, m0);\n         if (bigint_ltzero(result)) {\n             tmp1 = result;\n"
+  },
+  {
+   "id": "m38",
+   "function": "bigint_sqrt",
+   "reachable_via": "sqrt",
+   "fault_class": "boundary",
+   "semantic_change": "When the midpoint square is still below the target, the lower bound advances by two instead of one, so the binary search skips over the correct floor candidate.",
+   "observable_effect": "Non-square inputs can produce a square root that is too small because the search jumps past the next admissible integer.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -745,7 +745,7 @@\n         tmp1 = bigint_mul(mid, mid);\n         if (bigint_lt(tmp1, n)) {\n             tmp2 = low;\n-            low = bigint_add(mid, one);\n+            low = bigint_add(mid, two);\n             bigint_delete(tmp2);\n         } else {\n             tmp2 = high;\n"
+  },
+  {
+   "id": "m39",
+   "function": "bigint_is_prime",
+   "reachable_via": "is_prime",
+   "fault_class": "condition",
+   "semantic_change": "The divisibility-by-3 filter is reversed, so numbers whose digit sum is not divisible by 3 are rejected instead of numbers whose digit sum is divisible by 3.",
+   "observable_effect": "Most primes such as 5, 7, 11, and 13 are rejected immediately by the primality test before trial division even begins.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -794,7 +794,7 @@\n \n     tmp1 = bigint_from_string(\"3\");\n     tmp2 = bigint_mod(sum, tmp1);\n-    if (bigint_eqzero(tmp2)) {\n+    if (!bigint_eqzero(tmp2)) {\n         bigint_delete(tmp1);\n         bigint_delete(tmp2);\n         bigint_delete(sum);\n"
+  },
+  {
+   "id": "m40",
+   "function": "bigint_is_odd",
+   "reachable_via": "is_odd",
+   "fault_class": "spec_misread",
+   "semantic_change": "The oddness predicate now reports true for even units digits and false for odd ones.",
+   "observable_effect": "Values like 2 and 4 are reported as odd, while 1 and 3 are reported as even by the predicate.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -768,7 +768,7 @@\n }\n \n bool bigint_is_odd(bigint n) {\n-    return n.digits[n.size - 1] % 2 == 1;\n+    return n.digits[n.size - 1] % 2 == 0;\n }\n \n bool bigint_is_prime(bigint n) {\n"
+  },
+  {
+   "id": "m41",
+   "function": "bigint_zero",
+   "reachable_via": "zero",
+   "fault_class": "alloc_size",
+   "semantic_change": "The zero constructor now builds the canonical zero with two stored decimal digits instead of one. Any caller that inspects the representation sees a longer zero value, and formatting prints an extra leading zero.",
+   "observable_effect": "Calling the zero constructor yields a value whose printed form is \"00\" rather than \"0\", and its stored length is 2 instead of 1.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -23,9 +23,10 @@\n bigint bigint_zero() {\n     bigint result;\n     result.is_negative = false;\n-    result.size = 1;\n-    result.digits = malloc(sizeof(int64_t));\n+    result.size = 2;\n+    result.digits = malloc(2 * sizeof(int64_t));\n     result.digits[0] = 0;\n+    result.digits[1] = 0;\n     return result;\n }\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "bigint_is_64_bit",
+   "reachable_via": "is_64_bit",
+   "fault_class": "spec_misread",
+   "semantic_change": "Negative values are treated as too large one digit earlier because the sign is effectively counted against the digit budget. The fast machine-word path is therefore disabled for some 9-digit negatives that should still fit.",
+   "observable_effect": "Operations that depend on the 64-bit shortcut stop using it for 9-digit negative inputs, changing both performance and results if the slow path handles those values differently.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -33,10 +33,10 @@\n \n bool bigint_is_64_bit(bigint n) {\n     if (n.is_negative) {\n-        if (n.size > 10) {\n+        if (n.size > 9) {\n             return false;\n         }\n-        if (n.size < 10) {\n+        if (n.size < 9) {\n             return true;\n         }\n     } else {\n"
+  },
+  {
+   "id": "m43",
+   "function": "bigint_remove_leading_zeros",
+   "reachable_via": "remove_leading_zeros",
+   "fault_class": "boundary",
+   "semantic_change": "Normalisation now strips insignificant zeros from the least-significant end instead of the most-significant end. Values such as 120 are shortened to 12, and 100 is shortened to 1 rather than becoming canonical zero.",
+   "observable_effect": "After normalisation, numbers ending in one or more zeros lose their trailing zeros and print as smaller values than they really are.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -52,8 +52,8 @@\n \n void bigint_remove_leading_zeros(bigint *n) {\n     size_t leading_zeros = 0;\n-    for (size_t i = 0; i < n->size; i++) {\n-        if (n->digits[i] == 0) {\n+    for (size_t i = n->size; i > 0; i--) {\n+        if (n->digits[i - 1] == 0) {\n             leading_zeros++;\n         } else {\n             break;\n@@ -68,7 +68,6 @@\n             return;\n         }\n         n->size -= leading_zeros;\n-        memmove(n->digits, n->digits + leading_zeros, n->size * sizeof(int64_t));\n     }\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "bigint_from_int",
+   "reachable_via": "from_int",
+   "fault_class": "state_update",
+   "semantic_change": "Zero is now classified as negative because the nonpositive case includes it. The numeric magnitude is still zero, but the sign bit no longer matches the usual zero convention.",
+   "observable_effect": "Constructing a bigint from the integer 0 produces a signed negative zero instead of the ordinary nonnegative zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -74,7 +74,7 @@\n \n bigint bigint_from_int(int64_t n) {\n     bigint result;\n-    if (n < 0) {\n+    if (n <= 0) {\n         result.is_negative = true;\n         n = -n;\n     } else {\n"
+  },
+  {
+   "id": "m45",
+   "function": "bigint_from_string",
+   "reachable_via": "from_str",
+   "fault_class": "ordering",
+   "semantic_change": "Decimal text is copied into the digit buffer in reverse order. The first character of the string becomes the least-significant digit rather than the most-significant digit.",
+   "observable_effect": "Parsing \"123\" now yields the numeric value 321 when converted back or printed.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -131,7 +131,7 @@\n     \n     // Copy the digits into the bigint\n     for (size_t i = 0; i < result.size; i++) {\n-        result.digits[i] = n[i] - '0';\n+        result.digits[result.size - i - 1] = n[i] - '0';\n     }\n     \n     return result;\n"
+  },
+  {
+   "id": "m46",
+   "function": "bigint_copy",
+   "reachable_via": "copy",
+   "fault_class": "stale_state",
+   "semantic_change": "Copying no longer duplicates the digit storage; the two bigints share the same backing buffer. Destroying or mutating one instance now affects the other.",
+   "observable_effect": "After copying, changing or deleting the original changes what the copy sees, and deleting both can free the same buffer twice.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -142,8 +142,7 @@\n     bigint result;\n     result.is_negative = n.is_negative;\n     result.size = n.size;\n-    result.digits = malloc(result.size * sizeof(int64_t));\n-    memcpy(result.digits, n.digits, result.size * sizeof(int64_t));\n+    result.digits = n.digits;\n     return result;\n }\n \n"
+  },
+  {
+   "id": "m47",
+   "function": "bigint_print",
+   "reachable_via": "print",
+   "fault_class": "state_update",
+   "semantic_change": "Negative numbers are printed without their sign marker. The magnitude still prints digit-for-digit, but callers can no longer distinguish negative values from positive ones in the textual output.",
+   "observable_effect": "Formatting or printing a negative bigint drops the leading minus sign.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -151,9 +151,6 @@\n * @param n The bigint to print\n */\n void bigint_print(bigint n) {\n-    if (n.is_negative) {\n-        printf(\"-\");\n-    }\n     for (size_t i = 0; i < n.size; i++) {\n         assert(n.digits[i] >= 0 && n.digits[i] <= 9);\n         printf(\"%lld\", n.digits[i]);\n"
+  },
+  {
+   "id": "m48",
+   "function": "bigint_to_int",
+   "reachable_via": "to_int",
+   "fault_class": "return_value",
+   "semantic_change": "Conversion back to machine integers no longer applies the sign bit. Negative bigints are converted to their absolute magnitude instead of the signed value.",
+   "observable_effect": "Calling to_int on a negative bigint returns a positive integer with the same digits.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -101,9 +101,6 @@\n     for (size_t i = 0; i < n.size; i++) {\n         result *= 10;\n         result += n.digits[i];\n-    }\n-    if (n.is_negative) {\n-        result = -result;\n     }\n     return result;\n }\n"
+  },
+  {
+   "id": "m49",
+   "function": "bigint_eq",
+   "reachable_via": "eq",
+   "fault_class": "condition",
+   "semantic_change": "Equality is decided by shared storage rather than by numeric value. Two separately constructed bigints with the same digits now compare unequal, while aliased values can compare equal even after one is mutated.",
+   "observable_effect": "Equal values from different allocations are reported as not equal.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -190,10 +190,8 @@\n     if (a.is_negative != b.is_negative) {\n         return false;\n     }\n-    for (size_t i = 0; i < a.size; i++) {\n-        if (a.digits[i] != b.digits[i]) {\n-            return false;\n-        }\n+    if (a.digits != b.digits) {\n+        return false;\n     }\n     return true;\n }\n"
+  },
+  {
+   "id": "m50",
+   "function": "bigint_gt",
+   "reachable_via": "gt",
+   "fault_class": "ordering",
+   "semantic_change": "The comparison walks the digits from the least-significant end first instead of from the most-significant end. A later digit can therefore override an earlier one, so values with the same prefix are ordered by their units digit.",
+   "observable_effect": "Numbers such as 19 and 20 can compare in the wrong order because the units digit is examined before the tens digit.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -171,10 +171,10 @@\n         return a.is_negative;\n     }\n     for (size_t i = 0; i < a.size; i++) {\n-        if (a.digits[i] > b.digits[i]) {\n+        if (a.digits[a.size - i - 1] > b.digits[b.size - i - 1]) {\n             return !a.is_negative;\n         }\n-        if (a.digits[i] < b.digits[i]) {\n+        if (a.digits[a.size - i - 1] < b.digits[b.size - i - 1]) {\n             return a.is_negative;\n         }\n     }\n"
+  },
+  {
+   "id": "m52",
+   "function": "bigint_lt",
+   "reachable_via": "lt",
+   "fault_class": "condition",
+   "semantic_change": "Less-than is replaced by the non-strict opposite relation. Values that are equal or larger now satisfy lt, while genuinely smaller values do not.",
+   "observable_effect": "Equality is treated as less-than, and some larger values are accepted where smaller ones should have been.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -247,7 +247,7 @@\n }\n \n bool bigint_lt(bigint a, bigint b) {\n-    return !bigint_ge(a, b);\n+    return bigint_ge(a, b);\n }\n \n bool bigint_le(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m53",
+   "function": "bigint_le",
+   "reachable_via": "le",
+   "fault_class": "condition",
+   "semantic_change": "Less-or-equal is turned into the strict reverse comparison. The relation now succeeds only when the left operand is strictly smaller, and equality no longer counts.",
+   "observable_effect": "Equal values are rejected by le, and the sense of the comparison is flipped with respect to its arguments.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -251,7 +251,7 @@\n }\n \n bool bigint_le(bigint a, bigint b) {\n-    return !bigint_gt(a, b);\n+    return bigint_gt(b, a);\n }\n \n \n"
+  },
+  {
+   "id": "m54",
+   "function": "bigint_eqzero",
+   "reachable_via": "is_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero detection now trusts the stored length before canonicalising the representation. Any zero value that still carries more than one stored digit is missed entirely.",
+   "observable_effect": "An unnormalised zero, such as one produced by the zero constructor mutant, is no longer recognised as zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -199,7 +199,6 @@\n }\n \n bool bigint_eqzero(bigint n) {\n-    bigint_remove_leading_zeros(&n);\n     if (n.size == 1 && n.digits[0] == 0) {\n         return true;\n     }\n"
+  },
+  {
+   "id": "m55",
+   "function": "bigint_ltzero",
+   "reachable_via": "lt_zero",
+   "fault_class": "condition",
+   "semantic_change": "Negativity is inferred from the most-significant digit instead of from the sign flag. Any nonzero magnitude with a positive leading digit is treated as negative, regardless of its actual sign.",
+   "observable_effect": "Positive values such as 123 are reported as less than zero, and some negative values can be missed if their leading digit were zero after normalisation.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -211,7 +211,7 @@\n     if (n.size == 1 && n.digits[0] == 0) {\n         return false;\n     }\n-    return n.is_negative;\n+    return n.digits[0] > 0;\n }\n bool bigint_gtzero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n"
+  },
+  {
+   "id": "m56",
+   "function": "bigint_gtzero",
+   "reachable_via": "gt_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "Positivity is decided by the units digit instead of by the sign. Numbers ending in zero are rejected as positive, while negative values with a nonzero units digit can be accepted.",
+   "observable_effect": "Values like 10 are reported as not greater than zero, and negative values such as -3 are incorrectly treated as positive.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -218,7 +218,7 @@\n     if (n.size == 1 && n.digits[0] == 0) {\n         return false;\n     }\n-    return !n.is_negative;\n+    return n.digits[n.size - 1] != 0;\n }\n \n bool bigint_lezero(bigint n) {\n"
+  },
+  {
+   "id": "m57",
+   "function": "bigint_add",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "A final carry is appended without shifting the existing digits to make room for it. Overflowing sums therefore keep the old digits in place and place the new carry in the least-significant slot instead of the most-significant one.",
+   "observable_effect": "Adding 999 and 1 produces a four-digit value with the carry stuck on the end rather than the canonical 1000.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -364,10 +364,7 @@\n     if (carry > 0) {\n         result.size++;\n         result.digits = realloc(result.digits, result.size * sizeof(int64_t));\n-        for (size_t i = result.size - 1; i > 0; i--) {\n-            result.digits[i] = result.digits[i - 1];\n-        }\n-        result.digits[0] = carry;\n+        result.digits[result.size - 1] = carry;\n     }\n     bigint_remove_leading_zeros(&result);\n     \n"
+  },
+  {
+   "id": "m58",
+   "function": "bigint_sub",
+   "reachable_via": "sub",
+   "fault_class": "arithmetic",
+   "semantic_change": "Borrow no longer propagates from one decimal place to the next. A deficit in a low digit is corrected locally, but the next higher digit is not decremented, so multi-digit borrows are lost.",
+   "observable_effect": "Subtractions such as 1000 - 1 produce the wrong intermediate digits because the borrow chain stops after the first underflow.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -307,7 +307,6 @@\n         }\n         if (diff < 0) {\n             diff += 10;\n-            carry = -1;\n         } else {\n             carry = 0;\n         }\n"
+  },
+  {
+   "id": "m59",
+   "function": "bigint_mul",
+   "reachable_via": "mul",
+   "fault_class": "state_update",
+   "semantic_change": "The sign of the product is set whenever either operand is negative, instead of only when exactly one operand is negative. Two negative factors therefore still produce a negative result.",
+   "observable_effect": "Multiplying two negative numbers yields a negative bigint rather than a positive one.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -434,7 +434,7 @@\n     bigint_remove_leading_zeros(&result);\n     \n     // Check negative\n-    result.is_negative = a.is_negative != b.is_negative;\n+    result.is_negative = a.is_negative || b.is_negative;\n     \n     return result;\n }\n"
+  },
+  {
+   "id": "m60",
+   "function": "bigint_div",
+   "reachable_via": "div",
+   "fault_class": "return_value",
+   "semantic_change": "The machine-word fast path divides the denominator by the numerator instead of the numerator by the denominator. Small-number division therefore behaves like a reciprocal-style swap rather than mathematical division.",
+   "observable_effect": "For one-digit inputs, 8 / 2 returns 0 or 2 depending on the swapped operands instead of the expected quotient.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -492,7 +492,7 @@\n \n bigint bigint_div(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n-        return bigint_from_int(bigint_to_int(a) / bigint_to_int(b));\n+        return bigint_from_int(bigint_to_int(b) / bigint_to_int(a));\n     }\n \n     bigint remainder;\n"
+  },
+  {
+   "id": "m61",
+   "function": "bigint_mod",
+   "reachable_via": "mod",
+   "fault_class": "return_value",
+   "semantic_change": "The small-number remainder is forced to be nonnegative. Negative dividends no longer follow the language's signed-remainder convention; they are mapped into the absolute magnitude of the remainder instead.",
+   "observable_effect": "Computing a mod with a negative dividend returns a positive remainder where the original code would preserve the sign of the dividend's remainder.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -503,8 +503,11 @@\n \n bigint bigint_mod(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n-        bigint result = bigint_from_int(bigint_to_int(a) % bigint_to_int(b));\n-        // printf(\"Computing %lld %% %lld = %lld\\n\", bigint_to_int(a), bigint_to_int(b), bigint_to_int(result));\n+        int64_t rem = bigint_to_int(a) % bigint_to_int(b);\n+        if (rem < 0) {\n+            rem = -rem;\n+        }\n+        bigint result = bigint_from_int(rem);\n         return result;\n     }\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "bigint_divmod",
+   "reachable_via": "divmod",
+   "fault_class": "error_path",
+   "semantic_change": "The overshoot correction is dropped after the subtract-until-negative loop. The quotient still counts successful subtractions, but the remainder is left as the negative overshoot instead of being brought back into range.",
+   "observable_effect": "For non-exact divisions, divmod returns a negative remainder rather than a nonnegative one consistent with the final subtraction step.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -470,11 +470,6 @@\n             break;\n         }\n         bigint_inc(&quotient);\n-    }\n-    if (bigint_ltzero(numerator)) {\n-        tmp1 = numerator;\n-        numerator = bigint_add(numerator, denominator);\n-        bigint_delete(tmp1);\n     }\n \n     // Set the remainder\n"
+  },
+  {
+   "id": "m63",
+   "function": "bigint_pow",
+   "reachable_via": "pow",
+   "fault_class": "edge_case",
+   "semantic_change": "Negative exponents are no longer mapped to zero; their sign is simply discarded and the same repeated multiplication used for positive exponents runs instead.",
+   "observable_effect": "Calling pow with a negative exponent now returns a positive power of the base instead of zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -516,8 +516,7 @@\n bigint bigint_pow(bigint a, bigint b) {\n     bigint result, tmp;\n     if (b.is_negative) {\n-        result = bigint_from_string(\"0\");\n-        return result;\n+        b.is_negative = false;\n     }\n     result = bigint_from_string(\"1\");\n     if (bigint_eqzero(b)) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "bigint_fast_pow",
+   "reachable_via": "fast_pow",
+   "fault_class": "edge_case",
+   "semantic_change": "An exponent of zero now returns the base reduced modulo the modulus instead of the multiplicative identity. The zero-exponent special case has been treated as if one multiplication step were already required.",
+   "observable_effect": "For any nonzero base, fast_pow(a, 0, m) returns a mod m rather than 1.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -561,7 +561,7 @@\n         return result;\n     }\n     if (bigint_eqzero(b)) {\n-        result = bigint_from_string(\"1\");\n+        result = bigint_mod(a, m);\n         return result;\n     }\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "bigint_modinv",
+   "reachable_via": "modinv",
+   "fault_class": "return_value",
+   "semantic_change": "The extended-Euclid coefficient is returned directly instead of being reduced into the standard residue class modulo m. A negative inverse therefore remains negative rather than being canonicalised into the usual nonnegative representative.",
+   "observable_effect": "For moduli where the raw inverse coefficient is negative, modinv returns a negative bigint instead of the expected modular residue.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -701,12 +701,7 @@\n     }\n \n     if (bigint_eq(m, one)) {\n-        bigint result = bigint_mod(y, m0);\n-        if (bigint_ltzero(result)) {\n-            tmp1 = result;\n-            result = bigint_add(result, m0);\n-            bigint_delete(tmp1);\n-        }\n+        bigint result = bigint_copy(y);\n         bigint_delete(a);\n         bigint_delete(m);\n         bigint_delete(m0);\n"
+  },
+  {
+   "id": "m66",
+   "function": "bigint_sqrt",
+   "reachable_via": "sqrt",
+   "fault_class": "boundary",
+   "semantic_change": "When the midpoint square is still below the target, the lower bound skips one candidate too far ahead. The binary search therefore jumps over the next possible floor value instead of examining it.",
+   "observable_effect": "Non-square inputs can yield a square root that is one too large because the correct floor candidate is skipped.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -745,7 +745,7 @@\n         tmp1 = bigint_mul(mid, mid);\n         if (bigint_lt(tmp1, n)) {\n             tmp2 = low;\n-            low = bigint_add(mid, one);\n+            low = bigint_add(mid, two);\n             bigint_delete(tmp2);\n         } else {\n             tmp2 = high;\n"
+  },
+  {
+   "id": "m67",
+   "function": "bigint_is_even",
+   "reachable_via": "is_even",
+   "fault_class": "spec_misread",
+   "semantic_change": "Evenness is decided by the parity of the sum of all digits instead of the units digit. Numbers with even digit sums are accepted, even if their last digit is odd, and vice versa.",
+   "observable_effect": "Values such as 12 and 30 can be classified differently from ordinary decimal parity because the whole-digit sum is used.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -764,7 +764,11 @@\n }\n \n bool bigint_is_even(bigint n) {\n-    return n.digits[n.size - 1] % 2 == 0;\n+    size_t sum = 0;\n+    for (size_t i = 0; i < n.size; i++) {\n+        sum += n.digits[i];\n+    }\n+    return sum % 2 == 0;\n }\n \n bool bigint_is_odd(bigint n) {\n"
+  },
+  {
+   "id": "m68",
+   "function": "bigint_is_odd",
+   "reachable_via": "is_odd",
+   "fault_class": "spec_misread",
+   "semantic_change": "Oddness is decided from the most-significant digit rather than the units digit. The leading digit now determines parity, so the result can change when only the high-order digits change.",
+   "observable_effect": "A number like 21 is reported as even because its first digit is 2, while 12 is reported as odd because its first digit is 1.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -768,7 +768,7 @@\n }\n \n bool bigint_is_odd(bigint n) {\n-    return n.digits[n.size - 1] % 2 == 1;\n+    return n.digits[0] % 2 == 1;\n }\n \n bool bigint_is_prime(bigint n) {\n"
+  },
+  {
+   "id": "m69",
+   "function": "bigint_is_prime",
+   "reachable_via": "is_prime",
+   "fault_class": "condition",
+   "semantic_change": "The quick parity rejection is applied to odd numbers instead of even numbers. Odd primes are therefore rejected immediately, while even values are allowed to continue into the later tests.",
+   "observable_effect": "Most odd primes are reported as composite, while some even values reach the later primality checks instead of being filtered out upfront.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -774,7 +774,7 @@\n bool bigint_is_prime(bigint n) {\n     bigint tmp1, tmp2;\n     // Check if the number is even\n-    if (bigint_is_even(n)) {\n+    if (bigint_is_odd(n)) {\n         return false;\n     }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "bigint_abs",
+   "reachable_via": "abs",
+   "fault_class": "state_update",
+   "semantic_change": "Absolute value now toggles the sign bit instead of clearing it. Positive inputs become negative, and negative inputs become positive, so the operation behaves like a sign flip rather than an absolute-value conversion.",
+   "observable_effect": "Calling abs on a positive bigint returns a negative one, and calling it on a negative bigint returns a positive one.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -238,7 +238,7 @@\n }\n \n bigint bigint_abs(bigint n) {\n-    n.is_negative = false;\n+    n.is_negative = !n.is_negative;\n     return n;\n }\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "bigint_from_int",
+   "reachable_via": "from_int",
+   "fault_class": "alloc_size",
+   "semantic_change": "Negative integers now reserve one extra decimal slot and are not normalized back to canonical form, so signed values keep an extra leading zero digit in their stored representation.",
+   "observable_effect": "Converting -1 now produces a value that formats as -01 instead of -1, and the reported digit count is one too large for negative inputs.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -81,6 +81,9 @@\n         result.is_negative = false;\n     }\n     result.size = 1;\n+    if (result.is_negative) {\n+        result.size++;\n+    }\n     int64_t m = n;\n     while (m > 0) {\n         m /= 10;\n"
+  },
+  {
+   "id": "m72",
+   "function": "bigint_from_string",
+   "reachable_via": "from_str",
+   "fault_class": "boundary",
+   "semantic_change": "The parser treats the final character of any multi-digit decimal string as if it were not part of the number, so the stored magnitude is truncated by one digit.",
+   "observable_effect": "Parsing \"1234\" now yields the value 123 instead of 1234, while one-digit inputs are unchanged.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -125,6 +125,9 @@\n \n     // Determine the size of the number\n     result.size = strlen(n);\n+    if (result.size > 1) {\n+        result.size--;\n+    }\n \n     // Allocate memory for the digits\n     result.digits = malloc(result.size * sizeof(int64_t));\n"
+  },
+  {
+   "id": "m73",
+   "function": "bigint_copy",
+   "reachable_via": "copy",
+   "fault_class": "memory_bound",
+   "semantic_change": "A copied bigint now gets an extra zero digit appended to the end of its stored decimal expansion, so the copy represents ten times the original value.",
+   "observable_effect": "Copying 12 now produces a value that prints and converts back as 120, not 12.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -141,9 +141,10 @@\n bigint bigint_copy(bigint n) {\n     bigint result;\n     result.is_negative = n.is_negative;\n-    result.size = n.size;\n+    result.size = n.size + 1;\n     result.digits = malloc(result.size * sizeof(int64_t));\n-    memcpy(result.digits, n.digits, result.size * sizeof(int64_t));\n+    memcpy(result.digits, n.digits, n.size * sizeof(int64_t));\n+    result.digits[result.size - 1] = 0;\n     return result;\n }\n \n"
+  },
+  {
+   "id": "m74",
+   "function": "bigint_print",
+   "reachable_via": "print",
+   "fault_class": "ordering",
+   "semantic_change": "The printer now inserts a zero between adjacent stored digits, as if each digit already occupied a full decimal place in the text output.",
+   "observable_effect": "A value like 123 prints as 10203 instead of 123.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -157,6 +157,9 @@\n     for (size_t i = 0; i < n.size; i++) {\n         assert(n.digits[i] >= 0 && n.digits[i] <= 9);\n         printf(\"%lld\", n.digits[i]);\n+        if (i + 1 < n.size) {\n+            printf(\"0\");\n+        }\n     }\n }\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "bigint_is_64_bit",
+   "reachable_via": "is_64_bit",
+   "fault_class": "boundary",
+   "semantic_change": "The 64-bit fast-path predicate now accepts ten-digit magnitudes as well as shorter ones, instead of treating ten digits as the conservative cutoff that must still fall back to big-integer logic.",
+   "observable_effect": "Values with exactly ten decimal digits start using the machine-word arithmetic path, which changes later results for operations such as multiplication and division.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -32,22 +32,10 @@\n void bigint_print(bigint n);\n \n bool bigint_is_64_bit(bigint n) {\n-    if (n.is_negative) {\n-        if (n.size > 10) {\n-            return false;\n-        }\n-        if (n.size < 10) {\n-            return true;\n-        }\n-    } else {\n-        if (n.size > 10) {\n-            return false;\n-        }\n-        if (n.size < 10) {\n-            return true;\n-        }\n-    }\n-    return false;\n+    if (n.size > 10) {\n+        return false;\n+    }\n+    return true;\n }\n \n void bigint_remove_leading_zeros(bigint *n) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "bigint_remove_leading_zeros",
+   "reachable_via": "remove_leading_zeros",
+   "fault_class": "boundary",
+   "semantic_change": "Runs of leading zeros are now trimmed in a parity-dependent way, so an odd-length prefix leaves one zero behind while an even-length prefix is removed completely.",
+   "observable_effect": "A value such as 00012 can remain one digit longer than expected, while 0012 is normalized differently.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -66,6 +66,9 @@\n             n->size = 1;\n             n->digits[0] = 0;\n             return;\n+        }\n+        if (leading_zeros % 2 == 1) {\n+            leading_zeros--;\n         }\n         n->size -= leading_zeros;\n         memmove(n->digits, n->digits + leading_zeros, n->size * sizeof(int64_t));\n"
+  },
+  {
+   "id": "m77",
+   "function": "bigint_to_int",
+   "reachable_via": "to_int",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each stored digit is now interpreted as occupying two decimal places when converting back to a machine integer, so positional weight is doubled at every step.",
+   "observable_effect": "A bigint representing 12 converts back to 102 rather than 12.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -99,7 +99,7 @@\n int64_t bigint_to_int(bigint n) {\n     int64_t result = 0;\n     for (size_t i = 0; i < n.size; i++) {\n-        result *= 10;\n+        result *= 100;\n         result += n.digits[i];\n     }\n     if (n.is_negative) {\n"
+  },
+  {
+   "id": "m78",
+   "function": "bigint_gt",
+   "reachable_via": "gt",
+   "fault_class": "condition",
+   "semantic_change": "Greater-than now depends only on the number of digits and the sign of unequal-length inputs; values with the same length are never ordered by their actual digit contents.",
+   "observable_effect": "12 is no longer greater than 11, and 99 is no longer greater than 10, because same-length magnitudes all compare equal.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -169,14 +169,6 @@\n     }\n     if (a.size < b.size) {\n         return a.is_negative;\n-    }\n-    for (size_t i = 0; i < a.size; i++) {\n-        if (a.digits[i] > b.digits[i]) {\n-            return !a.is_negative;\n-        }\n-        if (a.digits[i] < b.digits[i]) {\n-            return a.is_negative;\n-        }\n     }\n     return false;\n }\n"
+  },
+  {
+   "id": "m79",
+   "function": "bigint_eqzero",
+   "reachable_via": "is_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "Any canonical one-digit bigint is now treated as zero, regardless of the actual digit stored in that single slot.",
+   "observable_effect": "Values such as 5 compare equal to zero after normalization, so zero tests incorrectly accept every single-digit number.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -200,7 +200,7 @@\n \n bool bigint_eqzero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n-    if (n.size == 1 && n.digits[0] == 0) {\n+    if (n.size == 1) {\n         return true;\n     }\n     return false;\n"
+  },
+  {
+   "id": "m80",
+   "function": "bigint_ltzero",
+   "reachable_via": "lt_zero",
+   "fault_class": "condition",
+   "semantic_change": "Negativity is now inferred from having more than one stored digit, instead of from the sign bit on the value.",
+   "observable_effect": "Any multi-digit positive number is reported as negative, while one-digit negatives are no longer seen as less than zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -211,7 +211,7 @@\n     if (n.size == 1 && n.digits[0] == 0) {\n         return false;\n     }\n-    return n.is_negative;\n+    return n.size > 1;\n }\n bool bigint_gtzero(bigint n) {\n     bigint_remove_leading_zeros(&n);\n"
+  },
+  {
+   "id": "m81",
+   "function": "bigint_gtzero",
+   "reachable_via": "gt_zero",
+   "fault_class": "edge_case",
+   "semantic_change": "Positive values are now recognized only when they fit in a single stored digit, so every multi-digit nonnegative number is rejected as not greater than zero.",
+   "observable_effect": "10 and 123 both report as not positive even though they are greater than zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -218,7 +218,7 @@\n     if (n.size == 1 && n.digits[0] == 0) {\n         return false;\n     }\n-    return !n.is_negative;\n+    return n.size == 1 && !n.is_negative;\n }\n \n bool bigint_lezero(bigint n) {\n"
+  },
+  {
+   "id": "m82",
+   "function": "bigint_lezero",
+   "reachable_via": "lezero",
+   "fault_class": "condition",
+   "semantic_change": "The less-or-equal-to-zero test now also accepts any multi-digit number, regardless of sign, as if having several digits implied non-positivity.",
+   "observable_effect": "Positive values like 42 start passing the <= 0 check even though they are clearly greater than zero.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -226,7 +226,7 @@\n     if (n.size == 1 && n.digits[0] == 0) {\n         return true;\n     }\n-    return n.is_negative;\n+    return n.is_negative || n.size > 1;\n }\n \n bool bigint_gezero(bigint n) {\n"
+  },
+  {
+   "id": "m83",
+   "function": "bigint_gezero",
+   "reachable_via": "gezero",
+   "fault_class": "condition",
+   "semantic_change": "The greater-or-equal-to-zero test now accepts only canonical zero and single-digit positive numbers, rejecting every multi-digit nonnegative value.",
+   "observable_effect": "100 is no longer considered nonnegative even though it should be.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -234,7 +234,7 @@\n     if (n.size == 1 && n.digits[0] == 0) {\n         return true;\n     }\n-    return !n.is_negative;\n+    return n.size == 1 && !n.is_negative;\n }\n \n bigint bigint_abs(bigint n) {\n"
+  },
+  {
+   "id": "m84",
+   "function": "bigint_abs",
+   "reachable_via": "abs",
+   "fault_class": "condition",
+   "semantic_change": "Absolute value now clears the sign only for multi-digit numbers, leaving one-digit negatives negative.",
+   "observable_effect": "abs(-7) still behaves like -7, while abs(-12) is normalized correctly.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -238,7 +238,9 @@\n }\n \n bigint bigint_abs(bigint n) {\n-    n.is_negative = false;\n+    if (n.size > 1) {\n+        n.is_negative = false;\n+    }\n     return n;\n }\n \n"
+  },
+  {
+   "id": "m85",
+   "function": "bigint_ge",
+   "reachable_via": "ge",
+   "fault_class": "condition",
+   "semantic_change": "Greater-or-equal has been reduced to equality only, so strictly larger values no longer satisfy the relation.",
+   "observable_effect": "5 ge 3 becomes false even though 5 should compare at least as large as 3.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -243,7 +243,7 @@\n }\n \n bool bigint_ge(bigint a, bigint b) {\n-    return bigint_gt(a, b) || bigint_eq(a, b);\n+    return bigint_eq(a, b);\n }\n \n bool bigint_lt(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m86",
+   "function": "bigint_lt",
+   "reachable_via": "lt",
+   "fault_class": "condition",
+   "semantic_change": "Less-than now behaves like greater-than, so the direction of the comparison is reversed.",
+   "observable_effect": "3 lt 5 becomes false and 5 lt 3 becomes true.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -247,7 +247,7 @@\n }\n \n bool bigint_lt(bigint a, bigint b) {\n-    return !bigint_ge(a, b);\n+    return bigint_gt(a, b);\n }\n \n bool bigint_le(bigint a, bigint b) {\n"
+  },
+  {
+   "id": "m87",
+   "function": "bigint_le",
+   "reachable_via": "le",
+   "fault_class": "condition",
+   "semantic_change": "Less-or-equal is now treated as greater-or-equal, so it accepts values on the wrong side of the order relation.",
+   "observable_effect": "5 le 3 becomes true while 3 le 5 becomes false.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -251,7 +251,7 @@\n }\n \n bool bigint_le(bigint a, bigint b) {\n-    return !bigint_gt(a, b);\n+    return bigint_gt(a, b) || bigint_eq(a, b);\n }\n \n \n"
+  },
+  {
+   "id": "m88",
+   "function": "bigint_add",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "The carry is reset at the start of every digit step, so a carry produced by one decimal place is never propagated into the next place.",
+   "observable_effect": "Adding 95 and 7 now yields 92 instead of 102, because the carry out of the ones place is lost before the tens place is processed.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -349,6 +349,7 @@\n     // Add the digits\n     int64_t carry = 0;\n     for (size_t i = 0; i < result.size; i++) {\n+        carry = 0;\n         int64_t sum = carry;\n         if (i < a.size) {\n             sum += a.digits[a.size - i - 1];\n"
+  },
+  {
+   "id": "m89",
+   "function": "bigint_sub",
+   "reachable_via": "sub",
+   "fault_class": "condition",
+   "semantic_change": "The subtraction result is marked negative using only the operand lengths, so same-length inputs are always treated as if their ordering were determined by value elsewhere.",
+   "observable_effect": "Subtracting 12 from 13 now yields a positive magnitude with the wrong sign, because both numbers have the same digit count.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -289,7 +289,7 @@\n     result.size = a.size > b.size ? a.size : b.size;\n     result.digits = malloc(result.size * sizeof(int64_t));\n     \n-    bool is_negative = bigint_lt(a, b);\n+    bool is_negative = a.size < b.size;\n \n \n     // Subtract the digits\n"
+  },
+  {
+   "id": "m90",
+   "function": "bigint_inc",
+   "reachable_via": "inc",
+   "fault_class": "state_update",
+   "semantic_change": "Increment now uses a negative unit step for negative inputs, so it moves negative values farther from zero instead of toward zero.",
+   "observable_effect": "Incrementing -3 now returns -4 rather than -2, while positive numbers still behave normally.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -377,6 +377,9 @@\n \n bigint bigint_inc(bigint *n) {\n     bigint one = bigint_from_string(\"1\"), tmp;\n+    if (n->is_negative) {\n+        one.is_negative = true;\n+    }\n     tmp = *n;\n     *n = bigint_add(*n, one);\n     bigint_delete(tmp);\n"
+  },
+  {
+   "id": "m91",
+   "function": "bigint_dec",
+   "reachable_via": "dec",
+   "fault_class": "state_update",
+   "semantic_change": "Decrement now uses a negative unit step for negative inputs, so negative values move toward zero instead of becoming more negative.",
+   "observable_effect": "Decrementing -3 now returns -2 rather than -4, while positive numbers still subtract one.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -386,6 +386,9 @@\n \n bigint bigint_dec(bigint *n) {\n     bigint one = bigint_from_string(\"1\"), tmp;\n+    if (n->is_negative) {\n+        one.is_negative = true;\n+    }\n     tmp = *n;\n     *n = bigint_sub(*n, one);\n     bigint_delete(tmp);\n"
+  },
+  {
+   "id": "m92",
+   "function": "bigint_mul",
+   "reachable_via": "mul",
+   "fault_class": "condition",
+   "semantic_change": "The machine-word fast path now runs when either operand looks small enough, rather than only when both do, so mixed-size products are forced through integer arithmetic.",
+   "observable_effect": "Multiplying a very large bigint by a small one starts using the fast path and can overflow or otherwise compute the wrong product.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -394,7 +394,7 @@\n }\n \n bigint bigint_mul(bigint a, bigint b) {\n-    if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n+    if (bigint_is_64_bit(a) || bigint_is_64_bit(b)) {\n         return bigint_from_int(bigint_to_int(a) * bigint_to_int(b));\n     }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "bigint_divmod",
+   "reachable_via": "divmod",
+   "fault_class": "state_update",
+   "semantic_change": "The sign of the quotient and remainder now depends only on the numerator, so a negative denominator no longer flips the result.",
+   "observable_effect": "6 divided by -2 now returns a positive quotient instead of a negative one.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -450,7 +450,7 @@\n \n     bigint quotient = bigint_from_string(\"0\");\n     \n-    bool negative = numerator.is_negative != denominator.is_negative;\n+    bool negative = numerator.is_negative;\n     numerator.is_negative = false;\n     denominator.is_negative = false;\n     \n"
+  },
+  {
+   "id": "m94",
+   "function": "bigint_div",
+   "reachable_via": "div",
+   "fault_class": "boundary",
+   "semantic_change": "The small-number division path rounds non-exact results upward instead of truncating toward zero, so it returns the ceiling for positive inputs.",
+   "observable_effect": "7 divided by 3 now returns 3 instead of 2.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -492,7 +492,12 @@\n \n bigint bigint_div(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n-        return bigint_from_int(bigint_to_int(a) / bigint_to_int(b));\n+        int64_t quotient = bigint_to_int(a) / bigint_to_int(b);\n+        int64_t rem = bigint_to_int(a) % bigint_to_int(b);\n+        if (rem != 0) {\n+            quotient++;\n+        }\n+        return bigint_from_int(quotient);\n     }\n \n     bigint remainder;\n"
+  },
+  {
+   "id": "m95",
+   "function": "bigint_mod",
+   "reachable_via": "mod",
+   "fault_class": "return_value",
+   "semantic_change": "The remainder now follows the divisor's sign instead of the dividend's sign, so negative divisors produce negative remainders even when the dividend is positive.",
+   "observable_effect": "7 mod -3 now yields -1 instead of 1.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -504,7 +504,11 @@\n bigint bigint_mod(bigint a, bigint b) {\n     if (bigint_is_64_bit(a) && bigint_is_64_bit(b)) {\n         bigint result = bigint_from_int(bigint_to_int(a) % bigint_to_int(b));\n-        // printf(\"Computing %lld %% %lld = %lld\\n\", bigint_to_int(a), bigint_to_int(b), bigint_to_int(result));\n+        if (bigint_to_int(b) < 0 && !bigint_eqzero(result)) {\n+            result.is_negative = true;\n+        } else {\n+            result.is_negative = false;\n+        }\n         return result;\n     }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "bigint_pow",
+   "reachable_via": "pow",
+   "fault_class": "boundary",
+   "semantic_change": "Repeated-multiplication exponentiation now starts from the base and then performs one multiplication fewer than before, so positive exponents compute base^(exponent-1).",
+   "observable_effect": "pow(2, 3) now returns 4 instead of 8, while exponent zero still returns 1.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -523,7 +523,9 @@\n     if (bigint_eqzero(b)) {\n         return result;\n     }\n+    result = bigint_copy(a);\n     b = bigint_copy(b);\n+    bigint_dec(&b);\n     while (!bigint_eqzero(b)) {\n         tmp = result;\n         result = bigint_mul(result, a);\n"
+  },
+  {
+   "id": "m97",
+   "function": "bigint_fast_pow",
+   "reachable_via": "fast_pow",
+   "fault_class": "ordering",
+   "semantic_change": "The final odd-bit correction multiplies by the remaining exponent residue instead of by the base, so the last stage of the exponentiation uses the wrong factor.",
+   "observable_effect": "Inputs whose exponent leaves a nonzero odd remainder after the halving loop now produce a different modular power than expected.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -609,7 +609,7 @@\n \n     if (bigint_is_odd(b_save)) {\n         tmp1 = result;\n-        tmp2 = bigint_mul(result, a);\n+        tmp2 = bigint_mul(result, b_save);\n         result = bigint_mod(tmp2, m);\n         bigint_delete(tmp1);\n         bigint_delete(tmp2);\n"
+  },
+  {
+   "id": "m98",
+   "function": "bigint_modinv",
+   "reachable_via": "modinv",
+   "fault_class": "return_value",
+   "semantic_change": "A successful inverse is now reduced modulo the final gcd value instead of the original modulus, so the returned inverse collapses to the wrong residue class.",
+   "observable_effect": "Even when an inverse exists, the function returns 0 instead of the expected modular inverse.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -701,7 +701,7 @@\n     }\n \n     if (bigint_eq(m, one)) {\n-        bigint result = bigint_mod(y, m0);\n+        bigint result = bigint_mod(y, m);\n         if (bigint_ltzero(result)) {\n             tmp1 = result;\n             result = bigint_add(result, m0);\n"
+  },
+  {
+   "id": "m99",
+   "function": "bigint_sqrt",
+   "reachable_via": "sqrt",
+   "fault_class": "boundary",
+   "semantic_change": "The search now returns the upper bound left after the loop instead of the lower bound that holds the floor square root, so non-squares round up instead of down.",
+   "observable_effect": "sqrt(8) now returns 3 instead of 2.",
+   "diff": "--- a/src/bigint.h\n+++ b/src/bigint.h\n@@ -758,9 +758,9 @@\n     bigint_delete(one);\n     bigint_delete(two);\n     bigint_delete(mid);\n-    bigint_delete(high);\n-\n-    return low;\n+    bigint_delete(low);\n+\n+    return high;\n }\n \n bool bigint_is_even(bigint n) {\n"
+  }
+ ]
+}

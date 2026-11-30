@@ -1,0 +1,1051 @@
+{
+ "project": "cset",
+ "baseline": "cset",
+ "cbench": "cset",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "cset__resize",
+   "reachable_via": "add",
+   "fault_class": "stale_state",
+   "semantic_change": "When the table grows and every live entry is re-inserted into the new bucket array, the cached element count is no longer cleared beforehand. Because the re-insertion path increments the count for each entry it stores, the count after a growth equals the old count plus the number of live entries, i.e. roughly double the true number of elements. Every later query of the set's size returns this inflated number, and because the load factor is computed from it, subsequent growths are triggered far too early, so the reported capacity also diverges.",
+   "observable_effect": "After enough insertions to trigger the first growth, the reported size is about twice the number of distinct elements actually stored (e.g. 5 instead of 3), and the capacity doubles after almost every subsequent insert. Membership queries still answer correctly, so only size/capacity reveal it.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -451,8 +451,7 @@\n          i < cset_vector__cap(cset__vector_temp_buckets_ref(cset)); i++) {     \\\n       ((cset_vector__index(cset__vector_temp_buckets_ref(cset), i))->pi) = 0;  \\\n     }                                                                          \\\n-    /* reset the size of cset */                                               \\\n-    cset__set_size(cset, 0);                                                   \\\n+    /* the rehash preserves the element count */                               \\\n     size_t current_index = 0;                                                  \\\n     for (;;) {                                                                 \\\n       if (current_index >= current_cap) {                                      \\\n"
+  },
+  {
+   "id": "m02",
+   "function": "cset__union",
+   "reachable_via": "union",
+   "fault_class": "memory_bound",
+   "semantic_change": "The two bucket scans performed by the union operation treat the capacity as the index of the last valid bucket instead of as the number of buckets, so each scan visits one slot beyond the end of the bucket array of the set it is walking. That extra slot is not part of the table: its occupancy marker and element are whatever memory follows the array. If that marker happens to look like a live entry, a garbage element is inserted into the result set; if it looks free, nothing happens.",
+   "observable_effect": "Union may produce a result set containing an extra bogus element (and a size one larger than the true union) and, in a bounds-checked implementation, reads one element past the end of each source set's bucket storage.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -553,7 +553,7 @@\n \n #define cset__union(cset_res, cset_a, cset_b)                                  \\\n   do {                                                                         \\\n-    for (size_t i = 0; i < cset__cap(cset_a); i++) {                           \\\n+    for (size_t i = 0; i <= cset__cap(cset_a); i++) {                          \\\n       int pi = cset__value_pi(                                                 \\\n           cset_vector__index((cset__vector_buckets_ref(cset_a)), i));          \\\n       if (pi == 0 || pi == -1) {                                               \\\n@@ -562,7 +562,7 @@\n       cset__add(cset_res, cset__value_elem((cset_vector__index(                \\\n                               cset__vector_buckets_ref(cset_a), i))));         \\\n     }                                                                          \\\n-    for (size_t i = 0; i < cset__cap(cset_b); i++) {                           \\\n+    for (size_t i = 0; i <= cset__cap(cset_b); i++) {                          \\\n       int pi = cset__value_pi(                                                 \\\n           cset_vector__index((cset__vector_buckets_ref(cset_b)), i));          \\\n       if (pi == 0 || pi == -1) {                                               \\\n"
+  },
+  {
+   "id": "m03",
+   "function": "cset_vector__grow",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The bucket storage is allocated with room for one element fewer than the capacity that is then recorded on the container. Producer and consumer disagree: the allocation treats the requested capacity as an exclusive last index, while every user of the container treats the recorded capacity as the count of usable slots and indexes from 0 up to capacity-1. The final bucket therefore lives outside the allocated block, and it is written during table initialisation and used as a normal probe slot.",
+   "observable_effect": "Creating a set (or growing one) leaves the highest-numbered bucket outside the backing storage; touching it \u2014 which initialisation and ordinary probing both do \u2014 is an out-of-bounds access (a panic or corrupted neighbouring memory) even though the reported capacity is unchanged.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -672,7 +672,7 @@\n #define cset_vector__grow(tv, ncap)                                            \\\n   do {                                                                         \\\n     size_t cap = ((tv)->cap);                                                  \\\n-    void *mem = malloc(sizeof(*((tv)->e)) * ncap);                             \\\n+    void *mem = malloc(sizeof(*((tv)->e)) * (ncap - 1));                       \\\n     memcpy(mem, ((tv)->e), sizeof(*((tv)->e)) * cap);                          \\\n     free((tv)->e);                                                             \\\n     ((tv)->e) = mem;                                                           \\\n"
+  },
+  {
+   "id": "m04",
+   "function": "cset__add",
+   "reachable_via": "add",
+   "fault_class": "ordering",
+   "semantic_change": "Insertion now stores the element first and only afterwards checks whether the load factor has reached the maximum, growing the table after the fact instead of before. The element is therefore always placed into the old (smaller) table, and growth happens one insertion later than it should \u2014 and the load factor tested is the one including the just-added element rather than the one preceding it.",
+   "observable_effect": "The capacity reported after a sequence of insertions differs: with an initial capacity of 2 and a 0.7 maximum load factor, capacity becomes 4 after the second insert instead of after the third, and the table momentarily holds elements at a load factor above the configured maximum. Membership and size results are unchanged.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -405,14 +405,14 @@\n \n #define cset__add(cset, value)                                                 \\\n   do {                                                                         \\\n+    ((cset)->v) = value;                                                       \\\n+    cset__add_((cset), &((cset)->v), cset__vector_buckets_ref(cset),           \\\n+               ((cset)->v));                                                   \\\n     double current_load_factor =                                               \\\n         ((double)(cset__size(cset)) / (cset__cap(cset)));                      \\\n     if (current_load_factor >= cset__max_load_factor(cset)) {                  \\\n       cset__resize(cset, (cset__cap(cset) * 2));                               \\\n     }                                                                          \\\n-    ((cset)->v) = value;                                                       \\\n-    cset__add_((cset), &((cset)->v), cset__vector_buckets_ref(cset),           \\\n-               ((cset)->v));                                                   \\\n   } while (0)\n \n #define cset__add_(cset, ref, vector_ref, value)                               \\\n"
+  },
+  {
+   "id": "m05",
+   "function": "cset__add_",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The element count is incremented on every insertion attempt, including attempts that find the value already present and therefore store nothing. The set still holds each value once, but the count no longer equals the number of stored elements once a duplicate has been offered.",
+   "observable_effect": "Inserting the same value twice reports size 2 while only one bucket is occupied; iteration stops after the true number of elements only by accident, and the inflated count makes the table grow earlier than it should.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -439,8 +439,8 @@\n     if (!found) {                                                              \\\n       ((cset_vector__index(vector_ref, index))->elem) = value;                 \\\n       ((cset_vector__index(vector_ref, index))->pi) = iteration;               \\\n-      cset__set_size(cset, (cset__size(cset)) + 1);                            \\\n-    }                                                                          \\\n+    }                                                                          \\\n+    cset__set_size(cset, (cset__size(cset)) + 1);                              \\\n   } while (0)\n \n #define cset__resize(cset, cap)                                                \\\n"
+  },
+  {
+   "id": "m06",
+   "function": "cset__remove_",
+   "reachable_via": "remove",
+   "fault_class": "invariant",
+   "semantic_change": "Removal marks the freed bucket as never-used (empty) instead of as deleted (tombstone). Lookups stop probing at the first empty bucket, so any element whose probe sequence passed through the removed slot before reaching its own becomes invisible: it is still stored, but membership queries report it absent, and a later insertion of the same value creates a second copy in a different slot.",
+   "observable_effect": "After removing one element, another element that collided with it can no longer be found by contains (and disappears from difference/intersect/is_disjoint results), while iteration and size still show it; re-adding that value increases the size and leaves two copies in the table.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -502,7 +502,7 @@\n       }                                                                        \\\n     }                                                                          \\\n     if (found) {                                                               \\\n-      ((cset_vector__index(vector_ref, index))->pi) = -1;                      \\\n+      ((cset_vector__index(vector_ref, index))->pi) = 0;                       \\\n       cset__set_size(cset, (cset__size(cset)) - 1);                            \\\n     }                                                                          \\\n   } while (0)\n"
+  },
+  {
+   "id": "m07",
+   "function": "cset_iterator__next",
+   "reachable_via": "iter",
+   "fault_class": "edge_case",
+   "semantic_change": "Iteration skips only buckets that were never used and treats deleted (tombstoned) buckets as live entries, yielding the element still lying in them. Since iteration ends once it has produced as many items as the reported size, each yielded deleted element displaces a real one at the tail of the table.",
+   "observable_effect": "After removing an element and iterating, the iterator hands back the removed value as if it were a member, and one genuinely present element (the one that would have come last) is never visited; the number of items produced is still the set's size.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -637,7 +637,7 @@\n       int pi = cset__value_pi(                                                 \\\n           cset_vector__index((cset__vector_buckets_ref(((iterator)->c))),      \\\n                              (iterator)->current_index));                      \\\n-      if (pi == 0 || pi == -1) {                                               \\\n+      if (pi == 0) {                                                           \\\n         ((iterator)->current_index)++;                                         \\\n         continue;                                                              \\\n       }                                                                        \\\n"
+  },
+  {
+   "id": "m08",
+   "function": "XXH64_finalize",
+   "reachable_via": "xxh64_finalize",
+   "fault_class": "boundary",
+   "semantic_change": "The tail-processing stage of the 64-bit hash consumes full 8-byte words only while strictly more than 8 bytes remain, instead of while at least 8 remain. A remainder of exactly 8 bytes is therefore no longer mixed as one 64-bit word but is instead fed through the 4-byte stage followed by four single-byte steps, which mixes the same bytes with different constants and rotations.",
+   "observable_effect": "For any input whose length modulo 32 is exactly 8 \u2014 including every 8-byte key, i.e. all 64-bit values hashed by the set \u2014 the returned hash differs from the reference xxHash64 value; all other lengths are unaffected.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -124,7 +124,7 @@\n \n static xxh_u64 XXH64_finalize(xxh_u64 h64, const xxh_u8 *ptr, size_t len) {\n   len &= 31;\n-  while (len >= 8) {\n+  while (len > 8) {\n     xxh_u64 const k1 = XXH64_round(0, XXH_get64bits(ptr));\n     ptr += 8;\n     h64 ^= k1;\n"
+  },
+  {
+   "id": "m09",
+   "function": "XXH64_avalanche",
+   "reachable_via": "xxh64_avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first xor-shift step of the hash finalisation shifts the accumulator right by 31 bits instead of 33 before xoring it into itself, changing the avalanche mixing and hence every hash value the function produces.",
+   "observable_effect": "The avalanche function, and everything built on it (the 64-bit hash of any input, both hash callbacks, and consequently the bucket layout of the set), returns values different from the reference implementation.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -114,7 +114,7 @@\n }\n \n static xxh_u64 XXH64_avalanche(xxh_u64 h64) {\n-  h64 ^= h64 >> 33;\n+  h64 ^= h64 >> 31;\n   h64 *= XXH_PRIME64_2;\n   h64 ^= h64 >> 29;\n   h64 *= XXH_PRIME64_3;\n"
+  },
+  {
+   "id": "m10",
+   "function": "cset__difference",
+   "reachable_via": "difference",
+   "fault_class": "condition",
+   "semantic_change": "The set difference operation keeps the elements of the first set that ARE also members of the second set instead of those that are not, so it computes the intersection rather than the difference.",
+   "observable_effect": "difference(a, b) returns the elements common to a and b; it is empty whenever the two sets are disjoint and returns all of a when a is a subset of b.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -607,7 +607,7 @@\n                      cset__value_elem((cset_vector__index(                     \\\n                          cset__vector_buckets_ref(cset_a), i))),               \\\n                      (&cset__contains_));                                      \\\n-      if (!cset__contains_) {                                                  \\\n+      if (cset__contains_) {                                                   \\\n         cset__add((result), cset__value_elem((cset_vector__index(              \\\n                                 cset__vector_buckets_ref(cset_a), i))));       \\\n       }                                                                        \\\n"
+  },
+  {
+   "id": "m100",
+   "function": "cset__contains",
+   "reachable_via": "contains",
+   "fault_class": "stale_state",
+   "semantic_change": "The membership probe now runs before the query value is written into the cached scratch field, so it searches for the previous query instead of the current one.",
+   "observable_effect": "A second contains call can answer for the earlier value rather than the new one, even though the caller asked about a different element.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -386,8 +386,8 @@\n \n #define cset__contains(cset, value, flag)                                      \\\n   do {                                                                         \\\n+    cset__contains_(cset, (&((cset)->v)), ((cset)->v), flag);                  \\\n     ((cset)->v) = value;                                                       \\\n-    cset__contains_(cset, (&((cset)->v)), ((cset)->v), flag);                  \\\n   } while (0)\n \n #define cset__h2hash(cset, ref, value)                                         \\\n"
+  },
+  {
+   "id": "m101",
+   "function": "cset__h1hash",
+   "reachable_via": "add, contains, remove",
+   "fault_class": "arithmetic",
+   "semantic_change": "The primary probe hash is computed with a seed one step away from the set's actual seed.",
+   "observable_effect": "Insertions and lookups follow a different probe sequence, so the same element may be placed or found in a different bucket pattern.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -398,7 +398,7 @@\n #define cset__h1hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n       ? ((((cset)->customhasher))(ref, cset__hash1_callback))                  \\\n-      : (XXH64((ref), sizeof(value), (cset__seed(cset))))\n+      : (XXH64((ref), sizeof(value), (cset__seed(cset) + 1)))\n \n #define cset__double_hash_index(ha1, ha2, i, cap)                              \\\n   (((ha1) + ((i) * (ha2))) % cap)\n"
+  },
+  {
+   "id": "m104",
+   "function": "cset__hash1_callback",
+   "reachable_via": "cset_hash1_callback",
+   "fault_class": "spec_misread",
+   "semantic_change": "The primary hash callback now uses the alternate xxh64 backend instead of the standard one, so it produces a different 64-bit result for any input where the two backends disagree.",
+   "observable_effect": "Calling the public primary-hash callback on the same byte sequence yields a different value, and any probing logic that relies on that callback follows a different slot sequence.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -345,7 +345,7 @@\n             (ref), sizeof(value))\n \n static cset__u64 cset__hash1_callback(void *memptr, size_t size) {\n-  return XXH64(memptr, size, cset__DEFAULT_SEED);\n+  return XXH64_h(memptr, size, cset__DEFAULT_SEED);\n }\n \n static cset__u64 cset__hash2_callback(void *memptr, size_t size) {\n"
+  },
+  {
+   "id": "m105",
+   "function": "cset__hash2_callback",
+   "reachable_via": "cset_hash2_callback",
+   "fault_class": "return_value",
+   "semantic_change": "The secondary hash callback is computed from a seed offset by one, so it no longer matches the seed convention used elsewhere in the set logic.",
+   "observable_effect": "The public secondary-hash callback returns a different value for the same bytes, which changes the probe step used by set operations that rely on the secondary hash.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -349,7 +349,7 @@\n }\n \n static cset__u64 cset__hash2_callback(void *memptr, size_t size) {\n-  return ((XXH64_h(memptr, size, cset__DEFAULT_SEED)) | 1);\n+  return ((XXH64_h(memptr, size, (cset__DEFAULT_SEED + 1))) | 1);\n }\n \n #define cset__contains_(cset, ref, value, flag)                                \\\n"
+  },
+  {
+   "id": "m106",
+   "function": "cset__bytes_compare",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "The default bytewise equality test now treats lexicographically smaller byte sequences as matches instead of requiring exact equality.",
+   "observable_effect": "Membership tests and removals using the default comparator can report a match for unequal values whenever the stored bytes compare less than the query bytes.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -286,7 +286,7 @@\n typedef uint8_t cset__u8;\n typedef uint64_t cset__u64;\n \n-#define cset__bytes_compare(self, other, size) (memcmp(self, other, size) == 0)\n+#define cset__bytes_compare(self, other, size) (memcmp(self, other, size) < 0)\n \n #define Cset(cset_type_)                                                       \\\n   cset__Value(cset_type_) cset_value_##cset_type_;                             \\\n"
+  },
+  {
+   "id": "m107",
+   "function": "cset__empty",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "The occupancy test is inverted, so buckets that were never used are now treated as occupied and live buckets are treated as empty.",
+   "observable_effect": "Insertions and lookups stop behaving normally on the first unused slot, causing failed insertions and false negatives for membership queries.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -327,7 +327,7 @@\n   } while (0)\n \n #define cset__empty(vector_ref, index)                                         \\\n-  (((cset_vector__index(vector_ref, index))->pi) == 0)\n+  (((cset_vector__index(vector_ref, index))->pi) != 0)\n \n #define cset__tombstone(vector_ref, index)                                     \\\n   (((cset_vector__index(vector_ref, index))->pi) == -1)\n"
+  },
+  {
+   "id": "m108",
+   "function": "cset__tombstone",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "Deleted-slot detection now fires on never-used buckets instead of on tombstones, so the two sentinel meanings are confused.",
+   "observable_effect": "After a removal, probing no longer recognizes the deleted slot as reusable; instead it treats empty buckets as deleted and alters how insertion and lookup traverse the table.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -330,7 +330,7 @@\n   (((cset_vector__index(vector_ref, index))->pi) == 0)\n \n #define cset__tombstone(vector_ref, index)                                     \\\n-  (((cset_vector__index(vector_ref, index))->pi) == -1)\n+  (((cset_vector__index(vector_ref, index))->pi) == 0)\n \n #define cset__index(cset, index)                                               \\\n   &(((cset_vector__index(cset__vector_buckets_ref(cset), index))->elem))\n"
+  },
+  {
+   "id": "m109",
+   "function": "cset__matches",
+   "reachable_via": "set_comparator",
+   "fault_class": "spec_misread",
+   "semantic_change": "The per-set comparator hook is ignored, so all equality checks always fall back to raw byte comparison.",
+   "observable_effect": "Installing a custom comparator no longer changes membership, insertion, or removal behavior; values that should compare equal under the custom rule are treated as different.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -336,13 +336,9 @@\n   &(((cset_vector__index(cset__vector_buckets_ref(cset), index))->elem))\n \n #define cset__matches(cset, vector_ref, ref, value, index)                     \\\n-  ((cset)->compare)                                                            \\\n-      ? (((cset)->compare)(                                                    \\\n-            cset__value_elem_ref(cset_vector__index((vector_ref), (index))),   \\\n-            (ref)))                                                            \\\n-      : cset__bytes_compare(                                                   \\\n-            cset__value_elem_ref(cset_vector__index((vector_ref), (index))),   \\\n-            (ref), sizeof(value))\n+  cset__bytes_compare(                                                         \\\n+      cset__value_elem_ref(cset_vector__index((vector_ref), (index))),         \\\n+      (ref), sizeof(value))\n \n static cset__u64 cset__hash1_callback(void *memptr, size_t size) {\n   return XXH64(memptr, size, cset__DEFAULT_SEED);\n"
+  },
+  {
+   "id": "m11",
+   "function": "cset__intersect",
+   "reachable_via": "intersect",
+   "fault_class": "memory_bound",
+   "semantic_change": "The intersection operation walks the bucket array of the first set to find its live entries, but the walk is bounded by the set's element count instead of by the number of buckets. Because an open-addressed table always has more buckets than stored elements (the table grows to keep the load factor below the maximum), every element that happens to be stored in a bucket whose index is greater than or equal to the element count is never examined and therefore never considered for the result, even when it is present in the other set. The difference is visible whenever at least one shared element lives in a high-numbered bucket, which is the common case as soon as the table has been grown.",
+   "observable_effect": "intersect(a, b) returns a set that is missing some elements that belong in both a and b: its reported size is smaller than the true intersection size and contains() on the result returns false for the omitted shared elements. With small sets whose elements all happen to land in the low buckets the result can still be correct, so the loss is input-dependent.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -533,7 +533,7 @@\n \n #define cset__intersect(cset_res, cset_a, cset_b)                              \\\n   do {                                                                         \\\n-    for (size_t i = 0; i < cset__cap(cset_a); i++) {                           \\\n+    for (size_t i = 0; i < cset__size(cset_a); i++) {                          \\\n       int pi = cset__value_pi(                                                 \\\n           cset_vector__index((cset__vector_buckets_ref(cset_a)), i));          \\\n       if (pi == 0 || pi == -1) {                                               \\\n"
+  },
+  {
+   "id": "m110",
+   "function": "cset__contains_",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The membership probe now gives up after only half of the table has been examined instead of allowing a full probe sequence.",
+   "observable_effect": "Lookups can report that an inserted element is missing whenever it lies beyond the shortened search window or around a long collision chain.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -362,7 +362,7 @@\n     bool found = false;                                                        \\\n     for (;;) {                                                                 \\\n       /* break if we reach to the end */                                       \\\n-      if ((iteration - 1) >= cset__cap(cset)) {                                \\\n+      if ((iteration - 1) >= (cset__cap(cset) / 2)) {                          \\\n         break;                                                                 \\\n       }                                                                        \\\n       cset__u64 h2 = cset__h2hash(cset, ref, value);                           \\\n"
+  },
+  {
+   "id": "m111",
+   "function": "cset__h2hash",
+   "reachable_via": "contains",
+   "fault_class": "arithmetic",
+   "semantic_change": "The secondary hash is derived from a seed that is one step away from the set's actual seed, so the probe step no longer matches the rest of the table's hash logic.",
+   "observable_effect": "Insertions, lookups, and removals follow a different probe sequence and can miss values that would be found with the documented seed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -393,7 +393,7 @@\n #define cset__h2hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n       ? ((((cset)->customhasher))((ref), cset__hash2_callback))                \\\n-      : ((XXH64_h((ref), sizeof(value), cset__seed(cset))) | 1)\n+      : ((XXH64_h((ref), sizeof(value), (cset__seed(cset) + 1))) | 1)\n \n #define cset__h1hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n"
+  },
+  {
+   "id": "m112",
+   "function": "cset__add",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "The resize guard is inverted, so the table grows when it is at or below the load limit instead of when it is at or above it.",
+   "observable_effect": "A fresh or sparsely populated set resizes immediately on insertion, and later inserts can keep expanding the table even though there is still plenty of room.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -407,7 +407,7 @@\n   do {                                                                         \\\n     double current_load_factor =                                               \\\n         ((double)(cset__size(cset)) / (cset__cap(cset)));                      \\\n-    if (current_load_factor >= cset__max_load_factor(cset)) {                  \\\n+    if (current_load_factor <= cset__max_load_factor(cset)) {                  \\\n       cset__resize(cset, (cset__cap(cset) * 2));                               \\\n     }                                                                          \\\n     ((cset)->v) = value;                                                       \\\n"
+  },
+  {
+   "id": "m114",
+   "function": "cset__remove_",
+   "reachable_via": "remove",
+   "fault_class": "boundary",
+   "semantic_change": "The removal probe starts one step too far along the double-hash sequence, so the home bucket is skipped entirely.",
+   "observable_effect": "An element that sits in its primary bucket can no longer be removed, while values that happen to collide into later probe positions may still be found.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -487,7 +487,7 @@\n       if (((iteration)-1) >= cap)                                              \\\n         break;                                                                 \\\n       cset__u64 h2 = cset__h2hash(cset, ref, value);                           \\\n-      index = cset__double_hash_index(h1, h2, (iteration - 1), cap);           \\\n+      index = cset__double_hash_index(h1, h2, iteration, cap);                 \\\n       iteration++;                                                             \\\n       if (cset__tombstone(vector_ref, index)) {                                \\\n         continue;                                                              \\\n"
+  },
+  {
+   "id": "m115",
+   "function": "cset__clear",
+   "reachable_via": "clear",
+   "fault_class": "state_update",
+   "semantic_change": "Clearing the set rebuilds it with a one-bucket table instead of the documented starting capacity.",
+   "observable_effect": "After a clear, callers observe a different capacity and the next few insertions behave as though the container started much smaller than expected.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -518,7 +518,7 @@\n   do {                                                                         \\\n     cset__free(cset);                                                          \\\n     cset_vector__init_with_cap(cset__vector_buckets_ref(cset),                 \\\n-                               cset__INITIAL_CAP);                             \\\n+                               1);                                             \\\n     cset__set_size(cset, 0);                                                   \\\n                                                                                \\\n     if (CSET__FORCE_INITIALIZE) {                                              \\\n"
+  },
+  {
+   "id": "m116",
+   "function": "cset__intersect",
+   "reachable_via": "intersect",
+   "fault_class": "condition",
+   "semantic_change": "The intersection now keeps the elements from the left-hand set that are absent from the right-hand set.",
+   "observable_effect": "Calling the public intersection operation returns the set difference instead of the common elements of the two operands.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -544,7 +544,7 @@\n                      cset__value_elem((cset_vector__index(                     \\\n                          cset__vector_buckets_ref(cset_a), i))),               \\\n                      (&contains));                                             \\\n-      if (contains) {                                                          \\\n+      if (!contains) {                                                         \\\n         cset__add(cset_res, cset__value_elem((cset_vector__index(              \\\n                                 cset__vector_buckets_ref(cset_a), i))));       \\\n       }                                                                        \\\n"
+  },
+  {
+   "id": "m117",
+   "function": "cset__union",
+   "reachable_via": "union",
+   "fault_class": "control_flow",
+   "semantic_change": "The union forgets to copy the left-hand operand and only contributes elements from the right-hand set.",
+   "observable_effect": "Calling the public union operation returns just the second set's contents when the first set contains values not present in the second.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -553,15 +553,6 @@\n \n #define cset__union(cset_res, cset_a, cset_b)                                  \\\n   do {                                                                         \\\n-    for (size_t i = 0; i < cset__cap(cset_a); i++) {                           \\\n-      int pi = cset__value_pi(                                                 \\\n-          cset_vector__index((cset__vector_buckets_ref(cset_a)), i));          \\\n-      if (pi == 0 || pi == -1) {                                               \\\n-        continue;                                                              \\\n-      }                                                                        \\\n-      cset__add(cset_res, cset__value_elem((cset_vector__index(                \\\n-                              cset__vector_buckets_ref(cset_a), i))));         \\\n-    }                                                                          \\\n     for (size_t i = 0; i < cset__cap(cset_b); i++) {                           \\\n       int pi = cset__value_pi(                                                 \\\n           cset_vector__index((cset__vector_buckets_ref(cset_b)), i));          \\\n"
+  },
+  {
+   "id": "m118",
+   "function": "cset__is_disjoint",
+   "reachable_via": "is_disjoint",
+   "fault_class": "condition",
+   "semantic_change": "The disjointness check now fails as soon as it encounters an element of the first set that is not present in the second set.",
+   "observable_effect": "Two sets that merely differ in any element are reported as non-disjoint even when they share nothing in common.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -587,7 +587,7 @@\n                      cset__value_elem((cset_vector__index(                     \\\n                          cset__vector_buckets_ref(cset_a), i))),               \\\n                      (&cset__contains_));                                      \\\n-      if (cset__contains_) {                                                   \\\n+      if (!cset__contains_) {                                                  \\\n         (*(flag)) = false;                                                     \\\n         break;                                                                 \\\n       }                                                                        \\\n"
+  },
+  {
+   "id": "m119",
+   "function": "cset_iterator__init",
+   "reachable_via": "iter",
+   "fault_class": "state_update",
+   "semantic_change": "The iterator starts out as though it has already yielded one element, so the count of produced items is off by one from the beginning.",
+   "observable_effect": "Iterating a non-empty set returns one fewer element than it should, and iterating an empty set reports completion immediately after initialization.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -624,7 +624,7 @@\n #define cset_iterator__init(iterator, cset)                                    \\\n   do {                                                                         \\\n     ((iterator)->c) = (cset);                                                  \\\n-    ((iterator)->current_count) = 0;                                           \\\n+    ((iterator)->current_count) = 1;                                           \\\n     ((iterator)->current_index) = 0;                                           \\\n   } while (0)\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "cset__matches",
+   "reachable_via": "set_comparator",
+   "fault_class": "spec_misread",
+   "semantic_change": "The equality test used by every probe (insertion, membership query and removal) misreads the convention of a user-installed comparator: the comparator's answer is interpreted the wrong way round, so a comparator that reports 'these two values are equal' is taken to mean 'these two values differ', and vice versa. The built-in byte-wise comparison used when no comparator is installed keeps the correct meaning, so the fault only shows up once a custom comparator has been set on the set.",
+   "observable_effect": "After installing a custom comparator, the set stops recognising equal values: adding the same value twice stores it twice and the reported size grows to 2, membership queries for a value that is present return false, and removal of a present value does nothing (size unchanged). Conversely, a probe that lands on a genuinely different element that collides is treated as a match, so a newly added value can be silently dropped. With no comparator installed the set behaves normally.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -337,7 +337,7 @@\n \n #define cset__matches(cset, vector_ref, ref, value, index)                     \\\n   ((cset)->compare)                                                            \\\n-      ? (((cset)->compare)(                                                    \\\n+      ? (!((cset)->compare)(                                                   \\\n             cset__value_elem_ref(cset_vector__index((vector_ref), (index))),   \\\n             (ref)))                                                            \\\n       : cset__bytes_compare(                                                   \\\n"
+  },
+  {
+   "id": "m120",
+   "function": "cset_iterator__done",
+   "reachable_via": "iter",
+   "fault_class": "boundary",
+   "semantic_change": "Iterator completion is decided from how far the scan has advanced instead of how many elements have actually been produced.",
+   "observable_effect": "Sparse tables can cause iteration to stop too early or continue too long because holes in the bucket array are treated as yielded elements.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -629,7 +629,7 @@\n   } while (0)\n \n #define cset_iterator__done(iterator)                                          \\\n-  (((iterator)->current_count) >= ((cset__size(((iterator)->c)))))\n+  (((iterator)->current_index) >= ((cset__size(((iterator)->c)))))\n \n #define cset_iterator__next(iterator, buffer)                                  \\\n   do {                                                                         \\\n"
+  },
+  {
+   "id": "m121",
+   "function": "cset_iterator__next",
+   "reachable_via": "iter",
+   "fault_class": "ordering",
+   "semantic_change": "The iterator advances to the next bucket before capturing the current element, so it yields the following slot instead of the live one it just found.",
+   "observable_effect": "Iteration skips or misorders elements, and near the end of the table it can expose whatever lies after the current live bucket instead of the live value itself.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -641,11 +641,11 @@\n         ((iterator)->current_index)++;                                         \\\n         continue;                                                              \\\n       }                                                                        \\\n+      ((iterator)->current_index)++;                                           \\\n       (buffer) = cset__value_elem_ref(                                         \\\n           cset_vector__index((cset__vector_buckets_ref(((iterator)->c))),      \\\n                              (iterator)->current_index));                      \\\n       ((iterator)->current_count)++;                                           \\\n-      ((iterator)->current_index)++;                                           \\\n       break;                                                                   \\\n     }                                                                          \\\n   } while (0)\n"
+  },
+  {
+   "id": "m122",
+   "function": "cset_vector__init_with_cap",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "A newly initialized vector is allocated with one extra slot beyond the requested capacity.",
+   "observable_effect": "Creating a set reports a larger bucket capacity than requested, and the initial table size seen through the public API no longer matches the documented starting capacity.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -665,7 +665,7 @@\n     ((tv)->size) = 0;                                                          \\\n     ((tv)->e) = NULL;                                                          \\\n     ((tv)->cap) = 0;                                                           \\\n-    cset_vector__grow(tv, ncap);                                               \\\n+    cset_vector__grow(tv, (ncap + 1));                                         \\\n     ((tv)->initialized) = true;                                                \\\n   } while (0)\n \n"
+  },
+  {
+   "id": "m123",
+   "function": "cset_vector__grow",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the vector grows, only the first half of the old storage is copied into the new buffer.",
+   "observable_effect": "After a resize, elements that lived in the upper half of the old table disappear, so later lookups and iterations lose previously inserted values.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -673,7 +673,7 @@\n   do {                                                                         \\\n     size_t cap = ((tv)->cap);                                                  \\\n     void *mem = malloc(sizeof(*((tv)->e)) * ncap);                             \\\n-    memcpy(mem, ((tv)->e), sizeof(*((tv)->e)) * cap);                          \\\n+    memcpy(mem, ((tv)->e), sizeof(*((tv)->e)) * (cap / 2));                    \\\n     free((tv)->e);                                                             \\\n     ((tv)->e) = mem;                                                           \\\n     ((tv)->cap) = ncap;                                                        \\\n"
+  },
+  {
+   "id": "m124",
+   "function": "cset_vector__add",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "The backing vector now grows by one slot at a time instead of doubling in size.",
+   "observable_effect": "Repeated inserts produce a very different capacity progression, which callers can see through the capacity accessor after enough additions.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -684,7 +684,7 @@\n     size_t size = ((tv)->size);                                                \\\n     size_t cap = ((tv)->cap);                                                  \\\n     if (size >= cap) {                                                         \\\n-      size_t new_cap = (cap == 0) ? 1 : (cap * 2);                             \\\n+      size_t new_cap = (cap == 0) ? 1 : (cap + 1);                             \\\n       cset_vector__grow(tv, new_cap);                                          \\\n     }                                                                          \\\n     (((tv)->e)[size]) = value;                                                 \\\n"
+  },
+  {
+   "id": "m125",
+   "function": "cset__resize",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "Rehashing starts from the second bucket instead of the first, so bucket zero is skipped whenever a resize occurs.",
+   "observable_effect": "After a growth-triggering insertion, any element that had been stored in bucket zero disappears from the resized table.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -453,7 +453,7 @@\n     }                                                                          \\\n     /* reset the size of cset */                                               \\\n     cset__set_size(cset, 0);                                                   \\\n-    size_t current_index = 0;                                                  \\\n+    size_t current_index = 1;                                                  \\\n     for (;;) {                                                                 \\\n       if (current_index >= current_cap) {                                      \\\n         break;                                                                 \\\n"
+  },
+  {
+   "id": "m126",
+   "function": "cset__index",
+   "reachable_via": "index",
+   "fault_class": "memory_bound",
+   "semantic_change": "The element accessor returns the next bucket instead of the one at the requested index.",
+   "observable_effect": "Reading by index via the public accessor exposes the following slot's value, and the last valid index reads past the end of the bucket array.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -333,7 +333,7 @@\n   (((cset_vector__index(vector_ref, index))->pi) == -1)\n \n #define cset__index(cset, index)                                               \\\n-  &(((cset_vector__index(cset__vector_buckets_ref(cset), index))->elem))\n+  &(((cset_vector__index(cset__vector_buckets_ref(cset), ((index) + 1)))->elem))\n \n #define cset__matches(cset, vector_ref, ref, value, index)                     \\\n   ((cset)->compare)                                                            \\\n"
+  },
+  {
+   "id": "m127",
+   "function": "cset__cap",
+   "reachable_via": "capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The reported table capacity is one larger than the actual bucket count.",
+   "observable_effect": "Calls to the public capacity accessor overstate how many buckets exist, and any code that uses the reported capacity for indexing will believe one extra slot is valid.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -270,7 +270,7 @@\n #define cset__size(cset) ((cset)->bucket_size)\n #define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n \n-#define cset__cap(cset) cset_vector__cap(cset__vector_buckets_ref(cset))\n+#define cset__cap(cset) (cset_vector__cap(cset__vector_buckets_ref(cset)) + 1)\n \n #define cset__Value(cset_type_)                                                \\\n   typedef struct {                                                             \\\n"
+  },
+  {
+   "id": "m128",
+   "function": "cset_vector__cap",
+   "reachable_via": "capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The stored capacity is rounded down to an even number before being reported.",
+   "observable_effect": "Any table whose allocated capacity is odd is reported as one bucket smaller than it really is, changing the capacity visible through the public API.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -693,7 +693,7 @@\n \n #define cset_vector__index(tv, i) &(((tv)->e)[i])\n \n-#define cset_vector__cap(tv) ((tv)->cap)\n+#define cset_vector__cap(tv) (((tv)->cap) & ~((size_t)1))\n \n #define cset_vector__free(tv) (free((tv)->e))\n \n"
+  },
+  {
+   "id": "m129",
+   "function": "XXH64_finalize",
+   "reachable_via": "xxh64_finalize",
+   "fault_class": "ordering",
+   "semantic_change": "The first leftover byte is mixed before the four-byte tail block, so the tail bytes are consumed in a different order than the algorithm expects.",
+   "observable_effect": "Hash values change for inputs whose length leaves a tail, because the same bytes are folded into the accumulator in a different sequence.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -131,6 +131,11 @@\n     h64 = XXH_rotl64(h64, 27) * XXH_PRIME64_1 + XXH_PRIME64_4;\n     len -= 8;\n   }\n+  if (len > 0) {\n+    h64 ^= (*ptr++) * XXH_PRIME64_5;\n+    h64 = XXH_rotl64(h64, 11) * XXH_PRIME64_1;\n+    --len;\n+  }\n   if (len >= 4) {\n     h64 ^= (xxh_u64)(XXH_get32bits(ptr)) * XXH_PRIME64_1;\n     ptr += 4;\n"
+  },
+  {
+   "id": "m13",
+   "function": "cset__is_disjoint",
+   "reachable_via": "is_disjoint",
+   "fault_class": "control_flow",
+   "semantic_change": "The disjointness test scans the first set's stored elements and asks the second set whether it contains each one, answering 'not disjoint' on the first hit. The scan is now terminated after the very first stored element it examines, whether or not that element was found in the other set: the loop exit is taken unconditionally instead of only on a hit. Consequently only one element of the first set is ever tested, and every other element is ignored. A set with no stored elements at all still answers 'disjoint', which is correct by accident.",
+   "observable_effect": "is_disjoint(a, b) wrongly reports true whenever a and b overlap but the first live element encountered while scanning a is not one of the shared ones; it is still correct when the very first scanned element is shared, or when the sets really are disjoint. For example, with a = {1,2,3} and b = {3}, the answer becomes 'disjoint' unless 3 happens to be the first element visited.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -589,8 +589,8 @@\n                      (&cset__contains_));                                      \\\n       if (cset__contains_) {                                                   \\\n         (*(flag)) = false;                                                     \\\n-        break;                                                                 \\\n-      }                                                                        \\\n+      }                                                                        \\\n+      break;                                                                   \\\n     }                                                                          \\\n   } while (0)\n \n"
+  },
+  {
+   "id": "m130",
+   "function": "XXH64_endian_align",
+   "reachable_via": "xxh64_endian_align",
+   "fault_class": "edge_case",
+   "semantic_change": "The short-input fallback starts from the wrong prime constant before the length is added and the tail is finalized.",
+   "observable_effect": "Hashes of inputs shorter than 32 bytes differ from the documented implementation, while longer inputs still follow the striped path.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -176,7 +176,7 @@\n     h64 = XXH64_mergeRound(h64, v4);\n \n   } else {\n-    h64 = seed + XXH_PRIME64_5;\n+    h64 = seed + XXH_PRIME64_4;\n   }\n \n   h64 += (xxh_u64)len;\n"
+  },
+  {
+   "id": "m14",
+   "function": "XXH_readLE64",
+   "reachable_via": "xxh_read_le64",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 64-bit load now interprets an input block in the opposite byte order: the first byte is treated as the most significant instead of the least significant.",
+   "observable_effect": "Any 8-byte payload that is not palindromic produces a different loaded value, and all hash values that consume this loader change accordingly.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -43,10 +43,10 @@\n \n XXH_FORCE_INLINE xxh_u64 XXH_readLE64(const void *memPtr) {\n   const xxh_u8 *bytePtr = (const xxh_u8 *)memPtr;\n-  return bytePtr[0] | ((xxh_u64)bytePtr[1] << 8) | ((xxh_u64)bytePtr[2] << 16) |\n-         ((xxh_u64)bytePtr[3] << 24) | ((xxh_u64)bytePtr[4] << 32) |\n-         ((xxh_u64)bytePtr[5] << 40) | ((xxh_u64)bytePtr[6] << 48) |\n-         ((xxh_u64)bytePtr[7] << 56);\n+  return bytePtr[7] | ((xxh_u64)bytePtr[6] << 8) | ((xxh_u64)bytePtr[5] << 16) |\n+         ((xxh_u64)bytePtr[4] << 24) | ((xxh_u64)bytePtr[3] << 32) |\n+         ((xxh_u64)bytePtr[2] << 40) | ((xxh_u64)bytePtr[1] << 48) |\n+         ((xxh_u64)bytePtr[0] << 56);\n }\n \n #ifndef XXH_CPU_LITTLE_ENDIAN\n"
+  },
+  {
+   "id": "m15",
+   "function": "XXH_readLE32",
+   "reachable_via": "xxh_read_le32",
+   "fault_class": "condition",
+   "semantic_change": "Little-endian 32-bit loads are always byte-swapped, so the host-endianness check is effectively ignored.",
+   "observable_effect": "On little-endian machines, reading a 32-bit little-endian word returns the wrong integer, which also changes every hash path that reads 32-bit tails.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -106,7 +106,7 @@\n \n #define XXH_get32bits(p) XXH_readLE32_align(p)\n XXH_FORCE_INLINE xxh_u32 XXH_readLE32(const void *ptr) {\n-  return XXH_CPU_LITTLE_ENDIAN ? XXH_read32(ptr) : XXH_swap32(XXH_read32(ptr));\n+  return XXH_swap32(XXH_read32(ptr));\n }\n \n XXH_FORCE_INLINE xxh_u32 XXH_readLE32_align(const void *ptr) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "XXH_swap32",
+   "reachable_via": "xxh_swap32",
+   "fault_class": "type_width",
+   "semantic_change": "The 32-bit byte swap is mistaken for a 16-bit half swap, so each 4-byte word is only split into two 16-bit chunks instead of fully reversed.",
+   "observable_effect": "Any call that relies on byte order conversion returns a different value, and little-endian hashing on big-endian hosts becomes incorrect.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -81,8 +81,7 @@\n typedef XXH32_hash_t xxh_u32;\n \n static xxh_u32 XXH_swap32(xxh_u32 x) {\n-  return ((x << 24) & 0xff000000) | ((x << 8) & 0x00ff0000) |\n-         ((x >> 8) & 0x0000ff00) | ((x >> 24) & 0x000000ff);\n+  return ((x << 16) & 0xffff0000) | ((x >> 16) & 0x0000ffff);\n }\n static xxh_u32 XXH_read32(const void *memPtr) {\n   xxh_u32 val;\n"
+  },
+  {
+   "id": "m17",
+   "function": "XXH64_round",
+   "reachable_via": "xxh64_round",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final mixing multiply now uses the same prime as the add phase instead of the distinct post-rotation prime.",
+   "observable_effect": "Every round of the hash mixes to a different accumulator, so xxh64_round and every hash built from it return different results.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -93,7 +93,7 @@\n static xxh_u64 XXH64_round(xxh_u64 acc, xxh_u64 input) {\n   acc += input * XXH_PRIME64_2;\n   acc = XXH_rotl64(acc, 31);\n-  acc *= XXH_PRIME64_1;\n+  acc *= XXH_PRIME64_2;\n   return acc;\n }\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "XXH64_mergeRound",
+   "reachable_via": "xxh64_merge_round",
+   "fault_class": "arithmetic",
+   "semantic_change": "The merge step adds the striped lane into the accumulator instead of xoring it in before the final multiply/add.",
+   "observable_effect": "Merging four lanes no longer produces the same hash as the reference algorithm, so long-input hashes change.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -99,7 +99,7 @@\n \n static xxh_u64 XXH64_mergeRound(xxh_u64 acc, xxh_u64 val) {\n   val = XXH64_round(0, val);\n-  acc ^= val;\n+  acc += val;\n   acc = acc * XXH_PRIME64_1 + XXH_PRIME64_4;\n   return acc;\n }\n"
+  },
+  {
+   "id": "m19",
+   "function": "XXH64_finalize",
+   "reachable_via": "xxh64_finalize",
+   "fault_class": "boundary",
+   "semantic_change": "The 4-byte tail is mixed with the wrong prime, so the branch that handles a remainder of four or more bytes no longer matches the intended avalanche input.",
+   "observable_effect": "Hashing inputs whose tail includes 4 to 7 bytes produces a different result, while shorter tails follow the old path.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -132,7 +132,7 @@\n     len -= 8;\n   }\n   if (len >= 4) {\n-    h64 ^= (xxh_u64)(XXH_get32bits(ptr)) * XXH_PRIME64_1;\n+    h64 ^= (xxh_u64)(XXH_get32bits(ptr)) * XXH_PRIME64_2;\n     ptr += 4;\n     h64 = XXH_rotl64(h64, 23) * XXH_PRIME64_2 + XXH_PRIME64_3;\n     len -= 4;\n"
+  },
+  {
+   "id": "m20",
+   "function": "XXH64_endian_align",
+   "reachable_via": "xxh64_endian_align",
+   "fault_class": "edge_case",
+   "semantic_change": "Short inputs start from the wrong seed constant before length is added and the tail is finalized.",
+   "observable_effect": "Hashes for inputs shorter than 32 bytes differ from the correct implementation, while the long-input stripe loop still behaves the same.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -176,7 +176,7 @@\n     h64 = XXH64_mergeRound(h64, v4);\n \n   } else {\n-    h64 = seed + XXH_PRIME64_5;\n+    h64 = seed + XXH_PRIME64_1;\n   }\n \n   h64 += (xxh_u64)len;\n"
+  },
+  {
+   "id": "m21",
+   "function": "XXH64_endian_align_h",
+   "reachable_via": "xxh64_endian_align_h",
+   "fault_class": "edge_case",
+   "semantic_change": "The alternate short-input variant starts from the fallback constant used by the other entry point instead of its own.",
+   "observable_effect": "xxh64_h returns different values from the intended variant for all inputs shorter than 32 bytes.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -214,7 +214,7 @@\n     h64 = XXH64_mergeRound(h64, v4);\n \n   } else {\n-    h64 = seed + XXH_PRIME64_1;\n+    h64 = seed + XXH_PRIME64_5;\n   }\n \n   h64 += (xxh_u64)len;\n"
+  },
+  {
+   "id": "m22",
+   "function": "cset__init",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The default load-factor bounds are assigned to the wrong fields: the maximum becomes the minimum and the minimum becomes the maximum.",
+   "observable_effect": "A freshly created set reports reversed load-factor limits, and later resizing decisions use the wrong threshold range.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -310,8 +310,8 @@\n \n #define cset__init(cset)                                                       \\\n   do {                                                                         \\\n-    cset__set_max_load_factor(cset, cset__MAX_LOAD_FACTOR);                    \\\n-    cset__set_min_load_factor(cset, cset__MIN_LOAD_FACTOR);                    \\\n+    cset__set_max_load_factor(cset, cset__MIN_LOAD_FACTOR);                    \\\n+    cset__set_min_load_factor(cset, cset__MAX_LOAD_FACTOR);                    \\\n     cset__set_seed(cset, cset__DEFAULT_SEED);                                  \\\n     cset__set_size(cset, 0);                                                   \\\n     cset__set_comparator(cset, NULL);                                          \\\n"
+  },
+  {
+   "id": "m23",
+   "function": "cset__contains_",
+   "reachable_via": "contains",
+   "fault_class": "control_flow",
+   "semantic_change": "A deleted bucket now terminates the probe sequence instead of being skipped, so probing stops as soon as it reaches a tombstone.",
+   "observable_effect": "After removing an earlier colliding element, later elements that were displaced past that slot are no longer found by contains.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -369,7 +369,7 @@\n       index = cset__double_hash_index(h1, h2, (iteration - 1), cap);           \\\n       iteration++;                                                             \\\n       if (cset__tombstone(cset__vector_buckets_ref(cset), index)) {            \\\n-        continue;                                                              \\\n+        break;                                                                 \\\n       }                                                                        \\\n       if (cset__empty(cset__vector_buckets_ref(cset), index)) {                \\\n         break;                                                                 \\\n"
+  },
+  {
+   "id": "m24",
+   "function": "cset__h2hash",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "The secondary probe hash is no longer forced to be odd, so even probe steps can occur.",
+   "observable_effect": "Some values can fail to probe the whole table, which makes contains, add and remove disagree with one another on certain bucket counts.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -393,7 +393,7 @@\n #define cset__h2hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n       ? ((((cset)->customhasher))((ref), cset__hash2_callback))                \\\n-      : ((XXH64_h((ref), sizeof(value), cset__seed(cset))) | 1)\n+      : (XXH64_h((ref), sizeof(value), cset__seed(cset)))\n \n #define cset__h1hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n"
+  },
+  {
+   "id": "m25",
+   "function": "cset__h1hash",
+   "reachable_via": "set_seed",
+   "fault_class": "stale_state",
+   "semantic_change": "The primary hash ignores the set's current seed and always uses the library default seed instead.",
+   "observable_effect": "Changing the seed through the public API no longer changes insertion and lookup positions, so seeded sets cease to be reproducible by seed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -398,7 +398,7 @@\n #define cset__h1hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n       ? ((((cset)->customhasher))(ref, cset__hash1_callback))                  \\\n-      : (XXH64((ref), sizeof(value), (cset__seed(cset))))\n+      : (XXH64((ref), sizeof(value), cset__DEFAULT_SEED))\n \n #define cset__double_hash_index(ha1, ha2, i, cap)                              \\\n   (((ha1) + ((i) * (ha2))) % cap)\n"
+  },
+  {
+   "id": "m26",
+   "function": "cset__add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The resize trigger becomes strictly greater-than instead of inclusive, so a table that lands exactly on the configured maximum load is allowed to keep filling for one more insert.",
+   "observable_effect": "When the caller sets a load factor that can be reached exactly, the set postpones resizing and starts inserting into a table that should already have grown.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -407,7 +407,7 @@\n   do {                                                                         \\\n     double current_load_factor =                                               \\\n         ((double)(cset__size(cset)) / (cset__cap(cset)));                      \\\n-    if (current_load_factor >= cset__max_load_factor(cset)) {                  \\\n+    if (current_load_factor > cset__max_load_factor(cset)) {                   \\\n       cset__resize(cset, (cset__cap(cset) * 2));                               \\\n     }                                                                          \\\n     ((cset)->v) = value;                                                       \\\n"
+  },
+  {
+   "id": "m28",
+   "function": "cset__clear",
+   "reachable_via": "clear",
+   "fault_class": "stale_state",
+   "semantic_change": "Clear now only resets the logical size and leaves the bucket array and its contents untouched.",
+   "observable_effect": "After clear, capacity and old bucket contents remain visible, and later operations may probe through stale entries that should have been discarded.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -516,17 +516,7 @@\n \n #define cset__clear(cset)                                                      \\\n   do {                                                                         \\\n-    cset__free(cset);                                                          \\\n-    cset_vector__init_with_cap(cset__vector_buckets_ref(cset),                 \\\n-                               cset__INITIAL_CAP);                             \\\n     cset__set_size(cset, 0);                                                   \\\n-                                                                               \\\n-    if (CSET__FORCE_INITIALIZE) {                                              \\\n-      for (size_t i = 0; i < cset_vector__cap(cset__vector_buckets_ref(cset)); \\\n-           i++) {                                                              \\\n-        ((cset_vector__index(cset__vector_buckets_ref(cset), i))->pi) = 0;     \\\n-      }                                                                        \\\n-    }                                                                          \\\n   } while (0)\n \n #define cset__free(cset) cset_vector__free(cset__vector_buckets_ref(cset))\n"
+  },
+  {
+   "id": "m29",
+   "function": "cset__intersect",
+   "reachable_via": "intersect",
+   "fault_class": "spec_misread",
+   "semantic_change": "The intersection loop now walks the right-hand set and checks membership against the right-hand set itself, so it copies that operand rather than computing common elements.",
+   "observable_effect": "When the two sets differ, the result matches the right-hand operand instead of containing only shared members.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -533,20 +533,20 @@\n \n #define cset__intersect(cset_res, cset_a, cset_b)                              \\\n   do {                                                                         \\\n-    for (size_t i = 0; i < cset__cap(cset_a); i++) {                           \\\n+    for (size_t i = 0; i < cset__cap(cset_b); i++) {                           \\\n       int pi = cset__value_pi(                                                 \\\n-          cset_vector__index((cset__vector_buckets_ref(cset_a)), i));          \\\n+          cset_vector__index((cset__vector_buckets_ref(cset_b)), i));          \\\n       if (pi == 0 || pi == -1) {                                               \\\n         continue;                                                              \\\n       }                                                                        \\\n       bool contains = false;                                                   \\\n       cset__contains((cset_b),                                                 \\\n                      cset__value_elem((cset_vector__index(                     \\\n-                         cset__vector_buckets_ref(cset_a), i))),               \\\n+                         cset_vector__buckets_ref(cset_b), i))),               \\\n                      (&contains));                                             \\\n       if (contains) {                                                          \\\n         cset__add(cset_res, cset__value_elem((cset_vector__index(              \\\n-                                cset__vector_buckets_ref(cset_a), i))));       \\\n+                                cset__vector_buckets_ref(cset_b), i))));       \\\n       }                                                                        \\\n     }                                                                          \\\n   } while (0)\n"
+  },
+  {
+   "id": "m30",
+   "function": "cset__union",
+   "reachable_via": "union",
+   "fault_class": "control_flow",
+   "semantic_change": "The second pass scans the left-hand set again instead of the right-hand set, so values that exist only in the right-hand operand are never added.",
+   "observable_effect": "Union results omit every element that appears only in the second set, even though the first pass still adds all elements from the first set.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -562,14 +562,14 @@\n       cset__add(cset_res, cset__value_elem((cset_vector__index(                \\\n                               cset__vector_buckets_ref(cset_a), i))));         \\\n     }                                                                          \\\n-    for (size_t i = 0; i < cset__cap(cset_b); i++) {                           \\\n+    for (size_t i = 0; i < cset__cap(cset_a); i++) {                           \\\n       int pi = cset__value_pi(                                                 \\\n-          cset_vector__index((cset__vector_buckets_ref(cset_b)), i));          \\\n+          cset_vector__index((cset__vector_buckets_ref(cset_a)), i));          \\\n       if (pi == 0 || pi == -1) {                                               \\\n         continue;                                                              \\\n       }                                                                        \\\n       cset__add(cset_res, cset__value_elem((cset_vector__index(                \\\n-                              cset__vector_buckets_ref(cset_b), i))));         \\\n+                              cset__vector_buckets_ref(cset_a), i))));         \\\n     }                                                                          \\\n   } while (0)\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "cset__empty",
+   "reachable_via": "contains",
+   "fault_class": "invariant",
+   "semantic_change": "Deleted buckets are classified as empty slots, so probing stops at tombstones instead of continuing past them.",
+   "observable_effect": "After a removal, lookups and insertions can behave as if the deleted slot ended the probe chain, making later colliding elements disappear.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -327,7 +327,8 @@\n   } while (0)\n \n #define cset__empty(vector_ref, index)                                         \\\n-  (((cset_vector__index(vector_ref, index))->pi) == 0)\n+  ((((cset_vector__index(vector_ref, index))->pi) == 0) ||                     \\\n+   (((cset_vector__index(vector_ref, index))->pi) == -1))\n \n #define cset__tombstone(vector_ref, index)                                     \\\n   (((cset_vector__index(vector_ref, index))->pi) == -1)\n"
+  },
+  {
+   "id": "m32",
+   "function": "cset__matches",
+   "reachable_via": "contains",
+   "fault_class": "type_width",
+   "semantic_change": "Default bytewise equality now compares only the size of a pointer rather than the size of the stored value.",
+   "observable_effect": "For element types whose width differs from a pointer, contains/add/remove can misclassify unequal values as equal or vice versa when no custom comparator is installed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -342,7 +342,7 @@\n             (ref)))                                                            \\\n       : cset__bytes_compare(                                                   \\\n             cset__value_elem_ref(cset_vector__index((vector_ref), (index))),   \\\n-            (ref), sizeof(value))\n+            (ref), sizeof(ref))\n \n static cset__u64 cset__hash1_callback(void *memptr, size_t size) {\n   return XXH64(memptr, size, cset__DEFAULT_SEED);\n"
+  },
+  {
+   "id": "m33",
+   "function": "cset_iterator__init",
+   "reachable_via": "iter",
+   "fault_class": "boundary",
+   "semantic_change": "Iteration starts at the second bucket instead of the first, so the first live entry in bucket zero is silently skipped.",
+   "observable_effect": "Any set whose first occupied slot is bucket zero yields one fewer element when iterated.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -625,7 +625,7 @@\n   do {                                                                         \\\n     ((iterator)->c) = (cset);                                                  \\\n     ((iterator)->current_count) = 0;                                           \\\n-    ((iterator)->current_index) = 0;                                           \\\n+    ((iterator)->current_index) = 1;                                           \\\n   } while (0)\n \n #define cset_iterator__done(iterator)                                          \\\n"
+  },
+  {
+   "id": "m34",
+   "function": "cset__resize",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "During rehashing, live entries are reinserted into the old bucket array instead of the temporary one that is meant to become the new table.",
+   "observable_effect": "When a resize occurs, the structure loses agreement between its stored count and its actual live table, and elements can vanish once the old storage is freed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -467,7 +467,7 @@\n       cset__add_(cset,                                                         \\\n                  cset__value_elem_ref(cset_vector__index(                      \\\n                      (cset__vector_buckets_ref(cset)), current_index)),        \\\n-                 (&((cset)->temp_buckets)),                                    \\\n+                 (&((cset)->buckets)),                                         \\\n                  cset__value_elem(cset_vector__index(                          \\\n                      (cset__vector_buckets_ref(cset)), current_index)));       \\\n       current_index++;                                                         \\\n"
+  },
+  {
+   "id": "m35",
+   "function": "cset_vector__add",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "The backing vector is only grown after it is already full, so an insertion at exactly the current capacity writes one slot past the end before any resize happens.",
+   "observable_effect": "When a table fills exactly, adding another element can corrupt adjacent memory or crash instead of growing first.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -683,7 +683,7 @@\n   do {                                                                         \\\n     size_t size = ((tv)->size);                                                \\\n     size_t cap = ((tv)->cap);                                                  \\\n-    if (size >= cap) {                                                         \\\n+    if (size > cap) {                                                          \\\n       size_t new_cap = (cap == 0) ? 1 : (cap * 2);                             \\\n       cset_vector__grow(tv, new_cap);                                          \\\n     }                                                                          \\\n"
+  },
+  {
+   "id": "m36",
+   "function": "cset__set_size",
+   "reachable_via": "set_size",
+   "fault_class": "state_update",
+   "semantic_change": "The stored size becomes one-based instead of zero-based, so every explicit size update records one more element than was requested.",
+   "observable_effect": "Setting the size to zero reports one element, and any operation that relies on the stored count is offset by one.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -268,7 +268,7 @@\n #define cset__vector_temp_buckets_ref(cset) (&((cset)->temp_buckets))\n \n #define cset__size(cset) ((cset)->bucket_size)\n-#define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n+#define cset__set_size(cset, value) (((cset)->bucket_size) = (value) + 1)\n \n #define cset__cap(cset) cset_vector__cap(cset__vector_buckets_ref(cset))\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "cset__vector_temp_buckets_ref",
+   "reachable_via": "get_temp_buckets_ref",
+   "fault_class": "stale_state",
+   "semantic_change": "The accessor for the temporary bucket array returns the live bucket array instead.",
+   "observable_effect": "Public callers asking for the temporary buckets see the main storage, and resize bookkeeping that expects a separate scratch table becomes confused.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -265,7 +265,7 @@\n #define cset__vector_buckets(cset) (((cset)->buckets))\n #define cset__vector_buckets_ref(cset) (&((cset)->buckets))\n \n-#define cset__vector_temp_buckets_ref(cset) (&((cset)->temp_buckets))\n+#define cset__vector_temp_buckets_ref(cset) (&((cset)->buckets))\n \n #define cset__size(cset) ((cset)->bucket_size)\n #define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n"
+  },
+  {
+   "id": "m38",
+   "function": "cset__vector_buckets_ref",
+   "reachable_via": "get_buckets_ref",
+   "fault_class": "stale_state",
+   "semantic_change": "The accessor for the live bucket array returns the temporary bucket array instead.",
+   "observable_effect": "Operations that expect to read or mutate the active table instead use the scratch table, so public bucket access and normal set operations diverge.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -263,7 +263,7 @@\n #define cset__set_seed(cset, value) (((cset)->seed) = (value))\n \n #define cset__vector_buckets(cset) (((cset)->buckets))\n-#define cset__vector_buckets_ref(cset) (&((cset)->buckets))\n+#define cset__vector_buckets_ref(cset) (&((cset)->temp_buckets))\n \n #define cset__vector_temp_buckets_ref(cset) (&((cset)->temp_buckets))\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "cset__tombstone",
+   "reachable_via": "tombstone",
+   "fault_class": "invariant",
+   "semantic_change": "Never-used buckets are now classified as tombstones, so the sentinel meanings for empty and deleted slots are reversed.",
+   "observable_effect": "Probe sequences never stop at fresh empty buckets and can walk the whole table as if every unused slot were a deletion marker.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -330,7 +330,7 @@\n   (((cset_vector__index(vector_ref, index))->pi) == 0)\n \n #define cset__tombstone(vector_ref, index)                                     \\\n-  (((cset_vector__index(vector_ref, index))->pi) == -1)\n+  (((cset_vector__index(vector_ref, index))->pi) == 0)\n \n #define cset__index(cset, index)                                               \\\n   &(((cset_vector__index(cset__vector_buckets_ref(cset), index))->elem))\n"
+  },
+  {
+   "id": "m40",
+   "function": "cset__remove_",
+   "reachable_via": "remove",
+   "fault_class": "control_flow",
+   "semantic_change": "A deleted slot now stops the removal probe instead of being skipped, so the search gives up as soon as it meets a tombstone.",
+   "observable_effect": "Removing a value that lies beyond a deleted slot fails, even though the value is still present in the table.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -490,7 +490,7 @@\n       index = cset__double_hash_index(h1, h2, (iteration - 1), cap);           \\\n       iteration++;                                                             \\\n       if (cset__tombstone(vector_ref, index)) {                                \\\n-        continue;                                                              \\\n+        break;                                                                 \\\n       }                                                                        \\\n       if (cset__empty(vector_ref, index)) {                                    \\\n         break;                                                                 \\\n"
+  },
+  {
+   "id": "m42",
+   "function": "cset__bytes_compare",
+   "reachable_via": "contains",
+   "fault_class": "type_width",
+   "semantic_change": "The default equality test now accepts any byte sequence that is lexicographically not greater than the other one, not just sequences that are exactly equal.",
+   "observable_effect": "Without a custom comparator, contains and remove can report equality for many unequal values, depending on their byte ordering.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -286,7 +286,7 @@\n typedef uint8_t cset__u8;\n typedef uint64_t cset__u64;\n \n-#define cset__bytes_compare(self, other, size) (memcmp(self, other, size) == 0)\n+#define cset__bytes_compare(self, other, size) (memcmp(self, other, size) <= 0)\n \n #define Cset(cset_type_)                                                       \\\n   cset__Value(cset_type_) cset_value_##cset_type_;                             \\\n"
+  },
+  {
+   "id": "m43",
+   "function": "cset__size",
+   "reachable_via": "size",
+   "fault_class": "state_update",
+   "semantic_change": "The reported element count is one-based instead of zero-based, so every read of the size is inflated by one.",
+   "observable_effect": "A newly created or cleared set reports one element, and all size-sensitive logic such as iterators and load-factor checks is offset.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -267,7 +267,7 @@\n \n #define cset__vector_temp_buckets_ref(cset) (&((cset)->temp_buckets))\n \n-#define cset__size(cset) ((cset)->bucket_size)\n+#define cset__size(cset) (((cset)->bucket_size) + 1)\n #define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n \n #define cset__cap(cset) cset_vector__cap(cset__vector_buckets_ref(cset))\n"
+  },
+  {
+   "id": "m47",
+   "function": "cset__cap",
+   "reachable_via": "capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The reported table capacity is now one less than the actual live bucket count.",
+   "observable_effect": "capacity on a fresh set is off by one, and growth decisions happen one slot earlier than intended.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -270,7 +270,7 @@\n #define cset__size(cset) ((cset)->bucket_size)\n #define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n \n-#define cset__cap(cset) cset_vector__cap(cset__vector_buckets_ref(cset))\n+#define cset__cap(cset) (cset_vector__cap(cset__vector_buckets_ref(cset)) - 1)\n \n #define cset__Value(cset_type_)                                                \\\n   typedef struct {                                                             \\\n"
+  },
+  {
+   "id": "m48",
+   "function": "cset_vector__cap",
+   "reachable_via": "capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The vector capacity accessor now reports one less than the stored capacity value.",
+   "observable_effect": "Any public capacity query derived from this accessor comes back one too small.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -693,7 +693,7 @@\n \n #define cset_vector__index(tv, i) &(((tv)->e)[i])\n \n-#define cset_vector__cap(tv) ((tv)->cap)\n+#define cset_vector__cap(tv) (((tv)->cap) - 1)\n \n #define cset_vector__free(tv) (free((tv)->e))\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "cset_vector__index",
+   "reachable_via": "index",
+   "fault_class": "memory_bound",
+   "semantic_change": "Indexing now points at the next slot instead of the requested slot.",
+   "observable_effect": "index returns the following element, and indexing the last valid slot steps past the end of the bucket array.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -691,7 +691,7 @@\n     ((tv)->size)++;                                                            \\\n   } while (0)\n \n-#define cset_vector__index(tv, i) &(((tv)->e)[i])\n+#define cset_vector__index(tv, i) &(((tv)->e)[(i) + 1])\n \n #define cset_vector__cap(tv) ((tv)->cap)\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "cset__index",
+   "reachable_via": "index",
+   "fault_class": "stale_state",
+   "semantic_change": "The public element accessor reads from the temporary rehash buffer instead of the live bucket array.",
+   "observable_effect": "index returns stale or empty data after mutations, because it is looking at the scratch table rather than the active one.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -333,7 +333,7 @@\n   (((cset_vector__index(vector_ref, index))->pi) == -1)\n \n #define cset__index(cset, index)                                               \\\n-  &(((cset_vector__index(cset__vector_buckets_ref(cset), index))->elem))\n+  &(((cset_vector__index(cset__vector_temp_buckets_ref(cset), index))->elem))\n \n #define cset__matches(cset, vector_ref, ref, value, index)                     \\\n   ((cset)->compare)                                                            \\\n"
+  },
+  {
+   "id": "m51",
+   "function": "cset_vector__init_with_cap",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A newly initialised vector records its size as if it were already full.",
+   "observable_effect": "Fresh containers behave as though they are out of room immediately, so the first insertion can trigger premature growth.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -662,7 +662,7 @@\n \n #define cset_vector__init_with_cap(tv, ncap)                                   \\\n   do {                                                                         \\\n-    ((tv)->size) = 0;                                                          \\\n+    ((tv)->size) = ncap;                                                          \\\n     ((tv)->e) = NULL;                                                          \\\n     ((tv)->cap) = 0;                                                           \\\n     cset_vector__grow(tv, ncap);                                               \\\n"
+  },
+  {
+   "id": "m52",
+   "function": "cset__add",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "The resize trigger now compares the current load against the minimum load factor instead of the maximum one.",
+   "observable_effect": "The table grows far earlier than configured, so capacity increases after much less load than intended.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -407,7 +407,7 @@\n   do {                                                                         \\\n     double current_load_factor =                                               \\\n         ((double)(cset__size(cset)) / (cset__cap(cset)));                      \\\n-    if (current_load_factor >= cset__max_load_factor(cset)) {                  \\\n+    if (current_load_factor >= cset__min_load_factor(cset)) {                  \\\n       cset__resize(cset, (cset__cap(cset) * 2));                               \\\n     }                                                                          \\\n     ((cset)->v) = value;                                                       \\\n"
+  },
+  {
+   "id": "m53",
+   "function": "cset__contains_",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "Membership probing now stops after as many probes as there are live elements, rather than after one full table scan.",
+   "observable_effect": "Values that sit past the reduced probe limit can no longer be found even though they are present.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -356,7 +356,7 @@\n   do {                                                                         \\\n     ((cset)->v) = value;                                                       \\\n     cset__u64 h1 = cset__h1hash(cset, ref, value);                             \\\n-    size_t cap = cset__cap(cset);                                              \\\n+    size_t cap = cset__size(cset);                                              \\\n     size_t iteration = 1;                                                      \\\n     size_t index = 0;                                                          \\\n     bool found = false;                                                        \\\n"
+  },
+  {
+   "id": "m54",
+   "function": "cset__double_hash_index",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The probe sequence is shifted by one step, so the first lookup probe no longer starts at the primary hash position.",
+   "observable_effect": "Colliding inserts and lookups follow a different probe chain and can land in or miss different buckets.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -401,7 +401,7 @@\n       : (XXH64((ref), sizeof(value), (cset__seed(cset))))\n \n #define cset__double_hash_index(ha1, ha2, i, cap)                              \\\n-  (((ha1) + ((i) * (ha2))) % cap)\n+  (((ha1) + (((i) + 1) * (ha2))) % cap)\n \n #define cset__add(cset, value)                                                 \\\n   do {                                                                         \\\n"
+  },
+  {
+   "id": "m55",
+   "function": "cset__remove_",
+   "reachable_via": "remove",
+   "fault_class": "state_update",
+   "semantic_change": "The size counter is decremented even when the requested element was not found.",
+   "observable_effect": "Removing a value that is absent still makes get_size report one fewer element.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -503,8 +503,8 @@\n     }                                                                          \\\n     if (found) {                                                               \\\n       ((cset_vector__index(vector_ref, index))->pi) = -1;                      \\\n-      cset__set_size(cset, (cset__size(cset)) - 1);                            \\\n-    }                                                                          \\\n+    }                                                                          \\\n+    cset__set_size(cset, (cset__size(cset)) - 1);                              \\\n   } while (0)\n \n #define cset__remove(cset, value)                                              \\\n"
+  },
+  {
+   "id": "m56",
+   "function": "cset__h1hash",
+   "reachable_via": "contains",
+   "fault_class": "spec_misread",
+   "semantic_change": "The primary probe hash now uses the alternate xxh64 variant instead of the standard one.",
+   "observable_effect": "Hash values and probe positions change for the same input, so lookups and insertions land in different buckets.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -398,7 +398,7 @@\n #define cset__h1hash(cset, ref, value)                                         \\\n   (((cset)->customhasher))                                                     \\\n       ? ((((cset)->customhasher))(ref, cset__hash1_callback))                  \\\n-      : (XXH64((ref), sizeof(value), (cset__seed(cset))))\n+      : (XXH64_h((ref), sizeof(value), (cset__seed(cset))))\n \n #define cset__double_hash_index(ha1, ha2, i, cap)                              \\\n   (((ha1) + ((i) * (ha2))) % cap)\n"
+  },
+  {
+   "id": "m58",
+   "function": "cset__hash1_callback",
+   "reachable_via": "cset_hash1_callback",
+   "fault_class": "return_value",
+   "semantic_change": "The default callback for the primary hash uses a seed that is one higher than the documented default.",
+   "observable_effect": "Direct calls to the callback and any custom-hash path built on it return different digests for the same bytes.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -345,7 +345,7 @@\n             (ref), sizeof(value))\n \n static cset__u64 cset__hash1_callback(void *memptr, size_t size) {\n-  return XXH64(memptr, size, cset__DEFAULT_SEED);\n+  return XXH64(memptr, size, cset__DEFAULT_SEED + 1);\n }\n \n static cset__u64 cset__hash2_callback(void *memptr, size_t size) {\n"
+  },
+  {
+   "id": "m59",
+   "function": "cset__hash2_callback",
+   "reachable_via": "cset_hash2_callback",
+   "fault_class": "return_value",
+   "semantic_change": "The default secondary-hash callback uses a seed one lower than the documented default.",
+   "observable_effect": "Direct calls to the callback and any custom-hash path built on it produce different secondary hashes.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -349,7 +349,7 @@\n }\n \n static cset__u64 cset__hash2_callback(void *memptr, size_t size) {\n-  return ((XXH64_h(memptr, size, cset__DEFAULT_SEED)) | 1);\n+  return ((XXH64_h(memptr, size, cset__DEFAULT_SEED - 1)) | 1);\n }\n \n #define cset__contains_(cset, ref, value, flag)                                \\\n"
+  },
+  {
+   "id": "m60",
+   "function": "XXH_read32",
+   "reachable_via": "xxh_read32",
+   "fault_class": "type_width",
+   "semantic_change": "The raw 32-bit reader byte-swaps the loaded value before returning it.",
+   "observable_effect": "On little-endian inputs, xxh_read32 now returns the bytes in reverse order.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -87,7 +87,7 @@\n static xxh_u32 XXH_read32(const void *memPtr) {\n   xxh_u32 val;\n   memcpy(&val, memPtr, sizeof(val));\n-  return val;\n+  return XXH_swap32(val);\n }\n \n static xxh_u64 XXH64_round(xxh_u64 acc, xxh_u64 input) {\n"
+  },
+  {
+   "id": "m63",
+   "function": "XXH_readLE32_align",
+   "reachable_via": "xxh_read_le32_align",
+   "fault_class": "condition",
+   "semantic_change": "The aligned 32-bit little-endian reader now byte-swaps unconditionally.",
+   "observable_effect": "On little-endian hosts, xxh_read_le32_align returns the reversed byte order instead of the expected value.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -110,7 +110,7 @@\n }\n \n XXH_FORCE_INLINE xxh_u32 XXH_readLE32_align(const void *ptr) {\n-  return XXH_readLE32(ptr);\n+  return XXH_swap32(XXH_read32(ptr));\n }\n \n static xxh_u64 XXH64_avalanche(xxh_u64 h64) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "XXH64_round",
+   "reachable_via": "xxh64_round",
+   "fault_class": "arithmetic",
+   "semantic_change": "The round function rotates the accumulator by 30 bits instead of 31 before the final multiply.",
+   "observable_effect": "The helper returns different mixed values for the same input, and every hash that uses it changes as well.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -92,7 +92,7 @@\n \n static xxh_u64 XXH64_round(xxh_u64 acc, xxh_u64 input) {\n   acc += input * XXH_PRIME64_2;\n-  acc = XXH_rotl64(acc, 31);\n+  acc = XXH_rotl64(acc, 30);\n   acc *= XXH_PRIME64_1;\n   return acc;\n }\n"
+  },
+  {
+   "id": "m65",
+   "function": "XXH64_mergeRound",
+   "reachable_via": "xxh64_merge_round",
+   "fault_class": "ordering",
+   "semantic_change": "The merge step mixes the lane into the accumulator after the multiply/add instead of before it.",
+   "observable_effect": "The helper and any hash finalisation path that uses it produce different results for the same input lanes.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -99,8 +99,8 @@\n \n static xxh_u64 XXH64_mergeRound(xxh_u64 acc, xxh_u64 val) {\n   val = XXH64_round(0, val);\n+  acc = acc * XXH_PRIME64_1 + XXH_PRIME64_4;\n   acc ^= val;\n-  acc = acc * XXH_PRIME64_1 + XXH_PRIME64_4;\n   return acc;\n }\n \n"
+  },
+  {
+   "id": "m67",
+   "function": "XXH64_endian_align_h",
+   "reachable_via": "xxh64_endian_align_h",
+   "fault_class": "arithmetic",
+   "semantic_change": "The alternate 64-byte striped variant starts one lane from the wrong seed offset.",
+   "observable_effect": "Any hash computed through xxh64_endian_align_h or xxh64_h changes for inputs of 32 bytes or more.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -191,7 +191,7 @@\n   if (len >= 32) {\n     const xxh_u8 *const limit = bEnd - 32;\n     xxh_u64 v1 = seed + XXH_PRIME64_1 + XXH_PRIME64_2;\n-    xxh_u64 v2 = seed - XXH_PRIME64_2;\n+    xxh_u64 v2 = seed + XXH_PRIME64_2;\n     xxh_u64 v3 = seed + XXH_PRIME64_3;\n     xxh_u64 v4 = seed - XXH_PRIME64_1;\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "XXH64_finalize",
+   "reachable_via": "xxh64_finalize",
+   "fault_class": "boundary",
+   "semantic_change": "The tail-processing stage only keeps the low 4 bits of the remaining length instead of the low 5 bits.",
+   "observable_effect": "Remainders from 16 to 31 bytes are finalised as if they were much shorter, changing the returned hash.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -123,7 +123,7 @@\n }\n \n static xxh_u64 XXH64_finalize(xxh_u64 h64, const xxh_u8 *ptr, size_t len) {\n-  len &= 31;\n+  len &= 15;\n   while (len >= 8) {\n     xxh_u64 const k1 = XXH64_round(0, XXH_get64bits(ptr));\n     ptr += 8;\n"
+  },
+  {
+   "id": "m69",
+   "function": "XXH64",
+   "reachable_via": "xxh64",
+   "fault_class": "spec_misread",
+   "semantic_change": "The plain xxh64 entry point now uses the alternate striped implementation instead of the standard one.",
+   "observable_effect": "xxh64 returns the alternate variant's digests for the same input, especially on longer inputs.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -222,7 +222,7 @@\n }\n \n static XXH64_hash_t XXH64(const void *input, size_t len, XXH64_hash_t seed) {\n-  return XXH64_endian_align((const xxh_u8 *)input, len, seed);\n+  return XXH64_endian_align_h((const xxh_u8 *)input, len, seed);\n }\n \n static XXH64_hash_t XXH64_h(const void *input, size_t len, XXH64_hash_t seed) {\n"
+  },
+  {
+   "id": "m70",
+   "function": "XXH64_h",
+   "reachable_via": "xxh64_h",
+   "fault_class": "spec_misread",
+   "semantic_change": "The alternate xxh64 entry point now calls the standard backend instead of its own variant.",
+   "observable_effect": "xxh64_h returns the standard xxh64 digests instead of the alternate ones.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -226,7 +226,7 @@\n }\n \n static XXH64_hash_t XXH64_h(const void *input, size_t len, XXH64_hash_t seed) {\n-  return XXH64_endian_align_h((const xxh_u8 *)input, len, seed);\n+  return XXH64_endian_align((const xxh_u8 *)input, len, seed);\n }\n \n #ifndef CSET__FORCE_INITIALIZE\n"
+  },
+  {
+   "id": "m73",
+   "function": "cset_vector__grow",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "Growing the vector now copies one slot fewer than the old capacity, so the last preserved slot is lost during reallocation.",
+   "observable_effect": "After a resize, the final bucket from the old table can disappear or revert to a stale state, changing membership and iteration results.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -673,7 +673,7 @@\n   do {                                                                         \\\n     size_t cap = ((tv)->cap);                                                  \\\n     void *mem = malloc(sizeof(*((tv)->e)) * ncap);                             \\\n-    memcpy(mem, ((tv)->e), sizeof(*((tv)->e)) * cap);                          \\\n+    memcpy(mem, ((tv)->e), sizeof(*((tv)->e)) * (cap ? (cap - 1) : 0));                          \\\n     free((tv)->e);                                                             \\\n     ((tv)->e) = mem;                                                           \\\n     ((tv)->cap) = ncap;                                                        \\\n"
+  },
+  {
+   "id": "m74",
+   "function": "XXH_isLittleEndian",
+   "reachable_via": "xxh_is_little_endian",
+   "fault_class": "return_value",
+   "semantic_change": "The host-byte-order probe is inverted: it now reports little-endian machines as big-endian and vice versa.",
+   "observable_effect": "Any caller that checks the endian helper gets the opposite answer, and endian-sensitive code paths built on it choose the wrong branch.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -62,7 +62,7 @@\n     xxh_u32 u;\n     xxh_u8 c[4];\n   } one = {1};\n-  return one.c[0];\n+  return !one.c[0];\n }\n #define XXH_CPU_LITTLE_ENDIAN XXH_isLittleEndian()\n #endif\n"
+  },
+  {
+   "id": "m75",
+   "function": "XXH_read32",
+   "reachable_via": "xxh_read32",
+   "fault_class": "type_width",
+   "semantic_change": "A raw 32-bit load now discards the top bit of every word instead of returning the full value.",
+   "observable_effect": "Reading any 32-bit block whose high bit is set produces a different result from the original helper.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -87,7 +87,7 @@\n static xxh_u32 XXH_read32(const void *memPtr) {\n   xxh_u32 val;\n   memcpy(&val, memPtr, sizeof(val));\n-  return val;\n+  return val & 0x7fffffff;\n }\n \n static xxh_u64 XXH64_round(xxh_u64 acc, xxh_u64 input) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "XXH_swap32",
+   "reachable_via": "xxh_swap32",
+   "fault_class": "type_width",
+   "semantic_change": "The byte-swap now only swaps adjacent bytes inside each 16-bit half instead of reversing all four bytes.",
+   "observable_effect": "Any 32-bit value with different bytes in the two halves is transformed to a different result than before.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -81,8 +81,7 @@\n typedef XXH32_hash_t xxh_u32;\n \n static xxh_u32 XXH_swap32(xxh_u32 x) {\n-  return ((x << 24) & 0xff000000) | ((x << 8) & 0x00ff0000) |\n-         ((x >> 8) & 0x0000ff00) | ((x >> 24) & 0x000000ff);\n+  return ((x << 8) & 0xff00ff00) | ((x >> 8) & 0x00ff00ff);\n }\n static xxh_u32 XXH_read32(const void *memPtr) {\n   xxh_u32 val;\n"
+  },
+  {
+   "id": "m77",
+   "function": "XXH_readLE64",
+   "reachable_via": "xxh_read_le64",
+   "fault_class": "type_width",
+   "semantic_change": "The highest byte of a 64-bit little-endian load is shifted into the wrong position, so the top eight bits are duplicated into the next-lower byte lane.",
+   "observable_effect": "Any 8-byte input with a nonzero last byte hashes and reads back differently from the original implementation.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -46,7 +46,7 @@\n   return bytePtr[0] | ((xxh_u64)bytePtr[1] << 8) | ((xxh_u64)bytePtr[2] << 16) |\n          ((xxh_u64)bytePtr[3] << 24) | ((xxh_u64)bytePtr[4] << 32) |\n          ((xxh_u64)bytePtr[5] << 40) | ((xxh_u64)bytePtr[6] << 48) |\n-         ((xxh_u64)bytePtr[7] << 56);\n+         ((xxh_u64)bytePtr[7] << 48);\n }\n \n #ifndef XXH_CPU_LITTLE_ENDIAN\n"
+  },
+  {
+   "id": "m78",
+   "function": "XXH_readLE64_align",
+   "reachable_via": "xxh_read_le64_align",
+   "fault_class": "memory_bound",
+   "semantic_change": "The aligned 64-bit reader now starts one byte late, so it consumes the next 8-byte window instead of the requested one.",
+   "observable_effect": "Calling the helper on a buffer returns a value formed from bytes 1 through 8 rather than bytes 0 through 7.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -69,7 +69,7 @@\n #endif\n \n XXH_FORCE_INLINE xxh_u64 XXH_readLE64_align(const void *ptr) {\n-  return XXH_readLE64(ptr);\n+  return XXH_readLE64((const xxh_u8 *)ptr + 1);\n }\n \n #define XXH_rotl32(x, r) (((x) << (r)) | ((x) >> (32 - (r))))\n"
+  },
+  {
+   "id": "m79",
+   "function": "XXH_readLE32",
+   "reachable_via": "xxh_read_le32",
+   "fault_class": "condition",
+   "semantic_change": "Little-endian 32-bit loads now drop the low byte before returning, while big-endian handling stays unchanged.",
+   "observable_effect": "On the common little-endian path, any value with a nonzero low byte is read back incorrectly.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -106,7 +106,7 @@\n \n #define XXH_get32bits(p) XXH_readLE32_align(p)\n XXH_FORCE_INLINE xxh_u32 XXH_readLE32(const void *ptr) {\n-  return XXH_CPU_LITTLE_ENDIAN ? XXH_read32(ptr) : XXH_swap32(XXH_read32(ptr));\n+  return XXH_CPU_LITTLE_ENDIAN ? (XXH_read32(ptr) >> 8) : XXH_swap32(XXH_read32(ptr));\n }\n \n XXH_FORCE_INLINE xxh_u32 XXH_readLE32_align(const void *ptr) {\n"
+  },
+  {
+   "id": "m80",
+   "function": "XXH_readLE32_align",
+   "reachable_via": "xxh_read_le32_align",
+   "fault_class": "memory_bound",
+   "semantic_change": "The aligned 32-bit reader advances one byte before reading, so it returns the next 4-byte window instead of the requested one.",
+   "observable_effect": "A caller that passes a buffer and inspects the helper's result sees a value derived from bytes 1..4 instead of 0..3.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -110,7 +110,7 @@\n }\n \n XXH_FORCE_INLINE xxh_u32 XXH_readLE32_align(const void *ptr) {\n-  return XXH_readLE32(ptr);\n+  return XXH_readLE32((const xxh_u8 *)ptr + 1);\n }\n \n static xxh_u64 XXH64_avalanche(xxh_u64 h64) {\n"
+  },
+  {
+   "id": "m81",
+   "function": "XXH64_round",
+   "reachable_via": "xxh64_round",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final multiply in the round function now uses the wrong mixing constant, so each lane is scrambled differently.",
+   "observable_effect": "Any hash path that uses the round helper produces different 64-bit results for many inputs.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -93,7 +93,7 @@\n static xxh_u64 XXH64_round(xxh_u64 acc, xxh_u64 input) {\n   acc += input * XXH_PRIME64_2;\n   acc = XXH_rotl64(acc, 31);\n-  acc *= XXH_PRIME64_1;\n+  acc *= XXH_PRIME64_3;\n   return acc;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "XXH64_mergeRound",
+   "reachable_via": "xxh64_merge_round",
+   "fault_class": "arithmetic",
+   "semantic_change": "The merge step adds the lane into the accumulator instead of xoring it in before the final multiply/add.",
+   "observable_effect": "Hashes of multi-lane inputs diverge from the original implementation whenever the merge step is exercised.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -99,7 +99,7 @@\n \n static xxh_u64 XXH64_mergeRound(xxh_u64 acc, xxh_u64 val) {\n   val = XXH64_round(0, val);\n-  acc ^= val;\n+  acc += val;\n   acc = acc * XXH_PRIME64_1 + XXH_PRIME64_4;\n   return acc;\n }\n"
+  },
+  {
+   "id": "m83",
+   "function": "XXH64_avalanche",
+   "reachable_via": "xxh64_avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first xor-shift in the avalanche stage uses the wrong shift distance, so the final bit-mixing pattern changes.",
+   "observable_effect": "Any caller comparing hash outputs sees different 64-bit values for many inputs, including direct use of the avalanche helper.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -114,7 +114,7 @@\n }\n \n static xxh_u64 XXH64_avalanche(xxh_u64 h64) {\n-  h64 ^= h64 >> 33;\n+  h64 ^= h64 >> 32;\n   h64 *= XXH_PRIME64_2;\n   h64 ^= h64 >> 29;\n   h64 *= XXH_PRIME64_3;\n"
+  },
+  {
+   "id": "m84",
+   "function": "XXH64_finalize",
+   "reachable_via": "xxh64_finalize",
+   "fault_class": "boundary",
+   "semantic_change": "The tail processor now keeps only the low four bits of the remaining length, so byte counts in the upper half of the tail range are truncated away.",
+   "observable_effect": "Hashes of inputs with 16 to 31 bytes of tail data differ because only part of the remainder is mixed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -123,7 +123,7 @@\n }\n \n static xxh_u64 XXH64_finalize(xxh_u64 h64, const xxh_u8 *ptr, size_t len) {\n-  len &= 31;\n+  len &= 15;\n   while (len >= 8) {\n     xxh_u64 const k1 = XXH64_round(0, XXH_get64bits(ptr));\n     ptr += 8;\n"
+  },
+  {
+   "id": "m85",
+   "function": "XXH64_endian_align",
+   "reachable_via": "xxh64_endian_align",
+   "fault_class": "edge_case",
+   "semantic_change": "Short inputs start from the wrong fallback constant before the length is added and the tail is finalized.",
+   "observable_effect": "Any hash of fewer than 32 bytes differs from the original helper even when the data bytes are unchanged.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -176,7 +176,7 @@\n     h64 = XXH64_mergeRound(h64, v4);\n \n   } else {\n-    h64 = seed + XXH_PRIME64_5;\n+    h64 = seed + XXH_PRIME64_4;\n   }\n \n   h64 += (xxh_u64)len;\n"
+  },
+  {
+   "id": "m86",
+   "function": "XXH64_endian_align_h",
+   "reachable_via": "xxh64_endian_align_h",
+   "fault_class": "edge_case",
+   "semantic_change": "The alternate short-input backend uses the wrong fallback constant for the non-striped case.",
+   "observable_effect": "Inputs shorter than 32 bytes produce a different 64-bit hash than before through the alternate entry point.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -214,7 +214,7 @@\n     h64 = XXH64_mergeRound(h64, v4);\n \n   } else {\n-    h64 = seed + XXH_PRIME64_1;\n+    h64 = seed + XXH_PRIME64_2;\n   }\n \n   h64 += (xxh_u64)len;\n"
+  },
+  {
+   "id": "m87",
+   "function": "XXH64",
+   "reachable_via": "xxh64",
+   "fault_class": "arithmetic",
+   "semantic_change": "The public 64-bit hash now silently increments the caller-provided seed before hashing.",
+   "observable_effect": "The same input and seed produce a different hash value from the original function.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -222,7 +222,7 @@\n }\n \n static XXH64_hash_t XXH64(const void *input, size_t len, XXH64_hash_t seed) {\n-  return XXH64_endian_align((const xxh_u8 *)input, len, seed);\n+  return XXH64_endian_align((const xxh_u8 *)input, len, seed + 1);\n }\n \n static XXH64_hash_t XXH64_h(const void *input, size_t len, XXH64_hash_t seed) {\n"
+  },
+  {
+   "id": "m88",
+   "function": "XXH64_h",
+   "reachable_via": "xxh64_h",
+   "fault_class": "arithmetic",
+   "semantic_change": "The alternate 64-bit hash decrements the caller-provided seed before hashing.",
+   "observable_effect": "Any caller using the alternate entry point gets a different hash than expected for the same seed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -226,7 +226,7 @@\n }\n \n static XXH64_hash_t XXH64_h(const void *input, size_t len, XXH64_hash_t seed) {\n-  return XXH64_endian_align_h((const xxh_u8 *)input, len, seed);\n+  return XXH64_endian_align_h((const xxh_u8 *)input, len, seed - 1);\n }\n \n #ifndef CSET__FORCE_INITIALIZE\n"
+  },
+  {
+   "id": "m89",
+   "function": "cset__hash1_callback",
+   "reachable_via": "cset_hash1_callback",
+   "fault_class": "return_value",
+   "semantic_change": "The default primary-hash callback uses a seed one step away from the documented default.",
+   "observable_effect": "Calling the callback directly, or indirectly through hashed set operations, yields different hash values.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -345,7 +345,7 @@\n             (ref), sizeof(value))\n \n static cset__u64 cset__hash1_callback(void *memptr, size_t size) {\n-  return XXH64(memptr, size, cset__DEFAULT_SEED);\n+  return XXH64(memptr, size, cset__DEFAULT_SEED + 1);\n }\n \n static cset__u64 cset__hash2_callback(void *memptr, size_t size) {\n"
+  },
+  {
+   "id": "m90",
+   "function": "cset__hash2_callback",
+   "reachable_via": "cset_hash2_callback",
+   "fault_class": "return_value",
+   "semantic_change": "The secondary-hash callback now uses a different default seed and forces the result to be even instead of odd.",
+   "observable_effect": "Direct callback calls return a different number, and any caller that relies on the callback for probing gets a different step size.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -349,7 +349,7 @@\n }\n \n static cset__u64 cset__hash2_callback(void *memptr, size_t size) {\n-  return ((XXH64_h(memptr, size, cset__DEFAULT_SEED)) | 1);\n+  return ((XXH64_h(memptr, size, cset__DEFAULT_SEED - 1)) & ~1ULL);\n }\n \n #define cset__contains_(cset, ref, value, flag)                                \\\n"
+  },
+  {
+   "id": "m91",
+   "function": "cset__init",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "New sets the seed to zero instead of the library's documented default seed.",
+   "observable_effect": "After construction, get_seed returns a different value and all hash-derived behavior starts from a different seed.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -312,7 +312,7 @@\n   do {                                                                         \\\n     cset__set_max_load_factor(cset, cset__MAX_LOAD_FACTOR);                    \\\n     cset__set_min_load_factor(cset, cset__MIN_LOAD_FACTOR);                    \\\n-    cset__set_seed(cset, cset__DEFAULT_SEED);                                  \\\n+    cset__set_seed(cset, 0);                                                  \\\n     cset__set_size(cset, 0);                                                   \\\n     cset__set_comparator(cset, NULL);                                          \\\n     cset__set_hash(cset, NULL);                                                \\\n"
+  },
+  {
+   "id": "m92",
+   "function": "cset__set_seed",
+   "reachable_via": "set_seed",
+   "fault_class": "state_update",
+   "semantic_change": "Setting the seed now stores one more than the caller asked for.",
+   "observable_effect": "Reading the seed back reports the wrong value and all subsequent hashes are shifted by one seed step.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -260,7 +260,7 @@\n #define cset__min_load_factor(cset) ((cset)->min_load_factor)\n \n #define cset__seed(cset) ((cset)->seed)\n-#define cset__set_seed(cset, value) (((cset)->seed) = (value))\n+#define cset__set_seed(cset, value) (((cset)->seed) = ((value) + 1))\n \n #define cset__vector_buckets(cset) (((cset)->buckets))\n #define cset__vector_buckets_ref(cset) (&((cset)->buckets))\n"
+  },
+  {
+   "id": "m93",
+   "function": "cset__set_max_load_factor",
+   "reachable_via": "set_max_load_factor",
+   "fault_class": "arithmetic",
+   "semantic_change": "The maximum load factor is stored as twice the requested threshold instead of the threshold itself.",
+   "observable_effect": "get_max_load_factor returns the wrong number and resizing is postponed much longer than intended.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -252,7 +252,7 @@\n #define cset__ref(cset) (&(cset))\n \n #define cset__set_max_load_factor(cset, value)                                 \\\n-  (((cset)->max_load_factor) = (value))\n+  (((cset)->max_load_factor) = ((value) * 2))\n #define cset__set_min_load_factor(cset, value)                                 \\\n   (((cset)->min_load_factor) = (value))\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "cset__set_min_load_factor",
+   "reachable_via": "set_min_load_factor",
+   "fault_class": "arithmetic",
+   "semantic_change": "The minimum load factor is stored at half the requested threshold.",
+   "observable_effect": "get_min_load_factor reports a smaller value than the caller set, and any logic that reads it later uses the wrong bound.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -254,7 +254,7 @@\n #define cset__set_max_load_factor(cset, value)                                 \\\n   (((cset)->max_load_factor) = (value))\n #define cset__set_min_load_factor(cset, value)                                 \\\n-  (((cset)->min_load_factor) = (value))\n+  (((cset)->min_load_factor) = ((value) / 2))\n \n #define cset__max_load_factor(cset) ((cset)->max_load_factor)\n #define cset__min_load_factor(cset) ((cset)->min_load_factor)\n"
+  },
+  {
+   "id": "m95",
+   "function": "cset__set_size",
+   "reachable_via": "set_size",
+   "fault_class": "state_update",
+   "semantic_change": "Explicit size updates now store a count that is two higher than the caller requested.",
+   "observable_effect": "get_size reports a larger number than was set, and any later size-based decisions act as if two extra elements exist.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -268,7 +268,7 @@\n #define cset__vector_temp_buckets_ref(cset) (&((cset)->temp_buckets))\n \n #define cset__size(cset) ((cset)->bucket_size)\n-#define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n+#define cset__set_size(cset, value) (((cset)->bucket_size) = (value) + 2)\n \n #define cset__cap(cset) cset_vector__cap(cset__vector_buckets_ref(cset))\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "cset__size",
+   "reachable_via": "size",
+   "fault_class": "boundary",
+   "semantic_change": "The reported size is now one too small for every non-empty set.",
+   "observable_effect": "get_size under-reports the number of stored elements and iterator termination based on size happens too early.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -267,7 +267,7 @@\n \n #define cset__vector_temp_buckets_ref(cset) (&((cset)->temp_buckets))\n \n-#define cset__size(cset) ((cset)->bucket_size)\n+#define cset__size(cset) ((cset)->bucket_size ? ((cset)->bucket_size - 1) : 0)\n #define cset__set_size(cset, value) (((cset)->bucket_size) = value)\n \n #define cset__cap(cset) cset_vector__cap(cset__vector_buckets_ref(cset))\n"
+  },
+  {
+   "id": "m97",
+   "function": "cset__empty",
+   "reachable_via": "empty",
+   "fault_class": "condition",
+   "semantic_change": "A bucket is now treated as empty not only when unused, but also when it holds the first live insertion marker.",
+   "observable_effect": "Buckets that contain the first inserted element are misclassified as empty, which can hide that element from probing.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -327,7 +327,7 @@\n   } while (0)\n \n #define cset__empty(vector_ref, index)                                         \\\n-  (((cset_vector__index(vector_ref, index))->pi) == 0)\n+  (((cset_vector__index(vector_ref, index))->pi) <= 1)\n \n #define cset__tombstone(vector_ref, index)                                     \\\n   (((cset_vector__index(vector_ref, index))->pi) == -1)\n"
+  },
+  {
+   "id": "m98",
+   "function": "cset__tombstone",
+   "reachable_via": "tombstone",
+   "fault_class": "condition",
+   "semantic_change": "Never-used buckets are now classified as deleted buckets instead of live tombstones.",
+   "observable_effect": "The public tombstone check reports empty slots as tombstones, and probing code treats fresh slots as if they had been removed before.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -330,7 +330,7 @@\n   (((cset_vector__index(vector_ref, index))->pi) == 0)\n \n #define cset__tombstone(vector_ref, index)                                     \\\n-  (((cset_vector__index(vector_ref, index))->pi) == -1)\n+  (((cset_vector__index(vector_ref, index))->pi) == 0)\n \n #define cset__index(cset, index)                                               \\\n   &(((cset_vector__index(cset__vector_buckets_ref(cset), index))->elem))\n"
+  },
+  {
+   "id": "m99",
+   "function": "cset__matches",
+   "reachable_via": "contains",
+   "fault_class": "type_width",
+   "semantic_change": "The default bytewise comparison ignores the final byte of the value being compared.",
+   "observable_effect": "Two values that differ only in their last byte are treated as equal by membership checks and duplicate detection.",
+   "diff": "--- a/src/cset.h\n+++ b/src/cset.h\n@@ -342,7 +342,7 @@\n             (ref)))                                                            \\\n       : cset__bytes_compare(                                                   \\\n             cset__value_elem_ref(cset_vector__index((vector_ref), (index))),   \\\n-            (ref), sizeof(value))\n+            (ref), sizeof(value) - 1)\n \n static cset__u64 cset__hash1_callback(void *memptr, size_t size) {\n   return XXH64(memptr, size, cset__DEFAULT_SEED);\n"
+  }
+ ]
+}

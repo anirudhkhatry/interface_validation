@@ -1,0 +1,367 @@
+{
+ "project": "SlothLang",
+ "baseline": "SlothLang",
+ "cbench": "SlothLang",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "progLen",
+   "reachable_via": "prog_len",
+   "fault_class": "alloc_size",
+   "semantic_change": "The program-size estimator is supposed to report the maximum number of bytecodes a source file can produce, and the encoding allows up to three bytecodes per source line, so the line count must be scaled by three. The mutant reports the raw line count instead, i.e. it assumes each line yields exactly one bytecode. Any file whose lines can emit more than one bytecode is now under-measured by up to a factor of three.",
+   "observable_effect": "Calling the length estimator on a multi-line source file returns one third of the correct value (e.g. 4 instead of 12 for a 4-line file). Because the parser uses this number as the size of the bytecode buffer it allocates, parsing a file whose lines contain several tokens writes past the end of that buffer, producing corrupted or truncated programs (or an out-of-bounds failure in a bounds-checked port).",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -13,7 +13,7 @@\n     }\n   }\n   fseek(f, 0, SEEK_SET);\n-  return count * 3;\n+  return count;\n }\n \n void freeProgram(struct sloth_program* P){\n"
+  },
+  {
+   "id": "m02",
+   "function": "readline",
+   "reachable_via": "readline",
+   "fault_class": "memory_bound",
+   "semantic_change": "The capacity check for the line buffer is moved from before the character is stored to after it, and is rewritten as 'grow only once the number of stored characters strictly exceeds the capacity' instead of 'grow when the next write index has reached the capacity'. As a result the write at the index equal to the current capacity happens first and the buffer is only enlarged afterwards, so one character is stored one slot past the end of the buffer each time the buffer becomes exactly full.",
+   "observable_effect": "Reading a line longer than the initial buffer size (100 characters) stores a character one position beyond the allocated buffer before growing it: heap corruption or a truncated/garbled returned line in C, an index-out-of-bounds failure in a bounds-checked port. Lines of 100 characters or fewer are unaffected.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -37,17 +37,17 @@\n \n   while(c != -1){\n     c = fgetc(file);\n-    //Get more memory to hold the line if needed\n-    if(currentChar == len){\n-      len *= 2;\n-      line = realloc(line, len);\n-    }\n     if(c == '\\n'){\n       break;\n     }\n \n     line[currentChar] = c;\n     currentChar++;\n+    //Get more memory to hold the line if needed\n+    if(currentChar > len){\n+      len *= 2;\n+      line = realloc(line, len);\n+    }\n   }\n   //If at end of file put EOF in buffer\n   if(c == -1){\n"
+  },
+  {
+   "id": "m03",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "edge_case",
+   "semantic_change": "At the end of each source line the parser flushes the accumulated token counter as one bytecode. That flush is supposed to happen only if the line actually contained at least one recognised token. The mutant flushes unconditionally, so a line that contained no keywords at all (a comment line, or a line made only of unrecognised characters) still emits one bytecode with the value zero.",
+   "observable_effect": "Parsing a source file that contains comment-only or junk-only lines produces extra 0x00 bytecodes interleaved with the real program, shifting every later instruction and its operands. Since 0x00 is the halt/exit opcode, executing such a program stops as soon as the first spurious byte is reached and returns the wrong result (typically 0 or a stale stack value) instead of running the whole program.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -125,11 +125,9 @@\n       c = line[count];\n     }\n \n-    if(hadToken){\n     byteCode[codeNum] = currentCode;\n     codeNum++;\n     hadToken = 0;\n-    }\n     free(line);\n   }\n //for(int i = 0; i < numCodes; i++){\n"
+  },
+  {
+   "id": "m04",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "spec_misread",
+   "semantic_change": "For the non-commutative arithmetic instructions the virtual machine must treat the value popped first as the right-hand operand and the value popped second as the left-hand operand (the one pushed earlier is the left operand). The mutant assumes the opposite: the first value popped is used as the left operand. Subtraction therefore computes 'top minus the value beneath it' and division computes 'top divided by the value beneath it', with the divide-by-zero and overflow guards now testing the deeper value as the divisor.",
+   "observable_effect": "A program that pushes 10 then 3 and subtracts yields -7 instead of 7; dividing yields 3/10 = 0 instead of 10/3 = 3. Programs whose operands are equal, or whose subtraction result is 0, are unaffected. A program that would legitimately divide by a value of 0 pushed first now succeeds, while one dividing a zero numerator now raises the arithmetic error.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -33,8 +33,8 @@\n         break;\n       }\n       case SUB: {\n+        int a = spop(S);\n         int b = spop(S);\n-        int a = spop(S);\n         spush(S, a - b);\n \n         pc++;\n@@ -49,8 +49,8 @@\n         break;\n       }\n       case DIV: {\n+        int a = spop(S);\n         int b = spop(S);\n-        int a = spop(S);\n \n         // Handle div by 0 errors\n         if(b == 0) mathErr(\"division by zero\");\n"
+  },
+  {
+   "id": "m05",
+   "function": "spush",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "Pushing onto a non-empty stack now inserts the new value immediately *below* the current top element instead of above it: the previous top stays the top and the new value becomes the second element. Pushing onto an empty stack still behaves correctly.",
+   "observable_effect": "Push followed by pop on a non-empty stack returns the element that was already on top rather than the value just pushed; the newly pushed value is only seen on the second pop. Peeking at position 0 returns the old top and position 1 returns the new value. On an empty stack behaviour is unchanged, so a single push/pop pair looks fine. Inside the VM, arithmetic results are consumed in the wrong order and programs that push more than one value produce wrong answers.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -32,8 +32,13 @@\n void spush(stack* S, int x){\n   list* p = malloc(sizeof(list));\n   p->data = x;\n-  p->next = S->top;\n-  S->top = p;\n+  if(S->top == S->bottom){\n+    p->next = S->top;\n+    S->top = p;\n+  }else{\n+    p->next = S->top->next;\n+    S->top->next = p;\n+  }\n }\n \n int spop(stack* S){\n"
+  },
+  {
+   "id": "m06",
+   "function": "spop",
+   "reachable_via": "pop",
+   "fault_class": "return_value",
+   "semantic_change": "The value is read out of the stack after the top has already been unlinked, so pop removes the top element correctly but returns the value of the element that is now on top (the one underneath the removed element) instead of the value it removed. When the stack becomes empty as a result, it returns the contents of the empty-stack sentinel, i.e. an unspecified value.",
+   "observable_effect": "Push 7 then 9; pop returns 7 (and 7 is still on the stack) instead of 9. Popping the last element yields garbage/zero rather than the stored value. The stack depth still decreases correctly, so emptiness checks and printing look right, but every value the caller receives is off by one position. Inside the VM every arithmetic instruction consumes shifted operands and the exit code is wrong.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -37,9 +37,9 @@\n }\n \n int spop(stack* S){\n-  int x = S->top->data;\n   list* q = S->top;\n   S->top = S->top->next;\n+  int x = S->top->data;\n   free(q);\n \n   return x;\n"
+  },
+  {
+   "id": "m07",
+   "function": "speek",
+   "reachable_via": "peek",
+   "fault_class": "boundary",
+   "semantic_change": "The walk down the stack performs one extra step, so the position argument is interpreted as 1-based instead of 0-based: peeking at position 0 returns the second element from the top, position 1 returns the third, and peeking at the deepest valid position walks off the end of the stack and returns unspecified data.",
+   "observable_effect": "Every peek returns the element one deeper than requested; peeking at the bottom-most valid index yields garbage instead of the bottom element.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -47,7 +47,7 @@\n \n int speek(stack* S, int pos){\n   list* l = S->top;\n-  for(; pos > 0; pos--){\n+  for(; pos >= 0; pos--){\n     l = l->next;\n   }\n   return l->data;\n"
+  },
+  {
+   "id": "m08",
+   "function": "sstack_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "The emptiness test is inverted: a stack with no elements now reports non-empty and a stack with elements reports empty.",
+   "observable_effect": "is_empty returns the opposite of the truth for every stack. In the VM, the halt instruction takes the wrong branch: a program that finishes with an empty stack tries to pop from it and returns an unspecified exit value, while a program that finishes with a result on the stack returns 0 instead of that result.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -16,7 +16,7 @@\n };\n \n bool sstack_empty(stack* S){\n-  return S->top == S->bottom;\n+  return S->top != S->bottom;\n }\n \n stack* sstack_new(){\n"
+  },
+  {
+   "id": "m10",
+   "function": "sprint",
+   "reachable_via": "print",
+   "fault_class": "boundary",
+   "semantic_change": "The traversal that dumps the stack now stops one element early, treating the end-of-stack marker as if it were the last real element rather than a past-the-end sentinel. The deepest (bottom-most) element of the stack is therefore never printed; an empty stack still prints nothing.",
+   "observable_effect": "Printing a stack shows all elements except the one at the very bottom: a stack holding 3 then 5 then 9 prints only the top two values, and a stack holding exactly one element prints an empty body. The printed prefix and trailing newline are unchanged.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -57,7 +57,7 @@\n   printf(\"|\");\n \n   list* l = S->top;\n-  while(l != S->bottom){\n+  while(l != S->bottom && l->next != S->bottom){\n     printf(\"%d \", l->data);\n     l = l->next;\n   }\n"
+  },
+  {
+   "id": "m11",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "ordering",
+   "semantic_change": "The tokenizer tries its keywords in the wrong order for the one pair where one keyword is a strict prefix of the other. The keyword meaning 'emit the literal opcode 1' is the longer word ('slothy') and the keyword meaning 'increment the running counter' is its five-letter prefix ('sloth'). Previously the longer word was tested first, so the longer match won. Now the shorter prefix is tested first, so every occurrence of the longer word matches the prefix rule instead: it consumes only the first five characters, increments the running counter, and leaves the trailing character to be skipped as an unrecognised character. The branch for the longer keyword becomes unreachable. The difference is visible for any source line containing the longer keyword: instead of one bytecode with value 1 being emitted at that point, the line's accumulated counter is bumped by one and no bytecode is emitted there.",
+   "observable_effect": "Parsing a program that uses the 'slothy' keyword yields a different bytecode sequence: the 0x01 byte is missing and the count byte produced at the end of that line is one larger than it should be, so the length of the emitted code array and the values in it both differ. Running such a program then executes a different instruction stream (e.g. a push of the wrong constant, or a wholly different opcode) and returns a different exit value.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -98,14 +98,14 @@\n     c = line[0];\n     while(c != 0 && c != -1 && c != '#' && count <= len){\n       //Check keywords\n-      if(strncmp(\"slothy\", line + count, 6) == 0){\n+      if(strncmp(\"sloth\", line + count, 5) == 0){\n+\tcurrentCode++;\n+\tcount += 5;\n+  hadToken = 1;\n+      } else if(strncmp(\"slothy\", line + count, 6) == 0){\n \tbyteCode[codeNum] = 0x1;\n \tcodeNum++;\n \tcount += 6;\n-  hadToken = 1;\n-      } else if(strncmp(\"sloth\", line + count, 5) == 0){\n-\tcurrentCode++;\n-\tcount += 5;\n   hadToken = 1;\n       }else if(strncmp(\"and\", line + count, 3) == 0){\n \tbyteCode[codeNum] = currentCode;\n"
+  },
+  {
+   "id": "m12",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "control_flow",
+   "semantic_change": "The conditional-jump instruction's operand is reinterpreted. It is defined as an absolute program-counter value: when the popped condition value equals 1, execution continues at exactly that index in the bytecode array. The mutant treats the operand as a displacement relative to the instruction following the jump, i.e. the new program counter becomes (index of the operand byte + 1 + operand value) instead of just the operand value. When the condition is not taken, control still falls through to the instruction after the operand, so the difference is only visible on taken branches \u2014 every taken jump lands two-plus-target-offset positions too far forward, so loops never return to their head and forward branches overshoot (often running off the end of the program into an invalid opcode).",
+   "observable_effect": "Any program whose conditional jump is actually taken executes the wrong instruction next: backwards loops never repeat, and jumps commonly land past the intended target, producing a wrong exit value or an invalid-operation fatal error instead of normal termination. Programs that never take a jump behave identically.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -154,7 +154,7 @@\n       case GOTO: {\n         pc++;\n         if(spop(S) == 1){\n-          pc = P[pc];\n+          pc = pc + 1 + P[pc];\n         }else{\n           pc++;\n         }\n"
+  },
+  {
+   "id": "m13",
+   "function": "sstack_new",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "A newly created stack now lacks the bottom sentinel that marks an empty stack, so the structure no longer starts in the empty state. Any caller that checks emptiness immediately after construction sees a non-empty stack instead of an empty one.",
+   "observable_effect": "Calling is_empty on a fresh stack returns false rather than true, and later operations that rely on the empty-stack sentinel behave differently.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -24,7 +24,7 @@\n   list* p = malloc(sizeof(list));\n \n   S->top = p;\n-  S->bottom = p;\n+  S->bottom = NULL;\n \n   return S;\n }\n"
+  },
+  {
+   "id": "m14",
+   "function": "spush",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "Every push now also rewrites the bottom marker to the new top element, so the stack's empty-state invariant collapses after the first insertion. The stack starts reporting itself as empty even though it contains data.",
+   "observable_effect": "After pushing one or more values, is_empty can still return true, and functions that stop at the bottom sentinel behave as if the stack had no elements.",
+   "diff": "--- a/lib/stack.c\n+++ b/lib/stack.c\n@@ -34,6 +34,7 @@\n   p->data = x;\n   p->next = S->top;\n   S->top = p;\n+  S->bottom = p;\n }\n \n int spop(stack* S){\n"
+  },
+  {
+   "id": "m15",
+   "function": "progLen",
+   "reachable_via": "prog_len",
+   "fault_class": "boundary",
+   "semantic_change": "The pre-scan now counts one extra source line even when the file does not end with a newline, so the reported maximum bytecode capacity is inflated by one line's worth of slots.",
+   "observable_effect": "prog_len returns a value three larger than before for files whose last line is unterminated, and parse allocates more space than the source actually needs.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -13,7 +13,7 @@\n     }\n   }\n   fseek(f, 0, SEEK_SET);\n-  return count * 3;\n+  return (count + 1) * 3;\n }\n \n void freeProgram(struct sloth_program* P){\n"
+  },
+  {
+   "id": "m16",
+   "function": "readline",
+   "reachable_via": "readline",
+   "fault_class": "edge_case",
+   "semantic_change": "Line reading now keeps the newline character as part of the returned text instead of stripping it. The returned buffer therefore represents the physical line, not the line contents alone.",
+   "observable_effect": "A caller receives strings that end with '\\n', so length checks and text comparisons change for every non-empty line.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -43,6 +43,8 @@\n       line = realloc(line, len);\n     }\n     if(c == '\\n'){\n+      line[currentChar] = c;\n+      currentChar++;\n       break;\n     }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "readline",
+   "reachable_via": "readline",
+   "fault_class": "memory_bound",
+   "semantic_change": "The terminator is written one slot past the logical end of the returned line, so the string no longer ends exactly where the characters read from the file end. Consumers that rely on normal C string termination can read past the intended boundary.",
+   "observable_effect": "strlen and similar callers can report a longer line or read garbage past the intended end of the buffer, especially for lines that nearly fill the allocation.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -55,7 +55,7 @@\n     currentChar++;\n   }\n \n-  line[currentChar] = '\\0';\n+  line[currentChar + 1] = '\\0';\n   return line;\n }\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "error_path",
+   "semantic_change": "The parser now reports an unreadable file by returning no program object instead of aborting the process. The failure path is converted from fatal termination to a normal error return.",
+   "observable_effect": "Callers can detect a missing file by receiving a null program pointer rather than having the whole process exit.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -65,7 +65,7 @@\n   sFile = fopen(filepath, \"r\");\n   if(sFile == NULL){\n     fprintf(stderr, \"[ERROR] File could not be opened.\");\n-    exit(1);\n+    return NULL;\n   }\n \n   int numCodes = progLen(sFile);\n"
+  },
+  {
+   "id": "m19",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "condition",
+   "semantic_change": "The parser no longer stops tokenizing when it reaches a comment marker. Text after '#' is treated as ordinary source instead of being ignored.",
+   "observable_effect": "Instructions written after '#' on a line start contributing bytecodes, so commented-out code becomes active.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -96,7 +96,7 @@\n     }\n     \n     c = line[0];\n-    while(c != 0 && c != -1 && c != '#' && count <= len){\n+    while(c != 0 && c != -1 && count <= len){\n       //Check keywords\n       if(strncmp(\"slothy\", line + count, 6) == 0){\n \tbyteCode[codeNum] = 0x1;\n"
+  },
+  {
+   "id": "m21",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "stale_state",
+   "semantic_change": "Once any token has appeared on a line, that flag is never cleared again, so later lines continue to flush a trailing bytecode even when they contain no recognised tokens.",
+   "observable_effect": "Blank or comment-only lines after a token-bearing line start contributing extra bytecodes to the parsed program.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -128,7 +128,6 @@\n     if(hadToken){\n     byteCode[codeNum] = currentCode;\n     codeNum++;\n-    hadToken = 0;\n     }\n     free(line);\n   }\n"
+  },
+  {
+   "id": "m22",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "alloc_size",
+   "semantic_change": "The parser now allocates one bytecode slot fewer than the pre-scan promised for any non-empty program, so a source file that uses the full allowance writes past the end of the bytecode buffer.",
+   "observable_effect": "Larger parsed programs can corrupt memory or crash during parsing because the output array is too small by one element.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -69,7 +69,7 @@\n   }\n \n   int numCodes = progLen(sFile);\n-  ubyte* byteCode = malloc(sizeof(char) * numCodes);\n+  ubyte* byteCode = malloc(sizeof(char) * (numCodes > 0 ? numCodes - 1 : 0));\n \n   char c = '\\0';\n   size_t count = 0;//Current position in line\n"
+  },
+  {
+   "id": "m23",
+   "function": "mathErr",
+   "reachable_via": "math_err",
+   "fault_class": "error_path",
+   "semantic_change": "The arithmetic-error reporter only raises its fatal signal when no message string is supplied. When a normal diagnostic message is present, the function prints the message and then falls through without terminating.",
+   "observable_effect": "Division-by-zero and overflow checks that pass a message no longer stop the program; execution continues after the error was reported.",
+   "diff": "--- a/lib/throw.c\n+++ b/lib/throw.c\n@@ -5,7 +5,7 @@\n \n void mathErr(char* msg){\n   if(msg != NULL) fprintf(stderr, \"[ERROR] %s\\n\", msg);\n-  raise(SIGFPE);\n+  else raise(SIGFPE);\n }\n \n void opErr(char* type, uint8_t code){\n"
+  },
+  {
+   "id": "m24",
+   "function": "opErr",
+   "reachable_via": "op_err",
+   "fault_class": "error_path",
+   "semantic_change": "The invalid-operation reporter now raises its fatal signal only when the type string is missing. Normal opcode and operand-type errors merely print a message and return.",
+   "observable_effect": "Bad bytecode that should abort the VM no longer terminates when opErr is called with a description, so invalid programs keep running.",
+   "diff": "--- a/lib/throw.c\n+++ b/lib/throw.c\n@@ -11,6 +11,7 @@\n void opErr(char* type, uint8_t code){\n   if(type != NULL){\n     fprintf(stderr, \"[ERROR] invalid %s code: 0x%02x\\n\", type, code);\n+  } else {\n+    raise(SIGILL);\n   }\n-  raise(SIGILL);\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "arithmetic",
+   "semantic_change": "The add instruction now computes a difference instead of a sum, so every addition on unequal operands produces the wrong arithmetic result.",
+   "observable_effect": "Programs that rely on addition return subtraction results instead, which is visible immediately in stack-based calculations and printed output.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -27,7 +27,7 @@\n       case ADD: {\n         int b = spop(S);\n         int a = spop(S);\n-        spush(S, a + b);\n+        spush(S, a - b);\n \n         pc++;\n         break;\n"
+  },
+  {
+   "id": "m26",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "arithmetic",
+   "semantic_change": "The subtract instruction now performs addition, so the VM returns the wrong value whenever a program expects a negative result or a difference.",
+   "observable_effect": "Any subtraction-heavy program produces inflated values instead of decreasing the top of stack.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -35,7 +35,7 @@\n       case SUB: {\n         int b = spop(S);\n         int a = spop(S);\n-        spush(S, a - b);\n+        spush(S, a + b);\n \n         pc++;\n         break;\n"
+  },
+  {
+   "id": "m27",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "arithmetic",
+   "semantic_change": "The multiply instruction now adds its operands instead of multiplying them, so all products are computed as sums.",
+   "observable_effect": "Programs that depend on multiplication return the linear sum of the operands rather than the product.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -43,7 +43,7 @@\n       case MULT: {\n         int b = spop(S);\n         int a = spop(S);\n-        spush(S, a * b);\n+        spush(S, a + b);\n \n         pc++;\n         break;\n"
+  },
+  {
+   "id": "m28",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "error_path",
+   "semantic_change": "The divide instruction no longer treats division by zero or the INT_MIN/-1 overflow case as fatal errors. Instead, it silently pushes 0 and continues execution.",
+   "observable_effect": "Programs that should abort on invalid division now keep running and produce zero on the stack where an error would previously have been raised.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -53,8 +53,11 @@\n         int a = spop(S);\n \n         // Handle div by 0 errors\n-        if(b == 0) mathErr(\"division by zero\");\n-        if(a == INT_MIN && b == -1) mathErr(\"division by zero\");\n+        if(b == 0 || (a == INT_MIN && b == -1)){\n+          spush(S, 0);\n+          pc++;\n+          break;\n+        }\n \n         spush(S, a/b);\n       \n"
+  },
+  {
+   "id": "m29",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "condition",
+   "semantic_change": "The equality comparison now tests inequality instead of equality, so the boolean result is inverted for matching values.",
+   "observable_effect": "Programs that branch on equality take the opposite path whenever the two operands are the same.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -69,7 +69,7 @@\n         bool res = false;\n         switch(P[pc]){\n           case EQ: {\n-            res = a == b;\n+            res = a != b;\n             break;\n           }\n           case NEQ: {\n"
+  },
+  {
+   "id": "m30",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "condition",
+   "semantic_change": "The not-equal comparison now reports true when the operands are equal and false when they differ.",
+   "observable_effect": "A program that expects inequality to signal success instead sees the exact opposite result.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -73,7 +73,7 @@\n             break;\n           }\n           case NEQ: {\n-            res = a != b;\n+            res = a == b;\n             break;\n           }\n           case LT: {\n"
+  },
+  {
+   "id": "m31",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "condition",
+   "semantic_change": "The less-than comparison has been widened to allow equality, so values that should not satisfy '<' now pass the test when they are equal.",
+   "observable_effect": "Conditional jumps or filters that rely on strict ordering also accept equal operands.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -77,7 +77,7 @@\n             break;\n           }\n           case LT: {\n-            res = a < b;\n+            res = a <= b;\n             break;\n           }\n           case LE: {\n"
+  },
+  {
+   "id": "m32",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "condition",
+   "semantic_change": "The less-or-equal comparison has become strict, so equal operands no longer count as satisfying the condition.",
+   "observable_effect": "Programs that expect equality to be included in the ordering test take the wrong branch on ties.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -81,7 +81,7 @@\n             break;\n           }\n           case LE: {\n-            res = a <= b;\n+            res = a < b;\n             break;\n           }\n           case GT: {\n"
+  },
+  {
+   "id": "m33",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "condition",
+   "semantic_change": "The greater-than comparison now admits equality, so ties are treated as if the left operand were strictly larger.",
+   "observable_effect": "Any branch that depends on a strict greater-than test also fires when the operands are equal.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -85,7 +85,7 @@\n             break;\n           }\n           case GT: {\n-            res = a > b;\n+            res = a >= b;\n             break;\n           }\n           case GE: {\n"
+  },
+  {
+   "id": "m34",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "condition",
+   "semantic_change": "The greater-or-equal comparison becomes strict, so equal operands no longer satisfy the condition.",
+   "observable_effect": "Programs using the GE opcode treat ties as false and take the alternative branch.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -89,7 +89,7 @@\n             break;\n           }\n           case GE: {\n-            res = a >= b;\n+            res = a > b;\n             break;\n           }\n           default: {\n"
+  },
+  {
+   "id": "m35",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "type_width",
+   "semantic_change": "The integer-input opcode now reads a single raw character instead of a decimal integer, so the pushed value is the character code of the first input byte.",
+   "observable_effect": "Typing 12 no longer pushes twelve; it pushes the code for '1' or another stray input byte, depending on what is available on stdin.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -106,10 +106,10 @@\n \n         switch(P[pc]){\n           case INT: {\n-            int x;\n+            char x;\n             printf(\">\");\n-            scanf(\"%d\", &x);\n-            spush(S, x);\n+            scanf(\"%c\", &x);\n+            spush(S, (int)x);\n             break;\n           }\n           case CHR: {\n"
+  },
+  {
+   "id": "m36",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "type_width",
+   "semantic_change": "The character-input opcode now expects a decimal integer instead of a single character, so it no longer consumes character-oriented input correctly.",
+   "observable_effect": "A caller that feeds one character gets a scan failure or a numeric interpretation instead of the character's code.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -113,9 +113,9 @@\n             break;\n           }\n           case CHR: {\n-            char x;\n-            scanf(\">%c\", &x);\n-            spush(S, (int)x);\n+            int x;\n+            scanf(\"%d\", &x);\n+            spush(S, x);\n             break;\n           }\n           default: {\n"
+  },
+  {
+   "id": "m37",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "spec_misread",
+   "semantic_change": "The integer-output opcode formats the popped value as a character instead of a decimal number.",
+   "observable_effect": "Printing 65 now produces 'A' rather than the text 65, which is visible in any program that outputs integers.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -132,7 +132,7 @@\n         switch(P[pc]){\n           case INT: {\n             int x = spop(S);\n-            printf(\"%d\", x);\n+            printf(\"%c\", x);\n             break;\n           }\n           case CHR: {\n"
+  },
+  {
+   "id": "m38",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "spec_misread",
+   "semantic_change": "The character-output opcode now prints the numeric code point instead of the character itself.",
+   "observable_effect": "Outputting 'A' produces 65 rather than the letter A.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -137,7 +137,7 @@\n           }\n           case CHR: {\n             char x = spop(S);\n-            printf(\"%c\", x);\n+            printf(\"%d\", x);\n             break;\n           }\n           default: {\n"
+  },
+  {
+   "id": "m39",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "control_flow",
+   "semantic_change": "The conditional jump now takes the branch when the popped condition is zero instead of one, so the sense of the jump test is inverted.",
+   "observable_effect": "Programs that use GOTO to implement conditionals jump on false values and fall through on true values.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -153,7 +153,7 @@\n       }\n       case GOTO: {\n         pc++;\n-        if(spop(S) == 1){\n+        if(spop(S) == 0){\n           pc = P[pc];\n         }else{\n           pc++;\n"
+  },
+  {
+   "id": "m40",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "type_width",
+   "semantic_change": "The push instruction now interprets its bytecode operand as a signed 8-bit value before extending it to the machine integer type.",
+   "observable_effect": "Pushing values above 127 produces negative results instead of the intended non-negative byte values.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -162,7 +162,7 @@\n       }\n       case PUSH: {\n         pc++;\n-        spush(S, P[pc]);\n+        spush(S, (signed char)P[pc]);\n \n         pc++;\n         break;\n"
+  },
+  {
+   "id": "m41",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "state_update",
+   "semantic_change": "The duplicate instruction now adds only one extra copy of the value instead of leaving two copies on the stack.",
+   "observable_effect": "Programs that expect DUP to produce a pair of equal top elements instead see just a single replacement of the original value.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -170,7 +170,6 @@\n       case DUP: {\n         int x = spop(S);\n         spush(S, x);\n-        spush(S, x);\n \n         pc++;\n         break;\n"
+  },
+  {
+   "id": "m42",
+   "function": "execute",
+   "reachable_via": "execute",
+   "fault_class": "error_path",
+   "semantic_change": "An unknown opcode is now treated as a clean program exit instead of an error. Invalid bytecode no longer triggers the operation-error path.",
+   "observable_effect": "Programs containing an unrecognised instruction stop silently with a success return value rather than reporting a bad opcode.",
+   "diff": "--- a/slothvm.c\n+++ b/slothvm.c\n@@ -176,7 +176,7 @@\n         break;\n       }\n       default: {\n-        opErr(\"operation\", P[pc]);\n+        return 0;\n       }\n     }\n   }\n"
+  }
+ ]
+}

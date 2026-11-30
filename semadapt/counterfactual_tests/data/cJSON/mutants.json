@@ -1,0 +1,97 @@
+{
+ "project": "cJSON",
+ "baseline": "cJSON",
+ "cbench": "cJSON",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "parse_number",
+   "reachable_via": "parse",
+   "fault_class": "edge_case",
+   "semantic_change": "When reading a number, the parser skips every leading zero instead of consuming at most one. Previously a token like \"0012\" was interpreted as the number 0 with the remaining characters left unconsumed (the strict-JSON rule that a leading zero must stand alone); now the zeros are eaten and the digits behind them are accumulated, yielding 12. The difference is visible for any numeric token with two or more leading zeros before a non-zero digit, e.g. \"007\", \"-000.5\" style inputs, or such a number nested inside an array or object.",
+   "observable_effect": "Parsing \"0012\" (or an array like \"[00,012]\") produces the numeric value 12 where it previously produced 0; printing the parsed document therefore shows different numbers.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -98,7 +98,7 @@\n \tdouble n=0,sign=1,scale=0;int subscale=0,signsubscale=1;\n \n \tif (*num=='-') sign=-1,num++;\t/* Has sign? */\n-\tif (*num=='0') num++;\t\t\t/* is zero */\n+\twhile (*num=='0') num++;\t\t\t/* is zero */\n \tif (*num>='1' && *num<='9')\tdo\tn=(n*10.0)+(*num++ -'0');\twhile (*num>='0' && *num<='9');\t/* Number? */\n \tif (*num=='.' && num[1]>='0' && num[1]<='9') {num++;\t\tdo\tn=(n*10.0)+(*num++ -'0'),scale--; while (*num>='0' && *num<='9');}\t/* Fractional part? */\n \tif (*num=='e' || *num=='E')\t\t/* Exponent? */\n"
+  },
+  {
+   "id": "m02",
+   "function": "parse_string",
+   "reachable_via": "parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "When decoding a UTF-16 surrogate pair written as two \\u escapes, the code combines the ten low bits of the high surrogate with the ten low bits of the low surrogate but no longer adds the 0x10000 base offset that the surrogate encoding subtracts. Any character above the Basic Multilingual Plane therefore decodes to a codepoint 0x10000 too small: \"\\uD83D\\uDE00\" (U+1F600) becomes U+F600, and the resulting encoded form is three bytes instead of four. Only strings containing surrogate pairs are affected; ordinary \\u escapes below U+10000 are unchanged.",
+   "observable_effect": "Parsing a string with a surrogate-pair escape and then printing it yields a different (shorter, wrong) character than the one written in the input; a round trip of \"\\uD83D\\uDE00\" no longer reproduces the emoji.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -223,7 +223,7 @@\n \t\t\t\t\t\tif (ptr[1]!='\\\\' || ptr[2]!='u')\tbreak;\t/* missing second-half of surrogate.\t*/\n \t\t\t\t\t\tuc2=parse_hex4(ptr+3);ptr+=6;\n \t\t\t\t\t\tif (uc2<0xDC00 || uc2>0xDFFF)\t\tbreak;\t/* invalid second-half of surrogate.\t*/\n-\t\t\t\t\t\tuc=0x10000 + (((uc&0x3FF)<<10) | (uc2&0x3FF));\n+\t\t\t\t\t\tuc=(((uc&0x3FF)<<10) | (uc2&0x3FF));\n \t\t\t\t\t}\n \n \t\t\t\t\tlen=4;if (uc<0x80) len=1;else if (uc<0x800) len=2;else if (uc<0x10000) len=3; ptr2+=len;\n"
+  },
+  {
+   "id": "m03",
+   "function": "print_string_ptr",
+   "reachable_via": "print_formatted, print_unformatted, create_string, add_item_to_object",
+   "fault_class": "condition",
+   "semantic_change": "The pre-scan that decides whether a string needs escaping at all no longer counts the backslash character as needing escaping; it only looks for control characters and double quotes. A string whose only special character is a backslash is therefore taken down the 'nothing to escape' fast path and emitted verbatim between quotes, with its backslashes unescaped. Strings that also contain a quote or a control character still take the escaping path and are printed correctly.",
+   "observable_effect": "Printing a string value such as `a\\b` (single backslash) emits \"a\\b\" instead of \"a\\\\b\", producing output that is not valid JSON and that reparses to a different string; keys containing backslashes are affected the same way.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -253,7 +253,7 @@\n {\n \tconst char *ptr;char *ptr2,*out;int len=0,flag=0;unsigned char token;\n \t\n-\tfor (ptr=str;*ptr;ptr++) flag|=((*ptr>0 && *ptr<32)||(*ptr=='\\\"')||(*ptr=='\\\\'))?1:0;\n+\tfor (ptr=str;*ptr;ptr++) flag|=((*ptr>0 && *ptr<32)||(*ptr=='\\\"'))?1:0;\n \tif (!flag)\n \t{\n \t\tlen=ptr-str;\n"
+  },
+  {
+   "id": "m04",
+   "function": "cJSON_GetArrayItem",
+   "reachable_via": "get_array_item",
+   "fault_class": "boundary",
+   "semantic_change": "Array indexing is treated as 1-based instead of 0-based: the walk down the child chain stops one step early. Index 0 and index 1 both return the first element, index n returns the element at position n-1, the true last element can only be reached by asking for one past the end, and a request for the position just past the end returns the last element instead of nothing. Only arrays with two or more elements make indices 0 and 1 distinguishable, but even a one-element array now returns that element for index 1 rather than a miss.",
+   "observable_effect": "Fetching element 1 of a three-element array returns the first element, fetching element 3 returns the last element instead of reporting out-of-range, and fetching the last valid index returns its predecessor.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -659,7 +659,7 @@\n \n /* Get Array size/item / object item. */\n int    cJSON_GetArraySize(cJSON *array)\t\t\t\t\t\t\t{cJSON *c=array->child;int i=0;while(c)i++,c=c->next;return i;}\n-cJSON *cJSON_GetArrayItem(cJSON *array,int item)\t\t\t\t{cJSON *c=array->child;  while (c && item>0) item--,c=c->next; return c;}\n+cJSON *cJSON_GetArrayItem(cJSON *array,int item)\t\t\t\t{cJSON *c=array->child;  while (c && item>1) item--,c=c->next; return c;}\n cJSON *cJSON_GetObjectItem(cJSON *object,const char *string)\t{cJSON *c=object->child; while (c && cJSON_strcasecmp(c->string,string)) c=c->next; return c;}\n \n /* Utility for array list handling. */\n"
+  },
+  {
+   "id": "m05",
+   "function": "cJSON_strcasecmp",
+   "reachable_via": "get_object_item, parse, add_item_to_object",
+   "fault_class": "spec_misread",
+   "semantic_change": "The key comparison used for object member lookup becomes case-sensitive: letters are compared as written rather than after case folding. Looking up a member whose name differs from the stored key only in letter case no longer finds it. Lookups with an exactly matching name are unaffected.",
+   "observable_effect": "For an object containing the key \"name\", asking for \"NAME\" or \"Name\" now returns nothing, whereas it previously returned the member.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -39,8 +39,8 @@\n static int cJSON_strcasecmp(const char *s1,const char *s2)\n {\n \tif (!s1) return (s1==s2)?0:1;if (!s2) return 1;\n-\tfor(; tolower(*s1) == tolower(*s2); ++s1, ++s2)\tif(*s1 == 0)\treturn 0;\n-\treturn tolower(*(const unsigned char *)s1) - tolower(*(const unsigned char *)s2);\n+\tfor(; *s1 == *s2; ++s1, ++s2)\tif(*s1 == 0)\treturn 0;\n+\treturn *(const unsigned char *)s1 - *(const unsigned char *)s2;\n }\n \n static void *(*cJSON_malloc)(size_t sz) = malloc;\n"
+  },
+  {
+   "id": "m06",
+   "function": "print_object",
+   "reachable_via": "print_formatted, create_object, add_item_to_object, parse",
+   "fault_class": "boundary",
+   "semantic_change": "In formatted (pretty) printing, the closing brace of an object is indented with the nesting level of its members instead of the nesting level of the object itself \u2014 one indentation unit too many. This applies both to empty objects and to objects with members, and it consumes one extra character of the space reserved for the rendered object. Compact (unformatted) printing is unaffected.",
+   "observable_effect": "Pretty-printed output has the closing '}' of every object shifted one tab to the right: a top-level object ends with a tab before '}' instead of starting the line with '}', and a nested empty object renders as \"{\\n\\t\\t}\" where it used to render as \"{\\n\\t}\".",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -563,7 +563,7 @@\n \t\telse\tout=(char*)cJSON_malloc(fmt?depth+4:3);\n \t\tif (!out)\treturn 0;\n \t\tptr=out;*ptr++='{';\n-\t\tif (fmt) {*ptr++='\\n';for (i=0;i<depth-1;i++) *ptr++='\\t';}\n+\t\tif (fmt) {*ptr++='\\n';for (i=0;i<depth;i++) *ptr++='\\t';}\n \t\t*ptr++='}';*ptr++=0;\n \t\treturn out;\n \t}\n@@ -651,7 +651,7 @@\n \t\t}\n \t\t\n \t\tcJSON_free(names);cJSON_free(entries);\n-\t\tif (fmt) for (i=0;i<depth-1;i++) *ptr++='\\t';\n+\t\tif (fmt) for (i=0;i<depth;i++) *ptr++='\\t';\n \t\t*ptr++='}';*ptr++=0;\n \t}\n \treturn out;\t\n"
+  },
+  {
+   "id": "m07",
+   "function": "parse_array / parse_object",
+   "reachable_via": "parse",
+   "fault_class": "ordering",
+   "semantic_change": "After consuming the opening bracket or brace, the parser no longer skips whitespace before testing for the immediate closing bracket/brace. The empty-container shortcut therefore only fires when the closing delimiter directly follows the opening one. When whitespace separates them, the parser instead commits to reading a first element/member, encounters the closing delimiter where a value or key is required, and reports a parse failure. Non-empty containers still parse, because the whitespace is skipped again on the path that reads the first element.",
+   "observable_effect": "Parsing \"[ ]\", \"[\\n]\", \"{ }\" or any pretty-printed document containing an empty array or empty object with whitespace inside it now fails and yields no document, while \"[]\" and \"{}\" still parse.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -409,7 +409,7 @@\n \tif (*value!='[')\t{ep=value;return 0;}\t/* not an array! */\n \n \titem->type=cJSON_Array;\n-\tvalue=skip(value+1);\n+\tvalue=value+1;\n \tif (*value==']') return value+1;\t/* empty array. */\n \n \titem->child=child=cJSON_New_Item();\n@@ -517,7 +517,7 @@\n \tif (*value!='{')\t{ep=value;return 0;}\t/* not an object! */\n \t\n \titem->type=cJSON_Object;\n-\tvalue=skip(value+1);\n+\tvalue=value+1;\n \tif (*value=='}') return value+1;\t/* empty array. */\n \t\n \titem->child=child=cJSON_New_Item();\n"
+  },
+  {
+   "id": "m08",
+   "function": "print_array",
+   "reachable_via": "print_formatted, print_unformatted, create_array, add_item_to_array, parse",
+   "fault_class": "edge_case",
+   "semantic_change": "When rendering an array, the element separator is appended after every element rather than only between elements, so a comma (and, in formatted mode, a following space) is emitted after the final element too, immediately before the closing bracket. Empty arrays are unaffected; every array with at least one element gains a trailing separator.",
+   "observable_effect": "Printing an array of three numbers produces \"[1,2,3,]\" (or \"[1, 2, 3, ]\" formatted) instead of \"[1,2,3]\"; the output is no longer valid JSON and no longer round-trips through the parser.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -501,7 +501,7 @@\n \t\tfor (i=0;i<numentries;i++)\n \t\t{\n \t\t\ttmplen=strlen(entries[i]);memcpy(ptr,entries[i],tmplen);ptr+=tmplen;\n-\t\t\tif (i!=numentries-1) {*ptr++=',';if(fmt)*ptr++=' ';*ptr=0;}\n+\t\t\tif (i!=numentries) {*ptr++=',';if(fmt)*ptr++=' ';*ptr=0;}\n \t\t\tcJSON_free(entries[i]);\n \t\t}\n \t\tcJSON_free(entries);\n"
+  },
+  {
+   "id": "m09",
+   "function": "skip",
+   "reachable_via": "parse",
+   "fault_class": "boundary",
+   "semantic_change": "The whitespace-skipping helper used throughout the parser now treats the space character itself as non-whitespace: it stops on a space and only skips characters strictly below the space code point (tab, newline, carriage return, other control characters). Any input where a space separates JSON tokens is no longer normalised away before the next token is examined.",
+   "observable_effect": "Parsing input containing spaces between tokens, such as \"[1, 2]\" or \"{ \\\"a\\\" : 1 }\", now fails and returns no document, while space-free input still parses.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -317,7 +317,7 @@\n static char *print_object(cJSON *item,int depth,int fmt,printbuffer *p);\n \n /* Utility to jump whitespace and cr/lf */\n-static const char *skip(const char *in) {while (in && *in && (unsigned char)*in<=32) in++; return in;}\n+static const char *skip(const char *in) {while (in && *in && (unsigned char)*in<32) in++; return in;}\n \n /* Parse an object - create a new root, and populate. */\n cJSON *cJSON_ParseWithOpts(const char *value,const char **return_parse_end,int require_null_terminated)\n"
+  },
+  {
+   "id": "m10",
+   "function": "cJSON_GetObjectItem",
+   "reachable_via": "get_object_item, create_object, add_item_to_object, parse",
+   "fault_class": "condition",
+   "semantic_change": "The member-lookup loop inverts its interpretation of the key comparison result: it keeps walking while the key matches and stops when it does not. Object lookup therefore returns the first member whose key differs from the requested one, and returns nothing when every remaining member matches. For a one-member object, requesting the member's own key yields nothing, while requesting any other key yields that member.",
+   "observable_effect": "Looking up an existing key in an object returns no member (or the wrong member), and looking up an absent key returns the first member instead of nothing.",
+   "diff": "--- a/src/cJSON.c\n+++ b/src/cJSON.c\n@@ -660,7 +660,7 @@\n /* Get Array size/item / object item. */\n int    cJSON_GetArraySize(cJSON *array)\t\t\t\t\t\t\t{cJSON *c=array->child;int i=0;while(c)i++,c=c->next;return i;}\n cJSON *cJSON_GetArrayItem(cJSON *array,int item)\t\t\t\t{cJSON *c=array->child;  while (c && item>0) item--,c=c->next; return c;}\n-cJSON *cJSON_GetObjectItem(cJSON *object,const char *string)\t{cJSON *c=object->child; while (c && cJSON_strcasecmp(c->string,string)) c=c->next; return c;}\n+cJSON *cJSON_GetObjectItem(cJSON *object,const char *string)\t{cJSON *c=object->child; while (c && !cJSON_strcasecmp(c->string,string)) c=c->next; return c;}\n \n /* Utility for array list handling. */\n static void suffix_object(cJSON *prev,cJSON *item) {prev->next=item;item->prev=prev;}\n"
+  }
+ ]
+}

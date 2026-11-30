@@ -1,0 +1,97 @@
+{
+ "project": "libbeaufort",
+ "baseline": "libbeaufort",
+ "cbench": "libbeaufort",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "beaufort_encrypt",
+   "reachable_via": "beaufort_encrypt",
+   "fault_class": "state_update",
+   "semantic_change": "Encryption still copies through unchanged any input character that is not present in the alphabet/tableau, but it now also advances the key-stream position for such a character. Previously the key position advanced only for characters that were actually enciphered, so the key letters lined up with the enciphered letters only; now every input character, enciphered or not, consumes one key position.",
+   "observable_effect": "For plaintext containing any character outside the alphabet (space, punctuation, digit, wrong case), every enciphered character after that point is shifted by one position in the repeating key, so the ciphertext differs from the reference output and decrypting it with the same key no longer recovers the plaintext.",
+   "diff": "--- a/src/encrypt.c\n+++ b/src/encrypt.c\n@@ -58,6 +58,7 @@\n     // append current char\n     if (0 == needed) {\n       enc[size++] = ch;\n+      j++;\n       continue;\n     }\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "beaufort_decrypt",
+   "reachable_via": "beaufort_decrypt",
+   "fault_class": "spec_misread",
+   "semantic_change": "Decryption locates the ciphertext letter by scanning the tableau's top row (the way encryption locates its plaintext letter) instead of scanning the tableau's leftmost column. The index found is then used as the row for the key-letter search, so the recovered letter becomes (ciphertext + key) mod alphabet-size instead of (key - ciphertext) mod alphabet-size.",
+   "observable_effect": "Decrypting the output of the library's own encryption no longer returns the original plaintext: each letter comes out as key+cipher rather than key-cipher (e.g. it agrees with the correct answer only where that sum and difference coincide). Characters not in the alphabet still pass through unchanged.",
+   "diff": "--- a/src/decrypt.c\n+++ b/src/decrypt.c\n@@ -48,7 +48,7 @@\n \n     // find column with char\n     for (y = 0; y < rsize; ++y) {\n-      if (ch == mat[y][0]) { needed = 1; break; }\n+      if (ch == mat[0][y]) { needed = 1; break; }\n       else { needed = 0; }\n     }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "beaufort_tableau",
+   "reachable_via": "beaufort_tableau",
+   "fault_class": "arithmetic",
+   "semantic_change": "The countdown counter used to build each tableau row starts from the index of the last alphabet letter instead of from the alphabet length, so every cell is taken one letter earlier in the alphabet. Row y, column x becomes alphabet[(len - 1 - x + y) mod len] instead of alphabet[(len - x + y) mod len]: the first row starts with the last alphabet letter rather than the first, and every row is rotated by one.",
+   "observable_effect": "The generated tableau is wrong: with a 26-letter alphabet, row 0 reads 'ZYXW...A' instead of 'AZYX...B'. Consequently encryption and decryption built on the default tableau are all shifted by one letter relative to the reference cipher, and encryption followed by decryption still round-trips only because both use the same shifted table.",
+   "diff": "--- a/src/tableau.c\n+++ b/src/tableau.c\n@@ -33,7 +33,7 @@\n \n     if (NULL == mat[y]) { return NULL; }\n \n-    for (x = 0, j = size; x < size; ++x, --j) {\n+    for (x = 0, j = size - 1; x < size; ++x, --j) {\n       mat[y][x] = alpha[(j + y) % size];\n     }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "beaufort_tableau",
+   "reachable_via": "beaufort_tableau",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each row of the tableau is terminated at the index of its last written letter instead of one past it, i.e. the row's end marker overwrites the final letter. Every row therefore holds only (alphabet length - 1) letters, and the last letter of each row is lost.",
+   "observable_effect": "beaufort_tableau returns rows one character shorter than the alphabet: with 'ABC...Z', row 0 is 'AZYX...C' with the trailing 'B' missing. Because encryption and decryption take their working size from the length of row 0, one letter of the alphabet is never found in the table, so that letter is copied through unenciphered and some key letters fail to be located, causing plaintext passthrough instead of enciphering.",
+   "diff": "--- a/src/tableau.c\n+++ b/src/tableau.c\n@@ -37,7 +37,7 @@\n       mat[y][x] = alpha[(j + y) % size];\n     }\n \n-    mat[y][x] = '\\0';\n+    mat[y][x - 1] = '\\0';\n   }\n \n   mat[y] = NULL;\n"
+  },
+  {
+   "id": "m05",
+   "function": "beaufort_decrypt",
+   "reachable_via": "beaufort_decrypt",
+   "fault_class": "alloc_size",
+   "semantic_change": "The output buffer for the decrypted text is sized to hold exactly as many characters as the input has, with no slot reserved for the string's end marker. The routine still writes one output character per input character and then writes the end marker at index equal to the input length, i.e. one slot beyond the buffer it owns.",
+   "observable_effect": "For any non-empty input, the terminating write lands one element past the end of the allocated output buffer: the returned string may appear unterminated or corrupt adjacent heap data (in a bounds-checked port, decrypting any non-empty input aborts with an out-of-range write).",
+   "diff": "--- a/src/decrypt.c\n+++ b/src/decrypt.c\n@@ -39,7 +39,7 @@\n   ksize = ssize(key);\n   len = ssize(src);\n   rsize = ssize(mat[0]);\n-  dec = (char *) malloc(sizeof(char) * len + 1);\n+  dec = (char *) malloc(sizeof(char) * len);\n \n   if (NULL == dec) { return NULL; }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "beaufort_decrypt",
+   "reachable_via": "beaufort_decrypt",
+   "fault_class": "stale_state",
+   "semantic_change": "When decrypting, the scan that looks for the current key letter inside the selected tableau row no longer restarts at the beginning of the row: it resumes from the column index left over from the previous input character. The search therefore only ever moves rightwards across the whole message.",
+   "observable_effect": "The first character decrypts correctly, but from then on any character whose key column lies to the left of the previous match is reported as 'key letter not found': that character is emitted verbatim (still enciphered) and the key position is rewound, so the rest of the output is both partly unmodified and shifted in the key stream. Only messages whose successive column indices happen to be non-decreasing decrypt correctly.",
+   "diff": "--- a/src/decrypt.c\n+++ b/src/decrypt.c\n@@ -62,7 +62,7 @@\n     // determine char in `key'\n     k = key[(j++) % ksize];\n \n-    for (x = 0; x < rsize; ++x)  {\n+    for (; x < rsize; ++x)  {\n       if (k == mat[y][x]) { needed = 1; break; }\n       else { needed = 0; }\n     }\n"
+  },
+  {
+   "id": "m07",
+   "function": "beaufort_encrypt",
+   "reachable_via": "beaufort_encrypt",
+   "fault_class": "invariant",
+   "semantic_change": "When the key letter selected for the current character cannot be found in the tableau (because that key character is not part of the alphabet), encryption still copies the input character through unchanged, but it no longer rewinds the key position that it consumed for the unusable key letter. The invariant that a key position is only consumed when it was actually used is broken.",
+   "observable_effect": "With a key containing any character outside the alphabet (a space, hyphen, digit, or wrong-case letter), the unusable key position is burned instead of being retried on the next character, so every subsequent enciphered character is aligned to a different key letter than the reference implementation produces; encrypting with such a key yields a different ciphertext, and the decryption path (which still rewinds) will not invert it.",
+   "diff": "--- a/src/encrypt.c\n+++ b/src/encrypt.c\n@@ -75,7 +75,6 @@\n     // not needed\n     if (0 == needed) {\n       enc[size++] = ch;\n-      j--;\n       continue;\n     }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "ssize (tableau.c)",
+   "reachable_via": "beaufort_tableau",
+   "fault_class": "boundary",
+   "semantic_change": "The helper that measures the alphabet when building the tableau reports the index of the last character rather than the number of characters, i.e. one less than the true length. The tableau is therefore built as an (n-1)x(n-1) square over the alphabet's first n-1 letters, and the alphabet's final letter never appears in the table.",
+   "observable_effect": "beaufort_tableau('ABC...Z') returns 25 rows of 25 characters, none containing 'Z', instead of 26 rows of 26. Encryption and decryption using the default tableau then work in a 25-letter alphabet: 'Z' in the plaintext or ciphertext is copied through unenciphered, and a 'Z' in the key is treated as unusable, so all outputs differ from the reference.",
+   "diff": "--- a/src/tableau.c\n+++ b/src/tableau.c\n@@ -13,7 +13,7 @@\n ssize (const char *str) {\n   size_t size = 0;\n   while ('\\0' != str[size]) size++;\n-  return size;\n+  return size > 0 ? size - 1 : 0;\n }\n \n char **\n"
+  },
+  {
+   "id": "m09",
+   "function": "beaufort_encrypt",
+   "reachable_via": "beaufort_encrypt",
+   "fault_class": "boundary",
+   "semantic_change": "The key position is advanced before it is used instead of after, so the key stream starts at the key's second character: the first enciphered character uses key[1], the next key[2], and the key's first character is only reached after a full cycle. In effect the key is rotated left by one.",
+   "observable_effect": "Encrypting any non-empty message with a key of length greater than one produces the ciphertext of the same message under the key rotated one position left; for a single-character key the output is unchanged.",
+   "diff": "--- a/src/encrypt.c\n+++ b/src/encrypt.c\n@@ -62,7 +62,7 @@\n     }\n \n     // determine char in `key'\n-    k = key[(j++) % ksize];\n+    k = key[(++j) % ksize];\n \n     // find row in column with `key[k]'\n     for (y = 0; y < rsize; ++y) {\n"
+  },
+  {
+   "id": "m10",
+   "function": "beaufort_tableau",
+   "reachable_via": "beaufort_tableau",
+   "fault_class": "boundary",
+   "semantic_change": "The row-building loop treats the alphabet length as the last valid row index rather than the row count, producing one row too many: the extra row (index equal to the alphabet length) is a duplicate of the first row, and the end-of-table marker is then written one slot beyond the row list that was allocated for length+1 entries.",
+   "observable_effect": "beaufort_tableau returns a table with alphabet-length + 1 rows, the last duplicating the first, and the table's terminating marker is stored past the end of the row array (in a bounds-checked port, an out-of-range write when finishing the table).",
+   "diff": "--- a/src/tableau.c\n+++ b/src/tableau.c\n@@ -28,7 +28,7 @@\n \n   if (NULL == mat) { return NULL; }\n \n-  for (;y < size; ++y) {\n+  for (;y <= size; ++y) {\n     mat[y] = (char *) calloc(size, sizeof(char));\n \n     if (NULL == mat[y]) { return NULL; }\n"
+  }
+ ]
+}

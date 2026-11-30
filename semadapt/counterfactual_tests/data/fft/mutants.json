@@ -1,0 +1,97 @@
+{
+ "project": "fft",
+ "baseline": "fft",
+ "cbench": "fft",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "next_reversed_n",
+   "reachable_via": "next_reversed_n",
+   "fault_class": "ordering",
+   "semantic_change": "The helper that advances a bit-reversed counter (given the reversal of n, produce the reversal of n+1) performs the two halves of the carry in the wrong order. Correct behaviour: first discard the run of leading one-bits (these are the trailing ones of n that the carry clears), then set the top bit (the carry landing on the next position). Mutated behaviour: the top bit is set first and only then is the run of leading ones discarded, so the freshly set carry bit is shifted away together with the ones it was meant to replace. Whenever the current reversed value starts with at least one one-bit, the returned successor is missing its carry bit and is therefore too small; only when the reversed value starts with a zero bit (n even) is the result still correct.",
+   "observable_effect": "Advancing the reversed counter gives wrong successors: for a 3-bit width the sequence starting at 0 becomes 0, 4, 0, 4, ... instead of 0, 4, 2, 6, 1, 5, 3, 7. Consequently the bit-reversal permutation used before the transform visits only a couple of destinations, most output slots are never written, and any transform built on it is wrong for sizes of 4 or more.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -38,8 +38,8 @@\n static inline size_t next_reversed_n(size_t reversed_n, size_t shift) {\n   reversed_n <<= shift;\n   size_t count_leading_ones = fft_clz(~reversed_n);\n+  reversed_n |= (size_t)1 << (INTBITS(size_t) - 1);\n   reversed_n <<= count_leading_ones;  /* remove leading ones */\n-  reversed_n |= (size_t)1 << (INTBITS(size_t) - 1);\n   reversed_n >>= (shift + count_leading_ones);\n   return reversed_n;\n }\n"
+  },
+  {
+   "id": "m02",
+   "function": "rader",
+   "reachable_via": "rader",
+   "fault_class": "spec_misread",
+   "semantic_change": "The copying (out-of-place) bit-reversal permutation adopts the loop range of the in-place variant, which legitimately skips the two fixed points of the permutation (index 0 and index size-1, which map to themselves). In a copying permutation those two positions still have to be transferred from the source to the destination. Mutated behaviour: the loop runs from index 1 to size-2 inclusive, so destination slots 0 and size-1 are never written and retain whatever the destination buffer already contained.",
+   "observable_effect": "After permuting into a fresh output buffer, the first and last output elements hold stale/uninitialised data instead of the first and last input elements; every other element is correct. For a size-1 or size-2 input nothing at all is copied. A full forward transform therefore produces garbage that varies with the previous contents of the output buffer.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -48,7 +48,7 @@\n   size_t size = (size_t)1 << logsize;\n   /* how many bits should be shift to move the number to the most significant bit */\n   size_t shift = INTBITS(size_t) - logsize;\n-  for (size_t n = 0, reversed_n = 0; n < size; ++n) {\n+  for (size_t n = 1, reversed_n = size >> 1; n < size - 1; ++n) {\n     FFT_COMPLEX_COPY(target[reversed_n], array[n]);\n \n     /* get next reversed_n */\n"
+  },
+  {
+   "id": "m03",
+   "function": "rader_inplace",
+   "reachable_via": "rader_inplace",
+   "fault_class": "invariant",
+   "semantic_change": "The in-place bit-reversal permutation guards each exchange with 'only act when the index is strictly below its reversal' precisely so that each transposition is performed once, when the loop reaches the smaller of the two partners. Mutated behaviour: the exchange happens whenever the index differs from its reversal, so every pair is exchanged twice \u2014 once from each side \u2014 and the second exchange undoes the first.",
+   "observable_effect": "The in-place permutation becomes the identity: the array comes out exactly as it went in for every size. A transform that relies on it consumes the data in natural order instead of bit-reversed order and produces incorrect spectra for sizes of 4 or more (size 1 and 2 are unaffected because the permutation is the identity there anyway).",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -61,7 +61,7 @@\n   size_t shift = INTBITS(size_t) - logsize;\n   /* nothing should be done for 0 and 0b111...11(size - 1). */\n   for (size_t n = 1, reversed_n = size >> 1; n < size - 1; ++n) {\n-    if (n < reversed_n)\n+    if (n != reversed_n)\n       FFT_COMPLEX_SWAP(array[n], array[reversed_n]);\n \n     /* get next reversed_n */\n"
+  },
+  {
+   "id": "m04",
+   "function": "fft_inplace",
+   "reachable_via": "fft_inplace",
+   "fault_class": "ordering",
+   "semantic_change": "The in-place transform runs its two phases in the wrong order. The butterfly engine expects its input already permuted into bit-reversed order and then leaves the result in natural order. Mutated behaviour: the butterflies are applied directly to the natural-order input and the bit-reversal permutation is applied afterwards to the result.",
+   "observable_effect": "The transform of any array of 4 or more elements is wrong: the values are not merely permuted, they are combined with the wrong partners at every stage. Arrays of 1 or 2 elements still come out correct because the permutation is the identity for those sizes.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -128,6 +128,6 @@\n }\n \n void fft_inplace(fft_complex_t *x, size_t logsize) {\n+  fft_raw(x, logsize);\n   rader_inplace(x, logsize);\n-  fft_raw(x, logsize);\n }\n"
+  },
+  {
+   "id": "m05",
+   "function": "fft",
+   "reachable_via": "fft",
+   "fault_class": "control_flow",
+   "semantic_change": "The out-of-place transform applies the bit-reversal permutation a second time, in place, to the finished result, on the belief that the butterfly engine leaves its output in bit-reversed order and that the scrambling must be undone. In fact the engine already returns natural order. Mutated behaviour: the correct spectrum is computed and then permuted, so output index k holds the coefficient belonging to the bit-reversal of k.",
+   "observable_effect": "Every output element has the right magnitude/value but sits at the wrong position for sizes of 4 or more: the returned spectrum is the correct spectrum with its indices bit-reversed (e.g. for 8 points, positions 1 and 4 are exchanged, as are 3 and 6). Sizes 1 and 2 are unaffected.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -125,6 +125,7 @@\n void fft(const fft_complex_t *restrict x, fft_complex_t *restrict X, size_t logsize) {\n   rader(x, X, logsize);\n   fft_raw(X, logsize);\n+  rader_inplace(X, logsize);\n }\n \n void fft_inplace(fft_complex_t *x, size_t logsize) {\n"
+  },
+  {
+   "id": "m06",
+   "function": "fft_raw",
+   "reachable_via": "fft_raw",
+   "fault_class": "memory_bound",
+   "semantic_change": "Inside a butterfly stage each block of `step` elements is processed as `half = step/2` pairs; the pair at offset 0 is handled specially, then the pair at offset 1 is handled specially, then the rest in a loop. The guard before the offset-1 special case exists because a block with only one pair (step == 2) has no offset-1 pair at all. Mutated behaviour: the guard is weakened to 'skip only if the block has no pairs', a condition that never holds, so in the first stage (blocks of two elements) the code goes on to combine the element at block offset 1 with the element at block offset 2 \u2014 which belongs to the following block, and for the very last block lies one element past the end of the array.",
+   "observable_effect": "The first butterfly stage corrupts data across block boundaries and reads/writes one element beyond the end of the array; in a memory-safe port this is an out-of-bounds index (panic) for every transform of 2 or more elements, and even where it does not trap the transform result is wrong.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -80,7 +80,7 @@\n     FFT_COMPLEX_COPY(u, p[0]);                                    \\\n     FFT_COMPLEX_ADD(p[0], u, t);                                  \\\n     FFT_COMPLEX_SUB(p[half], u, t);                               \\\n-    if (half <= 1) continue;                                      \\\n+    if (half == 0) continue;                                      \\\n     /* i == 1, j == half + 1 */                                   \\\n     fft_complex_t root;                                           \\\n     FFT_COMPLEX_COPY(root, unit);                                 \\\n"
+  },
+  {
+   "id": "m07",
+   "function": "fft_raw",
+   "reachable_via": "fft_raw",
+   "fault_class": "state_update",
+   "semantic_change": "In the generic part of a butterfly stage the running twiddle factor must be advanced to the next power of the stage's root *before* it is used, because on entry to that loop it still holds the power used by the preceding, specially-cased offset. Mutated behaviour: the advance is moved to the end of the loop body, so the first generic offset reuses the previous offset's twiddle and every subsequent offset is multiplied by a root one power too low (offset i uses root^(i-1) instead of root^i), while the final multiplication is computed and discarded.",
+   "observable_effect": "Transforms of 8 or more elements are numerically wrong: the pairs at block offsets 0 and 1 are still combined correctly, but every later offset is rotated by the wrong phase (one step behind). Sizes 1, 2 and 4 remain correct because they never reach the generic loop.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -89,12 +89,12 @@\n     FFT_COMPLEX_ADD(p[1], u, t);                                  \\\n     FFT_COMPLEX_SUB(p[half + 1], u, t);                           \\\n     for (size_t i = 2, j = half + 2; i < half; ++i, ++j) {        \\\n-      FFT_COMPLEX_SELFMUL(root, unit);                            \\\n+      (void)0;                            \\\n       fft_complex_t t, u;                                         \\\n       FFT_COMPLEX_MUL(t, root, p[j]);                             \\\n       FFT_COMPLEX_COPY(u, p[i]);                                  \\\n       FFT_COMPLEX_ADD(p[i], u, t);                                \\\n-      FFT_COMPLEX_SUB(p[j], u, t);                                \\\n+      FFT_COMPLEX_SUB(p[j], u, t); FFT_COMPLEX_SELFMUL(root, unit);                                \\\n     }                                                             \\\n   }                                                               \\\n } while (0)\n"
+  },
+  {
+   "id": "m08",
+   "function": "fft_raw",
+   "reachable_via": "fft_raw",
+   "fault_class": "arithmetic",
+   "semantic_change": "The base twiddle factor of a butterfly stage is derived from the wrong order of root of unity: it is built from the number of pairs in a block (half the block length) instead of from the block length itself. So a stage over blocks of length L uses the primitive (L/2)-th root where it must use the primitive L-th root, i.e. every phase increment is twice as large as it should be.",
+   "observable_effect": "Every butterfly stage over blocks of 4 or more elements applies phases that advance twice as fast as required (for blocks of 4 the factor becomes -1 instead of -i), so transforms of 4 or more elements produce systematically wrong values, while 1- and 2-element transforms are unchanged.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -71,7 +71,7 @@\n \n #define DO_BUTTERFLY(begin, end, step) do {                       \\\n   fft_complex_t unit;                                             \\\n-  FFT_COMPLEX_UNITROOT_RECIP(unit, step);                         \\\n+  FFT_COMPLEX_UNITROOT_RECIP(unit, (step) / 2);                         \\\n   const size_t half = (step) / 2;                                 \\\n   for (fft_complex_t *p = (begin); p != (end); p += (step)) {     \\\n     /* i == 0, j == half */                                       \\\n"
+  },
+  {
+   "id": "m09",
+   "function": "fft_raw",
+   "reachable_via": "fft_raw",
+   "fault_class": "boundary",
+   "semantic_change": "The loop over butterfly stages treats the total array length as an exclusive upper bound for the block length instead of an inclusive one, so the final stage \u2014 the one whose block spans the whole array \u2014 is never executed.",
+   "observable_effect": "Transforms of 8 or more elements stop one stage early: the result is the pair of independent half-length transforms of the even- and odd-indexed halves, never combined, so all outputs are wrong. Sizes 1, 2 and 4 are unaffected.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -117,7 +117,7 @@\n     return;\n \n   /* do generic butterfly in a loop */\n-  for (size_t step = 8; step <= (size_t)1 << logsize; step *= 2)\n+  for (size_t step = 8; step < (size_t)1 << logsize; step *= 2)\n     DO_BUTTERFLY(begin, end, step);\n \n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "rader_inplace",
+   "reachable_via": "rader_inplace",
+   "fault_class": "arithmetic",
+   "semantic_change": "The in-place bit-reversal permutation seeds its reversed counter with the wrong starting value: the reversal of index 1 is the top bit of the width (half the size), but the seed used is a quarter of the size, i.e. the reversal of index 2. Every subsequently generated reversed index is therefore taken from the wrong point of the reversal sequence.",
+   "observable_effect": "The in-place permutation produces a different, incorrect rearrangement of the array (for 4 elements it exchanges positions 2 and 3 instead of positions 1 and 2), so any in-place transform of 4 or more elements is wrong.",
+   "diff": "--- a/src/fft.c\n+++ b/src/fft.c\n@@ -60,7 +60,7 @@\n   size_t size = (size_t)1 << logsize;\n   size_t shift = INTBITS(size_t) - logsize;\n   /* nothing should be done for 0 and 0b111...11(size - 1). */\n-  for (size_t n = 1, reversed_n = size >> 1; n < size - 1; ++n) {\n+  for (size_t n = 1, reversed_n = size >> 2; n < size - 1; ++n) {\n     if (n < reversed_n)\n       FFT_COMPLEX_SWAP(array[n], array[reversed_n]);\n \n"
+  }
+ ]
+}

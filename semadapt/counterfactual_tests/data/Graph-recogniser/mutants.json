@@ -1,0 +1,376 @@
+{
+ "project": "Graph-recogniser",
+ "baseline": "Graph_recogniser",
+ "cbench": "Graph-recogniser",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "allocate_arr (openhash)",
+   "reachable_via": "insert",
+   "fault_class": "alloc_size",
+   "semantic_change": "The backing storage of the open-addressing table is created with one slot fewer than the table's declared capacity, because the requested capacity is treated as the highest valid slot index rather than as a count of slots. The capacity field itself still holds the full value, and slot indices are still computed as hash modulo capacity, so the highest index is a slot that does not exist. Any insert or lookup whose probe lands on the final index touches storage outside the allocated area.",
+   "observable_effect": "Insertions and lookups whose probe sequence reaches the last slot read or write past the end of the table's storage: in a bounds-checked port this aborts with an out-of-range index, otherwise it corrupts or returns unrelated memory. With a table created at capacity 1 every single operation hits it.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -24,7 +24,7 @@\n \tinsert_log(OPEN_HASH_LOG, 1, \"Allocating new array for a table with size = %u.\", size);\n \n \tstruct open_entry *arr;\n-\tconst unsigned arr_size = sizeof(*arr) * size;\n+\tconst unsigned arr_size = sizeof(*arr) * (size - 1);\n \tarr = (struct open_entry *)malloc(arr_size);\n \tmemset(arr, 0, arr_size);\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "query (openhash)",
+   "reachable_via": "find",
+   "fault_class": "condition",
+   "semantic_change": "The probe loop of the open-addressing table stops on a slot that is empty OR whose stored key DIFFERS from the searched key, instead of stopping on empty OR equal. Probing therefore terminates at the first occupied slot belonging to some other key.",
+   "observable_effect": "Looking up a key whose home slot is occupied by a different key returns that other key's value instead of the correct one; inserting such a key overwrites the colliding entry, so the previously stored key disappears from the table.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -55,7 +55,7 @@\n \t\tinsert_log(OPEN_HASH_LOG, 0, \"Trying a cell with hash = %u(%u).\", h % table->max_size, h);\n \t\tstruct open_entry *entry = &table->arr[h % table->max_size];\n \t\tconst o_key_t cur_key = entry->key;\n-\t\tif (cur_key == empty_key || compare_keys(cur_key, key) == 0) {\n+\t\tif (cur_key == empty_key || compare_keys(cur_key, key) != 0) {\n \t\t\tinsert_log(OPEN_HASH_LOG, 0, \"The cell is empty!\");\n \t\t\treturn entry;\n \t\t}\n"
+  },
+  {
+   "id": "m03",
+   "function": "open_insert",
+   "reachable_via": "find",
+   "fault_class": "invariant",
+   "semantic_change": "When the open-addressing table grows and migrates its contents into the larger storage, only the key of each surviving entry is transferred; the value associated with it is not carried over and the new slot keeps the default/empty value. The key still occupies the slot, so the table reports the key as present.",
+   "observable_effect": "After the table grows past its load factor, looking up any key that was inserted before the growth returns an empty/default value instead of the value that was stored with it, while the key itself is still considered present.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -84,7 +84,7 @@\n \t\tfor (hash_t h = 0; h < table->max_size / 2; h++) {\n \t\t\tconst o_key_t cur_key = old_arr[h].key;\n \t\t\tif (cur_key != empty_key)\n-\t\t\t\t*query(cur_key, table) = old_arr[h];\n+\t\t\t\tquery(cur_key, table)->key = cur_key;\n \t\t}\n \n \t\tfree(old_arr);\n"
+  },
+  {
+   "id": "m04",
+   "function": "recreate (cuckoohash)",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "When the cuckoo table is rebuilt, the number of slots to sweep in the two OLD arrays is read from the table after the table has already been re-initialised with the new capacity, so the sweep uses the new (larger) slot count instead of the old one. The rehashing loops therefore walk past the end of both old arrays.",
+   "observable_effect": "The first time the table is rebuilt (on growth, the new capacity is double the old), the migration loops index the old arrays beyond their length: in a bounds-checked port this aborts with an out-of-range index; otherwise arbitrary memory is interpreted as entries and re-inserted, so lookups can return junk or the process crashes.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -62,9 +62,9 @@\n \n \tstruct cuckoo_entry *old_first = table->first_arr;\n \tstruct cuckoo_entry *old_second = table->second_arr;\n+\n+\tinitialize_table(new_size, table);\n \tunsigned old_size = table->max_size;\n-\n-\tinitialize_table(new_size, table);\n \n \tfor (unsigned i = 0; i < old_size; ++i) {\n \t\tstruct cuckoo_entry *cur_entry = &old_first[i];\n"
+  },
+  {
+   "id": "m05",
+   "function": "cuckoo_insert",
+   "reachable_via": "insert",
+   "fault_class": "edge_case",
+   "semantic_change": "When the eviction chain of a cuckoo insertion detects that it is looping (it revisits a slot already touched during this insertion), the table is rebuilt at a larger size and the insertion is then considered finished \u2014 but the key/value pair currently being carried in hand, which at that moment lives in no slot of the table, is not placed after the rebuild. Rebuilding only relocates the pairs that are already stored.",
+   "observable_effect": "The insertion that triggers the cycle-breaking rebuild silently loses one key/value pair (the one being carried at the time), so a subsequent lookup of that key does not find it \u2014 it reports the key as absent or returns a colliding key's value \u2014 even though the insert call returned normally. The table's reported element count also exceeds the number of retrievable pairs.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -194,7 +194,6 @@\n \t\tif (second_entry->marker == table->cur_marker) {\n \t\t\tinsert_log(CUCKOO_HASH_LOG, 5, \"A cycle has been detected and the table needs to be recreated.\");\n \t\t\trefill(table);\n-\t\t\tcuckoo_insert(key, data, table);\n \t\t\tbreak;\n \t\t}\n \n@@ -208,7 +207,6 @@\n \t\tif (first_entry->marker == table->cur_marker) {\n \t\t\tinsert_log(CUCKOO_HASH_LOG, 5, \"A cycle has been detected and the table needs to be recreated.\");\n \t\t\trefill(table);\n-\t\t\tcuckoo_insert(key, data, table);\n \t\t\tbreak;\n \t\t}\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "swap_key_data_entry",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The exchange between the pair being carried and the pair occupying a slot only exchanges the keys: the slot receives the incoming key and the incoming value, but the carrier keeps the incoming value instead of receiving the value that was displaced. The displaced key is thus carried onward paired with somebody else's value.",
+   "observable_effect": "As soon as an insertion has to displace an existing entry, the displaced key is re-homed with the value of the key being inserted. Looking up the older key then returns the newly inserted key's value, and after a chain of displacements several distinct keys all report the same value.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -141,11 +141,9 @@\n \tCHECK(key && data && entry);\n \n \to_key_t swap_key = entry->key;\n-\to_data_t swap_data = entry->data;\n \tentry->key = *key;\n \tentry->data = *data;\n \t*key = swap_key;\n-\t*data = swap_data;\n }\n \n static inline int try_to_store(o_key_t key, o_data_t data, struct cuckoo_entry *entry) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "change_log_priority",
+   "reachable_via": "change_log_priority",
+   "fault_class": "return_value",
+   "semantic_change": "The routine that changes a log channel's priority threshold reads the stored threshold after writing the new one, so it reports the value just installed rather than the value that was in force before the call.",
+   "observable_effect": "The call always returns the priority it was asked to set. Callers that use the return value to save-and-restore the previous threshold restore the wrong one, so the log level stays permanently changed and the returned value is indistinguishable from the argument.",
+   "diff": "--- a/src/log.c\n+++ b/src/log.c\n@@ -34,8 +34,8 @@\n }\n \n unsigned change_log_priority(unsigned log_type, unsigned new_priority) {\n+\tlog_info_table[log_type].priority = new_priority;\n \tunsigned old_priority = log_info_table[log_type].priority;\n-\tlog_info_table[log_type].priority = new_priority;\n \treturn old_priority;\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "insert_log",
+   "reachable_via": "insert_log",
+   "fault_class": "boundary",
+   "semantic_change": "A log message is emitted only when its priority is strictly greater than the channel's configured threshold, instead of greater than or equal to it.",
+   "observable_effect": "Messages whose priority exactly equals the channel's threshold are no longer printed; with the default threshold of 0 every priority-0 message vanishes from the output.",
+   "diff": "--- a/src/log.c\n+++ b/src/log.c\n@@ -44,7 +44,7 @@\n \n \tstruct log_info *cur_log_info = &log_info_table[log_type];\n \n-\tif (cur_log_info->priority <= priority) {\n+\tif (cur_log_info->priority < priority) {\n \t\tchar message[0xff];\n \t\tsprintf(message, \"%s%s%s\",\n \t\t\tcur_log_info->prefix,\n"
+  },
+  {
+   "id": "m09",
+   "function": "create_cuckoo_hash_table / initialize_table",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The cuckoo table's capacity field is reinterpreted as the total number of slots across both of its arrays rather than the length of each array: the constructor passes the caller's requested capacity through unhalved, and the setup routine allocates each of the two arrays with only half that many slots while still storing the full number as the capacity. The slot index for a key is still computed as hash modulo the capacity field, so half of the possible indices address beyond the end of each array.",
+   "observable_effect": "Roughly half of all keys (those whose hash lands in the upper half of the index range) read or write past the end of the two arrays on both insert and lookup: in a bounds-checked port this aborts with an out-of-range index, otherwise entries silently corrupt neighbouring memory and lookups return garbage.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -38,8 +38,8 @@\n \ttable->cur_size = 0;\n \ttable->cur_marker = 0;\n \ttable->max_size = size;\n-\ttable->first_arr = allocate_arr(size);\n-\ttable->second_arr = allocate_arr(size);\n+\ttable->first_arr = allocate_arr(size / 2);\n+\ttable->second_arr = allocate_arr(size / 2);\n }\n \n struct cuckoo_hash_table *create_cuckoo_hash_table(unsigned initial_size) {\n@@ -49,7 +49,7 @@\n \tCHECK(initial_size != power && initial_size != alternative_power);\n \n \tstruct cuckoo_hash_table *ret = (struct cuckoo_hash_table *)malloc(sizeof(*ret));\n-\tinitialize_table(initial_size / 2, ret);\n+\tinitialize_table(initial_size, ret);\n \n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "get_second_entry_c",
+   "reachable_via": "find",
+   "fault_class": "spec_misread",
+   "semantic_change": "The read-only accessor used by lookups to consult the cuckoo table's SECOND array actually inspects the first array. Insertion still uses the correct second array, so pairs really are stored there, but a lookup that misses in the first array re-examines the very same first-array slot instead of the alternative one and therefore can never see the second array's contents.",
+   "observable_effect": "Any key that had to be stored in the second array \u2014 i.e. any key whose first-array slot was already taken by another key \u2014 becomes unretrievable: the lookup reports it as absent or returns the value of the colliding key that occupies the first-array slot. Keys stored in the first array still resolve correctly, so the failure only appears once two keys collide.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -128,7 +128,7 @@\n \thash_t hh = h % table->max_size;\n \tinsert_log(CUCKOO_HASH_LOG, 1, \"Looking for key = %s with hash = %u(%u) in the second array.\", key, hh, h);\n \n-\tconst struct cuckoo_entry *ret = &table->second_arr[hh];\n+\tconst struct cuckoo_entry *ret = &table->first_arr[hh];\n \tinsert_log(CUCKOO_HASH_LOG, 1, \"Found key = %s, data = %s, marker = %u.\", ret->key? ret->key : \"empty\", ret->data? ret->data : \"empty\", ret->marker);\n \n \treturn ret;\n"
+  },
+  {
+   "id": "m11",
+   "function": "cuckoo_find",
+   "reachable_via": "find",
+   "fault_class": "condition",
+   "semantic_change": "Lookup in the two-array (cuckoo) table now treats 'the slot at this key's home position is occupied' as 'this key is present'. The stored key is no longer compared with the searched key at either array. Concretely: the lookup computes the home slot in the first array; if that slot holds any pair at all it immediately returns that slot's value, regardless of which key it belongs to. Only when the first-array slot is completely empty does the lookup move on to the second array, and there it likewise accepts any occupied slot and returns its value without verifying the key. The difference is visible whenever two distinct keys share a home slot: after inserting key A (which lands in the first array) and then key B (which, colliding, ends up in the second array or displaces A), looking up B returns A's value instead of B's, and looking up a key that was never inserted returns the value of whatever unrelated pair happens to occupy its home slot instead of reporting 'not found'/failing.",
+   "observable_effect": "A lookup for a key that collides with another key returns the other key's value; a lookup for an absent key whose home slot is occupied returns that occupant's value instead of signalling absence. Lookups only behave correctly when the key's home slots hold exactly that key or are empty.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -221,14 +221,14 @@\n \tinsert_log(CUCKOO_HASH_LOG, 3, \"Looking for key = %s.\", key);\n \n \tconst struct cuckoo_entry *entry = get_first_entry_c(key, table);\n-\tif (entry->key != empty_key && compare_keys(entry->key, key) == 0) {\n+\tif (entry->key != empty_key) {\n \t\tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is found in the first array. Returning data = %s.\", entry->data);\n \t\treturn entry->data;\n \t}\n \n \tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is not found in the first array.\");\n \tentry = get_second_entry_c(key, table);\n-\tCHECK(entry->key != empty_key && compare_keys(entry->key, key) == 0);\n+\tCHECK(entry->key != empty_key);\n \n \tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is found in the second array. Returning data = %s.\", entry->data);\n \treturn entry->data;\n"
+  },
+  {
+   "id": "m12",
+   "function": "open_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "When the open-addressing table outgrows its load factor and its storage is doubled, the migration sweep over the old storage stops one slot early: it copies slots 0 through old_capacity-2 and never examines the final slot of the old storage. Any pair that happened to reside in the very last slot of the old table is silently dropped during the growth; the table's element count is not decreased, so the table still claims to hold it. The difference is visible only for a key whose probe sequence ended in the highest-indexed slot of the pre-growth storage, and only after a growth has occurred.",
+   "observable_effect": "After enough insertions to trigger a rehash, a previously inserted key that occupied the last slot of the old table can no longer be found \u2014 the lookup reports absence (or fails) even though the key was inserted and never removed, while the table's reported element count still includes it. Re-inserting that key afterwards succeeds as if it were new.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -81,7 +81,7 @@\n \t\tstruct open_entry *old_arr = table->arr;\n \t\ttable->arr = allocate_arr(table->max_size);\n \n-\t\tfor (hash_t h = 0; h < table->max_size / 2; h++) {\n+\t\tfor (hash_t h = 0; h < table->max_size / 2 - 1; h++) {\n \t\t\tconst o_key_t cur_key = old_arr[h].key;\n \t\t\tif (cur_key != empty_key)\n \t\t\t\t*query(cur_key, table) = old_arr[h];\n"
+  },
+  {
+   "id": "m13",
+   "function": "change_log_priority",
+   "reachable_via": "change_log_priority",
+   "fault_class": "state_update",
+   "semantic_change": "The log threshold is treated as a relative adjustment instead of an absolute replacement, so each call adds the requested value to the current priority limit rather than installing the new limit directly.",
+   "observable_effect": "After repeated priority changes, later logging decisions depend on the history of previous changes instead of only on the most recent requested threshold.",
+   "diff": "--- a/src/log.c\n+++ b/src/log.c\n@@ -35,7 +35,7 @@\n \n unsigned change_log_priority(unsigned log_type, unsigned new_priority) {\n \tunsigned old_priority = log_info_table[log_type].priority;\n-\tlog_info_table[log_type].priority = new_priority;\n+\tlog_info_table[log_type].priority += new_priority;\n \treturn old_priority;\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "insert_log",
+   "reachable_via": "insert_log",
+   "fault_class": "spec_misread",
+   "semantic_change": "Log output is sent to the error stream instead of the normal output stream, so the message destination is wrong even when the log is enabled.",
+   "observable_effect": "Callers that capture standard output no longer see the log text, while callers watching standard error do.",
+   "diff": "--- a/src/log.c\n+++ b/src/log.c\n@@ -54,7 +54,7 @@\n \n \t\tva_list args;\n \t\tva_start(args, format);\n-\t\tprint_log(stdout, message, args);\n+\t\tprint_log(stderr, message, args);\n \t\tva_end(args);\n \t}\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "create_open_hash_table",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "The requested capacity is treated as if it were the total table size for both load-factor bookkeeping and probing, so only about half of the allocated slots are considered usable.",
+   "observable_effect": "The table starts rehashing much earlier than expected and collisions increase even when plenty of storage remains unused.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -39,7 +39,7 @@\n \n \tstruct open_hash_table *ret = (struct open_hash_table *)malloc(sizeof(*ret));\n \tret->cur_size = 0;\n-\tret->max_size = initial_size;\n+\tret->max_size = (initial_size + 1) / 2;\n \tret->arr = allocate_arr(initial_size);\n \n \treturn ret;\n"
+  },
+  {
+   "id": "m16",
+   "function": "query",
+   "reachable_via": "find",
+   "fault_class": "control_flow",
+   "semantic_change": "The probing sequence stops after the first occupied non-matching slot instead of continuing to search further rehash positions.",
+   "observable_effect": "Keys that are stored after one or more collisions are reported as missing even though they were inserted successfully.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -60,6 +60,7 @@\n \t\t\treturn entry;\n \t\t}\n \t\tinsert_log(OPEN_HASH_LOG, 0, \"Collision! Cell: key = %s, data = %s.\", entry->key, entry->data);\n+\t\tbreak;\n \t}\n \tCHECK(0);\n \treturn 0;\n"
+  },
+  {
+   "id": "m17",
+   "function": "open_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "The element count is no longer advanced when an item is inserted, so the table keeps believing it contains the old number of entries.",
+   "observable_effect": "Load-factor checks and later size-dependent behaviour never reflect successful insertions, so the table can stay under the growth threshold far longer than intended.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -72,8 +72,6 @@\n \n \tCHECK(((float)table->cur_size / table->max_size) < load_factor + eps);\n \n-\ttable->cur_size++;\n-\t\n \tif (((float)table->cur_size / table->max_size) > load_factor) {\n \t\ttable->max_size *= 2;\n \t\tinsert_log(OPEN_HASH_LOG, 4, \"Table's density in above the load factor. New max size is %u.\", table->max_size);\n"
+  },
+  {
+   "id": "m18",
+   "function": "open_insert",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "An insertion into an already occupied slot is treated as an in-place update instead of being rejected as a duplicate-key error.",
+   "observable_effect": "Inserting the same key twice replaces the stored value instead of preserving the original entry or reporting a failure.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -92,7 +92,10 @@\n \n \tstruct open_entry *cell = query(key, table);\n \n-\tCHECK(cell->key == empty_key);\n+\tif (cell->key != empty_key) {\n+\t\tcell->data = data;\n+\t\treturn;\n+\t}\n \t\n \tinsert_log(OPEN_HASH_LOG, 4, \"Inserting key = %s, data = %s. Current size = %u, maximum size = %u.\", key, data, table->cur_size, table->max_size);\n \tcell->key = key;\n"
+  },
+  {
+   "id": "m19",
+   "function": "open_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The migration sweep skips the first slot of the old array when the table grows.",
+   "observable_effect": "Any entry that happened to live in slot zero disappears after a resize, so later lookups for that key fail.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -81,7 +81,7 @@\n \t\tstruct open_entry *old_arr = table->arr;\n \t\ttable->arr = allocate_arr(table->max_size);\n \n-\t\tfor (hash_t h = 0; h < table->max_size / 2; h++) {\n+\t\tfor (hash_t h = 1; h < table->max_size / 2; h++) {\n \t\t\tconst o_key_t cur_key = old_arr[h].key;\n \t\t\tif (cur_key != empty_key)\n \t\t\t\t*query(cur_key, table) = old_arr[h];\n"
+  },
+  {
+   "id": "m20",
+   "function": "open_find",
+   "reachable_via": "find",
+   "fault_class": "error_path",
+   "semantic_change": "A missing key no longer triggers the failure path; it returns the empty slot's payload instead.",
+   "observable_effect": "Looking up an absent key yields a default/empty value rather than reporting that the key is missing.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -104,7 +104,8 @@\n \n \tstruct open_entry *cell = query(key, table);\n \n-\tCHECK(cell->key != empty_key);\n+\tif (cell->key == empty_key)\n+\t\treturn cell->data;\n \n \tinsert_log(OPEN_HASH_LOG, 2, \"Returning data = %s.\", cell->data);\n \treturn cell->data;\n"
+  },
+  {
+   "id": "m21",
+   "function": "create_cuckoo_hash_table",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "Odd requested capacities are rounded up when splitting the requested table size across the two arrays, so each side gets one more slot than the original floor division would provide.",
+   "observable_effect": "For odd sizes the table behaves as though it has slightly more room, delaying resize and collision behaviour compared with the original.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -49,7 +49,7 @@\n \tCHECK(initial_size != power && initial_size != alternative_power);\n \n \tstruct cuckoo_hash_table *ret = (struct cuckoo_hash_table *)malloc(sizeof(*ret));\n-\tinitialize_table(initial_size / 2, ret);\n+\tinitialize_table((initial_size + 1) / 2, ret);\n \n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "initialize_table",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created or rebuilt table starts with one phantom occupied element in its size counter.",
+   "observable_effect": "The first real insertion sees a larger occupancy than exists and can trigger growth or logging decisions earlier than intended.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -35,7 +35,7 @@\n }\n \n static inline void initialize_table(unsigned size, struct cuckoo_hash_table *table) {\n-\ttable->cur_size = 0;\n+\ttable->cur_size = 1;\n \ttable->cur_marker = 0;\n \ttable->max_size = size;\n \ttable->first_arr = allocate_arr(size);\n"
+  },
+  {
+   "id": "m23",
+   "function": "recreate",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "Rebuilding the table uses the number of live elements as the number of slots to scan, instead of the backing-array length.",
+   "observable_effect": "Entries stored beyond the current population count are skipped during a rebuild and disappear after the table grows or is refilled.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -62,7 +62,7 @@\n \n \tstruct cuckoo_entry *old_first = table->first_arr;\n \tstruct cuckoo_entry *old_second = table->second_arr;\n-\tunsigned old_size = table->max_size;\n+\tunsigned old_size = table->cur_size;\n \n \tinitialize_table(new_size, table);\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "recreate",
+   "reachable_via": "insert",
+   "fault_class": "stale_state",
+   "semantic_change": "A rebuild preserves the old cycle-detection marker instead of resetting it with the rest of the table state.",
+   "observable_effect": "Later insertions inherit stale visitation history, so cycle detection can fire too early or too late after a resize.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -64,7 +64,9 @@\n \tstruct cuckoo_entry *old_second = table->second_arr;\n \tunsigned old_size = table->max_size;\n \n+\tunsigned old_marker = table->cur_marker;\n \tinitialize_table(new_size, table);\n+\ttable->cur_marker = old_marker;\n \n \tfor (unsigned i = 0; i < old_size; ++i) {\n \t\tstruct cuckoo_entry *cur_entry = &old_first[i];\n"
+  },
+  {
+   "id": "m25",
+   "function": "recreate",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The rebuild process no longer migrates entries that were stored in the second array.",
+   "observable_effect": "Any key that had been displaced into the second array vanishes when the table grows or is refilled.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -72,11 +72,7 @@\n \t\t\tcuckoo_insert(cur_entry->key, cur_entry->data, table);\n \t}\n \n-\tfor (unsigned i = 0; i < old_size; ++i) {\n-\t\tstruct cuckoo_entry *cur_entry = &old_second[i];\n-\t\tif (cur_entry->key != empty_key)\n-\t\t\tcuckoo_insert(cur_entry->key, cur_entry->data, table);\n-\t}\n+\t/* entries from the second array are not carried over */\n \n \tfree(old_first);\n \tfree(old_second);\n"
+  },
+  {
+   "id": "m26",
+   "function": "resize",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "Normal growth adds a single slot per array instead of doubling the table.",
+   "observable_effect": "Repeated inserts hit high load much sooner, so the table resizes far more often than intended.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -83,7 +83,7 @@\n }\n \n static inline void resize(struct cuckoo_hash_table *table) {\n-\trecreate(table->max_size * 2, table);\n+\trecreate(table->max_size + 1, table);\n }\n \n static inline void refill(struct cuckoo_hash_table *table) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "refill",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "A cycle-triggered rebuild grows the table much more aggressively than intended.",
+   "observable_effect": "When insertion hits a cycle, the table jumps to a much larger capacity than callers expect, changing later collision behaviour.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -87,7 +87,7 @@\n }\n \n static inline void refill(struct cuckoo_hash_table *table) {\n-\trecreate(table->max_size + 1, table);\n+\trecreate(table->max_size * 2, table);\n }\n \n static inline struct cuckoo_entry *get_first_entry(o_key_t key, struct cuckoo_hash_table *table) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "get_first_entry_c",
+   "reachable_via": "find",
+   "fault_class": "boundary",
+   "semantic_change": "The read-only lookup of the first array uses the wrong home slot, shifted by one.",
+   "observable_effect": "A key stored in the first array is searched for in the adjacent slot instead, so successful inserts can still be reported as missing.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -103,7 +103,7 @@\n \n static inline const struct cuckoo_entry *get_first_entry_c(o_key_t key, const struct cuckoo_hash_table *table) {\n \thash_t h = hash(key);\n-\thash_t hh = h % table->max_size;\n+\thash_t hh = (h + 1) % table->max_size;\n \tinsert_log(CUCKOO_HASH_LOG, 1, \"Looking for key = %s with hash = %u(%u) in the first array.\", key, hh, h);\n \n \tconst struct cuckoo_entry *ret = &table->first_arr[hh];\n"
+  },
+  {
+   "id": "m30",
+   "function": "get_second_entry",
+   "reachable_via": "insert",
+   "fault_class": "spec_misread",
+   "semantic_change": "The second-array accessor consults the first array instead of the second one.",
+   "observable_effect": "When the insertion path tries the backup location, it rechecks the primary array and can fail to place keys that should have fit in the second slot.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -117,7 +117,7 @@\n \thash_t hh = h % table->max_size;\n \tinsert_log(CUCKOO_HASH_LOG, 1, \"Looking for key = %s with hash = %u(%u) in the second array.\", key, hh, h);\n \n-\tstruct cuckoo_entry *ret = &table->second_arr[hh];\n+\tstruct cuckoo_entry *ret = &table->first_arr[hh];\n \tinsert_log(CUCKOO_HASH_LOG, 1, \"Found key = %s, data = %s, marker = %u.\", ret->key? ret->key : \"empty\", ret->data? ret->data : \"empty\", ret->marker);\n \n \treturn ret;\n"
+  },
+  {
+   "id": "m31",
+   "function": "get_second_entry_c",
+   "reachable_via": "find",
+   "fault_class": "boundary",
+   "semantic_change": "The read-only second-array probe is shifted to the neighbouring slot instead of the true home position.",
+   "observable_effect": "Keys that were stored in the second array are searched for one bucket away and can be reported missing.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -125,7 +125,7 @@\n \n static inline const struct cuckoo_entry *get_second_entry_c(o_key_t key, const struct cuckoo_hash_table *table) {\n \thash_t h = hash(key);\n-\thash_t hh = h % table->max_size;\n+\thash_t hh = (h + 1) % table->max_size;\n \tinsert_log(CUCKOO_HASH_LOG, 1, \"Looking for key = %s with hash = %u(%u) in the second array.\", key, hh, h);\n \n \tconst struct cuckoo_entry *ret = &table->second_arr[hh];\n"
+  },
+  {
+   "id": "m32",
+   "function": "try_to_store",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "A collision is handled by overwriting the occupied slot instead of rejecting the insertion and preserving the displaced entry.",
+   "observable_effect": "Inserting a key that hashes to an occupied slot can destroy the previous entry's value rather than moving it elsewhere.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -161,8 +161,9 @@\n \telse {\n \t\tinsert_log(CUCKOO_HASH_LOG, 0, \"...failure.\");\n \n-\t\tCHECK(compare_keys(entry->key, key) != 0);\n-\t\treturn 0;\n+\t\tentry->key = key;\n+\t\tentry->data = data;\n+\t\treturn 1;\n \t}\n }\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "cuckoo_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The resize decision is made on the current occupancy instead of the post-insert occupancy, so the table grows one insert too late.",
+   "observable_effect": "A call that should have triggered growth goes through one more insertion at the old size, changing collision and cycle behaviour.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -169,9 +169,8 @@\n void cuckoo_insert(o_key_t key, o_data_t data, struct cuckoo_hash_table *table) {\n \tinsert_log(CUCKOO_HASH_LOG, 4, \"Inserting key = %s, data = %s.\", key, data);\n \n-\ttable->cur_marker++;\n \tinsert_log(CUCKOO_HASH_LOG, 3, \"Table size = %u, max size = %u and the new marker = %u.\", table->cur_size, table->max_size, table->cur_marker);\n-\tif (1. + table->cur_size > table->max_size * load_factor) {\n+\tif ((float)table->cur_size > table->max_size * load_factor) {\n \t\tinsert_log(CUCKOO_HASH_LOG, 4, \"Table fillness is above the load factor and it needs to be resized.\");\n \t\tresize(table);\n \t\tinsert_log(CUCKOO_HASH_LOG, 2, \"Finished with resizing, continuing with key = %s, data = %s.\", key, data);\n"
+  },
+  {
+   "id": "m34",
+   "function": "cuckoo_insert",
+   "reachable_via": "insert",
+   "fault_class": "stale_state",
+   "semantic_change": "All insertions share the same visitation marker instead of receiving a fresh marker for each attempt.",
+   "observable_effect": "Cycle detection can confuse a new insertion with an earlier one, so insertions on collision-heavy inputs can rebuild the table at the wrong time.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -169,7 +169,7 @@\n void cuckoo_insert(o_key_t key, o_data_t data, struct cuckoo_hash_table *table) {\n \tinsert_log(CUCKOO_HASH_LOG, 4, \"Inserting key = %s, data = %s.\", key, data);\n \n-\ttable->cur_marker++;\n+\t/* marker is reused across insertions */\n \tinsert_log(CUCKOO_HASH_LOG, 3, \"Table size = %u, max size = %u and the new marker = %u.\", table->cur_size, table->max_size, table->cur_marker);\n \tif (1. + table->cur_size > table->max_size * load_factor) {\n \t\tinsert_log(CUCKOO_HASH_LOG, 4, \"Table fillness is above the load factor and it needs to be resized.\");\n"
+  },
+  {
+   "id": "m35",
+   "function": "cuckoo_insert",
+   "reachable_via": "insert",
+   "fault_class": "control_flow",
+   "semantic_change": "Cycle recovery uses the normal doubling resize instead of the smaller refill step.",
+   "observable_effect": "A collision cycle makes the table jump to a much larger size than intended, changing later insertion and lookup behaviour.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -193,7 +193,7 @@\n \t\tsecond_entry = get_second_entry(key, table);\n \t\tif (second_entry->marker == table->cur_marker) {\n \t\t\tinsert_log(CUCKOO_HASH_LOG, 5, \"A cycle has been detected and the table needs to be recreated.\");\n-\t\t\trefill(table);\n+\t\t\tresize(table);\n \t\t\tcuckoo_insert(key, data, table);\n \t\t\tbreak;\n \t\t}\n"
+  },
+  {
+   "id": "m36",
+   "function": "cuckoo_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "The slot just visited is not marked as visited for this insertion attempt.",
+   "observable_effect": "The insertion walk can revisit the same slot without detecting that it has already been touched, so cycle detection becomes unreliable.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -188,7 +188,7 @@\n \n \tfor ( ; ; ) {\n \t\tswap_key_data_entry(&key, &data, first_entry);\n-\t\tfirst_entry->marker = table->cur_marker;\n+\t\tfirst_entry->marker = 0;\n \n \t\tsecond_entry = get_second_entry(key, table);\n \t\tif (second_entry->marker == table->cur_marker) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "cuckoo_find",
+   "reachable_via": "find",
+   "fault_class": "error_path",
+   "semantic_change": "A lookup miss in the second array returns the empty slot payload instead of failing.",
+   "observable_effect": "Absent keys can produce a default value rather than signalling that the lookup failed.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -228,7 +228,8 @@\n \n \tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is not found in the first array.\");\n \tentry = get_second_entry_c(key, table);\n-\tCHECK(entry->key != empty_key && compare_keys(entry->key, key) == 0);\n+\tif (entry->key == empty_key)\n+\t\treturn entry->data;\n \n \tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is found in the second array. Returning data = %s.\", entry->data);\n \treturn entry->data;\n"
+  },
+  {
+   "id": "m38",
+   "function": "cuckoo_find",
+   "reachable_via": "find",
+   "fault_class": "control_flow",
+   "semantic_change": "After the first array misses, the lookup never consults the second array and instead insists that the first-array result be the answer.",
+   "observable_effect": "Keys that were displaced into the second array are reported missing even though they are still stored in the table.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -227,7 +227,7 @@\n \t}\n \n \tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is not found in the first array.\");\n-\tentry = get_second_entry_c(key, table);\n+\tCHECK(entry->key != empty_key && compare_keys(entry->key, key) == 0);\n \tCHECK(entry->key != empty_key && compare_keys(entry->key, key) == 0);\n \n \tinsert_log(CUCKOO_HASH_LOG, 2, \"The key is found in the second array. Returning data = %s.\", entry->data);\n"
+  },
+  {
+   "id": "m39",
+   "function": "create_open_hash_table",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created open-addressing table is treated as already full.",
+   "observable_effect": "The first insertion sees a non-zero element count and can fail the density precondition or trigger growth far earlier than intended.",
+   "diff": "--- a/src/openhash.c\n+++ b/src/openhash.c\n@@ -38,7 +38,7 @@\n \tCHECK(initial_size != power && initial_size != rehasher);\n \n \tstruct open_hash_table *ret = (struct open_hash_table *)malloc(sizeof(*ret));\n-\tret->cur_size = 0;\n+\tret->cur_size = initial_size;\n \tret->max_size = initial_size;\n \tret->arr = allocate_arr(initial_size);\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "create_cuckoo_hash_table",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "The reserved-size guard becomes a condition that effectively accepts every size instead of excluding the two forbidden sizes.",
+   "observable_effect": "Table creation no longer rejects the special sizes that are supposed to be disallowed.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -46,7 +46,7 @@\n \tinsert_log(CUCKOO_HASH_LOG, 5, \"Creating a new table with max size = %u.\", initial_size);\n \n \tCHECK(initial_size >= 2);\n-\tCHECK(initial_size != power && initial_size != alternative_power);\n+\tCHECK(initial_size != power || initial_size != alternative_power);\n \n \tstruct cuckoo_hash_table *ret = (struct cuckoo_hash_table *)malloc(sizeof(*ret));\n \tinitialize_table(initial_size / 2, ret);\n"
+  },
+  {
+   "id": "m41",
+   "function": "initialize_table",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "Every rebuild allocates and advertises one extra slot per array beyond the requested size.",
+   "observable_effect": "The table's growth and collision behaviour no longer match the requested capacity because every array is one slot larger than intended.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -37,9 +37,9 @@\n static inline void initialize_table(unsigned size, struct cuckoo_hash_table *table) {\n \ttable->cur_size = 0;\n \ttable->cur_marker = 0;\n-\ttable->max_size = size;\n-\ttable->first_arr = allocate_arr(size);\n-\ttable->second_arr = allocate_arr(size);\n+\ttable->max_size = size + 1;\n+\ttable->first_arr = allocate_arr(size + 1);\n+\ttable->second_arr = allocate_arr(size + 1);\n }\n \n struct cuckoo_hash_table *create_cuckoo_hash_table(unsigned initial_size) {\n"
+  },
+  {
+   "id": "m42",
+   "function": "resize",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "Normal table growth becomes double-plus-one instead of a pure doubling step.",
+   "observable_effect": "After each resize, the capacity is slightly larger than expected and parity-dependent collision patterns change.",
+   "diff": "--- a/src/cuckoohash.c\n+++ b/src/cuckoohash.c\n@@ -83,7 +83,7 @@\n }\n \n static inline void resize(struct cuckoo_hash_table *table) {\n-\trecreate(table->max_size * 2, table);\n+\trecreate(table->max_size * 2 + 1, table);\n }\n \n static inline void refill(struct cuckoo_hash_table *table) {\n"
+  }
+ ]
+}

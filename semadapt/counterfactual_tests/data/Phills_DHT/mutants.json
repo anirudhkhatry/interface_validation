@@ -1,0 +1,1006 @@
+{
+ "project": "Phills_DHT",
+ "baseline": "Phills_DHT",
+ "cbench": "Phills_DHT",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "alloc_size",
+   "semantic_change": "When the table is (re)initialised, the backing storage is allocated using the number of slots as if it were a number of bytes, instead of number-of-slots multiplied by the size of one stored element/pointer. The table therefore physically holds only about one-eighth (one per pointer-size) of the slots the requested key range needs, while all of the code that fills, migrates, reads and writes it still believes there are (upper_bound - lower_bound) slots. In a Rust port the equivalent is allocating the backing vector with capacity `size / mem::size_of::<slot>()` (or otherwise a fraction of `size`) rather than `size` elements.",
+   "observable_effect": "For any range larger than a handful of keys, initialisation writes past the end of the allocation while nulling the slots, and later writes/reads at higher locations touch memory outside the table: values written at high locations are lost or corrupt other data, and reads may return garbage or crash. Small ranges (size below the pointer size) may still appear to work.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -41,7 +41,7 @@\n \t\tnew_hash_table_size\n \t);\n \n-\tnew_hash_table = (void*) malloc(new_hash_table_size * sizeof(void*));\n+\tnew_hash_table = (void*) malloc(new_hash_table_size);\n \n \tif (((size_t)new_hash_table) == -1) {\n \t\t/* call to malloc failed. dht_intialise fails */\n"
+  },
+  {
+   "id": "m02",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "memory_bound",
+   "semantic_change": "During migration the new key range is treated as a closed interval instead of a half-open one: an item whose key equals the new upper bound is now considered to belong to the new table and is copied into slot (upper_bound - lower_bound), which is one slot past the last valid slot of the new table. Previously such an item was treated as out of range and dropped/handed off.",
+   "observable_effect": "Re-initialising with migration to a range whose upper bound coincides with a key still held in the old table writes one element beyond the end of the new table's storage, corrupting adjacent heap memory (or panicking in a bounds-checked port). Subsequent reads of neighbouring structures may return wrong data or the process may crash.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -74,7 +74,7 @@\n \t\t\t\tabsolute_position = (i + lower_bound);\n \t\t\t\t\n \t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n-\t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n+\t\t\t\t\t\t\t\tabsolute_position <= new_upper_bound) {\n \n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n \t\t\t\t} else {\n"
+  },
+  {
+   "id": "m03",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "condition",
+   "semantic_change": "The caller-supplied 'migrate' flag is no longer consulted when deciding whether to carry an existing entry across to the new table; entries whose keys fall inside the new range are always carried over. Re-initialising with migration disabled was supposed to discard every stored entry (handing them off elsewhere); now it silently preserves all entries that happen to still be in range.",
+   "observable_effect": "After re-initialising a populated table with the migrate flag set to false over an overlapping range, reads of keys in the overlap return the previously stored values instead of the empty/absent result a fresh table should give.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -73,7 +73,7 @@\n \t\t\t\t\n \t\t\t\tabsolute_position = (i + lower_bound);\n \t\t\t\t\n-\t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n+\t\t\t\tif (absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n \n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n"
+  },
+  {
+   "id": "m04",
+   "function": "dht_init",
+   "reachable_via": "dht_init",
+   "fault_class": "stale_state",
+   "semantic_change": "Start-up initialisation is treated as resetting only the owned key range, not the table itself: the stored table handle is left exactly as it was. On a fresh process this is indistinguishable, but calling the initialiser again on a DHT that already has a table leaves the old table attached while the bounds are zeroed.",
+   "observable_effect": "Calling the top-level init after a table has been created reports the DHT as still initialised (instead of uninitialised) while its lower and upper bounds are both zero, so the size/bounds and the presence of a table disagree; a subsequent re-initialisation also treats the stale table as the one to migrate from.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -15,7 +15,6 @@\n \n /* called on app start up */\n void dht_init() {\n-\thash_table = NULL;\n \tlower_bound = 0;\n \tupper_bound = 0;\n }\n"
+  },
+  {
+   "id": "m05",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The read path misremembers the calling convention: it treats the supplied location as an index already relative to the start of this node's range, rather than as an absolute key that must have the node's lower bound subtracted from it. The write path still stores at (key - lower_bound). The range checks are unchanged, so a key is accepted and then used directly as the slot index.",
+   "observable_effect": "Whenever the node's lower bound is non-zero, reading back a key returns the wrong slot (the one for key + lower_bound) \u2014 typically an empty slot or another key's value \u2014 and keys near the upper end of the range index past the end of the table, yielding garbage or a crash/panic. With a lower bound of zero the behaviour is unchanged.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = location;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "boundary",
+   "semantic_change": "The write path's range check treats the node's upper bound as the last key it owns rather than as an exclusive limit, so a write at exactly the upper bound is accepted instead of rejected. That key maps to slot (upper_bound - lower_bound), one slot past the end of the table.",
+   "observable_effect": "Writing at the key equal to the upper bound no longer fails/panics; instead it stores one element beyond the end of the table's storage, corrupting adjacent memory (or panicking with a different, out-of-bounds failure in a bounds-checked port). Reading that same key still rejects it, so the value is unreachable.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -133,7 +133,7 @@\n \tassert(dht_is_initialised());\n \n \tassert(location >= lower_bound);\n-\tassert(location < upper_bound);\n+\tassert(location <= upper_bound);\n \n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n"
+  },
+  {
+   "id": "m07",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reported table size counts the owned key range as inclusive of both endpoints, returning one more slot than the table actually has. The allocation and every index computation still use the half-open convention, so the reported size no longer matches the storage.",
+   "observable_effect": "Querying the size of a table covering [lo, hi) returns hi - lo + 1 instead of hi - lo. Because re-initialisation uses this size as the loop bound when scanning the old table for entries to migrate, a re-initialisation also reads one slot past the end of the old table and may migrate a bogus entry derived from that garbage, or crash.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn (upper_bound - lower_bound + 1);\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m08",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The upper-bound accessor confuses the absolute end key of the owned range with the range's width: it reports the number of slots (end minus start) instead of the end key itself.",
+   "observable_effect": "For a table covering [lo, hi) with a non-zero lo, the upper-bound query returns hi - lo instead of hi \u2014 for example a table over [100, 150) reports an upper bound of 50, which is below its own lower bound. Only tables whose lower bound is zero behave as before.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn (upper_bound - lower_bound);\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m09",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The lower-bound accessor returns one more than the node's actual first owned key.",
+   "observable_effect": "Querying the lower bound of a table initialised over [lo, hi) yields lo + 1 instead of lo, so a caller that uses the reported bound as the first valid key skips the genuinely first key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn lower_bound + 1;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m10",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "condition",
+   "semantic_change": "The 'is initialised' predicate is inverted: it reports true exactly when no table exists and false once a table has been created.",
+   "observable_effect": "Immediately after start-up the DHT claims to be initialised, and after a successful table creation it claims not to be. Re-initialisation is also affected: the first table creation takes the 'there is an old table' path (finding zero slots) and later creations skip migration and skip releasing the previous table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table == NULL);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m100",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The lower bound is snapped down to an eight-key boundary before being returned.",
+   "observable_effect": "For ranges starting at non-multiples of eight, callers see a smaller start key than the one the table actually uses.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn (lower_bound / 8) * 8;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m101",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The exclusive upper bound is rounded up to the next eight-key boundary instead of being reported exactly.",
+   "observable_effect": "Non-aligned ranges appear to extend beyond the actual configured limit.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn ((upper_bound + 7) / 8) * 8;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m102",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported width is rounded down to an eight-key block instead of being returned exactly.",
+   "observable_effect": "Ranges whose size is not a multiple of eight are reported as shorter than the storage that reads and writes actually use.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn ((upper_bound - lower_bound) / 8) * 8;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m103",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookups now collapse each eight-key block onto one slot by dividing the translated offset by eight.",
+   "observable_effect": "Different keys inside the same eight-key window read back the same stored entry.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound) / 8;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m104",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Stores now collapse each eight-key block onto one slot by dividing the translated offset by eight.",
+   "observable_effect": "Writing different keys within the same eight-key block overwrites the same backing slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound) / 8;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m105",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "edge_case",
+   "semantic_change": "Migration now scans only the upper half of the old table, so entries in the lower half are never considered.",
+   "observable_effect": "When the old table contains data in early slots, those values disappear after a reinitialisation even though they should have been migrated.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -63,7 +63,7 @@\n \n \t\told_hash_table_size = dht_get_size();\n \n-\t\tfor (i = 0; i < old_hash_table_size; i++) {\n+\t\tfor (i = old_hash_table_size / 2; i < old_hash_table_size; i++) {\n \n \t\t\t/* there is overlap. move the item to the new location. */\n \n"
+  },
+  {
+   "id": "m106",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "condition",
+   "semantic_change": "Readiness now also requires the owned range to begin at key 0. Tables that exist but are configured to start at any other key are reported as uninitialised even though their storage is present.",
+   "observable_effect": "After creating a table whose lower bound is non-zero, callers get false from the initialisation check and may refuse to use a table that is actually available.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table != NULL && lower_bound == 0);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m107",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The lower-bound accessor now rounds the stored start key down to the nearest even key before returning it, so odd start keys are reported one key earlier than configured.",
+   "observable_effect": "For a table whose range begins on an odd key, callers read back a smaller lower bound than the one that was installed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn (lower_bound & ~1u);\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m108",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The upper-bound accessor now rounds the exclusive end up to the next even key, so odd end keys are reported one key too far.",
+   "observable_effect": "For a table whose upper bound is odd, callers see a larger exclusive end than the one that was installed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn (upper_bound + (upper_bound & 1u));\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m109",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported width now grows by one whenever the range starts on an odd key, as if odd-aligned ranges always owned one extra slot.",
+   "observable_effect": "A table with an odd lower bound reports a size that is one too large, so callers see a capacity that does not match the actual number of usable slots.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn (upper_bound - lower_bound) + (lower_bound & 1u);\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table, dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the table is re-created with a new owned key range and migration is requested, each surviving entry is supposed to keep its absolute key: the slot index in the old table is converted back to a key by adding the OLD range start, and the entry is then placed at (key - new range start) in the new table. The mutant reconstructs the key by adding the NEW range start instead, so every entry is effectively re-keyed to preserve its slot offset rather than its key. In practice each old entry at offset k is copied to offset k of the new table (and entries whose offset is beyond the new table's slot count are dropped), regardless of what key it was stored under. The difference is visible whenever the new range does not start at the same key as the old one.",
+   "observable_effect": "Initialise with range [0,10), write a value at key 5, then re-initialise to range [10,20) with migration enabled. Correct behaviour: key 5 is outside the new range, so nothing is carried over and reading key 15 yields empty. Mutated behaviour: reading key 15 returns the value that was stored at key 5, while any entry that genuinely belonged to the new range (e.g. one that had been at key 12 when the ranges overlap) turns up at the wrong key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -71,7 +71,7 @@\n \n \t\t\tif (item != NULL) {\n \t\t\t\t\n-\t\t\t\tabsolute_position = (i + lower_bound);\n+\t\t\t\tabsolute_position = (i + new_lower_bound);\n \t\t\t\t\n \t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n"
+  },
+  {
+   "id": "m110",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "arithmetic",
+   "semantic_change": "During migration, each occupied slot is interpreted as if its key were one higher than it really is, so migrated entries are tested and copied against the wrong absolute key.",
+   "observable_effect": "When a table is rebuilt with overlapping ranges, items near the top edge can be shifted to the successor key or fall outside the new range and disappear from the rebuilt table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -71,7 +71,7 @@\n \n \t\t\tif (item != NULL) {\n \t\t\t\t\n-\t\t\t\tabsolute_position = (i + lower_bound);\n+\t\t\t\tabsolute_position = (i + lower_bound) + 1;\n \t\t\t\t\n \t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n"
+  },
+  {
+   "id": "m111",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "state_update",
+   "semantic_change": "Entries that do not fit the new range are no longer handed off for remapping; they are all written into the middle slot of the replacement table instead.",
+   "observable_effect": "After reinitialising with a partially disjoint range, values that should have been delegated away reappear at the midpoint of the new table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -79,7 +79,7 @@\n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n \t\t\t\t} else {\n \t\t\t\t\t//TODO: Return to higher level for remapping.\n-\t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n+\t\t\t\t\tnew_hash_table[new_hash_table_size / 2] = item;\n \t\t\t\t}\n \t\t\t}\n \n"
+  },
+  {
+   "id": "m112",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "state_update",
+   "semantic_change": "The installed range metadata is shifted so that the new table starts at the requested upper bound and keeps the same width, instead of starting at the requested lower bound.",
+   "observable_effect": "After initialisation, the bound getters report a completely different interval, and reads or writes at the requested keys fail while later keys succeed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -90,8 +90,8 @@\n \n \t/* install new table */\n \thash_table = new_hash_table;\n-\tlower_bound = new_lower_bound;\n-\tupper_bound = new_upper_bound;\n+\tlower_bound = new_upper_bound;\n+\tupper_bound = new_upper_bound + new_hash_table_size;\n \n \tsyslog(LOG_INFO, \"dht_init_table complete\");\n \treturn true;\n"
+  },
+  {
+   "id": "m113",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookups now read the previous slot for every key after the first, while the first key stays at slot zero instead of wrapping to the end.",
+   "observable_effect": "Reading key N returns the value stored at key N-1 for all keys after the first, so the lookup is consistently shifted backward by one slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -124,7 +124,7 @@\n \tassert(location < upper_bound);\n \t\n \tabsolute_position = location - lower_bound;\n-\treturn hash_table[absolute_position];\n+\treturn hash_table[(absolute_position == 0) ? 0 : absolute_position - 1];\n }\n \n void dht_write(unsigned int location, void* data) {\n"
+  },
+  {
+   "id": "m114",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookups now snap odd slot indices down to the preceding even slot before indexing, so each odd/even pair aliases the lower key.",
+   "observable_effect": "Reading the higher key in any adjacent pair returns the same value as reading the lower key, because odd translated offsets are forced onto the even slot before the table is accessed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,10 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound);\n+\tif (absolute_position & 1u) {\n+\t\tabsolute_position--;\n+\t}\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m115",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Stores now snap the translated slot index down to the nearest even slot before writing, so odd keys overwrite the preceding even slot instead of their own slot.",
+   "observable_effect": "Writing to an odd key changes the value visible at the preceding even key, while the odd key itself no longer has its own distinct storage slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -136,6 +136,7 @@\n \tassert(location < upper_bound);\n \n \tabsolute_position = location - lower_bound;\n+\tabsolute_position &= ~1u;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m116",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Stores are written to the previous slot, with the first key staying at slot zero instead of wrapping to the end.",
+   "observable_effect": "Every write lands one slot early, so reading back the requested key shows the old value while the preceding key shows the new one.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -137,6 +137,9 @@\n \n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n+\tif (absolute_position > 0) {\n+\t\tabsolute_position--;\n+\t}\n \thash_table[absolute_position] = data;\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "dht_write",
+   "reachable_via": "dht_write, dht_read",
+   "fault_class": "edge_case",
+   "semantic_change": "The store operation now treats an empty/absent value as 'nothing to store' and returns without touching the table, instead of storing it. Since an empty slot is represented by exactly that empty value, storing an empty value at a key is the only way to clear a previously stored entry; the mutant makes that clear operation a silent no-op. Storing a non-empty value is unaffected. The difference is visible only for a key that already holds an entry that the caller then tries to overwrite with the empty value.",
+   "observable_effect": "Store a value at a key, then store the empty/null value at that same key, then read the key: the original value is still returned instead of the slot reading back as empty. The store call still reports success (it does not signal that it did nothing).",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,6 +135,9 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n+\tif (data == NULL)\n+\t\treturn;\n+\n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n"
+  },
+  {
+   "id": "m13",
+   "function": "dht_read",
+   "reachable_via": "dht_read, dht_write, dht_init_table",
+   "fault_class": "state_update",
+   "semantic_change": "The lookup operation is implemented as a hand-off ('take') rather than a non-destructive read: it returns the entry stored at the key and simultaneously empties that slot. The first lookup of a key still returns the right value, so single-lookup use looks correct; any second lookup of the same key, and any later operation that depends on the entry still being present, sees an empty slot.",
+   "observable_effect": "Store a value at a key and read it twice: the first read returns the value, the second returns empty instead of the same value. Likewise, storing a value and then re-initialising with migration enabled after having read the key once carries nothing across, because the read already removed the entry.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -118,13 +118,16 @@\n \n void *dht_read(unsigned int location) {\n \tunsigned int absolute_position;\n+\tvoid *item;\n \n \tassert(dht_is_initialised());\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n \tabsolute_position = location - lower_bound;\n-\treturn hash_table[absolute_position];\n+\titem = hash_table[absolute_position];\n+\thash_table[absolute_position] = NULL;\n+\treturn item;\n }\n \n void dht_write(unsigned int location, void* data) {\n"
+  },
+  {
+   "id": "m14",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size, dht_write, dht_init_table",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor's meaning is changed from 'number of slots the node owns' (the width of its key range) to 'number of entries currently stored'. It now walks the table and counts non-empty slots instead of returning the range width. Re-initialisation still scans the full range width internally, so migration behaviour is unchanged; only the reported size differs. The difference is visible any time the table is not completely full \u2014 in particular immediately after initialisation, when the correct answer is the range width and the mutant answers zero.",
+   "observable_effect": "Initialise with range [10,20): the reported size is 0 instead of 10. After storing values at two keys the reported size is 2 instead of 10, and it grows with each store at a fresh key rather than staying constant; it no longer equals upper bound minus lower bound.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -61,7 +61,7 @@\n \n \tif (dht_is_initialised()) {\n \n-\t\told_hash_table_size = dht_get_size();\n+\t\told_hash_table_size = upper_bound - lower_bound;\n \n \t\tfor (i = 0; i < old_hash_table_size; i++) {\n \n@@ -112,8 +112,21 @@\n }\n \n unsigned int dht_get_size() {\n+\tunsigned int i;\n+\tunsigned int range;\n+\tunsigned int count;\n+\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\n+\trange = upper_bound - lower_bound;\n+\tcount = 0;\n+\n+\tfor (i = 0; i < range; i++) {\n+\t\tif (hash_table[i] != NULL)\n+\t\t\tcount++;\n+\t}\n+\n+\treturn count;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound, dht_init_table",
+   "fault_class": "boundary",
+   "semantic_change": "The upper-bound accessor reports the highest key the node actually owns (an inclusive end) instead of the exclusive end of the owned half-open key range, i.e. it returns one less than the value the range was initialised with. Everything else \u2014 the range check performed on stores and lookups, the slot count, and migration \u2014 continues to use the half-open convention, so the accessor now disagrees with the rest of the structure. The difference shows up on every query of the upper bound.",
+   "observable_effect": "After initialising with range [10,20), querying the upper bound returns 19 instead of 20; a caller who computes the number of owned slots as upper minus lower gets 9 instead of 10, and a caller who iterates keys up to the reported exclusive end never touches the last owned key (19), whose store and lookup nonetheless still succeed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn upper_bound - 1;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m16",
+   "function": "dht_init",
+   "reachable_via": "dht_init",
+   "fault_class": "stale_state",
+   "semantic_change": "Start-up reset now clears only the table handle and leaves the previously configured key range intact. If the initializer is called after a table has already been set up, later reads of the bounds still see the stale range instead of a fully reset DHT.",
+   "observable_effect": "After reinitialising an already configured instance, the range accessors no longer describe an empty node; they still report the old bounds even though the table has been dropped.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -16,8 +16,6 @@\n /* called on app start up */\n void dht_init() {\n \thash_table = NULL;\n-\tlower_bound = 0;\n-\tupper_bound = 0;\n }\n \n //TODO: This must logically call back to the dispatcher to shift relocated items to other nodes ?\n"
+  },
+  {
+   "id": "m17",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "condition",
+   "semantic_change": "The initialisation check now looks at whether a range has been configured instead of whether a table actually exists. A table-less instance with stale bounds is treated as ready, while a valid table whose bounds are still zero is treated as unready.",
+   "observable_effect": "Calling the predicate after a reset that left old bounds behind reports true even though there is no backing table, and a freshly configured zero-based range is misreported as not initialised.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (lower_bound != 0 || upper_bound != 0);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m18",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "condition",
+   "semantic_change": "The readiness check now requires a non-zero lower bound in addition to a live table. Tables whose key range legitimately starts at zero are treated as uninitialised even though they are fully usable.",
+   "observable_effect": "A correctly created table for keys starting at zero is rejected by the predicate, so callers that gate reads and writes on it will refuse to use a valid instance.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table != NULL && lower_bound != 0);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m19",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lower-bound accessor now returns the end of the owned range instead of its start. Callers asking where the range begins are told where it ends.",
+   "observable_effect": "After a non-empty table is initialised, the lower-bound getter reports the upper limit, so any caller using it to compute valid keys gets a shifted range.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn upper_bound;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m20",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lower-bound accessor now reports the width of the range instead of its starting key. Code that expects the first owned key gets the number of owned slots instead.",
+   "observable_effect": "For any table whose range does not start at zero, the returned lower bound is wrong and any arithmetic based on it will target the wrong keys.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn dht_get_size();\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m21",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "boundary",
+   "semantic_change": "The accessor now hard-codes the range start to zero instead of returning the configured first key. Non-zero ranges are reported as if they began at the origin.",
+   "observable_effect": "Any table initialised with a non-zero lower bound is reported as starting at zero, so callers will compute the wrong absolute keys.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn 0;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m22",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The upper-bound accessor now returns the start of the range instead of the exclusive end. Callers asking for the ceiling key get the floor key back.",
+   "observable_effect": "For any non-empty table, the reported upper bound equals the lower bound, collapsing the visible range to a point.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn lower_bound;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m23",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "boundary",
+   "semantic_change": "The upper-bound accessor now reports one key beyond the configured exclusive limit. The visible range becomes one step too wide at the top end.",
+   "observable_effect": "Any caller that uses the reported upper bound as a limit will believe one extra key belongs to the node.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn upper_bound + 1;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m24",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "boundary",
+   "semantic_change": "The upper-bound accessor now reports the first key after the lower bound rather than the real end of the range. The returned value depends only on the start of the interval, not its width.",
+   "observable_effect": "For any range wider than one key, the upper bound is drastically too small and the caller will think the node owns far fewer keys than it really does.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn lower_bound + 1;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m25",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "boundary",
+   "semantic_change": "The size accessor now treats the owned range as open at both ends, reporting one fewer slot than the table actually contains. The reported size no longer matches the storage used by reads and writes.",
+   "observable_effect": "Any caller using the size to iterate over every owned slot will stop one element early and miss the last valid key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn (upper_bound - lower_bound) - 1;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor now reports the absolute end key instead of the width of the range. The caller gets a coordinate where it expected a count.",
+   "observable_effect": "For any non-zero lower bound, the reported size is too large and no longer matches the number of slots in the table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn upper_bound;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor now returns the starting key of the range instead of the number of owned slots. The visible count depends on where the node lives in the key space, not on how large its range is.",
+   "observable_effect": "Any table with a non-zero lower bound reports a bogus size, causing callers to stop too early or too late when they iterate.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn lower_bound;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "ordering",
+   "semantic_change": "The new table is installed before migration starts, so the migration loop reads from the fresh empty table instead of the old one. Existing data is silently lost during reinitialisation.",
+   "observable_effect": "When the table is rebuilt with migration enabled, previously stored values disappear instead of being copied into the new range.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -58,6 +58,8 @@\n \t\tsyslog(LOG_INFO, \"Migrating data during reinitialisation\");\n \n \t/* free the old table. Possible migrate data to new locations */\n+\n+\thash_table = new_hash_table;\n \n \tif (dht_is_initialised()) {\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "boundary",
+   "semantic_change": "The migration test no longer accepts an item whose key is exactly the new lower bound. The first owned key of the new range is now treated as if it were outside the overlap.",
+   "observable_effect": "If the old table contains data at the first key of the new range, that item is dropped instead of being copied across during migration.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -73,7 +73,7 @@\n \t\t\t\t\n \t\t\t\tabsolute_position = (i + lower_bound);\n \t\t\t\t\n-\t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n+\t\t\t\tif (migrate && absolute_position > new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n \n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n"
+  },
+  {
+   "id": "m31",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "condition",
+   "semantic_change": "The migration flag has been inverted, so entries are only copied when the caller asked not to migrate. Reinitialising with migration enabled now behaves like a discard, while migration-disabled reinitialisation preserves overlap.",
+   "observable_effect": "A caller that requests migration loses data, and a caller that explicitly disables migration unexpectedly keeps overlapping entries.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -73,7 +73,7 @@\n \t\t\t\t\n \t\t\t\tabsolute_position = (i + lower_bound);\n \t\t\t\t\n-\t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n+\t\t\t\tif (!migrate && absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n \n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n"
+  },
+  {
+   "id": "m32",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "state_update",
+   "semantic_change": "The bounds are updated before the migration loop runs, so the loop interprets the old slots using the new range metadata. Entries that should stay in place are translated against the wrong origin.",
+   "observable_effect": "During a range change with migration, surviving items are copied to the wrong keys because the code computes their positions using the new bounds too early.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -58,6 +58,9 @@\n \t\tsyslog(LOG_INFO, \"Migrating data during reinitialisation\");\n \n \t/* free the old table. Possible migrate data to new locations */\n+\n+\tlower_bound = new_lower_bound;\n+\tupper_bound = new_upper_bound;\n \n \tif (dht_is_initialised()) {\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "memory_bound",
+   "semantic_change": "Entries that fall outside the new range are no longer handed off for remapping; they are wrapped back into the new table by modular arithmetic. Data that should have been discarded or delegated is instead stored in an arbitrary slot inside the new table.",
+   "observable_effect": "When the old table contains keys that do not belong to the new range, those values reappear in the new table at wrapped positions rather than being left for higher-level redistribution.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -79,7 +79,7 @@\n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n \t\t\t\t} else {\n \t\t\t\t\t//TODO: Return to higher level for remapping.\n-\t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n+\t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound) % new_hash_table_size] = item;\n \t\t\t\t}\n \t\t\t}\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "edge_case",
+   "semantic_change": "The migration loop stops one slot early and never inspects the last entry of the old table. The final occupied slot is silently skipped whenever a table is rebuilt.",
+   "observable_effect": "If the old table's last slot contains data, that item vanishes during reinitialisation even when it should have been migrated.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -63,7 +63,7 @@\n \n \t\told_hash_table_size = dht_get_size();\n \n-\t\tfor (i = 0; i < old_hash_table_size; i++) {\n+\t\tfor (i = 0; i + 1 < old_hash_table_size; i++) {\n \n \t\t\t/* there is overlap. move the item to the new location. */\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "error_path",
+   "semantic_change": "Encountering any item that does not fit the new range now turns the whole reinitialisation into a failure. Instead of handing the item off for remapping, the function aborts and reports false.",
+   "observable_effect": "A migration that should succeed with some items delegated to peers now fails outright as soon as one out-of-range value is encountered.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -79,7 +79,7 @@\n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n \t\t\t\t} else {\n \t\t\t\t\t//TODO: Return to higher level for remapping.\n-\t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n+\t\t\t\t\treturn false;\n \t\t\t\t}\n \t\t\t}\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Reads now count backward from the top of the range instead of translating the absolute key to a zero-based slot. The first owned key maps to the last slot and the last owned key maps to the first slot.",
+   "observable_effect": "After storing values by key, reading the same key returns the value from the mirrored position rather than the one written for that key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = upper_bound - location - 1;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "Reads now wrap absolute keys by the table width instead of subtracting the lower bound first. Keys from a shifted range are looked up in wrapped slots rather than at their translated positions.",
+   "observable_effect": "For any table whose lower bound is not zero, a read from a valid key can return the value from a different key because the absolute key is reduced modulo the size.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = location % dht_get_size();\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Writes now store values in the slot mirrored from the end of the range rather than at the slot derived from the lower bound. The first and last keys are swapped across the table.",
+   "observable_effect": "Writing a value to a key and then reading that same key yields the value from the mirrored key instead, so entries appear in reversed order.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = upper_bound - location - 1;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m39",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "state_update",
+   "semantic_change": "A write no longer stores the caller's value; it clears the selected slot instead. Every successful store behaves like a delete.",
+   "observable_effect": "After writing a non-null value to a key, a subsequent read of that key still returns empty because the write erased the slot instead of recording the data.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -137,6 +137,6 @@\n \n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n-\thash_table[absolute_position] = data;\n+\thash_table[absolute_position] = NULL;\n }\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "edge_case",
+   "semantic_change": "A write now updates only already-occupied slots and ignores the first store into an empty slot. The operation has become update-only instead of insert-or-replace.",
+   "observable_effect": "Storing a value into an empty key does nothing, so the first write to a slot is lost while later overwrites of the same slot can succeed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -137,6 +137,7 @@\n \n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n-\thash_table[absolute_position] = data;\n+\tif (hash_table[absolute_position] != NULL)\n+\t\thash_table[absolute_position] = data;\n }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Writes now wrap the absolute key by the table width instead of translating it from the lower bound. For shifted ranges, the stored value lands in the wrong slot.",
+   "observable_effect": "On any non-zero lower bound, writing a value to a key and reading it back from the same key can return a different value because the store used the wrapped absolute key as the index.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = location % dht_get_size();\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m42",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lower-bound accessor now reports the width of the range instead of its starting key. Callers receive a count where they expected an absolute key.",
+   "observable_effect": "For any table whose lower bound is not zero, the reported value is wrong and any code that uses it as the start of the range will shift all keys.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn upper_bound - lower_bound;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m43",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The upper-bound accessor now discards the configured range end and always reports zero. The table appears to end at the origin regardless of how it was initialised.",
+   "observable_effect": "Any non-empty configured table reports an upper bound of zero, which is obviously inconsistent with the stored range.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn 0;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m44",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor now returns the range start instead of the number of owned slots. The reported length depends on where the node sits in the key space rather than on the table width.",
+   "observable_effect": "Any table with a non-zero lower bound reports a bogus size and iteration based on that size stops at the wrong place.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn lower_bound;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m45",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "boundary",
+   "semantic_change": "The lower-bound accessor now reports the key immediately before the configured start of the range. The node's visible interval is shifted one slot to the left.",
+   "observable_effect": "For any non-zero lower bound, the returned start key is one too small; if the range starts at zero, the unsigned result wraps to a very large number.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn lower_bound - 1;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m46",
+   "function": "dht_init",
+   "reachable_via": "dht_init",
+   "fault_class": "stale_state",
+   "semantic_change": "The reset now clears only the key-range metadata and leaves any previously installed table handle in place. A reinitialisation call no longer makes the DHT empty and uninitialised; it only zeroes the bounds.",
+   "observable_effect": "After calling the reset function on an already-initialised instance, the API still reports that a table exists, but the reported size and bounds no longer describe a fresh empty DHT.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -15,7 +15,6 @@\n \n /* called on app start up */\n void dht_init() {\n-\thash_table = NULL;\n \tlower_bound = 0;\n \tupper_bound = 0;\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "edge_case",
+   "semantic_change": "Readiness now requires the table to own at least two keys instead of merely existing. A one-slot table is treated as if it had not been initialised at all.",
+   "observable_effect": "Initialising a range of width one makes the readiness check return false, so later API calls that depend on the table being initialised stop working.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table != NULL && upper_bound > lower_bound + 1);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m48",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "condition",
+   "semantic_change": "Readiness now depends on the owned range having even width, not just on the presence of a live table. Odd-width tables are rejected as though they were unavailable.",
+   "observable_effect": "After initialising an odd-width range, the API reports that the DHT is not initialised even though a table has been installed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table != NULL && ((upper_bound - lower_bound) % 2 == 0));\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m49",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lower-bound accessor now reports the last owned key instead of the first. Callers asking where the range begins are told where it ends.",
+   "observable_effect": "For any range wider than one key, the returned lower bound is shifted to the top of the interval instead of the start.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn (upper_bound - 1);\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m50",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lower-bound accessor now reports the middle of the owned range rather than its start. The visible origin of the range is shifted upward by roughly half its width.",
+   "observable_effect": "Any caller that reads the lower bound on a multi-slot table gets a value in the middle of the table instead of the configured first key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn lower_bound + ((upper_bound - lower_bound) / 2);\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m51",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The upper-bound accessor now returns the midpoint of the range instead of the exclusive end. The reported ceiling no longer matches the configured limit.",
+   "observable_effect": "For any range wider than one key, the returned upper bound is much smaller than the value the table was initialised with.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn lower_bound + ((upper_bound - lower_bound) / 2);\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m52",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "spec_misread",
+   "semantic_change": "The upper-bound accessor now returns a point near the middle of the range, biased toward the upper end, rather than the exclusive end itself. Callers see a ceiling that depends on the range width instead of the configured limit.",
+   "observable_effect": "The reported upper bound is not the value passed to initialisation and changes with the size of the table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn upper_bound - ((upper_bound - lower_bound) / 2);\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m53",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor now reports only whether some table exists, not how many slots it owns. Any initialised table looks like a one-slot table.",
+   "observable_effect": "After any successful initialisation, dht_get_size returns 1 regardless of the actual width of the range.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn 1;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m54",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor now returns only half of the owned width, rounded down. The reported capacity no longer matches the number of usable slots.",
+   "observable_effect": "For any table wider than one slot, the reported size is smaller than the actual number of addressable keys.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn ((upper_bound - lower_bound) / 2);\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m55",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size accessor now rounds the width up after halving it, instead of returning the true slot count. The result behaves like a compressed summary, not a size.",
+   "observable_effect": "Odd-width tables report one more than the floor-halved value, and even-width tables report exactly half, so the count is wrong in every case except width one.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn (((upper_bound - lower_bound) + 1) / 2);\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m56",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookups now return the value from the next slot in the table, wrapping from the end back to the start. The key-to-slot mapping is rotated by one position.",
+   "observable_effect": "A value written at key k is read back from key k+1 instead of from k, and the final key in the range aliases the first slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -124,6 +124,7 @@\n \tassert(location < upper_bound);\n \t\n \tabsolute_position = location - lower_bound;\n+\tabsolute_position = (absolute_position + 1) % dht_get_size();\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "boundary",
+   "semantic_change": "The first owned key is treated as if it belonged to the last slot of the table. Only the lower boundary is misrouted; other keys still use their normal slot.",
+   "observable_effect": "Reading exactly at the lower bound returns the value from the final slot instead of the value stored for the first key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -124,6 +124,8 @@\n \tassert(location < upper_bound);\n \t\n \tabsolute_position = location - lower_bound;\n+\tif (absolute_position == 0)\n+\t\tabsolute_position = dht_get_size() - 1;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "boundary",
+   "semantic_change": "The last owned key is aliased to the first slot of the table. Reads at the upper edge now fetch from slot zero instead of the final slot.",
+   "observable_effect": "Reading the highest key in the range returns the value stored in the first slot rather than the value written for that key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -124,6 +124,8 @@\n \tassert(location < upper_bound);\n \t\n \tabsolute_position = location - lower_bound;\n+\tif (absolute_position == dht_get_size() - 1)\n+\t\tabsolute_position = 0;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Stores are now written to the next slot in the table instead of the slot derived from the requested key. The write mapping is rotated by one position.",
+   "observable_effect": "Writing a value to key k makes it appear at key k+1 when read back, and a write to the final key lands in the first slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -136,6 +136,7 @@\n \tassert(location < upper_bound);\n \n \tabsolute_position = location - lower_bound;\n+\tabsolute_position = (absolute_position + 1) % dht_get_size();\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m60",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "boundary",
+   "semantic_change": "A write to the first owned key is redirected to the final slot of the table. The lower boundary is treated as if it wrapped around to the end.",
+   "observable_effect": "Storing at the lowest key updates the last slot instead of the first, so a subsequent read of the first key no longer returns the written value.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -136,6 +136,8 @@\n \tassert(location < upper_bound);\n \n \tabsolute_position = location - lower_bound;\n+\tif (absolute_position == 0)\n+\t\tabsolute_position = dht_get_size() - 1;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m61",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "boundary",
+   "semantic_change": "A write to the final owned key is redirected to slot zero. The top boundary of the range aliases the start of the table.",
+   "observable_effect": "Writing the highest key overwrites the first slot, so reading that last key later returns whatever was written at the beginning of the table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -136,6 +136,8 @@\n \tassert(location < upper_bound);\n \n \tabsolute_position = location - lower_bound;\n+\tif (absolute_position == dht_get_size() - 1)\n+\t\tabsolute_position = 0;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m62",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "state_update",
+   "semantic_change": "Every store now writes into the first slot of the table, regardless of the key supplied by the caller. The requested location is only used for the debug message.",
+   "observable_effect": "After any write, reading back from the first key returns the last stored value, while other keys remain unchanged or stale.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -137,6 +137,6 @@\n \n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n-\thash_table[absolute_position] = data;\n+\thash_table[0] = data;\n }\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "state_update",
+   "semantic_change": "The store path no longer keeps the caller's value. It copies whatever is already in slot zero into the target slot instead of storing the supplied data.",
+   "observable_effect": "Writing a new pointer does not make that pointer readable at the key; the table instead duplicates the value already present at the first slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -137,6 +137,6 @@\n \n \tabsolute_position = location - lower_bound;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n-\thash_table[absolute_position] = data;\n+\thash_table[absolute_position] = hash_table[0];\n }\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "memory_bound",
+   "semantic_change": "During migration, each new slot now receives the value from the next slot in the old table instead of the value that belonged to the current slot. The old table is effectively rotated before copying.",
+   "observable_effect": "After reinitialising with migration, keys that used to hold data now read back the value from their neighbour, and the last old entry moves to the first migrated slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -67,7 +67,7 @@\n \n \t\t\t/* there is overlap. move the item to the new location. */\n \n-\t\t\titem = hash_table[i];\n+\t\t\titem = hash_table[(i + 1) % old_hash_table_size];\n \n \t\t\tif (item != NULL) {\n \t\t\t\t\n"
+  },
+  {
+   "id": "m66",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "memory_bound",
+   "semantic_change": "Migrated entries are written one slot later in the new table, with wrap-around at the end. The migration result is shifted by one position instead of preserving the exact key.",
+   "observable_effect": "After a reinitialisation that preserves data, each surviving key reads the value from the next slot, and the last preserved item wraps back to the first slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -76,7 +76,7 @@\n \t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n \n-\t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n+\t\t\t\t\tnew_hash_table[((absolute_position - new_lower_bound + 1) % new_hash_table_size)] = item;\n \t\t\t\t} else {\n \t\t\t\t\t//TODO: Return to higher level for remapping.\n \t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n"
+  },
+  {
+   "id": "m67",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "condition",
+   "semantic_change": "Migration now treats empty slots as if they contained real data and ignores the occupied ones. The sentinel meaning of NULL is reversed on the copy path.",
+   "observable_effect": "After rebuilding the table, previously stored values are lost while empty slots are the only ones that get copied forward.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -69,7 +69,7 @@\n \n \t\t\titem = hash_table[i];\n \n-\t\t\tif (item != NULL) {\n+\t\t\tif (item == NULL) {\n \t\t\t\t\n \t\t\t\tabsolute_position = (i + lower_bound);\n \t\t\t\t\n"
+  },
+  {
+   "id": "m68",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "state_update",
+   "semantic_change": "Entries that do not fit the new range are no longer handed off for remapping; they are collapsed into the first slot of the new table. The fallback path becomes a local overwrite instead of an external re-route.",
+   "observable_effect": "When reinitialisation encounters data outside the new range, that data is not preserved for remapping; it overwrites slot zero in the new table instead.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -78,8 +78,7 @@\n \n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n \t\t\t\t} else {\n-\t\t\t\t\t//TODO: Return to higher level for remapping.\n-\t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n+\t\t\t\t\tnew_hash_table[0] = item;\n \t\t\t\t}\n \t\t\t}\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "boundary",
+   "semantic_change": "The first occupied slot of the old table is skipped during migration. Every other entry still moves, but the first real value is silently dropped.",
+   "observable_effect": "After reinitialisation, the data that used to live at the first occupied old slot disappears even when the new range overlaps it.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -69,7 +69,7 @@\n \n \t\t\titem = hash_table[i];\n \n-\t\t\tif (item != NULL) {\n+\t\t\tif (item != NULL && i > 0) {\n \t\t\t\t\n \t\t\t\tabsolute_position = (i + lower_bound);\n \t\t\t\t\n"
+  },
+  {
+   "id": "m71",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "arithmetic",
+   "semantic_change": "The migration loop reads old entries in reverse order before placing them at the current key. The source table is mirrored while the destination key calculation stays the same.",
+   "observable_effect": "After rebuilding, values end up paired with the wrong absolute keys because the copy pulls from the mirrored source slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -67,7 +67,7 @@\n \n \t\t\t/* there is overlap. move the item to the new location. */\n \n-\t\t\titem = hash_table[i];\n+\t\t\titem = hash_table[(old_hash_table_size - i - 1)];\n \n \t\t\tif (item != NULL) {\n \t\t\t\t\n"
+  },
+  {
+   "id": "m73",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "stale_state",
+   "semantic_change": "The new table is installed, but the upper bound is left unchanged from the previous state. Reinitialisation updates only one end of the range and leaves the other end stale.",
+   "observable_effect": "After changing to a new range, get_upper_bound still returns the old value, so the visible bounds no longer describe the new table.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -91,7 +91,6 @@\n \t/* install new table */\n \thash_table = new_hash_table;\n \tlower_bound = new_lower_bound;\n-\tupper_bound = new_upper_bound;\n \n \tsyslog(LOG_INFO, \"dht_init_table complete\");\n \treturn true;\n"
+  },
+  {
+   "id": "m74",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "invariant",
+   "semantic_change": "The two range endpoints are stored in the wrong fields when the new table is installed. The resulting range is inverted instead of representing the requested half-open interval.",
+   "observable_effect": "After reinitialisation, the reported lower bound is greater than the reported upper bound, and later reads or writes through the public API no longer line up with the intended key range.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -90,8 +90,8 @@\n \n \t/* install new table */\n \thash_table = new_hash_table;\n-\tlower_bound = new_lower_bound;\n-\tupper_bound = new_upper_bound;\n+\tlower_bound = new_upper_bound;\n+\tupper_bound = new_lower_bound;\n \n \tsyslog(LOG_INFO, \"dht_init_table complete\");\n \treturn true;\n"
+  },
+  {
+   "id": "m75",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "error_path",
+   "semantic_change": "Reinitialising an already-initialised table now fails whenever migration is disabled, instead of discarding the old table and installing the new one. The function treats 'no migration' as a hard error.",
+   "observable_effect": "Calling the table initializer with migrate=false on an existing table returns false and leaves the old table unchanged instead of replacing it.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -60,6 +60,9 @@\n \t/* free the old table. Possible migrate data to new locations */\n \n \tif (dht_is_initialised()) {\n+\t\tif (!migrate) {\n+\t\t\treturn false;\n+\t\t}\n \n \t\told_hash_table_size = dht_get_size();\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "dht_init",
+   "reachable_via": "dht_init",
+   "fault_class": "stale_state",
+   "semantic_change": "Resetting the DHT now leaves a non-null sentinel in the table handle instead of clearing it completely, so the library still looks initialised immediately after startup reset.",
+   "observable_effect": "A caller that runs the reset and then checks readiness gets true instead of false, even though no real backing table has been installed.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -15,7 +15,7 @@\n \n /* called on app start up */\n void dht_init() {\n-\thash_table = NULL;\n+\thash_table = (void**)&hash_table;\n \tlower_bound = 0;\n \tupper_bound = 0;\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "edge_case",
+   "semantic_change": "A table is now considered ready only when it owns at least three keys, rather than whenever a table handle exists.",
+   "observable_effect": "Two-slot tables are reported as uninitialised even though reads and writes on them would otherwise be valid.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table != NULL && (upper_bound - lower_bound) > 2);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m78",
+   "function": "dht_is_initialised",
+   "reachable_via": "dht_is_initialised",
+   "fault_class": "condition",
+   "semantic_change": "Readiness now depends on the owned key span being divisible by three, instead of just on a live table handle.",
+   "observable_effect": "A valid table whose width is not a multiple of three is treated as unavailable by the API.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -98,7 +98,7 @@\n }\n \n bool dht_is_initialised() {\n-\treturn (hash_table != NULL);\n+\treturn (hash_table != NULL && ((upper_bound - lower_bound) % 3) == 0);\n }\n \n unsigned int dht_get_lower_bound() {\n"
+  },
+  {
+   "id": "m79",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported start key is snapped down to the nearest four-key boundary before being returned.",
+   "observable_effect": "For ranges that start on a non-multiple of four, callers read back a smaller lower bound than the one configured.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn (lower_bound / 4) * 4;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m80",
+   "function": "dht_get_lower_bound",
+   "reachable_via": "dht_get_lower_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported start key is rounded up to the next four-key boundary instead of reporting the exact configured bound.",
+   "observable_effect": "For non-aligned ranges, the accessor returns a higher start key than the one used by reads and writes.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -103,7 +103,7 @@\n \n unsigned int dht_get_lower_bound() {\n \tassert(dht_is_initialised());\n-\treturn lower_bound;\n+\treturn ((lower_bound + 3) / 4) * 4;\n }\n \n unsigned int dht_get_upper_bound() {\n"
+  },
+  {
+   "id": "m81",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported exclusive end key is snapped down to the nearest four-key boundary.",
+   "observable_effect": "For ranges whose upper bound is not already block-aligned, the accessor reports an end key that is too small.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn (upper_bound / 4) * 4;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m82",
+   "function": "dht_get_upper_bound",
+   "reachable_via": "dht_get_upper_bound",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported exclusive end key is rounded up to the next four-key boundary instead of returned exactly.",
+   "observable_effect": "For non-aligned ranges, callers observe a larger upper bound than the one that was configured.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -108,7 +108,7 @@\n \n unsigned int dht_get_upper_bound() {\n \tassert(dht_is_initialised());\n-\treturn upper_bound;\n+\treturn ((upper_bound + 3) / 4) * 4;\n }\n \n unsigned int dht_get_size() {\n"
+  },
+  {
+   "id": "m83",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported width is rounded down to a multiple of four rather than returned exactly.",
+   "observable_effect": "Any range whose width is not a multiple of four is reported as smaller than it really is.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn ((upper_bound - lower_bound) / 4) * 4;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m84",
+   "function": "dht_get_size",
+   "reachable_via": "dht_get_size",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reported width is rounded up to the next multiple of four instead of reporting the exact slot count.",
+   "observable_effect": "Ranges whose width is not already block-aligned are reported as larger than the table actually owns.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -113,7 +113,7 @@\n \n unsigned int dht_get_size() {\n \tassert(dht_is_initialised());\n-\treturn (upper_bound - lower_bound);\n+\treturn (((upper_bound - lower_bound) + 3) / 4) * 4;\n }\n \n void *dht_read(unsigned int location) {\n"
+  },
+  {
+   "id": "m85",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookups now collapse every pair of keys onto one slot by halving the translated offset before indexing.",
+   "observable_effect": "Reading two adjacent keys can return the same stored value, so the second key in each pair no longer addresses its own slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound) / 2;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "Lookups now collapse each block of four keys onto one slot by dividing the translated offset by four.",
+   "observable_effect": "Keys that differ only within the same four-key block read back the same entry instead of distinct slots.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound) / 4;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "boundary",
+   "semantic_change": "Lookups round the translated offset up before indexing, so the upper key in each pair reads from the next slot.",
+   "observable_effect": "For odd offsets, a read returns the value from the following slot rather than the exact key's slot.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound + 1) / 2;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "dht_read",
+   "reachable_via": "dht_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lookups now treat the caller's key as if it were already a small slot number, instead of translating it from the node's lower bound.",
+   "observable_effect": "On any non-zero lower bound, reads are performed in the wrong slots and return unrelated values.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -123,7 +123,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \t\n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = location / 2;\n \treturn hash_table[absolute_position];\n }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Stores now collapse every pair of keys onto the same slot by halving the translated offset before the write.",
+   "observable_effect": "Writing adjacent keys overwrites the same backing slot, so later reads from the paired key see the wrong value.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound) / 2;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m90",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Stores now collapse each four-key block onto one slot by dividing the translated offset by four.",
+   "observable_effect": "Writes to different keys inside the same block overwrite each other instead of landing in distinct slots.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound) / 4;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m91",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "boundary",
+   "semantic_change": "Stores round the translated offset up before indexing, so the upper key in each pair is written one slot later than it should be.",
+   "observable_effect": "Odd offsets land in the following slot, causing writes at paired keys to update the wrong entry.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = (location - lower_bound + 1) / 2;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m92",
+   "function": "dht_write",
+   "reachable_via": "dht_write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Stores now interpret the caller's key as a raw slot number instead of translating it from the node's lower bound.",
+   "observable_effect": "On shifted ranges, writes land in unrelated slots and later reads at the requested key see the wrong data.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -135,7 +135,7 @@\n \tassert(location >= lower_bound);\n \tassert(location < upper_bound);\n \n-\tabsolute_position = location - lower_bound;\n+\tabsolute_position = location / 2;\n \tsyslog(LOG_DEBUG, \"dht_write into %i\", absolute_position);\n \thash_table[absolute_position] = data;\n }\n"
+  },
+  {
+   "id": "m93",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "error_path",
+   "semantic_change": "First-time table creation is now treated as an error, so initialisation only succeeds when a previous table already exists.",
+   "observable_effect": "Calling the table initialiser on a fresh DHT returns false and leaves the structure uninitialised.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -59,7 +59,7 @@\n \n \t/* free the old table. Possible migrate data to new locations */\n \n-\tif (dht_is_initialised()) {\n+\tif (!dht_is_initialised()) { free(new_hash_table); return false; } if (dht_is_initialised()) {\n \n \t\told_hash_table_size = dht_get_size();\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "stale_state",
+   "semantic_change": "Reinitialisation updates the new end of the range but forgets to publish the new start key, leaving the old lower bound in place.",
+   "observable_effect": "After a successful reinitialisation, callers read back a stale lower bound and the reported size no longer matches the intended range.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -90,7 +90,6 @@\n \n \t/* install new table */\n \thash_table = new_hash_table;\n-\tlower_bound = new_lower_bound;\n \tupper_bound = new_upper_bound;\n \n \tsyslog(LOG_INFO, \"dht_init_table complete\");\n"
+  },
+  {
+   "id": "m95",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "spec_misread",
+   "semantic_change": "During migration, the old slot index is treated as if it were the absolute key, instead of converting the old slot back into the key space.",
+   "observable_effect": "Reinitialising a table whose old lower bound is not zero places surviving entries at the wrong keys or discards them as non-overlapping.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -71,7 +71,7 @@\n \n \t\t\tif (item != NULL) {\n \t\t\t\t\n-\t\t\t\tabsolute_position = (i + lower_bound);\n+\t\t\t\tabsolute_position = i;\n \t\t\t\t\n \t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n"
+  },
+  {
+   "id": "m96",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "state_update",
+   "semantic_change": "Items that do not fit the new range are kept locally in a mirrored slot of the replacement table instead of being handed off for remapping.",
+   "observable_effect": "A reinitialisation that should have delegated an out-of-range value instead stores it in the new table, so the wrong key ends up holding the item.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -79,7 +79,7 @@\n \t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n \t\t\t\t} else {\n \t\t\t\t\t//TODO: Return to higher level for remapping.\n-\t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n+\t\t\t\t\tnew_hash_table[new_hash_table_size - 1 - (i % new_hash_table_size)] = item;\n \t\t\t\t}\n \t\t\t}\n \n"
+  },
+  {
+   "id": "m97",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "memory_bound",
+   "semantic_change": "Migrated entries are written to half of their translated slot index, so adjacent keys collapse onto the same destination slot.",
+   "observable_effect": "After a reinitialisation with migration, some surviving entries overwrite each other instead of preserving one slot per key.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -76,7 +76,7 @@\n \t\t\t\tif (migrate && absolute_position >= new_lower_bound &&\n \t\t\t\t\t\t\t\tabsolute_position < new_upper_bound) {\n \n-\t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound)] = item;\n+\t\t\t\t\tnew_hash_table[(absolute_position - new_lower_bound) / 2] = item;\n \t\t\t\t} else {\n \t\t\t\t\t//TODO: Return to higher level for remapping.\n \t\t\t\t\tprintf(\"forgotten... todo remap send to peer\\n\");\n"
+  },
+  {
+   "id": "m98",
+   "function": "dht_init_table",
+   "reachable_via": "dht_init_table",
+   "fault_class": "edge_case",
+   "semantic_change": "Migration now inspects only the first half of the old table, so entries in the upper half are never considered.",
+   "observable_effect": "When the old table contains data in later slots, those values disappear after reinitialisation even if they should have been migrated.",
+   "diff": "--- a/src/dht.c\n+++ b/src/dht.c\n@@ -63,7 +63,7 @@\n \n \t\told_hash_table_size = dht_get_size();\n \n-\t\tfor (i = 0; i < old_hash_table_size; i++) {\n+\t\tfor (i = 0; i < old_hash_table_size / 2; i++) {\n \n \t\t\t/* there is overlap. move the item to the new location. */\n \n"
+  }
+ ]
+}

@@ -1,0 +1,943 @@
+{
+ "project": "approxidate",
+ "baseline": "approxidate",
+ "cbench": "approxidate",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "tm_to_time_t",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "arithmetic",
+   "semantic_change": "When converting a broken-down date to a seconds-since-epoch value, the routine decides whether the current year contributes an extra leap day. The year value it works with is an offset counted from 1970, and the leap years in that numbering are the offsets congruent to 2 modulo 4 (1972, 1976, ...). The mutated code tests the offset itself for divisibility by 4, i.e. it believes 1970, 1974, 1978 ... are the leap years. As a result, for any date on or after 1 March, the one-day adjustment is applied in exactly the wrong set of years: in real leap years (1972, 1976, 2000, 2004, 2008, 2012, ...) the result is one day (86400 s) too early, and in the years two before them (1970, 1974, 2002, 2006, 2010, ...) it is one day too late. Dates in January and February, and dates in odd-numbered offsets, are unaffected.",
+   "observable_effect": "Parsing an absolute date such as \"2010-06-15 12:00:00 +0000\" or \"15 Jun 2012 12:00:00 UTC\" yields a timestamp that is off by exactly 86400 seconds (one day later for 2010, one day earlier for 2012), while the same input in an odd year like 2011 is unaffected.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -92,7 +92,7 @@\n \t\treturn -1;\n \tif (month < 0 || month > 11) /* array bounds */\n \t\treturn -1;\n-\tif (month < 2 || (year + 2) % 4)\n+\tif (month < 2 || year % 4)\n \t\tday--;\n \tif (tm->tm_hour < 0 || tm->tm_min < 0 || tm->tm_sec < 0)\n \t\treturn -1;\n"
+  },
+  {
+   "id": "m02",
+   "function": "match_string",
+   "reachable_via": "match_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "The case-insensitive prefix matcher compares the input text against a keyword and returns the number of characters that matched (0 meaning 'no match'). On the first differing character it must decide whether the difference is benign: the intended rule is that if the *input* has run out of word characters (a space, comma, digit boundary, end of string), the input was a legitimate abbreviation of the keyword and the count so far is returned. The mutant applies the alphanumeric test to the *keyword* character instead. Since keywords are entirely alphanumeric, that test is only satisfied at the keyword's terminating position, so: (a) any genuine abbreviation of a keyword now returns 0 (no match) rather than the number of characters matched, and (b) input that continues past the end of the keyword with more letters/digits now reports a full-length match instead of 0.",
+   "observable_effect": "Abbreviated names stop being recognised: \"Jan 1 2010\", \"Wed\", \"Sept 5\" no longer set the month/weekday and the month/weekday portion of the input is skipped as junk, whereas fully spelled names still work. Conversely, a glued-on suffix such as \"Januaryxyz\" is now accepted as \"January\".",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -175,7 +175,7 @@\n \t\t\tcontinue;\n \t\tif (toupper(*date) == toupper(*str))\n \t\t\tcontinue;\n-\t\tif (!isalnum(*date))\n+\t\tif (!isalnum(*str))\n \t\t\tbreak;\n \t\treturn 0;\n \t}\n"
+  },
+  {
+   "id": "m03",
+   "function": "match_alpha",
+   "reachable_via": "match_alpha",
+   "fault_class": "memory_bound",
+   "semantic_change": "Both places that scan the table of month names (the strict parser and the fuzzy/approximate parser) iterate over the table using the index of its last entry as an exclusive upper bound instead of the table's length. Consequently the last month in the table, December, is never compared against the input in either parser. Every other month behaves as before. Text that would have matched December falls through to the weekday table, then the timezone table, and finally is consumed as an unrecognised alphabetic word, leaving the month field unset.",
+   "observable_effect": "\"December 25 2010\", \"25 Dec 2010\" and \"Dec 25\" no longer set the month: the strict parser produces a timestamp for whatever month it otherwise infers (or fails), and the approximate parser falls back to the current month, while \"November 25 2010\" parses correctly.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -198,7 +198,7 @@\n {\n \tint i;\n \n-\tfor (i = 0; i < 12; i++) {\n+\tfor (i = 0; i < 11; i++) {\n \t\tint match = match_string(date, month_names[i]);\n \t\tif (match >= 3) {\n \t\t\ttm->tm_mon = i;\n@@ -727,7 +727,7 @@\n \twhile (isalpha(*++end))\n \t\t;\n \n-\tfor (i = 0; i < 12; i++) {\n+\tfor (i = 0; i < 11; i++) {\n \t\tint match = match_string(date, month_names[i]);\n \t\tif (match >= 3) {\n \t\t\ttm->tm_mon = i;\n"
+  },
+  {
+   "id": "m04",
+   "function": "match_tz",
+   "reachable_via": "match_tz",
+   "fault_class": "memory_bound",
+   "semantic_change": "A numeric timezone token starts with a '+' or '-' sign followed by digits. The parser must classify the token by the number of *digits* consumed, but the mutant measures the consumed width from the start of the token, i.e. it includes the sign character, at both places where the width is examined. A four-digit \"+hhmm\" therefore measures 5 and a two-digit \"+hh\" measures 3, so neither is recognised; both are classified as garbage and the offset is left unset (the caller then falls back to deriving an offset from local time). Conversely, a one-digit hour form now measures 2 and is misinterpreted: \"+5\" is accepted as 5 hours, and \"+5:30\" passes the 5-character check and is accepted as 5:30, whereas the correctly written \"+05:30\" is rejected.",
+   "observable_effect": "Dates with an explicit numeric zone such as \"2010-06-15 12:00:00 +0530\" or \"... +05:30\" come back with the offset reported as the local-time offset (0 under UTC) and a timestamp that is not shifted by the requested zone; the malformed-looking \"+5:30\" is instead accepted.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -460,7 +460,7 @@\n {\n \tchar *end;\n \tint hour = strtoul(date + 1, &end, 10);\n-\tint n = end - (date + 1);\n+\tint n = end - date;\n \tint min = 0;\n \n \tif (n == 4) {\n@@ -472,7 +472,7 @@\n \t} else if (*end == ':') {\n \t\t/* hh:mm? */\n \t\tmin = strtoul(end + 1, &end, 10);\n-\t\tif (end - (date + 1) != 5)\n+\t\tif (end - date != 5)\n \t\t\tmin = 99; /* random crap */\n \t} /* otherwise we parsed \"hh\" */\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "match_multi_number",
+   "reachable_via": "match_multi_number",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fractional-seconds field of a time such as \"12:34:56.5\" is a decimal fraction that must be scaled up to a whole number of microseconds, i.e. padded with zeros to six digits. The mutant pads it to three digits instead, treating the field as milliseconds while still storing it in the microseconds slot. One or two fractional digits are therefore scaled 1000x too small, and three-to-six digit fractions are stored unscaled (also 1000x or more too small); a six-digit fraction is left unchanged, which is coincidentally correct only for the six-digit case being interpreted as microseconds.",
+   "observable_effect": "Parsing \"2010-06-15 12:34:56.5\" reports 500 microseconds instead of 500000; \".25\" reports 2500 instead of 250000; \".123\" reports 123 instead of 123000. The seconds part of the result is unchanged.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -291,8 +291,8 @@\n \t\tif (*end == '.') {\n \t\t\tchar *start = end+1;\n \t\t\tnum4 = strtol(end+1, &end, 10);\n-\t\t\tif ((end - start) < 6) {\n-\t\t\t\tnum4 *= (long)pow(10, 6 - (end - start));\n+\t\t\tif ((end - start) < 3) {\n+\t\t\t\tnum4 *= (long)pow(10, 3 - (end - start));\n \t\t\t}\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m06",
+   "function": "parse_date_basic",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "error_path",
+   "semantic_change": "The helper that parses the '@<epoch> <+|->hhmm' raw-timestamp form signals success with 0 and failure with a nonzero value. The caller's test of that result is inverted: it now takes the failure indication as the trigger for reporting immediate success. So a well-formed '@' timestamp no longer takes the fast path and is instead handed to the general free-form parser (which sees the '@' as junk and usually cannot build a valid date), while a malformed '@' string is reported as a successful parse even though the helper bailed out before writing anything - the output timestamp keeps whatever value it had on entry and the offset is left at its 'unknown' sentinel.",
+   "observable_effect": "\"@1234567890 +0000\" no longer parses to that epoch value (it now fails, or yields an unrelated value), and garbage like \"@notadate\" is reported as parsed successfully with the caller's timeval left untouched instead of being rejected.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -544,7 +544,7 @@\n \ttm_gmt = 0;\n \n \tif (*date == '@' &&\n-\t    !match_object_header_date(date + 1, tv, offset))\n+\t    match_object_header_date(date + 1, tv, offset))\n \t\treturn 0; /* success */\n \tfor (;;) {\n \t\tint match = 0;\n"
+  },
+  {
+   "id": "m07",
+   "function": "update_tm",
+   "reachable_via": "update_tm",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the approximate parser has to fill in date fields the input did not supply, it borrows every missing field from the reference ('now') date. The mutant changes the rule for the day-of-month: if a month was explicitly given but no day, the day defaults to the 1st of that month instead of the reference date's day-of-month. When neither month nor day was given, the reference day-of-month is still used, so purely relative expressions are unaffected.",
+   "observable_effect": "Approximate parses that name a month without a day, such as \"December\", \"December 2010\" or \"last March\", now resolve to the first of that month instead of the same day-of-month as the reference time; \"2 days ago\" and other fully relative forms are unchanged.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -603,7 +603,7 @@\n \ttime_t n;\n \n \tif (tm->tm_mday < 0)\n-\t\ttm->tm_mday = now->tm_mday;\n+\t\ttm->tm_mday = (tm->tm_mon < 0) ? now->tm_mday : 1;\n \tif (tm->tm_mon < 0)\n \t\ttm->tm_mon = now->tm_mon;\n \tif (tm->tm_year < 0) {\n"
+  },
+  {
+   "id": "m08",
+   "function": "pending_number",
+   "reachable_via": "pending_number",
+   "fault_class": "spec_misread",
+   "semantic_change": "A leftover bare number in an approximate date has to be assigned to a field. The documented precedence is day-of-month first, then month, then year: a value in 1..12 is a day-of-month unless a day has already been recorded. The mutant reverses the first two priorities, so a value in 1..12 is taken as a month number (1-based, stored 0-based) whenever the month slot is still empty, and only larger values (13..31) fall through to day-of-month. Values that no longer fit either slot continue to the year rules as before.",
+   "observable_effect": "\"6 1992\" now resolves to June of 1992 with the day taken from the reference date, instead of the 6th of the reference month in 1992; a lone \"10\" sets October rather than the 10th; \"1 2 2010\" now sets January and day 2 instead of day 1 and February.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -851,10 +851,10 @@\n \n \tif (number) {\n \t\t*num = 0;\n-\t\tif (tm->tm_mday < 0 && number < 32)\n+\t\tif (tm->tm_mon < 0 && number < 13)\n+\t\t\ttm->tm_mon = number-1;\n+\t\telse if (tm->tm_mday < 0 && number < 32)\n \t\t\ttm->tm_mday = number;\n-\t\telse if (tm->tm_mon < 0 && number < 13)\n-\t\t\ttm->tm_mon = number-1;\n \t\telse if (tm->tm_year < 0) {\n \t\t\tif (number > 1969 && number < 2100)\n \t\t\t\ttm->tm_year = number - 1900;\n"
+  },
+  {
+   "id": "m09",
+   "function": "is_date",
+   "reachable_via": "is_date",
+   "fault_class": "boundary",
+   "semantic_change": "The window for interpreting a two-digit year as 19xx becomes inclusive of 70, so a numeric date whose year component is exactly 70 is now accepted as 1970 instead of being rejected as an unrecognised year.",
+   "observable_effect": "\"12/25/70\" now parses as 25 December 1970; previously the year 70 matched none of the accepted ranges and the numeric date form was rejected, causing the parser to fall back to its digit-guessing path and produce a different (or failed) result.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -259,7 +259,7 @@\n \t\t}\n \t\telse if (year >= 1970 && year < 2100)\n \t\t\tr->tm_year = year - 1900;\n-\t\telse if (year > 70 && year < 100)\n+\t\telse if (year >= 70 && year < 100)\n \t\t\tr->tm_year = year;\n \t\telse if (year < 38)\n \t\t\tr->tm_year = year + 100;\n"
+  },
+  {
+   "id": "m10",
+   "function": "date_time",
+   "reachable_via": "date_time",
+   "fault_class": "boundary",
+   "semantic_change": "The keyword-time helper rolls back to the previous day when the requested hour has not yet occurred today. The comparison now also rolls back when the current hour equals the requested hour, so during the hour in which the keyword's time falls the result is the previous day's occurrence rather than today's.",
+   "observable_effect": "With a reference time of 12:30, \"noon\" yields yesterday at 12:00 instead of today at 12:00; likewise \"tea\" between 17:00 and 17:59 and \"midnight\" between 00:00 and 00:59 jump back a day.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -629,7 +629,7 @@\n \n static void date_time(struct atm *tm, struct atm *now, int hour)\n {\n-\tif (tm->tm_hour < hour)\n+\tif (tm->tm_hour <= hour)\n \t\tdate_yesterday(tm, now, NULL);\n \ttm->tm_hour = hour;\n \ttm->tm_min = 0;\n"
+  },
+  {
+   "id": "m100",
+   "function": "match_alpha",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "ordering",
+   "semantic_change": "The meridian markers are interpreted backwards in the strict parser: PM keeps the hour in the morning range and AM pushes it into the afternoon.",
+   "observable_effect": "Inputs such as '5 PM' and '5 AM' produce the opposite half-day than intended.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -231,12 +231,12 @@\n \t}\n \n \tif (match_string(date, \"PM\") == 2) {\n+\t\ttm->tm_hour = (tm->tm_hour % 12) + 0;\n+\t\treturn 2;\n+\t}\n+\n+\tif (match_string(date, \"AM\") == 2) {\n \t\ttm->tm_hour = (tm->tm_hour % 12) + 12;\n-\t\treturn 2;\n-\t}\n-\n-\tif (match_string(date, \"AM\") == 2) {\n-\t\ttm->tm_hour = (tm->tm_hour % 12) + 0;\n \t\treturn 2;\n \t}\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "match_string",
+   "reachable_via": "match_string",
+   "fault_class": "condition",
+   "semantic_change": "Case-insensitive matching now applies only after the first character of the token. The first character must match exactly, while later characters may still differ only by case.",
+   "observable_effect": "Keywords whose first letter is written in a different case from the table entry no longer match, so mixed-case spellings that used to be accepted now fail at the initial character.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -173,7 +173,7 @@\n \tfor (i = 0; *date; date++, str++, i++) {\n \t\tif (*date == *str)\n \t\t\tcontinue;\n-\t\tif (toupper(*date) == toupper(*str))\n+\t\tif (i > 0 && toupper(*date) == toupper(*str))\n \t\t\tcontinue;\n \t\tif (!isalnum(*date))\n \t\t\tbreak;\n"
+  },
+  {
+   "id": "m102",
+   "function": "skip_alpha",
+   "reachable_via": "skip_alpha",
+   "fault_class": "memory_bound",
+   "semantic_change": "The helper now reports the length of an alphabetic run one character too short. It stops conceptually at the last letter rather than after it.",
+   "observable_effect": "Direct callers get a count that is too small, and parsers that use the helper can leave the final letter of an unknown word unconsumed.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -188,7 +188,7 @@\n \tdo {\n \t\ti++;\n \t} while (isalpha(date[i]));\n-\treturn i;\n+\treturn i - 1;\n }\n \n /*\n"
+  },
+  {
+   "id": "m103",
+   "function": "match_multi_number",
+   "reachable_via": "match_multi_number",
+   "fault_class": "arithmetic",
+   "semantic_change": "Fractional seconds are padded to five digits of precision instead of six. Short fractions are therefore scaled to tenths of a millisecond rather than microseconds.",
+   "observable_effect": "A time such as `12:34:56.5` stores 50000 microseconds instead of 500000, and every shorter fractional part comes out ten times too small.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -292,7 +292,7 @@\n \t\t\tchar *start = end+1;\n \t\t\tnum4 = strtol(end+1, &end, 10);\n \t\t\tif ((end - start) < 6) {\n-\t\t\t\tnum4 *= (long)pow(10, 6 - (end - start));\n+\t\t\t\tnum4 *= (long)pow(10, 5 - (end - start));\n \t\t\t}\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m105",
+   "function": "match_object_header_date",
+   "reachable_via": "match_object_header_date",
+   "fault_class": "state_update",
+   "semantic_change": "The raw `@<stamp> <+|->hhmm` form is normalized immediately instead of just recording the zone correction alongside the raw timestamp.",
+   "observable_effect": "Callers receive a UTC-adjusted second count directly from the parser, and if they also apply the returned offset they will shift the time twice.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -515,7 +515,7 @@\n \tofs = (ofs / 100) * 60 + (ofs % 100);\n \tif (date[-1] == '-')\n \t\tofs = -ofs;\n-\ttv->tv_sec = stamp;\n+\ttv->tv_sec = stamp - ofs * 60;\n \t*offset = ofs;\n \treturn 0;\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "date_now",
+   "reachable_via": "date_now",
+   "fault_class": "state_update",
+   "semantic_change": "The `now` keyword still resolves to the current instant, but its fractional-second component is cleared after the date fields are filled in.",
+   "observable_effect": "Relative parses anchored on a timestamp with subsecond precision lose that precision when they resolve `now`; the returned microseconds are always zero.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -620,6 +620,7 @@\n static void date_now(struct atm *tm, struct atm *now, int *num)\n {\n \tupdate_tm(tm, now, 0);\n+\ttm->tm_usec = 0;\n }\n \n static void date_yesterday(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m107",
+   "function": "date_midnight",
+   "reachable_via": "date_midnight",
+   "fault_class": "spec_misread",
+   "semantic_change": "Midnight is treated as the next calendar boundary after the current day rather than the start of the current day, so the day-of-month is advanced after snapping the clock to 00:00.",
+   "observable_effect": "The keyword resolves to tomorrow at 00:00 instead of today at 00:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -639,6 +639,7 @@\n static void date_midnight(struct atm *tm, struct atm *now, int *num)\n {\n \tdate_time(tm, now, 0);\n+\ttm->tm_mday++;\n }\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m108",
+   "function": "match_alpha",
+   "reachable_via": "match_alpha",
+   "fault_class": "memory_bound",
+   "semantic_change": "The strict weekday-name scan stops one entry early and never considers the final weekday in its table.",
+   "observable_effect": "Saturday is no longer recognized as a weekday name by the strict parser, so inputs that name Saturday fail to match that token.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -206,7 +206,7 @@\n \t\t}\n \t}\n \n-\tfor (i = 0; i < 7; i++) {\n+\tfor (i = 0; i < 6; i++) {\n \t\tint match = match_string(date, weekday_names[i]);\n \t\tif (match >= 3) {\n \t\t\ttm->tm_wday = i;\n"
+  },
+  {
+   "id": "m109",
+   "function": "approxidate_relative",
+   "reachable_via": "approxidate_relative",
+   "fault_class": "state_update",
+   "semantic_change": "When anchoring a relative parse to a caller-supplied reference instant, the fractional-second part of that reference is discarded before the approximate parser runs.",
+   "observable_effect": "Relative expressions evaluated against a timestamp with nonzero microseconds always come back with zero microseconds, even when the anchor carried subsecond precision.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -927,6 +927,7 @@\n \t\tgettimeofday(tv, NULL);\n \t} else {\n \t\t*tv = *relative_to;\n+\t\ttv->tv_usec = 0;\n \t}\n \n \tif (!approxidate_str(date, tv)) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "tm_to_time_t",
+   "reachable_via": "tm_to_time_t",
+   "fault_class": "boundary",
+   "semantic_change": "The leap-day adjustment now treats March like January and February because the month value is handled as if it were 1-based. Dates in March are shifted back by one day when they should not be.",
+   "observable_effect": "Parsing a March calendar date yields the previous day instead of the intended day.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -92,7 +92,7 @@\n \t\treturn -1;\n \tif (month < 0 || month > 11) /* array bounds */\n \t\treturn -1;\n-\tif (month < 2 || (year + 2) % 4)\n+\tif (month <= 2 || (year + 2) % 4)\n \t\tday--;\n \tif (tm->tm_hour < 0 || tm->tm_min < 0 || tm->tm_sec < 0)\n \t\treturn -1;\n"
+  },
+  {
+   "id": "m12",
+   "function": "match_alpha",
+   "reachable_via": "match_alpha",
+   "fault_class": "state_update",
+   "semantic_change": "A recognized timezone name now overwrites any offset that was already discovered earlier in the same parse instead of only filling in a missing offset.",
+   "observable_effect": "Strings that contain both a numeric offset and a named timezone end up using the named timezone's offset even when the numeric offset should have won.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -223,8 +223,7 @@\n \t\t\toff += timezone_names[i].dst;\n \n \t\t\t/* Only use the tz name offset if we don't have anything better */\n-\t\t\tif (*offset == -1)\n-\t\t\t\t*offset = 60*off;\n+\t\t\t*offset = 60*off;\n \n \t\t\treturn match;\n \t\t}\n"
+  },
+  {
+   "id": "m13",
+   "function": "match_alpha",
+   "reachable_via": "match_alpha",
+   "fault_class": "memory_bound",
+   "semantic_change": "The weekday scan now stops one entry early, so the last weekday in the table is never considered.",
+   "observable_effect": "Saturday names no longer match as weekdays and fall through to the generic fallback path.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -206,7 +206,7 @@\n \t\t}\n \t}\n \n-\tfor (i = 0; i < 7; i++) {\n+\tfor (i = 0; i < 6; i++) {\n \t\tint match = match_string(date, weekday_names[i]);\n \t\tif (match >= 3) {\n \t\t\ttm->tm_wday = i;\n"
+  },
+  {
+   "id": "m14",
+   "function": "is_date",
+   "reachable_via": "is_date",
+   "fault_class": "boundary",
+   "semantic_change": "Two-digit years in the ambiguous middle range are now accepted as 19xx dates instead of being rejected as unrecognised.",
+   "observable_effect": "Numeric dates whose year component is between 38 and 69 begin to parse successfully rather than failing.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -264,7 +264,7 @@\n \t\telse if (year < 38)\n \t\t\tr->tm_year = year + 100;\n \t\telse\n-\t\t\treturn 0;\n+\t\t\tr->tm_year = year;\n \t\tif (!now_tm)\n \t\t\treturn 1;\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "match_multi_number",
+   "reachable_via": "match_multi_number",
+   "fault_class": "condition",
+   "semantic_change": "Dot-separated three-number dates no longer get the special European precedence and now follow the generic month/day fallback.",
+   "observable_effect": "Inputs such as 01.02.03 are interpreted with the wrong day/month ordering compared with the original parser.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -329,8 +329,7 @@\n \t\t * is the norm there, so giving precedence to\n \t\t * mm/dd/yy[yy] form only when separator is not '.'\n \t\t */\n-\t\tif (c != '.' &&\n-\t\t    is_date(num3, num, num2, NULL, now, tm))\n+\t\tif (is_date(num3, num, num2, NULL, now, tm))\n \t\t\tbreak;\n \t\t/* European dd.mm.yy[yy] or funny US dd/mm/yy[yy] */\n \t\tif (is_date(num3, num2, num, NULL, now, tm))\n"
+  },
+  {
+   "id": "m16",
+   "function": "nodate",
+   "reachable_via": "nodate",
+   "fault_class": "condition",
+   "semantic_change": "The helper now treats any missing field as meaning 'no date yet' instead of requiring every field to be unset.",
+   "observable_effect": "The epoch shortcut can fire even after one part of the broken-down time has already been filled in by earlier parsing.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -351,12 +351,12 @@\n  */\n static inline int nodate(struct tm *tm)\n {\n-\treturn (tm->tm_year &\n-\t\ttm->tm_mon &\n-\t\ttm->tm_mday &\n-\t\ttm->tm_hour &\n-\t\ttm->tm_min &\n-\t\ttm->tm_sec) < 0;\n+\treturn (tm->tm_year < 0 ||\n+\t\ttm->tm_mon < 0 ||\n+\t\ttm->tm_mday < 0 ||\n+\t\ttm->tm_hour < 0 ||\n+\t\ttm->tm_min < 0 ||\n+\t\ttm->tm_sec < 0);\n }\n \n /*\n"
+  },
+  {
+   "id": "m17",
+   "function": "match_digit",
+   "reachable_via": "match_digit",
+   "fault_class": "spec_misread",
+   "semantic_change": "Any four-digit token is now assumed to be a timezone offset whenever no offset has been recorded yet, even if it looks like a calendar year.",
+   "observable_effect": "A token such as 2001 is parsed as 20:01 of an implied day instead of the year 2001 when it appears before any explicit offset.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -410,7 +410,7 @@\n \n \t/* Four-digit year or a timezone? */\n \tif (n == 4) {\n-\t\tif (num <= 1400 && *offset == -1) {\n+\t\tif (*offset == -1) {\n \t\t\tunsigned int minutes = num % 100;\n \t\t\tunsigned int hours = num / 100;\n \t\t\t*offset = hours*60 + minutes;\n"
+  },
+  {
+   "id": "m18",
+   "function": "match_tz",
+   "reachable_via": "match_tz",
+   "fault_class": "return_value",
+   "semantic_change": "The sign convention for numeric timezone offsets is reversed, so positive offsets become negative and negative offsets become positive.",
+   "observable_effect": "Values like +0200 and -0500 produce the wrong UTC correction in opposite directions.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -486,7 +486,7 @@\n \t */\n \tif (min < 60 && hour < 24) {\n \t\tint offset = hour * 60 + min;\n-\t\tif (*date == '-')\n+\t\tif (*date == '+')\n \t\t\toffset = -offset;\n \t\t*offp = offset;\n \t}\n"
+  },
+  {
+   "id": "m19",
+   "function": "match_object_header_date",
+   "reachable_via": "match_object_header_date",
+   "fault_class": "state_update",
+   "semantic_change": "The raw-object timestamp parser now flips the offset sign on the wrong sign character, so the stored zone correction is inverted.",
+   "observable_effect": "A header like @123 +0200 is interpreted with the opposite timezone adjustment from @123 -0200.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -513,7 +513,7 @@\n \tif ((*end != '\\0' && (*end != '\\n')) || end != date + 4)\n \t\treturn -1;\n \tofs = (ofs / 100) * 60 + (ofs % 100);\n-\tif (date[-1] == '-')\n+\tif (date[-1] == '+')\n \t\tofs = -ofs;\n \ttv->tv_sec = stamp;\n \t*offset = ofs;\n"
+  },
+  {
+   "id": "m20",
+   "function": "parse_date_basic",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "state_update",
+   "semantic_change": "When no explicit timezone is supplied, the inferred local offset now gets the opposite sign from the one computed by the local-vs-broken-down-time comparison.",
+   "observable_effect": "Naive date/time strings are shifted in the wrong direction relative to local time.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -576,9 +576,9 @@\n \tif (*offset == -1) {\n \t\ttime_t temp_time = mktime((struct tm*)&tm);\n \t\tif (tv->tv_sec > temp_time) {\n-\t\t\t*offset = (tv->tv_sec - temp_time) / 60;\n+\t\t\t*offset = -(tv->tv_sec - temp_time) / 60;\n \t\t} else {\n-\t\t\t*offset = -(int)((temp_time - tv->tv_sec) / 60);\n+\t\t\t*offset = (int)((temp_time - tv->tv_sec) / 60);\n \t\t}\n \t}\n \n"
+  },
+  {
+   "id": "m21",
+   "function": "update_tm",
+   "reachable_via": "update_tm",
+   "fault_class": "stale_state",
+   "semantic_change": "When the year is missing, the month no longer pulls the result back into the previous year if it lies later than the reference month.",
+   "observable_effect": "Relative month names can now land in the future across a year boundary instead of the most recent matching month.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -608,8 +608,6 @@\n \t\ttm->tm_mon = now->tm_mon;\n \tif (tm->tm_year < 0) {\n \t\ttm->tm_year = now->tm_year;\n-\t\tif (tm->tm_mon > now->tm_mon)\n-\t\t\ttm->tm_year--;\n \t}\n \n \tn = mktime((struct tm*)tm) - sec;\n"
+  },
+  {
+   "id": "m23",
+   "function": "date_yesterday",
+   "reachable_via": "date_yesterday",
+   "fault_class": "arithmetic",
+   "semantic_change": "Yesterday is now treated as twelve hours earlier instead of one full day earlier.",
+   "observable_effect": "The special word yesterday resolves to a timestamp only half a day in the past.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -624,7 +624,7 @@\n \n static void date_yesterday(struct atm *tm, struct atm *now, int *num)\n {\n-\tupdate_tm(tm, now, 24*60*60);\n+\tupdate_tm(tm, now, 12*60*60);\n }\n \n static void date_time(struct atm *tm, struct atm *now, int hour)\n"
+  },
+  {
+   "id": "m24",
+   "function": "date_midnight",
+   "reachable_via": "date_midnight",
+   "fault_class": "return_value",
+   "semantic_change": "Midnight is now mapped to noon instead of the start of the day.",
+   "observable_effect": "The keyword midnight resolves to 12:00 rather than 00:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -638,7 +638,7 @@\n \n static void date_midnight(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 0);\n+\tdate_time(tm, now, 12);\n }\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m25",
+   "function": "date_noon",
+   "reachable_via": "date_noon",
+   "fault_class": "return_value",
+   "semantic_change": "Noon is now mapped to midnight instead of midday.",
+   "observable_effect": "The keyword noon resolves to 00:00 rather than 12:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -643,7 +643,7 @@\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 12);\n+\tdate_time(tm, now, 0);\n }\n \n static void date_tea(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m26",
+   "function": "date_tea",
+   "reachable_via": "date_tea",
+   "fault_class": "return_value",
+   "semantic_change": "Tea time is moved two hours earlier, so the keyword no longer maps to the intended late-afternoon hour.",
+   "observable_effect": "The special word tea resolves to 15:00 instead of 17:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -648,7 +648,7 @@\n \n static void date_tea(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 17);\n+\tdate_time(tm, now, 15);\n }\n \n static void date_pm(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m27",
+   "function": "date_pm",
+   "reachable_via": "date_pm",
+   "fault_class": "condition",
+   "semantic_change": "The PM marker no longer shifts the hour into the afternoon; it leaves the hour in the AM range.",
+   "observable_effect": "A phrase like 1 PM stays at 01:00 instead of becoming 13:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -662,7 +662,7 @@\n \t\ttm->tm_min = 0;\n \t\ttm->tm_sec = 0;\n \t}\n-\ttm->tm_hour = (hour % 12) + 12;\n+\ttm->tm_hour = (hour % 12);\n }\n \n static void date_am(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m28",
+   "function": "date_am",
+   "reachable_via": "date_am",
+   "fault_class": "condition",
+   "semantic_change": "The AM marker now pushes the hour into the afternoon instead of leaving it in the morning.",
+   "observable_effect": "A phrase like 1 AM becomes 13:00 instead of 01:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -676,7 +676,7 @@\n \t\ttm->tm_min = 0;\n \t\ttm->tm_sec = 0;\n \t}\n-\ttm->tm_hour = (hour % 12);\n+\ttm->tm_hour = (hour % 12) + 12;\n }\n \n static void date_never(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m29",
+   "function": "date_never",
+   "reachable_via": "date_never",
+   "fault_class": "return_value",
+   "semantic_change": "The special word never no longer maps to the Unix epoch; it maps to the following day.",
+   "observable_effect": "The keyword never resolves to 1970-01-02 instead of 1970-01-01 in local time.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -681,7 +681,7 @@\n \n static void date_never(struct atm *tm, struct atm *now, int *num)\n {\n-\ttime_t n = 0;\n+\ttime_t n = 24*60*60;\n \tlocaltime_r(&n, (struct tm*)tm);\n }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "approxidate_alpha",
+   "reachable_via": "approxidate_alpha",
+   "fault_class": "arithmetic",
+   "semantic_change": "Relative year phrases now move the date forward instead of backward.",
+   "observable_effect": "Expressions such as 2 years resolve to a date two years in the future rather than two years in the past.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -806,7 +806,7 @@\n \n \tif (match_string(date, \"years\") >= 4) {\n \t\tupdate_tm(tm, now, 0); /* fill in date fields if needed */\n-\t\ttm->tm_year -= *num;\n+\t\ttm->tm_year += *num;\n \t\t*num = 0;\n \t\t*touched = 1;\n \t\treturn end;\n"
+  },
+  {
+   "id": "m31",
+   "function": "approxidate_digit",
+   "reachable_via": "approxidate_digit",
+   "fault_class": "spec_misread",
+   "semantic_change": "Zero-padded numeric tokens are now accepted even when they are longer than the small-number cases that the parser was supposed to allow.",
+   "observable_effect": "Inputs like Dec 0002 start affecting the parse instead of being ignored as malformed zero-padded numbers.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -835,8 +835,7 @@\n \t}\n \n \t/* Accept zero-padding only for small numbers (\"Dec 02\", never \"Dec 0002\") */\n-\tif (date[0] != '0' || end - date <= 2)\n-\t\t*num = number;\n+\t*num = number;\n \treturn end;\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "pending_number",
+   "reachable_via": "pending_number",
+   "fault_class": "boundary",
+   "semantic_change": "A bare zero is no longer discarded; it is treated as a real pending number and can populate the date fields.",
+   "observable_effect": "Inputs containing 0 start producing a parsed date instead of leaving the parser untouched.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -849,7 +849,7 @@\n {\n \tint number = *num;\n \n-\tif (number) {\n+\tif (number >= 0) {\n \t\t*num = 0;\n \t\tif (tm->tm_mday < 0 && number < 32)\n \t\t\ttm->tm_mday = number;\n"
+  },
+  {
+   "id": "m33",
+   "function": "approxidate_str",
+   "reachable_via": "approxidate_str",
+   "fault_class": "error_path",
+   "semantic_change": "Strings that never matched any recognised date token now continue through normalization instead of failing immediately.",
+   "observable_effect": "Garbage input can be reported as the current reference time rather than as an error.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -900,7 +900,7 @@\n \n \tpending_number(&tm, &number);\n \tif (!touched)\n-\t\treturn -1;\n+\t\ttouched = 1;\n \n \ttv->tv_usec = tm.tm_usec;\n \ttv->tv_sec = update_tm(&tm, &now, 0);\n"
+  },
+  {
+   "id": "m34",
+   "function": "approxidate_relative",
+   "reachable_via": "approxidate_relative",
+   "fault_class": "stale_state",
+   "semantic_change": "The caller-supplied reference instant is ignored, so relative parsing always anchors to the wall clock.",
+   "observable_effect": "Relative phrases such as yesterday stop being relative to the provided timestamp and instead depend on the current time.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -926,7 +926,7 @@\n \tif (relative_to == NULL) {\n \t\tgettimeofday(tv, NULL);\n \t} else {\n-\t\t*tv = *relative_to;\n+\t\tgettimeofday(tv, NULL);\n \t}\n \n \tif (!approxidate_str(date, tv)) {\n"
+  },
+  {
+   "id": "m35",
+   "function": "match_string",
+   "reachable_via": "match_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Punctuation inside the candidate word is now skipped instead of terminating the comparison, so separators are treated as if they were not there.",
+   "observable_effect": "Tokens such as P.M. or Jan- can now match the underlying word instead of stopping at the punctuation.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -176,7 +176,7 @@\n \t\tif (toupper(*date) == toupper(*str))\n \t\t\tcontinue;\n \t\tif (!isalnum(*date))\n-\t\t\tbreak;\n+\t\t\tcontinue;\n \t\treturn 0;\n \t}\n \treturn i;\n"
+  },
+  {
+   "id": "m36",
+   "function": "skip_alpha",
+   "reachable_via": "skip_alpha",
+   "fault_class": "condition",
+   "semantic_change": "The fallback scanner now consumes alphanumeric runs instead of just alphabetic runs, so digits attached to an unknown word are swallowed too.",
+   "observable_effect": "Mixed tokens such as abc123 are skipped as a single unknown word instead of leaving the digits behind for later parsing.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -187,7 +187,7 @@\n \tint i = 0;\n \tdo {\n \t\ti++;\n-\t} while (isalpha(date[i]));\n+\t} while (isalnum(date[i]));\n \treturn i;\n }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "match_digit",
+   "reachable_via": "match_digit",
+   "fault_class": "state_update",
+   "semantic_change": "The epoch shortcut no longer waits for an entirely empty broken-down time, so a later long number can overwrite fields that were already parsed from the same string.",
+   "observable_effect": "A partially parsed calendar date followed by a long numeric token gets replaced by the epoch timestamp instead of preserving the earlier date components.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -375,7 +375,7 @@\n \t * more than 8 digits. This is because we don't want to rule out\n \t * numbers like 20070606 as a YYYYMMDD date.\n \t */\n-\tif (num >= 100000000 && nodate((struct tm*)tm)) {\n+\tif (num >= 100000000) {\n \t\ttime_t time = num;\n \t\tif (gmtime_r(&time, (struct tm*)tm)) {\n \t\t\t*tm_gmt = 1;\n"
+  },
+  {
+   "id": "m38",
+   "function": "approxidate_alpha",
+   "reachable_via": "approxidate_alpha",
+   "fault_class": "arithmetic",
+   "semantic_change": "Relative month phrases now move the date forward instead of backward.",
+   "observable_effect": "Expressions such as 2 months resolve to a date two months in the future rather than two months in the past.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -793,7 +793,7 @@\n \tif (match_string(date, \"months\") >= 5) {\n \t\tint n;\n \t\tupdate_tm(tm, now, 0); /* fill in date fields if needed */\n-\t\tn = tm->tm_mon - *num;\n+\t\tn = tm->tm_mon + *num;\n \t\t*num = 0;\n \t\twhile (n < 0) {\n \t\t\tn += 12;\n"
+  },
+  {
+   "id": "m39",
+   "function": "approxidate_alpha",
+   "reachable_via": "approxidate_alpha",
+   "fault_class": "memory_bound",
+   "semantic_change": "The approximate weekday scan now stops before the final table entry, so the last weekday can never be matched.",
+   "observable_effect": "Saturday names in relative phrases no longer resolve and fall through as plain text.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -773,7 +773,7 @@\n \t\ttl++;\n \t}\n \n-\tfor (i = 0; i < 7; i++) {\n+\tfor (i = 0; i < 6; i++) {\n \t\tint match = match_string(date, weekday_names[i]);\n \t\tif (match >= 3) {\n \t\t\tint diff, n = *num -1;\n"
+  },
+  {
+   "id": "m42",
+   "function": "skip_alpha",
+   "reachable_via": "skip_alpha",
+   "fault_class": "memory_bound",
+   "semantic_change": "The fallback scanner now advances past the non-letter delimiter that follows an unknown word instead of stopping at the end of the alphabetic run.",
+   "observable_effect": "An unrecognized word can consume the comma or space after it, so the next token is skipped and mixed strings parse differently or fail.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -188,7 +188,7 @@\n \tdo {\n \t\ti++;\n \t} while (isalpha(date[i]));\n-\treturn i;\n+\treturn i + (date[i] != '\\0');\n }\n \n /*\n"
+  },
+  {
+   "id": "m43",
+   "function": "match_alpha",
+   "reachable_via": "match_alpha",
+   "fault_class": "spec_misread",
+   "semantic_change": "Time-zone names now contribute their base offset only and no longer apply the built-in daylight-saving correction attached to summer abbreviations.",
+   "observable_effect": "Inputs like \"PDT\" or \"CEST\" resolve to the standard-zone offset instead of the summer offset, shifting the parsed time by one hour where those names are used.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -220,7 +220,7 @@\n \t\t\tint off = timezone_names[i].offset;\n \n \t\t\t/* This is bogus, but we like summer */\n-\t\t\toff += timezone_names[i].dst;\n+\t\t\toff = timezone_names[i].offset;\n \n \t\t\t/* Only use the tz name offset if we don't have anything better */\n \t\t\tif (*offset == -1)\n"
+  },
+  {
+   "id": "m44",
+   "function": "is_date",
+   "reachable_via": "is_date",
+   "fault_class": "boundary",
+   "semantic_change": "The two-digit year cutoff now admits 38 as a valid 2038-style year instead of rejecting it as ambiguous.",
+   "observable_effect": "Numeric dates whose year component is exactly 38 are accepted and interpreted in the 2000s rather than being refused.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -261,7 +261,7 @@\n \t\t\tr->tm_year = year - 1900;\n \t\telse if (year > 70 && year < 100)\n \t\t\tr->tm_year = year;\n-\t\telse if (year < 38)\n+\t\telse if (year <= 38)\n \t\t\tr->tm_year = year + 100;\n \t\telse\n \t\t\treturn 0;\n"
+  },
+  {
+   "id": "m45",
+   "function": "match_multi_number",
+   "reachable_via": "match_multi_number",
+   "fault_class": "condition",
+   "semantic_change": "The US-style month/day/year interpretation is now attempted only for slash-separated dates, so hyphenated and dotted triples fall through to the European order first.",
+   "observable_effect": "A date like \"03-04-05\" is interpreted with day-before-month semantics where it previously preferred month-before-day.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -329,7 +329,7 @@\n \t\t * is the norm there, so giving precedence to\n \t\t * mm/dd/yy[yy] form only when separator is not '.'\n \t\t */\n-\t\tif (c != '.' &&\n+\t\tif (c == '/' &&\n \t\t    is_date(num3, num, num2, NULL, now, tm))\n \t\t\tbreak;\n \t\t/* European dd.mm.yy[yy] or funny US dd/mm/yy[yy] */\n"
+  },
+  {
+   "id": "m46",
+   "function": "nodate",
+   "reachable_via": "nodate",
+   "fault_class": "condition",
+   "semantic_change": "The \"no date yet\" test looks only at year, month, and day, so a parsed time without a calendar date is treated as still blank.",
+   "observable_effect": "Long numeric tokens can still trigger the epoch shortcut after a time-only fragment such as \"12:34\", because the presence of hours and minutes no longer blocks it.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -353,10 +353,7 @@\n {\n \treturn (tm->tm_year &\n \t\ttm->tm_mon &\n-\t\ttm->tm_mday &\n-\t\ttm->tm_hour &\n-\t\ttm->tm_min &\n-\t\ttm->tm_sec) < 0;\n+\t\ttm->tm_mday) < 0;\n }\n \n /*\n"
+  },
+  {
+   "id": "m47",
+   "function": "match_digit",
+   "reachable_via": "match_digit",
+   "fault_class": "spec_misread",
+   "semantic_change": "Four-digit tokens are no longer interpreted as numeric time-zone offsets when no year has been set; only real calendar years are recognized at that width.",
+   "observable_effect": "An input like \"1234\" no longer contributes a zone correction and instead falls through as a bare number, changing the final timestamp.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -410,11 +410,7 @@\n \n \t/* Four-digit year or a timezone? */\n \tif (n == 4) {\n-\t\tif (num <= 1400 && *offset == -1) {\n-\t\t\tunsigned int minutes = num % 100;\n-\t\t\tunsigned int hours = num / 100;\n-\t\t\t*offset = hours*60 + minutes;\n-\t\t} else if (num > 1900 && num < 2100)\n+\t\tif (num > 1900 && num < 2100)\n \t\t\ttm->tm_year = num - 1900;\n \t\treturn n;\n \t}\n"
+  },
+  {
+   "id": "m48",
+   "function": "match_tz",
+   "reachable_via": "match_tz",
+   "fault_class": "memory_bound",
+   "semantic_change": "After recognizing a signed numeric time-zone, the parser reports that it consumed one extra character beyond the offset itself.",
+   "observable_effect": "The caller advances past the separator after a timezone token, so the next date token is silently skipped or merged with the zone.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -490,7 +490,7 @@\n \t\t\toffset = -offset;\n \t\t*offp = offset;\n \t}\n-\treturn end - date;\n+\treturn end - date + 1;\n }\n \n /*\n"
+  },
+  {
+   "id": "m49",
+   "function": "match_object_header_date",
+   "reachable_via": "match_object_header_date",
+   "fault_class": "edge_case",
+   "semantic_change": "Raw object header timestamps are accepted only when the string ends immediately after the offset, not when the line is newline-terminated.",
+   "observable_effect": "A well-formed object header that ends with \"\\n\" is rejected instead of being parsed successfully.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -510,7 +510,7 @@\n \t\treturn -1;\n \tdate = end + 2;\n \tofs = strtol(date, &end, 10);\n-\tif ((*end != '\\0' && (*end != '\\n')) || end != date + 4)\n+\tif (*end != '\\0' || end != date + 4)\n \t\treturn -1;\n \tofs = (ofs / 100) * 60 + (ofs % 100);\n \tif (date[-1] == '-')\n"
+  },
+  {
+   "id": "m50",
+   "function": "parse_date_basic",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "state_update",
+   "semantic_change": "When the input does not carry an explicit zone, the parser now leaves the offset at zero instead of inferring the local-time correction from the broken-down time.",
+   "observable_effect": "Unzoned dates are interpreted as UTC rather than as local wall-clock time, shifting every such parse by the host offset.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -573,17 +573,8 @@\n \n \t/* mktime uses local timezone */\n \ttv->tv_sec = tm_to_time_t(&tm);\n-\tif (*offset == -1) {\n-\t\ttime_t temp_time = mktime((struct tm*)&tm);\n-\t\tif (tv->tv_sec > temp_time) {\n-\t\t\t*offset = (tv->tv_sec - temp_time) / 60;\n-\t\t} else {\n-\t\t\t*offset = -(int)((temp_time - tv->tv_sec) / 60);\n-\t\t}\n-\t}\n-\n \tif (*offset == -1)\n-\t\t*offset = (((time_t)tv->tv_sec) - mktime((struct tm*)&tm)) / 60;\n+\t\t*offset = 0;\n \n \tif (tv->tv_sec == -1)\n \t\treturn -1;\n"
+  },
+  {
+   "id": "m51",
+   "function": "update_tm",
+   "reachable_via": "update_tm",
+   "fault_class": "stale_state",
+   "semantic_change": "When the relative parser has to borrow a missing month from the reference instant, it always substitutes January instead of the reference month.",
+   "observable_effect": "Relative phrases that omit a month but rely on the anchor date now resolve into January-based dates rather than staying in the current month.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -605,7 +605,7 @@\n \tif (tm->tm_mday < 0)\n \t\ttm->tm_mday = now->tm_mday;\n \tif (tm->tm_mon < 0)\n-\t\ttm->tm_mon = now->tm_mon;\n+\t\ttm->tm_mon = 0;\n \tif (tm->tm_year < 0) {\n \t\ttm->tm_year = now->tm_year;\n \t\tif (tm->tm_mon > now->tm_mon)\n"
+  },
+  {
+   "id": "m52",
+   "function": "date_now",
+   "reachable_via": "date_now",
+   "fault_class": "arithmetic",
+   "semantic_change": "The \"now\" keyword no longer maps to the reference instant itself; it resolves to the same clock time on the following day.",
+   "observable_effect": "Parsing \"now\" yields a timestamp exactly 24 hours ahead of the current instant.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -619,7 +619,7 @@\n \n static void date_now(struct atm *tm, struct atm *now, int *num)\n {\n-\tupdate_tm(tm, now, 0);\n+\tupdate_tm(tm, now, 24*60*60);\n }\n \n static void date_yesterday(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m53",
+   "function": "date_yesterday",
+   "reachable_via": "date_yesterday",
+   "fault_class": "arithmetic",
+   "semantic_change": "The \"yesterday\" keyword subtracts two days instead of one.",
+   "observable_effect": "The keyword resolves to the day before yesterday, shifting every relative \"yesterday\" parse by another 24 hours.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -624,7 +624,7 @@\n \n static void date_yesterday(struct atm *tm, struct atm *now, int *num)\n {\n-\tupdate_tm(tm, now, 24*60*60);\n+\tupdate_tm(tm, now, 2*24*60*60);\n }\n \n static void date_time(struct atm *tm, struct atm *now, int hour)\n"
+  },
+  {
+   "id": "m54",
+   "function": "date_time",
+   "reachable_via": "date_time",
+   "fault_class": "ordering",
+   "semantic_change": "The hour-setting helper no longer clears the minute and second fields when it snaps the clock to the requested hour.",
+   "observable_effect": "Keywords like midnight, noon, and tea keep whatever minute/second values were already present instead of landing exactly on the hour.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -632,8 +632,6 @@\n \tif (tm->tm_hour < hour)\n \t\tdate_yesterday(tm, now, NULL);\n \ttm->tm_hour = hour;\n-\ttm->tm_min = 0;\n-\ttm->tm_sec = 0;\n }\n \n static void date_midnight(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m55",
+   "function": "date_midnight",
+   "reachable_via": "date_midnight",
+   "fault_class": "spec_misread",
+   "semantic_change": "The midnight keyword now maps to 01:00 rather than 00:00.",
+   "observable_effect": "Parsing \"midnight\" produces the first hour of the day instead of the start of the day.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -638,7 +638,7 @@\n \n static void date_midnight(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 0);\n+\tdate_time(tm, now, 1);\n }\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m56",
+   "function": "date_noon",
+   "reachable_via": "date_noon",
+   "fault_class": "spec_misread",
+   "semantic_change": "The noon keyword now maps to 13:00 rather than 12:00.",
+   "observable_effect": "Parsing \"noon\" yields the first hour after midday instead of midday itself.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -643,7 +643,7 @@\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 12);\n+\tdate_time(tm, now, 13);\n }\n \n static void date_tea(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m57",
+   "function": "date_tea",
+   "reachable_via": "date_tea",
+   "fault_class": "spec_misread",
+   "semantic_change": "The tea-time keyword now maps to 16:00 rather than 17:00.",
+   "observable_effect": "Parsing \"tea\" resolves one hour earlier than the intended late-afternoon time.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -648,7 +648,7 @@\n \n static void date_tea(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 17);\n+\tdate_time(tm, now, 16);\n }\n \n static void date_pm(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m58",
+   "function": "date_pm",
+   "reachable_via": "date_pm",
+   "fault_class": "arithmetic",
+   "semantic_change": "The PM marker now adds twelve hours to the chosen hour without first folding it into the 12-hour clock.",
+   "observable_effect": "\"12 PM\" becomes 24:00 and rolls into the next day instead of remaining at midday.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -662,7 +662,7 @@\n \t\ttm->tm_min = 0;\n \t\ttm->tm_sec = 0;\n \t}\n-\ttm->tm_hour = (hour % 12) + 12;\n+\ttm->tm_hour = hour + 12;\n }\n \n static void date_am(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m59",
+   "function": "date_am",
+   "reachable_via": "date_am",
+   "fault_class": "condition",
+   "semantic_change": "The AM marker stops folding the hour into the morning clock and instead leaves the numeric hour unchanged after any cleanup of minutes and seconds.",
+   "observable_effect": "\"12 AM\" stays at 12:00 rather than becoming midnight, so midnight expressions point to noon.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -676,7 +676,7 @@\n \t\ttm->tm_min = 0;\n \t\ttm->tm_sec = 0;\n \t}\n-\ttm->tm_hour = (hour % 12);\n+\ttm->tm_hour = hour;\n }\n \n static void date_never(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m60",
+   "function": "date_never",
+   "reachable_via": "date_never",
+   "fault_class": "return_value",
+   "semantic_change": "The special \"never\" value no longer maps to the Unix epoch; it maps to one day after the epoch.",
+   "observable_effect": "Parsing \"never\" returns 1970-01-02 instead of 1970-01-01.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -681,7 +681,7 @@\n \n static void date_never(struct atm *tm, struct atm *now, int *num)\n {\n-\ttime_t n = 0;\n+\ttime_t n = 24 * 60 * 60;\n \tlocaltime_r(&n, (struct tm*)tm);\n }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "approxidate_alpha",
+   "reachable_via": "approxidate_alpha",
+   "fault_class": "ordering",
+   "semantic_change": "Relative weekday phrases now move forward to the next matching weekday instead of back to the most recent one.",
+   "observable_effect": "Asking for a weekday name on a non-matching day returns the future occurrence rather than the past one.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -779,7 +779,7 @@\n \t\t\tint diff, n = *num -1;\n \t\t\t*num = 0;\n \n-\t\t\tdiff = tm->tm_wday - i;\n+\t\t\tdiff = i - tm->tm_wday;\n \t\t\tif (diff <= 0)\n \t\t\t\tn++;\n \t\t\tdiff += 7*n;\n"
+  },
+  {
+   "id": "m62",
+   "function": "approxidate_digit",
+   "reachable_via": "approxidate_digit",
+   "fault_class": "boundary",
+   "semantic_change": "Zero-padded numeric fragments are only accepted when they are not padded at all; any token starting with 0 is ignored even if it is the short form that used to stand for a day or month.",
+   "observable_effect": "Inputs such as \"Dec 02\" no longer carry a pending number and therefore fail to resolve as the second day of the month.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -835,7 +835,7 @@\n \t}\n \n \t/* Accept zero-padding only for small numbers (\"Dec 02\", never \"Dec 0002\") */\n-\tif (date[0] != '0' || end - date <= 2)\n+\tif (date[0] != '0' && end - date <= 2)\n \t\t*num = number;\n \treturn end;\n }\n"
+  },
+  {
+   "id": "m63",
+   "function": "pending_number",
+   "reachable_via": "pending_number",
+   "fault_class": "spec_misread",
+   "semantic_change": "A leftover bare number is now treated as a year as soon as the year field is still empty, and only later can it become a day or month.",
+   "observable_effect": "Strings like \"Dec 6\" or \"6 Nov\" stop using 6 as the day-of-month and instead promote it to a year, drastically changing the parsed date.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -851,19 +851,18 @@\n \n \tif (number) {\n \t\t*num = 0;\n-\t\tif (tm->tm_mday < 0 && number < 32)\n-\t\t\ttm->tm_mday = number;\n-\t\telse if (tm->tm_mon < 0 && number < 13)\n-\t\t\ttm->tm_mon = number-1;\n-\t\telse if (tm->tm_year < 0) {\n+\t\tif (tm->tm_year < 0) {\n \t\t\tif (number > 1969 && number < 2100)\n \t\t\t\ttm->tm_year = number - 1900;\n \t\t\telse if (number > 69 && number < 100)\n \t\t\t\ttm->tm_year = number;\n \t\t\telse if (number < 38)\n \t\t\t\ttm->tm_year = 100 + number;\n-\t\t\t/* We screw up for number = 00 ? */\n-\t\t}\n+\t\t}\n+\t\telse if (tm->tm_mday < 0 && number < 32)\n+\t\t\ttm->tm_mday = number;\n+\t\telse if (tm->tm_mon < 0 && number < 13)\n+\t\t\ttm->tm_mon = number-1;\n \t}\n }\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "approxidate_str",
+   "reachable_via": "approxidate_str",
+   "fault_class": "stale_state",
+   "semantic_change": "The final normalization step runs against the reference instant instead of the parsed fields, so the approximate parser effectively copies the anchor time rather than the date it just assembled.",
+   "observable_effect": "Relative phrases and loose natural-language dates collapse back toward the anchor time instead of producing the intended adjusted date.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -903,7 +903,7 @@\n \t\treturn -1;\n \n \ttv->tv_usec = tm.tm_usec;\n-\ttv->tv_sec = update_tm(&tm, &now, 0);\n+\ttv->tv_sec = update_tm(&now, &tm, 0);\n \n \treturn 0;\n }\n"
+  },
+  {
+   "id": "m65",
+   "function": "approxidate_relative",
+   "reachable_via": "approxidate_relative",
+   "fault_class": "state_update",
+   "semantic_change": "When a caller supplies a reference instant, only its calendar date is kept and its time-of-day is truncated to midnight before relative parsing begins.",
+   "observable_effect": "Relative expressions such as \"yesterday\" are computed from the start of the reference day instead of from the exact reference instant.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -927,6 +927,7 @@\n \t\tgettimeofday(tv, NULL);\n \t} else {\n \t\t*tv = *relative_to;\n+\t\ttv->tv_sec -= tv->tv_sec % (24 * 60 * 60);\n \t}\n \n \tif (!approxidate_str(date, tv)) {\n"
+  },
+  {
+   "id": "m66",
+   "function": "tm_to_time_t",
+   "reachable_via": "tm_to_time_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The leap-day compensation now applies only to January and February on non-leap years, so leap-year dates in those months are not adjusted when they should be.",
+   "observable_effect": "Dates in early leap years drift by one day compared with the correct epoch conversion.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -92,7 +92,7 @@\n \t\treturn -1;\n \tif (month < 0 || month > 11) /* array bounds */\n \t\treturn -1;\n-\tif (month < 2 || (year + 2) % 4)\n+\tif (month < 2 && (year + 2) % 4)\n \t\tday--;\n \tif (tm->tm_hour < 0 || tm->tm_min < 0 || tm->tm_sec < 0)\n \t\treturn -1;\n"
+  },
+  {
+   "id": "m67",
+   "function": "match_string",
+   "reachable_via": "match_string",
+   "fault_class": "condition",
+   "semantic_change": "Case folding now applies only to the first character of a token; later letters must match exact case.",
+   "observable_effect": "Mixed-case spellings like \"jAn\" or \"tHu\" stop matching keywords even though normal case-insensitive input still works when the case happens to line up.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -173,7 +173,7 @@\n \tfor (i = 0; *date; date++, str++, i++) {\n \t\tif (*date == *str)\n \t\t\tcontinue;\n-\t\tif (toupper(*date) == toupper(*str))\n+\t\tif (i == 0 && toupper(*date) == toupper(*str))\n \t\t\tcontinue;\n \t\tif (!isalnum(*date))\n \t\t\tbreak;\n"
+  },
+  {
+   "id": "m68",
+   "function": "parse_date_basic",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "ordering",
+   "semantic_change": "The final timezone correction is now applied only to timestamps that came from the raw-epoch shortcut, not to ordinary parsed dates.",
+   "observable_effect": "Normal date strings keep their local-time interpretation unadjusted, while huge numeric epoch-like inputs are shifted by the offset instead.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -588,7 +588,7 @@\n \tif (tv->tv_sec == -1)\n \t\treturn -1;\n \n-\tif (!tm_gmt)\n+\tif (tm_gmt)\n \t\ttv->tv_sec -= *offset * 60;\n \n \treturn 0; /* success */\n"
+  },
+  {
+   "id": "m69",
+   "function": "update_tm",
+   "reachable_via": "update_tm",
+   "fault_class": "stale_state",
+   "semantic_change": "If the relative date is missing a year and its month lies after the reference month, the helper now moves into the following year instead of the previous one.",
+   "observable_effect": "Month-only phrases late in the calendar resolve to next year rather than the most recent occurrence in the current cycle.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -609,7 +609,7 @@\n \tif (tm->tm_year < 0) {\n \t\ttm->tm_year = now->tm_year;\n \t\tif (tm->tm_mon > now->tm_mon)\n-\t\t\ttm->tm_year--;\n+\t\t\ttm->tm_year++;\n \t}\n \n \tn = mktime((struct tm*)tm) - sec;\n"
+  },
+  {
+   "id": "m70",
+   "function": "approxidate_alpha",
+   "reachable_via": "approxidate_alpha",
+   "fault_class": "spec_misread",
+   "semantic_change": "The word \"last\" no longer sets the pending quantity to one; it zeroes it out, so the following unit contributes nothing.",
+   "observable_effect": "Phrases like \"last week\" stop moving the date backward and collapse to the unmodified reference date.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -755,7 +755,7 @@\n \t\t\t}\n \t\t}\n \t\tif (match_string(date, \"last\") == 4) {\n-\t\t\t*num = 1;\n+\t\t\t*num = 0;\n \t\t\t*touched = 1;\n \t\t}\n \t\treturn end;\n"
+  },
+  {
+   "id": "m71",
+   "function": "match_string",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "condition",
+   "semantic_change": "Case-insensitive matching no longer folds the input character itself against the table entry, so lowercase spellings only match when they already happen to have the same case as the keyword table.",
+   "observable_effect": "Lowercase month, weekday, and timezone names that used to parse now fail to match unless the caller supplies them in the table's exact capitalization.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -173,7 +173,7 @@\n \tfor (i = 0; *date; date++, str++, i++) {\n \t\tif (*date == *str)\n \t\t\tcontinue;\n-\t\tif (toupper(*date) == toupper(*str))\n+\t\tif (*date == toupper(*str))\n \t\t\tcontinue;\n \t\tif (!isalnum(*date))\n \t\t\tbreak;\n"
+  },
+  {
+   "id": "m72",
+   "function": "skip_alpha",
+   "reachable_via": "approxidate",
+   "fault_class": "boundary",
+   "semantic_change": "The fallback alpha skipper now consumes one extra character after the alphabetic run, so the separator that ended an unknown word is skipped as well.",
+   "observable_effect": "Inputs containing unrecognized words followed by punctuation or spaces can lose the character immediately after the word, changing how the remainder of the date string is parsed.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -188,6 +188,8 @@\n \tdo {\n \t\ti++;\n \t} while (isalpha(date[i]));\n+\tif (date[i])\n+\t\ti++;\n \treturn i;\n }\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "match_alpha",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "spec_misread",
+   "semantic_change": "Named time zones now contribute their offset as if the table value were already measured in minutes, instead of converting hours to minutes before storing it.",
+   "observable_effect": "Strings containing timezone names like GMT, EST, or JST produce timestamps shifted by 60 times too little whenever the zone is not UTC.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -224,7 +224,7 @@\n \n \t\t\t/* Only use the tz name offset if we don't have anything better */\n \t\t\tif (*offset == -1)\n-\t\t\t\t*offset = 60*off;\n+\t\t\t\t*offset = off;\n \n \t\t\treturn match;\n \t\t}\n"
+  },
+  {
+   "id": "m74",
+   "function": "is_date",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "boundary",
+   "semantic_change": "A date that omits the year now borrows next year's year field instead of the current year's field.",
+   "observable_effect": "Month/day inputs such as 'Jan 2' are interpreted one year too far in the future when a reference date is available.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -255,7 +255,7 @@\n \t\tif (year == -1) {\n \t\t\tif (!now_tm)\n \t\t\t\treturn 1;\n-\t\t\tr->tm_year = now_tm->tm_year;\n+\t\t\tr->tm_year = now_tm->tm_year + 1;\n \t\t}\n \t\telse if (year >= 1970 && year < 2100)\n \t\t\tr->tm_year = year - 1900;\n"
+  },
+  {
+   "id": "m75",
+   "function": "match_multi_number",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "ordering",
+   "semantic_change": "Year-leading numeric dates now test the month and day components in the wrong order, so the parser prefers the swapped interpretation first.",
+   "observable_effect": "An input such as YYYY-MM-DD can be read back as YYYY-DD-MM whenever both arrangements are syntactically valid.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -319,10 +319,10 @@\n \t\t\tnow = time(NULL);\n \t\tif (num > 70) {\n \t\t\t/* yyyy-mm-dd? */\n-\t\t\tif (is_date(num, num2, num3, NULL, now, tm))\n+\t\t\tif (is_date(num, num3, num2, NULL, now, tm))\n \t\t\t\tbreak;\n \t\t\t/* yyyy-dd-mm? */\n-\t\t\tif (is_date(num, num3, num2, NULL, now, tm))\n+\t\t\tif (is_date(num, num2, num3, NULL, now, tm))\n \t\t\t\tbreak;\n \t\t}\n \t\t/* Our eastern European friends say dd.mm.yy[yy]\n"
+  },
+  {
+   "id": "m76",
+   "function": "nodate",
+   "reachable_via": "match_digit",
+   "fault_class": "condition",
+   "semantic_change": "The helper deciding whether any date information exists now ignores the hour, minute, and second fields.",
+   "observable_effect": "A time-only parse can be mistaken for an entirely blank broken-down time, which changes whether long numeric tokens get treated as epoch seconds.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -353,10 +353,7 @@\n {\n \treturn (tm->tm_year &\n \t\ttm->tm_mon &\n-\t\ttm->tm_mday &\n-\t\ttm->tm_hour &\n-\t\ttm->tm_min &\n-\t\ttm->tm_sec) < 0;\n+\t\ttm->tm_mday) < 0;\n }\n \n /*\n"
+  },
+  {
+   "id": "m77",
+   "function": "match_digit",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "boundary",
+   "semantic_change": "Two-digit numbers below 70 are now promoted to years instead of remaining ambiguous day or month values.",
+   "observable_effect": "An input like '05' can be read as the year 2005 even when there is no surrounding context that would normally justify a year.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -444,8 +444,8 @@\n \t\t\ttm->tm_year = num + 100;\n \t\t\treturn n;\n \t\t}\n-\t\tif (num >= 70) {\n-\t\t\ttm->tm_year = num;\n+\t\tif (num < 70) {\n+\t\t\ttm->tm_year = num + 100;\n \t\t\treturn n;\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m78",
+   "function": "match_tz",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "arithmetic",
+   "semantic_change": "Signed numeric timezone offsets are now converted using decimal-place arithmetic instead of base-60 arithmetic.",
+   "observable_effect": "Offsets such as +0130 or -0545 are turned into the wrong number of minutes, so the resulting absolute time is shifted incorrectly.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -485,7 +485,7 @@\n \t * Kathmandu, Nepal is UTC+5:45)\n \t */\n \tif (min < 60 && hour < 24) {\n-\t\tint offset = hour * 60 + min;\n+\t\tint offset = hour * 100 + min;\n \t\tif (*date == '-')\n \t\t\toffset = -offset;\n \t\t*offp = offset;\n"
+  },
+  {
+   "id": "m79",
+   "function": "match_object_header_date",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "state_update",
+   "semantic_change": "The raw object header parser now applies the zone correction directly to the stored epoch seconds instead of only recording it separately.",
+   "observable_effect": "An '@<stamp> <offset>' header no longer round-trips to the same absolute instant; the returned timestamp is shifted by the parsed zone correction.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -515,7 +515,7 @@\n \tofs = (ofs / 100) * 60 + (ofs % 100);\n \tif (date[-1] == '-')\n \t\tofs = -ofs;\n-\ttv->tv_sec = stamp;\n+\ttv->tv_sec = stamp - ofs * 60;\n \t*offset = ofs;\n \treturn 0;\n }\n"
+  },
+  {
+   "id": "m80",
+   "function": "parse_date_basic",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "ordering",
+   "semantic_change": "The final UTC normalization is now applied only to inputs already marked as GMT instead of to ordinary local-time parses.",
+   "observable_effect": "Dates without an explicit GMT marker stay in local time rather than being converted to UTC, while GMT-marked values are shifted when they should not be.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -588,7 +588,7 @@\n \tif (tv->tv_sec == -1)\n \t\treturn -1;\n \n-\tif (!tm_gmt)\n+\tif (tm_gmt)\n \t\ttv->tv_sec -= *offset * 60;\n \n \treturn 0; /* success */\n"
+  },
+  {
+   "id": "m81",
+   "function": "update_tm",
+   "reachable_via": "approxidate_relative",
+   "fault_class": "stale_state",
+   "semantic_change": "When the year is missing, the month comparison that decides whether to roll back into the previous year is reversed.",
+   "observable_effect": "Month/day inputs earlier in the calendar year are moved into the previous year instead of staying in the current one.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -608,7 +608,7 @@\n \t\ttm->tm_mon = now->tm_mon;\n \tif (tm->tm_year < 0) {\n \t\ttm->tm_year = now->tm_year;\n-\t\tif (tm->tm_mon > now->tm_mon)\n+\t\tif (tm->tm_mon < now->tm_mon)\n \t\t\ttm->tm_year--;\n \t}\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "date_now",
+   "reachable_via": "approxidate",
+   "fault_class": "arithmetic",
+   "semantic_change": "The 'now' keyword is resolved one hour ahead of the reference instant instead of leaving the instant unchanged.",
+   "observable_effect": "Parsing 'now' returns a timestamp shifted forward by one hour relative to the caller's reference time.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -619,7 +619,7 @@\n \n static void date_now(struct atm *tm, struct atm *now, int *num)\n {\n-\tupdate_tm(tm, now, 0);\n+\tupdate_tm(tm, now, 60*60);\n }\n \n static void date_yesterday(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m83",
+   "function": "date_yesterday",
+   "reachable_via": "approxidate",
+   "fault_class": "arithmetic",
+   "semantic_change": "The relative-day helper subtracts 23 hours instead of a full calendar day.",
+   "observable_effect": "The 'yesterday' keyword lands an hour too late compared with the expected previous-day time.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -624,7 +624,7 @@\n \n static void date_yesterday(struct atm *tm, struct atm *now, int *num)\n {\n-\tupdate_tm(tm, now, 24*60*60);\n+\tupdate_tm(tm, now, 23*60*60);\n }\n \n static void date_time(struct atm *tm, struct atm *now, int hour)\n"
+  },
+  {
+   "id": "m84",
+   "function": "date_time",
+   "reachable_via": "approxidate",
+   "fault_class": "condition",
+   "semantic_change": "The rollback test for choosing yesterday uses the current minute instead of the current hour.",
+   "observable_effect": "The helper chooses the previous day for the wrong inputs, so hour-setting phrases can move backward even when the target hour has not yet passed.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -629,7 +629,7 @@\n \n static void date_time(struct atm *tm, struct atm *now, int hour)\n {\n-\tif (tm->tm_hour < hour)\n+\tif (tm->tm_min < hour)\n \t\tdate_yesterday(tm, now, NULL);\n \ttm->tm_hour = hour;\n \ttm->tm_min = 0;\n"
+  },
+  {
+   "id": "m85",
+   "function": "date_midnight",
+   "reachable_via": "approxidate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Midnight is resolved as 23:00 instead of the start of the day.",
+   "observable_effect": "The 'midnight' keyword returns a timestamp one hour before the intended day boundary.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -638,7 +638,7 @@\n \n static void date_midnight(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 0);\n+\tdate_time(tm, now, 23);\n }\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m86",
+   "function": "date_noon",
+   "reachable_via": "approxidate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Noon is resolved one hour early instead of at 12:00.",
+   "observable_effect": "The 'noon' keyword returns 11:00 rather than midday.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -643,7 +643,7 @@\n \n static void date_noon(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 12);\n+\tdate_time(tm, now, 11);\n }\n \n static void date_tea(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m87",
+   "function": "date_tea",
+   "reachable_via": "approxidate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Tea time is shifted one hour later than the intended late-afternoon slot.",
+   "observable_effect": "The 'tea' keyword resolves to 18:00 instead of 17:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -648,7 +648,7 @@\n \n static void date_tea(struct atm *tm, struct atm *now, int *num)\n {\n-\tdate_time(tm, now, 17);\n+\tdate_time(tm, now, 18);\n }\n \n static void date_pm(struct atm *tm, struct atm *now, int *num)\n"
+  },
+  {
+   "id": "m88",
+   "function": "date_pm",
+   "reachable_via": "approxidate",
+   "fault_class": "state_update",
+   "semantic_change": "A PM marker no longer clears minute and second fields when it reinterprets an explicit hour.",
+   "observable_effect": "Inputs like '5:30 PM' keep the 30 minutes instead of snapping to 17:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -657,11 +657,8 @@\n \t*num = 0;\n \n \thour = tm->tm_hour;\n-\tif (n) {\n+\tif (n)\n \t\thour = n;\n-\t\ttm->tm_min = 0;\n-\t\ttm->tm_sec = 0;\n-\t}\n \ttm->tm_hour = (hour % 12) + 12;\n }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "date_am",
+   "reachable_via": "approxidate",
+   "fault_class": "state_update",
+   "semantic_change": "An AM marker no longer clears minute and second fields when it reinterprets an explicit hour.",
+   "observable_effect": "Inputs like '5:30 AM' keep the 30 minutes instead of snapping to 05:00.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -671,11 +671,8 @@\n \t*num = 0;\n \n \thour = tm->tm_hour;\n-\tif (n) {\n+\tif (n)\n \t\thour = n;\n-\t\ttm->tm_min = 0;\n-\t\ttm->tm_sec = 0;\n-\t}\n \ttm->tm_hour = (hour % 12);\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "date_never",
+   "reachable_via": "approxidate",
+   "fault_class": "return_value",
+   "semantic_change": "The special word never is mapped to one second before the Unix epoch instead of the epoch itself.",
+   "observable_effect": "Parsing 'never' yields a timestamp in 1969 rather than the Unix epoch.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -681,7 +681,7 @@\n \n static void date_never(struct atm *tm, struct atm *now, int *num)\n {\n-\ttime_t n = 0;\n+\ttime_t n = -1;\n \tlocaltime_r(&n, (struct tm*)tm);\n }\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "approxidate_alpha",
+   "reachable_via": "approxidate",
+   "fault_class": "memory_bound",
+   "semantic_change": "The approximate weekday scan stops one entry early, so the final weekday in the table is never considered.",
+   "observable_effect": "The last weekday name in the list can no longer be matched by the approximate parser, while all earlier weekdays still work.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -773,7 +773,7 @@\n \t\ttl++;\n \t}\n \n-\tfor (i = 0; i < 7; i++) {\n+\tfor (i = 0; i < 6; i++) {\n \t\tint match = match_string(date, weekday_names[i]);\n \t\tif (match >= 3) {\n \t\t\tint diff, n = *num -1;\n"
+  },
+  {
+   "id": "m92",
+   "function": "approxidate_digit",
+   "reachable_via": "approxidate",
+   "fault_class": "control_flow",
+   "semantic_change": "If a separator-based composite number does not match a recognized date/time form, the parser now abandons the token instead of preserving the number for later assignment.",
+   "observable_effect": "Mixed numeric inputs like '10-03-05' can lose the leading number entirely instead of being revisited as day, month, or year data.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -831,6 +831,7 @@\n \t\t\t\t\t\t       tm, now);\n \t\t\tif (match)\n \t\t\t\treturn date + match;\n+\t\t\treturn end;\n \t\t}\n \t}\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "pending_number",
+   "reachable_via": "approxidate",
+   "fault_class": "boundary",
+   "semantic_change": "Leftover bare numbers in the 40s are now promoted to 2040-series years instead of remaining unresolved for later interpretation.",
+   "observable_effect": "A stray '40' through '49' token can become a year where it previously would not, changing the final parsed date.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -860,7 +860,7 @@\n \t\t\t\ttm->tm_year = number - 1900;\n \t\t\telse if (number > 69 && number < 100)\n \t\t\t\ttm->tm_year = number;\n-\t\t\telse if (number < 38)\n+\t\t\telse if (number < 50)\n \t\t\t\ttm->tm_year = 100 + number;\n \t\t\t/* We screw up for number = 00 ? */\n \t\t}\n"
+  },
+  {
+   "id": "m95",
+   "function": "approxidate_relative",
+   "reachable_via": "approxidate",
+   "fault_class": "edge_case",
+   "semantic_change": "When no reference instant is supplied, relative parsing now anchors at the Unix epoch instead of the current clock time.",
+   "observable_effect": "Relative phrases like 'yesterday' or '2 days ago' are evaluated from 1970-01-01 rather than from 'now'.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -924,7 +924,8 @@\n \t}\n \n \tif (relative_to == NULL) {\n-\t\tgettimeofday(tv, NULL);\n+\t\ttv->tv_sec = 0;\n+\t\ttv->tv_usec = 0;\n \t} else {\n \t\t*tv = *relative_to;\n \t}\n"
+  },
+  {
+   "id": "m96",
+   "function": "approxidate",
+   "reachable_via": "approxidate",
+   "fault_class": "error_path",
+   "semantic_change": "The top-level entry point now uses only the strict absolute-date parser and never falls back to approximate relative parsing.",
+   "observable_effect": "Relative phrases that used to parse through the approximate grammar now fail instead of producing a timestamp.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -910,7 +910,8 @@\n \n int approxidate(const char *date, struct timeval *tv)\n {\n-\treturn approxidate_relative(date, tv, NULL);\n+\tint offset;\n+\treturn parse_date_basic(date, tv, &offset);\n }\n \n int approxidate_relative(\n"
+  },
+  {
+   "id": "m97",
+   "function": "tm_to_time_t",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "boundary",
+   "semantic_change": "The supported year range now excludes the last valid year in the table's intended 1970-2099 span.",
+   "observable_effect": "Dates in 2099 are rejected or treated as invalid even though nearby years still work.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -88,7 +88,7 @@\n \tint month = tm->tm_mon;\n \tint day = tm->tm_mday;\n \n-\tif (year < 0 || year > 129) /* algo only works for 1970-2099 */\n+\tif (year < 0 || year >= 129) /* algo only works for 1970-2099 */\n \t\treturn -1;\n \tif (month < 0 || month > 11) /* array bounds */\n \t\treturn -1;\n"
+  },
+  {
+   "id": "m98",
+   "function": "sane_case",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "condition",
+   "semantic_change": "Case folding now applies only to letters in the first half of the alphabet, leaving later letters in their original case.",
+   "observable_effect": "Keywords containing letters from N through Z stop matching when their case differs from the built-in table.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -71,7 +71,7 @@\n \n static inline int sane_case(int x, int high)\n {\n-\tif (sane_istest(x, GIT_ALPHA))\n+\tif (sane_istest(x, GIT_ALPHA) && x < 'n')\n \t\tx = (x & ~0x20) | high;\n \treturn x;\n }\n"
+  },
+  {
+   "id": "m99",
+   "function": "match_alpha",
+   "reachable_via": "parse_date_basic",
+   "fault_class": "memory_bound",
+   "semantic_change": "The timezone-name scan stops before the final table entry, so the last named zone is never considered.",
+   "observable_effect": "The final timezone name in the list can no longer be recognized through the public parser.",
+   "diff": "--- a/approxidate.c\n+++ b/approxidate.c\n@@ -214,7 +214,7 @@\n \t\t}\n \t}\n \n-\tfor (i = 0; i < ARRAY_SIZE(timezone_names); i++) {\n+\tfor (i = 0; i < ARRAY_SIZE(timezone_names) - 1; i++) {\n \t\tint match = match_string(date, timezone_names[i].name);\n \t\tif (match >= 3 || match == strlen(timezone_names[i].name)) {\n \t\t\tint off = timezone_names[i].offset;\n"
+  }
+ ]
+}

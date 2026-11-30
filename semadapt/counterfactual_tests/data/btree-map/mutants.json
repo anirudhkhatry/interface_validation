@@ -1,0 +1,997 @@
+{
+ "project": "btree-map",
+ "baseline": "btree_map",
+ "cbench": "btree-map",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "new_node",
+   "reachable_via": "add_entry / new_node",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a new entry node is built, the caller's key is copied into the node's fixed-capacity key storage using the caller's full key length, and only afterwards is the recorded key length clamped to the maximum key size. Previously the length was clamped first and only the clamped prefix was copied. The difference is visible whenever a key longer than the maximum key size is inserted: the copy writes past the end of the node's key storage (corrupting the fields that follow it, such as the stored value pointer/length and the child links), while the node still reports the clamped key length.",
+   "observable_effect": "Inserting a key longer than the maximum key size corrupts the node (crash, garbage value bytes, or lost/garbled children) instead of silently storing only the first BTREE_KEY_SIZE bytes; with short keys nothing changes.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -59,8 +59,9 @@\n node_t* new_node(void* key, size_t key_len, void* value, size_t value_len) {\n     node_t* node = btree_malloc(sizeof(node_t));\n \n+    node->key_len = key_len;\n+    memcpy(node->p_key, key, node->key_len);\n     node->key_len = min_size(BTREE_KEY_SIZE, key_len);\n-    memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n     node->value.len = value_len;\n"
+  },
+  {
+   "id": "m02",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "ordering",
+   "semantic_change": "Lookup now computes the key's hash from the caller's whole key before truncating the key length to the maximum stored key size, whereas insertion hashes only the truncated (stored) prefix. The two sides therefore disagree for any key longer than the maximum key size: the lookup hash includes bytes that were never stored, so the search descends the wrong branch and reports the entry as absent.",
+   "observable_effect": "An entry inserted with a key longer than the maximum key size cannot be found afterwards (lookup returns nothing), even though listing the tree still shows it; keys within the size limit behave normally.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -190,8 +190,8 @@\n         return NULL;\n     }\n \n+    uint32_t key_hash = calc_key_hash(key, key_len);\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n-    uint32_t key_hash = calc_key_hash(key, key_len);\n     \n     return find_value(self->node, key_hash, key, key_len);\n }\n"
+  },
+  {
+   "id": "m03",
+   "function": "add_node",
+   "reachable_via": "add_entry / add_node",
+   "fault_class": "boundary",
+   "semantic_change": "During insertion, a node whose key hash equals the current node's hash is now sent down the right-hand branch instead of falling through to the duplicate-key check. As a result the in-place overwrite of an existing entry never happens: re-inserting the same key appends a second node holding the new value rather than replacing the value of the existing one.",
+   "observable_effect": "Adding the same key twice makes the entry count grow by two instead of one, listing the tree yields the key twice (old value and new value), and lookup keeps returning the first (old) value.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -86,7 +86,7 @@\n }\n \n void add_node(node_t* self, node_t* n_node) {\n-    if (n_node->key_hash > self->key_hash) {\n+    if (n_node->key_hash >= self->key_hash) {\n         if (self->child_right == NULL) {\n             self->child_right = n_node;\n             return;\n"
+  },
+  {
+   "id": "m04",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash / add_entry / list_entries",
+   "fault_class": "spec_misread",
+   "semantic_change": "The key hash weights each key byte by its zero-based position instead of its one-based position, so the very first byte of every key contributes nothing to the hash. All one-byte keys hash to zero, and keys that differ only in their first byte become indistinguishable to the hash.",
+   "observable_effect": "The hash value returned for any key differs from the expected positional-weighted sum (e.g. a single-byte key hashes to 0). Because the tree is ordered by hash, listing entries returns them in a different order, and keys that now collide degrade lookup/removal (removal of a key that collides with an already-present key silently does nothing).",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -43,7 +43,7 @@\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n         key_sum = key_sum % UINT32_MAX;\n-        key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n+        key_sum += (byte_key[i] * i) % UINT32_MAX;\n     }\n \n     return key_sum;\n"
+  },
+  {
+   "id": "m05",
+   "function": "list_node_entries",
+   "reachable_via": "list_entries / list_node_entries",
+   "fault_class": "memory_bound",
+   "semantic_change": "When copying a node's key into a listing entry, the code uses the fixed key-storage capacity as the number of key bytes instead of the node's actual key length, while the destination buffer is still sized to the actual key length. Each listed key is therefore reported with length equal to the fixed key capacity and includes the unused padding bytes of the node's key storage, and the copy writes past the end of the buffer allocated for it.",
+   "observable_effect": "Every key returned by listing has the fixed maximum key size as its length, padded with trailing zero/garbage bytes, so listed keys no longer compare equal to the keys that were inserted; the oversized copy also corrupts the heap.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -151,8 +151,8 @@\n \n     entry_t* entry = btree_malloc(sizeof(entry_t));\n     entry->key.key = btree_malloc(self->key_len);\n-    entry->key.len = self->key_len;\n-    memcpy(entry->key.key, self->p_key, self->key_len);\n+    entry->key.len = BTREE_KEY_SIZE;\n+    memcpy(entry->key.key, self->p_key, BTREE_KEY_SIZE);\n \n     entry->value.value = btree_malloc(self->value.len);\n     entry->value.len = self->value.len;\n"
+  },
+  {
+   "id": "m06",
+   "function": "delete_node",
+   "reachable_via": "remove_entry / delete_node",
+   "fault_class": "stale_state",
+   "semantic_change": "When the node being deleted has two children, its content is replaced by the in-order successor's content, but the value length is left at the deleted node's value length and that stale length is used as the number of bytes to copy. The successor's value is therefore truncated (or padded with bytes read beyond the successor's value) to the removed entry's value length, and the entry keeps advertising the old length.",
+   "observable_effect": "After removing an entry whose node has two children, looking up the successor key returns a value of the wrong length: truncated when the removed entry's value was shorter, or extended with junk bytes when it was longer. Entry counts stay correct, so only the value contents/length reveal the fault.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -232,8 +232,7 @@\n             root->key_hash = temp->key_hash;\n             memcpy(root->p_key, temp->p_key, temp->key_len);\n             root->key_len = temp->key_len;\n-            memcpy(root->value.value, temp->value.value, temp->value.len);\n-            root->value.len = temp->value.len;\n+            memcpy(root->value.value, temp->value.value, root->value.len);\n \n             // Delete the inorder successor\n             root->child_right = delete_node(root->child_right, temp->key_hash, temp->p_key, temp->key_len);\n"
+  },
+  {
+   "id": "m07",
+   "function": "min_size",
+   "reachable_via": "min_size / add_entry / find_entry / remove_entry",
+   "fault_class": "boundary",
+   "semantic_change": "The size-clamping helper returns the larger of its two arguments instead of the smaller. Every call site that used it to cap a key length at the fixed key-storage capacity now widens the key length instead: short keys are treated as if they were the full capacity, and over-long keys are not truncated at all.",
+   "observable_effect": "Inserting a key shorter than the maximum key size makes the library read past the caller's key buffer and store/report a key of the maximum length, so hashes, lookups and listed keys all disagree with what was inserted; over-long keys overflow the fixed key storage.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -31,7 +31,7 @@\n }\n \n size_t min_size(size_t a, size_t b) {\n-    if (a < b) {\n+    if (a > b) {\n         return a;\n     }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "find_value",
+   "reachable_via": "find_entry / find_value",
+   "fault_class": "edge_case",
+   "semantic_change": "The search now assumes that a matching hash implies the matching key: when it reaches a node whose hash equals the searched hash but whose stored key differs, it reports 'not found' immediately instead of continuing the search into the sub-tree where colliding keys are stored. Entries whose key hash collides with an entry sitting above them on the search path become unreachable.",
+   "observable_effect": "Given two distinct keys that hash to the same value, the one inserted second (stored below the first) can no longer be found: lookup returns nothing even though the entry is present in the tree and appears in a full listing.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -121,6 +121,8 @@\n         if(memcmp(self->p_key, key, key_len) == 0) {\n             return &self->value;\n         }\n+\n+        return NULL;\n     }\n \n     if (key_hash > self->key_hash) {\n"
+  },
+  {
+   "id": "m09",
+   "function": "remove_entry",
+   "reachable_via": "remove_entry",
+   "fault_class": "state_update",
+   "semantic_change": "Removal calls the recursive delete routine but discards the replacement sub-tree root it returns, leaving the tree's own root link pointing at whatever it pointed at before. Deletions deeper in the tree still take effect because the recursion rewrites the parent's child link, but deleting the entry stored at the root does not update the tree: the root node is released and the tree keeps referring to it.",
+   "observable_effect": "Removing the entry stored at the root of the tree leaves the tree still reporting that entry (entry count unchanged, the key still listed/findable, with stale or freed contents); removing any non-root entry works as expected. Removing the only entry leaves a tree that claims to hold one entry.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -251,7 +251,7 @@\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n \n-    self->node = delete_node(self->node, key_hash, key, key_len);\n+    delete_node(self->node, key_hash, key, key_len);\n }\n \n entry_list_t* list_entries(btree_t* self) {\n"
+  },
+  {
+   "id": "m10",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count / get_entry_count / list_entries",
+   "fault_class": "spec_misread",
+   "semantic_change": "The node-counting routine now counts only childless (leaf) nodes: a node that has at least one child contributes nothing and merely sums its sub-trees. The count therefore equals the number of leaves rather than the number of stored entries, and matches the true count only when the tree is empty or a single node.",
+   "observable_effect": "With two or more entries the reported entry count is too small (e.g. three entries inserted in increasing key-hash order report 1). Because the listing routine sizes its result from that count and stops once it is full, listing returns only the first few entries in order and silently drops the rest.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -169,7 +169,11 @@\n         return 0;\n     }\n \n-    return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    if (self->child_left == NULL && self->child_right == NULL) {\n+        return 1;\n+    }\n+\n+    return get_node_count(self->child_left) + get_node_count(self->child_right);\n }\n \n void add_entry(btree_t* self,\n"
+  },
+  {
+   "id": "m100",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "invariant",
+   "semantic_change": "The exported list starts out with one slot already counted, so the first real entry is never written into index 0 and the length is inflated from the start.",
+   "observable_effect": "Every non-empty listing loses its first element and reports one extra item compared with the number of nodes serialized.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -260,7 +260,7 @@\n     }\n \n     entry_list_t* list = btree_malloc(sizeof(entry_list_t));\n-    list->len = 0;\n+    list->len = 1;\n     list->cap = get_entry_count(self);\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "btree_malloc",
+   "reachable_via": "btree_malloc",
+   "fault_class": "memory_bound",
+   "semantic_change": "Fresh allocations are still cleared, but the first byte is then overwritten with a non-zero marker. Code that expects zero-filled storage now sees one byte of unexpected data, and structs built from this helper inherit that corrupted leading byte until later writes cover it.",
+   "observable_effect": "A caller that reads back a newly allocated block sees the first byte set to 1 instead of 0.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -21,6 +21,9 @@\n void* WEAK btree_malloc(size_t size) {\n     void* ptr = malloc(size);\n     memset(ptr, 0, size);\n+    if (size > 0) {\n+        ((uint8_t*)ptr)[0] = 1;\n+    }\n     return ptr;\n }\n \n"
+  },
+  {
+   "id": "m102",
+   "function": "min_size",
+   "reachable_via": "min_size",
+   "fault_class": "boundary",
+   "semantic_change": "A zero bound is treated as if it were unset, so the other operand is returned instead of zero. The helper no longer behaves like a true minimum whenever either side is zero.",
+   "observable_effect": "Calls such as min_size(0, n) or min_size(n, 0) return n instead of 0.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -31,6 +31,14 @@\n }\n \n size_t min_size(size_t a, size_t b) {\n+    if (a == 0) {\n+        return b;\n+    }\n+\n+    if (b == 0) {\n+        return a;\n+    }\n+\n     if (a < b) {\n         return a;\n     }\n"
+  },
+  {
+   "id": "m103",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash is no longer a simple weighted sum of bytes. Each step also multiplies the running total by 33 before adding the next weighted byte, so the same key now produces a different digest under essentially all non-empty inputs.",
+   "observable_effect": "Hash values returned for the same key differ from the original implementation, which changes tree placement and lookup results that depend on those hashes.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -42,7 +42,7 @@\n     uint32_t key_sum = 0;\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n-        key_sum = key_sum % UINT32_MAX;\n+        key_sum = (key_sum * 33) % UINT32_MAX;\n         key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n     }\n \n"
+  },
+  {
+   "id": "m104",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "spec_misread",
+   "semantic_change": "The node's identity hash is computed from the payload bytes instead of the key bytes. Nodes are therefore indexed by their value content, not by the key that callers use to find them.",
+   "observable_effect": "Lookups by key stop matching the inserted entry unless the key and value happen to hash the same way; different values can also collide even when the keys differ.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -67,7 +67,7 @@\n \n     memcpy(node->value.value, value, node->value.len);\n \n-    node->key_hash = calc_key_hash(node->p_key, node->key_len);\n+    node->key_hash = calc_key_hash(value, value_len);\n \n     return node;\n }\n"
+  },
+  {
+   "id": "m105",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "condition",
+   "semantic_change": "Exact-match detection no longer checks the key bytes at all; it treats two nodes as the same entry whenever their hashes match and their payload lengths match. Distinct keys can therefore overwrite each other, while equal keys with different payload lengths can accumulate as separate nodes.",
+   "observable_effect": "Inserting two same-length values under colliding keys can collapse them into one entry, and reinserting an existing key with a different payload length may create a duplicate instead of updating in place.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -97,7 +97,7 @@\n     }\n \n     if (n_node->key_hash == self->key_hash) {\n-        if (memcmp(self->p_key, n_node->p_key, n_node->key_len) == 0) {\n+        if (self->value.len == n_node->value.len) {\n             self->value.len = n_node->value.len;\n             memcpy(self->value.value, n_node->value.value, n_node->value.len);\n \n"
+  },
+  {
+   "id": "m106",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "boundary",
+   "semantic_change": "Lookup rounds the key length down to an even number before hashing and matching. Odd-length keys are searched under the wrong hash and, for most inputs, can no longer be found even when they were inserted successfully.",
+   "observable_effect": "Finding an entry by an odd-length key can return NULL or the wrong colliding entry, while even-length keys still behave normally.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -191,6 +191,7 @@\n     }\n \n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n+    key_len -= (key_len % 2);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n     \n     return find_value(self->node, key_hash, key, key_len);\n"
+  },
+  {
+   "id": "m107",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "edge_case",
+   "semantic_change": "Nodes carrying an empty payload are treated as if they were placeholders instead of real entries. The routine still walks their children, but it stops counting the node itself whenever the stored value length is zero.",
+   "observable_effect": "A tree containing zero-length values reports fewer nodes than were actually inserted, and a tree made only of empty payloads can report zero despite containing entries.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -167,6 +167,10 @@\n size_t get_node_count(node_t* self) {\n     if (self == NULL) {\n         return 0;\n+    }\n+\n+    if (self->value.len == 0) {\n+        return get_node_count(self->child_left) + get_node_count(self->child_right);\n     }\n \n     return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n"
+  },
+  {
+   "id": "m108",
+   "function": "get_entry_count",
+   "reachable_via": "get_entry_count",
+   "fault_class": "boundary",
+   "semantic_change": "A tree with exactly one stored node is misclassified as empty. The count becomes correct again only after a second node is present, so the first insertion is effectively invisible to this API.",
+   "observable_effect": "After inserting one entry, get_entry_count reports 0 instead of 1; after a second insertion, the count jumps to the true size.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -273,6 +273,10 @@\n         return 0;\n     }\n \n+    if (self->node != NULL && self->node->child_left == NULL && self->node->child_right == NULL) {\n+        return 0;\n+    }\n+\n     return get_node_count(self->node);\n }\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty tree no longer produces an empty list object; it produces no list at all. The API now treats the empty-tree case as a null result instead of a valid, empty enumeration.",
+   "observable_effect": "Calling list_entries on an empty tree returns NULL where the original code returned a list with length 0.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -259,6 +259,10 @@\n         return NULL;\n     }\n \n+    if (self->node == NULL) {\n+        return NULL;\n+    }\n+\n     entry_list_t* list = btree_malloc(sizeof(entry_list_t));\n     list->len = 0;\n     list->cap = get_entry_count(self);\n"
+  },
+  {
+   "id": "m11",
+   "function": "new_btree",
+   "reachable_via": "new_btree",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created tree now starts with a zeroed placeholder node instead of being empty, so the tree reports one stored element before any insertions and empty-tree lookups can see a bogus default entry.",
+   "observable_effect": "Calling the size/count API on a new tree returns 1 instead of 0, and lookup/listing operations can surface an entry that was never inserted.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -51,7 +51,7 @@\n \n btree_t* new_btree() {\n     btree_t* bt =  btree_malloc(sizeof(btree_t));\n-    bt->node = NULL;\n+    bt->node = btree_malloc(sizeof(node_t));\n \n     return bt;\n };\n"
+  },
+  {
+   "id": "m110",
+   "function": "list_node_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serializer reports the payload length as the key length, even though it still copies the key bytes. Keys are therefore exported with the wrong declared size, which makes the output list misrepresent the stored entry even when the raw bytes are still present.",
+   "observable_effect": "A caller reading the serialized entries sees key.len equal to the value length instead of the actual key length, so key data can be truncated or overreported when the list is consumed.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -150,8 +150,8 @@\n     }\n \n     entry_t* entry = btree_malloc(sizeof(entry_t));\n-    entry->key.key = btree_malloc(self->key_len);\n-    entry->key.len = self->key_len;\n+    entry->key.key = btree_malloc(self->value.len > self->key_len ? self->value.len : self->key_len);\n+    entry->key.len = self->value.len;\n     memcpy(entry->key.key, self->p_key, self->key_len);\n \n     entry->value.value = btree_malloc(self->value.len);\n"
+  },
+  {
+   "id": "m111",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "edge_case",
+   "semantic_change": "The first insertion into an empty tree is treated as a no-op instead of establishing the root. Only trees that already contain at least one node can accept additional entries.",
+   "observable_effect": "Inserting into an empty tree leaves the tree empty and its entry count unchanged at zero.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -178,7 +178,6 @@\n \n     node_t* n_node = new_node(key, key_len, value, value_len);\n     if (self->node == NULL) {\n-        self->node = n_node;\n         return;\n     }\n     \n"
+  },
+  {
+   "id": "m112",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "condition",
+   "semantic_change": "A node is considered a match purely because the key lengths are equal, as long as the hash comparison has already succeeded. Two different keys of the same length and same hash can therefore be deleted or replaced as if they were identical entries.",
+   "observable_effect": "With colliding keys of equal length, deleting one key can remove the other entry instead, while unequal-length keys are rejected even when their bytes match exactly.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -210,7 +210,7 @@\n         root->child_right = delete_node(root->child_right, key_hash, key, key_len);\n     } else {\n         // Found the node to delete\n-        if (memcmp(root->p_key, key, key_len) == 0) {\n+        if (root->key_len == key_len) {\n             // Node with only one child or no child\n             if (root->child_left == NULL) {\n                 node_t* temp = root->child_right;\n"
+  },
+  {
+   "id": "m12",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "memory_bound",
+   "semantic_change": "A newly constructed entry now records a value length that is one byte shorter than the bytes copied into it, so every non-empty payload is silently truncated before it is stored.",
+   "observable_effect": "Reading an inserted value returns the same prefix but drops the final byte for every non-empty payload.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -63,7 +63,7 @@\n     memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n-    node->value.len = value_len;\n+    node->value.len = value_len > 0 ? value_len - 1 : 0;\n \n     memcpy(node->value.value, value, node->value.len);\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stored key is now one byte shorter than the caller supplied whenever the key is non-empty, so the node caches only a prefix of the real key.",
+   "observable_effect": "Lookups and listings for non-empty keys expose a truncated key, and distinct keys that differ only in the final byte collapse onto the same stored prefix.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -59,7 +59,7 @@\n node_t* new_node(void* key, size_t key_len, void* value, size_t value_len) {\n     node_t* node = btree_malloc(sizeof(node_t));\n \n-    node->key_len = min_size(BTREE_KEY_SIZE, key_len);\n+    node->key_len = min_size(BTREE_KEY_SIZE, key_len > 0 ? key_len - 1 : 0);\n     memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n"
+  },
+  {
+   "id": "m14",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "spec_misread",
+   "semantic_change": "The value length is now capped by the key-storage limit instead of by the actual value length, so long payloads are truncated to the key capacity.",
+   "observable_effect": "Values longer than the fixed key size come back shortened to that key-size limit even though the caller supplied a larger payload.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -63,7 +63,7 @@\n     memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n-    node->value.len = value_len;\n+    node->value.len = min_size(BTREE_KEY_SIZE, value_len);\n \n     memcpy(node->value.value, value, node->value.len);\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "state_update",
+   "semantic_change": "Inserting into a non-empty tree now also overwrites the tree root with the newly inserted node, so the previous tree becomes unreachable from the public handle.",
+   "observable_effect": "After a second insert, the tree appears to contain only the newest entry and earlier entries can no longer be found through the root handle.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -183,6 +183,7 @@\n     }\n     \n     add_node(self->node, n_node);\n+    self->node = n_node;\n }\n \n value_t* find_entry(btree_t* self, void* key, size_t key_len) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "state_update",
+   "semantic_change": "Once the tree is non-empty, insertions are silently ignored instead of being linked into the existing structure.",
+   "observable_effect": "The first insert succeeds, but every later insert leaves the entry count unchanged and the new key cannot be found.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -182,7 +182,7 @@\n         return;\n     }\n     \n-    add_node(self->node, n_node);\n+    return;\n }\n \n value_t* find_entry(btree_t* self, void* key, size_t key_len) {\n"
+  },
+  {
+   "id": "m17",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "ordering",
+   "semantic_change": "Keys with larger hashes are now placed on the left side of the tree instead of the right, reversing the tree's ordering convention.",
+   "observable_effect": "Entries inserted after a larger-hash key become unreachable from normal lookup because search still walks the opposite side.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -87,12 +87,12 @@\n \n void add_node(node_t* self, node_t* n_node) {\n     if (n_node->key_hash > self->key_hash) {\n-        if (self->child_right == NULL) {\n-            self->child_right = n_node;\n+        if (self->child_left == NULL) {\n+            self->child_left = n_node;\n             return;\n         }\n \n-        add_node(self->child_right, n_node);\n+        add_node(self->child_left, n_node);\n         return;\n     }\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "ordering",
+   "semantic_change": "Updating an existing key now copies only the old value length before the recorded length is replaced, so a longer replacement value is truncated to the previous size.",
+   "observable_effect": "Re-inserting the same key with a longer payload leaves the stored payload shortened to the old length even though the reported length grows.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -98,8 +98,9 @@\n \n     if (n_node->key_hash == self->key_hash) {\n         if (memcmp(self->p_key, n_node->p_key, n_node->key_len) == 0) {\n+            size_t copy_len = min_size(self->value.len, n_node->value.len);\n+            memcpy(self->value.value, n_node->value.value, copy_len);\n             self->value.len = n_node->value.len;\n-            memcpy(self->value.value, n_node->value.value, n_node->value.len);\n \n             free_node(n_node);\n             return;\n"
+  },
+  {
+   "id": "m19",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash now weights bytes by their distance from the end of the key instead of by their position from the start.",
+   "observable_effect": "Two keys with the same bytes in different positions produce different hashes than before, changing both insertion placement and lookup results.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -43,7 +43,7 @@\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n         key_sum = key_sum % UINT32_MAX;\n-        key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n+        key_sum += (byte_key[i] * (key_len - i)) % UINT32_MAX;\n     }\n \n     return key_sum;\n"
+  },
+  {
+   "id": "m20",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "Hashing now stops at the first zero byte, treating the key like a C string instead of a counted byte sequence.",
+   "observable_effect": "Binary keys with embedded zero bytes, or keys that differ only after a zero byte, collapse onto the same hash and become hard to distinguish.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -42,6 +42,9 @@\n     uint32_t key_sum = 0;\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n+        if (byte_key[i] == 0) {\n+            break;\n+        }\n         key_sum = key_sum % UINT32_MAX;\n         key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n     }\n"
+  },
+  {
+   "id": "m21",
+   "function": "min_size",
+   "reachable_via": "min_size",
+   "fault_class": "boundary",
+   "semantic_change": "The smaller bound is now treated as one byte too large for any non-zero limit, so capped lengths are truncated by an extra byte.",
+   "observable_effect": "Any operation that relies on this helper to clamp a length at the fixed key capacity now loses the last byte of overlong keys.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -32,7 +32,7 @@\n \n size_t min_size(size_t a, size_t b) {\n     if (a < b) {\n-        return a;\n+        return a > 0 ? a - 1 : 0;\n     }\n \n     return b;\n"
+  },
+  {
+   "id": "m22",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "boundary",
+   "semantic_change": "Lookups now hash and compare a key prefix that is one byte shorter than the caller supplied whenever the key is non-empty.",
+   "observable_effect": "Non-empty keys that were inserted normally are no longer found by their full length, because the search is performed on a truncated prefix.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -190,7 +190,7 @@\n         return NULL;\n     }\n \n-    key_len = min_size(BTREE_KEY_SIZE, key_len);\n+    key_len = min_size(BTREE_KEY_SIZE, key_len > 0 ? key_len - 1 : 0);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n     \n     return find_value(self->node, key_hash, key, key_len);\n"
+  },
+  {
+   "id": "m23",
+   "function": "find_value",
+   "reachable_via": "find_value",
+   "fault_class": "return_value",
+   "semantic_change": "A matching hash is now treated as proof of identity, so the byte-wise key comparison is skipped.",
+   "observable_effect": "Different keys that collide to the same hash can return the wrong stored value instead of continuing the search for an exact byte match.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -118,9 +118,7 @@\n value_t* find_value(node_t* self, uint32_t key_hash, void* key, size_t key_len) {\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     if (self->key_hash == key_hash) {\n-        if(memcmp(self->p_key, key, key_len) == 0) {\n-            return &self->value;\n-        }\n+        return &self->value;\n     }\n \n     if (key_hash > self->key_hash) {\n"
+  },
+  {
+   "id": "m25",
+   "function": "find_value",
+   "reachable_via": "find_value",
+   "fault_class": "ordering",
+   "semantic_change": "The search now walks the opposite side of the tree for greater-versus-smaller hashes, so the traversal order no longer matches the insertion order.",
+   "observable_effect": "Entries placed in the tree become unreachable through normal lookup unless they happen to lie on the accidentally reversed path.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -124,18 +124,18 @@\n     }\n \n     if (key_hash > self->key_hash) {\n-        if (self->child_right == NULL) {\n+        if (self->child_left == NULL) {\n             return NULL;\n         }\n \n-        return find_value(self->child_right, key_hash, key, key_len);\n-    }\n-\n-    if(self->child_left == NULL) {\n+        return find_value(self->child_left, key_hash, key, key_len);\n+    }\n+\n+    if(self->child_right == NULL) {\n         return NULL;\n     }\n \n-    return find_value(self->child_left, key_hash, key, key_len);\n+    return find_value(self->child_right, key_hash, key, key_len);\n }\n \n void list_node_entries(node_t* self, entry_list_t* list) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "boundary",
+   "semantic_change": "Deleting a node that only has a left child now discards that child instead of promoting it, so the surviving subtree is lost.",
+   "observable_effect": "Removing a node with only a left child makes the whole left branch disappear from the tree and reduces the reported entry count by too much.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -217,7 +217,7 @@\n                 btree_free(root);\n                 return temp;\n             } else if (root->child_right == NULL) {\n-                node_t* temp = root->child_left;\n+                node_t* temp = root->child_right;\n                 btree_free(root);\n                 return temp;\n             }\n"
+  },
+  {
+   "id": "m27",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "stale_state",
+   "semantic_change": "When a two-child node is replaced by its in-order successor, the cached hash is left behind and no longer matches the bytes stored in the node.",
+   "observable_effect": "After deleting a node with two children, the replacement node can no longer be found by normal lookup because its contents and hash disagree.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -229,7 +229,6 @@\n             }\n \n             // Copy the inorder successor's content to this node\n-            root->key_hash = temp->key_hash;\n             memcpy(root->p_key, temp->p_key, temp->key_len);\n             root->key_len = temp->key_len;\n             memcpy(root->value.value, temp->value.value, temp->value.len);\n"
+  },
+  {
+   "id": "m28",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "control_flow",
+   "semantic_change": "The successor removal step now recurses into the left subtree instead of the subtree that actually contains the successor, so the duplicate successor remains behind.",
+   "observable_effect": "Deleting a node with two children leaves an extra copy of the successor in the tree and the entry count does not drop by one.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -236,7 +236,7 @@\n             root->value.len = temp->value.len;\n \n             // Delete the inorder successor\n-            root->child_right = delete_node(root->child_right, temp->key_hash, temp->p_key, temp->key_len);\n+            root->child_left = delete_node(root->child_left, temp->key_hash, temp->p_key, temp->key_len);\n         }\n     }\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "remove_entry",
+   "reachable_via": "remove_entry",
+   "fault_class": "boundary",
+   "semantic_change": "Removals now hash and compare a prefix that is one byte too short whenever the key is non-empty, so the delete request targets the wrong key.",
+   "observable_effect": "Trying to remove a normal inserted key leaves it in the tree, while a shorter prefix may be removed instead.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -248,7 +248,7 @@\n         return;\n     }\n \n-    key_len = min_size(BTREE_KEY_SIZE, key_len);\n+    key_len = min_size(BTREE_KEY_SIZE, key_len > 0 ? key_len - 1 : 0);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n \n     self->node = delete_node(self->node, key_hash, key, key_len);\n"
+  },
+  {
+   "id": "m30",
+   "function": "remove_entry",
+   "reachable_via": "remove_entry",
+   "fault_class": "state_update",
+   "semantic_change": "Deletion now starts from the left child of the root instead of the root itself, so keys stored at the root or in the right subtree are never removed correctly.",
+   "observable_effect": "Removing the root entry becomes a no-op, and removing from a tree whose left subtree is empty clears the whole tree instead of just one entry.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -248,10 +248,14 @@\n         return;\n     }\n \n+    if (self->node == NULL) {\n+        return;\n+    }\n+\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n \n-    self->node = delete_node(self->node, key_hash, key, key_len);\n+    self->node = delete_node(self->node->child_left, key_hash, key, key_len);\n }\n \n entry_list_t* list_entries(btree_t* self) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "list_node_entries",
+   "reachable_via": "list_node_entries",
+   "fault_class": "ordering",
+   "semantic_change": "The in-order listing now emits the current node before descending into its left subtree, so the returned sequence is no longer sorted by key.",
+   "observable_effect": "Iterating over the listed entries returns the same set of keys in a different order, with each node appearing before smaller keys from its left subtree.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -143,8 +143,6 @@\n         return;\n     }\n \n-    list_node_entries(self->child_left, list);\n-\n     if (list->len >= list->cap) {\n         return;\n     }\n@@ -161,6 +159,7 @@\n     list->entries[list->len] = *entry;\n     list->len += 1;\n \n+    list_node_entries(self->child_left, list);\n     list_node_entries(self->child_right, list);\n } \n \n"
+  },
+  {
+   "id": "m32",
+   "function": "list_node_entries",
+   "reachable_via": "list_node_entries",
+   "fault_class": "ordering",
+   "semantic_change": "The listing now walks the opposite child after emitting a node, so the traversal order flips away from ascending key order.",
+   "observable_effect": "The serialized entry list comes back in descending or otherwise reversed order instead of the original sorted order.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -161,7 +161,7 @@\n     list->entries[list->len] = *entry;\n     list->len += 1;\n \n-    list_node_entries(self->child_right, list);\n+    list_node_entries(self->child_left, list);\n } \n \n size_t get_node_count(node_t* self) {\n"
+  },
+  {
+   "id": "m33",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "state_update",
+   "semantic_change": "The exported listing now starts from the left child of the root instead of the root itself, so the root entry and everything on the right are omitted.",
+   "observable_effect": "Serializing a non-empty tree produces an entry list that is missing the root node and its right-hand side entries.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -264,7 +264,7 @@\n     list->cap = get_entry_count(self);\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n-    list_node_entries(self->node, list);\n+    list_node_entries(self->node == NULL ? NULL : self->node->child_left, list);\n     return list;\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "boundary",
+   "semantic_change": "The list capacity is now one smaller than the true entry count for any non-empty tree, so the final entry is never included in the output.",
+   "observable_effect": "Listing a tree with N entries yields only N-1 serialized entries, with the last one silently dropped.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -261,7 +261,7 @@\n \n     entry_list_t* list = btree_malloc(sizeof(entry_list_t));\n     list->len = 0;\n-    list->cap = get_entry_count(self);\n+    list->cap = get_entry_count(self) > 0 ? get_entry_count(self) - 1 : 0;\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n     list_node_entries(self->node, list);\n"
+  },
+  {
+   "id": "m35",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "state_update",
+   "semantic_change": "The current node is no longer included in the recursive count, so the routine returns only the size of the subtrees.",
+   "observable_effect": "A single-node tree reports zero entries, and every larger tree reports a count that is too small by one per node.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -169,7 +169,7 @@\n         return 0;\n     }\n \n-    return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    return get_node_count(self->child_left) + get_node_count(self->child_right);\n }\n \n void add_entry(btree_t* self,\n"
+  },
+  {
+   "id": "m36",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "state_update",
+   "semantic_change": "The count now walks only the right subtree, so every node on the left side of the tree is ignored.",
+   "observable_effect": "Trees with left branches report too few entries, while purely right-leaning trees still look correct.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -169,7 +169,7 @@\n         return 0;\n     }\n \n-    return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    return 1 + get_node_count(self->child_right);\n }\n \n void add_entry(btree_t* self,\n"
+  },
+  {
+   "id": "m37",
+   "function": "get_entry_count",
+   "reachable_via": "get_entry_count",
+   "fault_class": "boundary",
+   "semantic_change": "The reported entry count is now one higher than the actual number of nodes for every non-null tree.",
+   "observable_effect": "A tree with no entries still appears to have one when queried through the public count API, and every other count is similarly inflated.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -273,7 +273,7 @@\n         return 0;\n     }\n \n-    return get_node_count(self->node);\n+    return get_node_count(self->node) + 1;\n }\n \n void free_tree(btree_t** self) {\n"
+  },
+  {
+   "id": "m38",
+   "function": "btree_malloc",
+   "reachable_via": "btree_malloc",
+   "fault_class": "error_path",
+   "semantic_change": "Zero-length allocations are now treated as failures instead of returning a valid empty allocation handle.",
+   "observable_effect": "Code paths that allocate an empty buffer, such as building or listing an empty tree, now receive NULL where they previously got a usable allocation.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -19,6 +19,10 @@\n \n \n void* WEAK btree_malloc(size_t size) {\n+    if (size == 0) {\n+        return NULL;\n+    }\n+\n     void* ptr = malloc(size);\n     memset(ptr, 0, size);\n     return ptr;\n"
+  },
+  {
+   "id": "m39",
+   "function": "free_tree",
+   "reachable_via": "free_tree",
+   "fault_class": "state_update",
+   "semantic_change": "The tree object is freed but the caller's handle is no longer cleared, so the API leaves behind a dangling tree pointer.",
+   "observable_effect": "After freeing, the caller still sees a non-null tree handle and can accidentally reuse or free it again.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -280,7 +280,6 @@\n     free_node((*self)->node);\n \n     btree_free(*self);\n-    (*self) = NULL;\n     return;\n }\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "free_node",
+   "reachable_via": "free_node",
+   "fault_class": "ordering",
+   "semantic_change": "The node is released before its children are traversed, so recursive teardown now walks through freed memory instead of the live tree.",
+   "observable_effect": "Freeing a tree with children becomes unstable and can crash or misbehave because the recursion dereferences a node after it has already been freed.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -78,6 +78,8 @@\n     }\n \n     btree_free(self->value.value);\n+\n+    btree_free(self);\n \n     free_node(self->child_left);\n     free_node(self->child_right);\n"
+  },
+  {
+   "id": "m41",
+   "function": "min_size",
+   "reachable_via": "min_size",
+   "fault_class": "boundary",
+   "semantic_change": "When the first argument is the smaller bound, the helper now returns one less than that bound instead of the bound itself. Any truncation that should preserve the full smaller size is shortened by one byte or one element.",
+   "observable_effect": "Calls that rely on this helper to cap lengths will drop one extra unit whenever the requested size exceeds the limit, so overlong keys and values become one byte shorter than intended.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -32,7 +32,10 @@\n \n size_t min_size(size_t a, size_t b) {\n     if (a < b) {\n-        return a;\n+        if (a == 0) {\n+            return 0;\n+        }\n+        return a - 1;\n     }\n \n     return b;\n"
+  },
+  {
+   "id": "m42",
+   "function": "min_size",
+   "reachable_via": "min_size",
+   "fault_class": "boundary",
+   "semantic_change": "When the second argument is the smaller bound, the helper now returns one less than that bound instead of the bound itself. Inputs that should pass through unchanged are shortened by one unless the bound is already zero.",
+   "observable_effect": "Any call where the requested size fits under the cap is truncated by one, so short keys, short values, and exact-fit lengths are all reported one unit too small.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -35,7 +35,11 @@\n         return a;\n     }\n \n-    return b;\n+    if (b == 0) {\n+        return 0;\n+    }\n+\n+    return b - 1;\n }\n \n uint32_t WEAK calc_key_hash(void* key, size_t key_len) {\n"
+  },
+  {
+   "id": "m43",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hash stops weighting each byte by its position and instead just accumulates the raw byte values. Keys with the same byte multiset but different byte order now collide.",
+   "observable_effect": "Direct calls to the hash function return different values, and tree shape can change because different keys that used to hash apart may now collide.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -43,7 +43,7 @@\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n         key_sum = key_sum % UINT32_MAX;\n-        key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n+        key_sum += byte_key[i] % UINT32_MAX;\n     }\n \n     return key_sum;\n"
+  },
+  {
+   "id": "m44",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "state_update",
+   "semantic_change": "The hash starts from a non-zero seed instead of zero, so even the empty key no longer hashes to zero and every computed hash is offset from the intended value.",
+   "observable_effect": "A caller that hashes the same key before and after this fault gets a different result, and the hash of the empty key changes from the neutral seed to a non-zero value.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -39,7 +39,7 @@\n }\n \n uint32_t WEAK calc_key_hash(void* key, size_t key_len) {\n-    uint32_t key_sum = 0;\n+    uint32_t key_sum = 1;\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n         key_sum = key_sum % UINT32_MAX;\n"
+  },
+  {
+   "id": "m45",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "boundary",
+   "semantic_change": "The stored hash now ignores the final byte of the cached key prefix. Two keys that differ only in their last stored byte are treated as if they had the same hash.",
+   "observable_effect": "Creating a node with a key whose last byte differs from another key now produces the same hash as long as the rest of the stored prefix matches, which can change insertion order and collision handling.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -67,7 +67,7 @@\n \n     memcpy(node->value.value, value, node->value.len);\n \n-    node->key_hash = calc_key_hash(node->p_key, node->key_len);\n+    node->key_hash = calc_key_hash(node->p_key, node->key_len == 0 ? 0 : node->key_len - 1);\n \n     return node;\n }\n"
+  },
+  {
+   "id": "m46",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "spec_misread",
+   "semantic_change": "The stored payload length is capped by the key length instead of by the payload length. Values longer than the key are truncated even when there is plenty of space for them.",
+   "observable_effect": "Inserted values come back shorter than what was supplied whenever the key is shorter than the value, and the truncated length is also what later updates and listings observe.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -63,7 +63,7 @@\n     memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n-    node->value.len = value_len;\n+    node->value.len = min_size(node->key_len, value_len);\n \n     memcpy(node->value.value, value, node->value.len);\n \n"
+  },
+  {
+   "id": "m47",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "control_flow",
+   "semantic_change": "Non-empty trees no longer route insertions through the normal ordering logic. New entries are forced into the left subtree of the root, regardless of their hash.",
+   "observable_effect": "After a few inserts, lookups and listings stop matching the intended hash order because every new element is piled into the root's left branch instead of being placed according to key hash.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -182,7 +182,12 @@\n         return;\n     }\n     \n-    add_node(self->node, n_node);\n+    if (self->node->child_left == NULL) {\n+        self->node->child_left = n_node;\n+        return;\n+    }\n+\n+    add_node(self->node->child_left, n_node);\n }\n \n value_t* find_entry(btree_t* self, void* key, size_t key_len) {\n"
+  },
+  {
+   "id": "m48",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "state_update",
+   "semantic_change": "Once the tree is non-empty, insertions are attached only through the root's right branch instead of being placed by the tree's normal comparison logic.",
+   "observable_effect": "Entries that should sit to the left of the root end up on the right side, so the tree's shape and traversal order differ from the intended ordering for the same set of keys.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -182,7 +182,12 @@\n         return;\n     }\n     \n-    add_node(self->node, n_node);\n+    if (self->node->child_right == NULL) {\n+        self->node->child_right = n_node;\n+        return;\n+    }\n+\n+    add_node(self->node->child_right, n_node);\n }\n \n value_t* find_entry(btree_t* self, void* key, size_t key_len) {\n"
+  },
+  {
+   "id": "m49",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "condition",
+   "semantic_change": "Duplicate detection now compares only the shorter of the two stored key lengths. Distinct keys that share a common prefix can be mistaken for the same entry and overwritten in place.",
+   "observable_effect": "Inserting a longer key that shares a prefix with an existing shorter key can replace the shorter entry instead of becoming a separate node.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -97,7 +97,7 @@\n     }\n \n     if (n_node->key_hash == self->key_hash) {\n-        if (memcmp(self->p_key, n_node->p_key, n_node->key_len) == 0) {\n+        if (memcmp(self->p_key, n_node->p_key, min_size(self->key_len, n_node->key_len)) == 0) {\n             self->value.len = n_node->value.len;\n             memcpy(self->value.value, n_node->value.value, n_node->value.len);\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "state_update",
+   "semantic_change": "An exact duplicate key is no longer updated in place. Instead, the new node is kept as another node in the left subtree, so duplicate inserts accumulate separate entries.",
+   "observable_effect": "Re-inserting the same key no longer overwrites the old value; the tree grows an extra node and later traversals or counts show more entries than expected.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -98,10 +98,12 @@\n \n     if (n_node->key_hash == self->key_hash) {\n         if (memcmp(self->p_key, n_node->p_key, n_node->key_len) == 0) {\n-            self->value.len = n_node->value.len;\n-            memcpy(self->value.value, n_node->value.value, n_node->value.len);\n-\n-            free_node(n_node);\n+            if (self->child_left == NULL) {\n+                self->child_left = n_node;\n+                return;\n+            }\n+\n+            add_node(self->child_left, n_node);\n             return;\n         }\n     }\n"
+  },
+  {
+   "id": "m51",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero-length keys are now treated as invalid lookups. Even if an empty key was inserted, the search refuses to look it up and returns no result.",
+   "observable_effect": "Looking up an empty key always fails, while the same key could be stored and listed elsewhere in the API.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -186,7 +186,7 @@\n }\n \n value_t* find_entry(btree_t* self, void* key, size_t key_len) {\n-    if(self->node == NULL) {\n+    if(self->node == NULL || key_len == 0) {\n         return NULL;\n     }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "boundary",
+   "semantic_change": "The lookup only compares as many key bytes as the current root stores, rather than as many as the caller supplied after truncation. Long lookups can therefore match on a too-short prefix.",
+   "observable_effect": "Searching for a longer key can return the value for a different key that shares the root's shorter prefix, or fail to distinguish two distinct keys that only diverge after that prefix.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -193,7 +193,7 @@\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n     \n-    return find_value(self->node, key_hash, key, key_len);\n+    return find_value(self->node, key_hash, key, min_size(self->node->key_len, key_len));\n }\n \n node_t* delete_node(node_t* root, uint32_t key_hash, void* key, size_t key_len) {\n"
+  },
+  {
+   "id": "m53",
+   "function": "find_value",
+   "reachable_via": "find_value",
+   "fault_class": "edge_case",
+   "semantic_change": "When hashes collide but the stored bytes do not match, the search assumes the matching entry must be in the right subtree. Colliding entries placed elsewhere are no longer discovered.",
+   "observable_effect": "A key that collides on hash with an existing node but was inserted on the opposite side of the tree now fails lookup even though it is present.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -121,6 +121,12 @@\n         if(memcmp(self->p_key, key, key_len) == 0) {\n             return &self->value;\n         }\n+\n+        if (self->child_right == NULL) {\n+            return NULL;\n+        }\n+\n+        return find_value(self->child_right, key_hash, key, key_len);\n     }\n \n     if (key_hash > self->key_hash) {\n"
+  },
+  {
+   "id": "m54",
+   "function": "find_value",
+   "reachable_via": "find_value",
+   "fault_class": "control_flow",
+   "semantic_change": "If the right branch is missing, the search now falls back to the left branch instead of reporting a miss. A lookup can therefore wander into the wrong half of the tree.",
+   "observable_effect": "Queries that should fail can incorrectly succeed by finding an unrelated smaller-hash node in the left subtree.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -125,7 +125,7 @@\n \n     if (key_hash > self->key_hash) {\n         if (self->child_right == NULL) {\n-            return NULL;\n+            return find_value(self->child_left, key_hash, key, key_len);\n         }\n \n         return find_value(self->child_right, key_hash, key, key_len);\n"
+  },
+  {
+   "id": "m55",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "control_flow",
+   "semantic_change": "A node with two children is repaired using its in-order predecessor from the left subtree instead of its successor from the right subtree. The tree remains valid only under a different ordering convention.",
+   "observable_effect": "Deleting a node with two children now leaves a different replacement key behind, so in-order traversal and subsequent searches return the predecessor rather than the successor.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -223,20 +223,20 @@\n             }\n \n             // Node with two children\n-            node_t* temp = root->child_right;\n-            while (temp && temp->child_left != NULL) {\n-                temp = temp->child_left;\n+            node_t* temp = root->child_left;\n+            while (temp && temp->child_right != NULL) {\n+                temp = temp->child_right;\n             }\n \n-            // Copy the inorder successor's content to this node\n+            // Copy the inorder predecessor's content to this node\n             root->key_hash = temp->key_hash;\n             memcpy(root->p_key, temp->p_key, temp->key_len);\n             root->key_len = temp->key_len;\n             memcpy(root->value.value, temp->value.value, temp->value.len);\n             root->value.len = temp->value.len;\n \n-            // Delete the inorder successor\n-            root->child_right = delete_node(root->child_right, temp->key_hash, temp->p_key, temp->key_len);\n+            // Delete the inorder predecessor\n+            root->child_left = delete_node(root->child_left, temp->key_hash, temp->p_key, temp->key_len);\n         }\n     }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "boundary",
+   "semantic_change": "When the node to delete has only a right child, the child is now discarded instead of being promoted into the deleted node's place.",
+   "observable_effect": "Removing a node with only one right child causes the surviving subtree to disappear, so later counts and lookups lose entries that should have remained.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -215,7 +215,7 @@\n             if (root->child_left == NULL) {\n                 node_t* temp = root->child_right;\n                 btree_free(root);\n-                return temp;\n+                return NULL;\n             } else if (root->child_right == NULL) {\n                 node_t* temp = root->child_left;\n                 btree_free(root);\n"
+  },
+  {
+   "id": "m57",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "stale_state",
+   "semantic_change": "After replacing a deleted node with its successor, the stored key length is left unchanged. The bytes and hash come from the successor, but the remembered length still belongs to the old key.",
+   "observable_effect": "Two-child deletion can leave a node whose visible key bytes and length no longer agree, which affects later lookups, listings, and any operation that relies on the stored length.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -231,7 +231,6 @@\n             // Copy the inorder successor's content to this node\n             root->key_hash = temp->key_hash;\n             memcpy(root->p_key, temp->p_key, temp->key_len);\n-            root->key_len = temp->key_len;\n             memcpy(root->value.value, temp->value.value, temp->value.len);\n             root->value.len = temp->value.len;\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "delete_node",
+   "reachable_via": "delete_node",
+   "fault_class": "memory_bound",
+   "semantic_change": "The replacement value is copied using the old value length as a cap rather than the successor's length. Longer successor values are truncated to whatever length the deleted node happened to have before.",
+   "observable_effect": "Deleting a node with two children can silently shorten the replacement payload, so the value read back afterward no longer matches the successor's full contents.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -232,8 +232,8 @@\n             root->key_hash = temp->key_hash;\n             memcpy(root->p_key, temp->p_key, temp->key_len);\n             root->key_len = temp->key_len;\n-            memcpy(root->value.value, temp->value.value, temp->value.len);\n-            root->value.len = temp->value.len;\n+            memcpy(root->value.value, temp->value.value, min_size(root->value.len, temp->value.len));\n+            root->value.len = min_size(root->value.len, temp->value.len);\n \n             // Delete the inorder successor\n             root->child_right = delete_node(root->child_right, temp->key_hash, temp->p_key, temp->key_len);\n"
+  },
+  {
+   "id": "m59",
+   "function": "remove_entry",
+   "reachable_via": "remove_entry",
+   "fault_class": "state_update",
+   "semantic_change": "Deletion now starts from the root's right child instead of from the tree root. Keys stored at the root or anywhere in the left subtree are no longer reachable by removal.",
+   "observable_effect": "Removing a key that lives at the root or on the left side fails, while some right-subtree removals still appear to work.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -251,7 +251,7 @@\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n \n-    self->node = delete_node(self->node, key_hash, key, key_len);\n+    self->node = delete_node(self->node->child_right, key_hash, key, key_len);\n }\n \n entry_list_t* list_entries(btree_t* self) {\n"
+  },
+  {
+   "id": "m61",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "arithmetic",
+   "semantic_change": "Every non-null node now contributes two to the count instead of one. The total size of any non-empty tree is inflated by the number of nodes it contains.",
+   "observable_effect": "The reported node count is too large for every non-empty tree, and a one-node tree reports two instead of one.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -169,7 +169,7 @@\n         return 0;\n     }\n \n-    return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    return 2 + get_node_count(self->child_left) + get_node_count(self->child_right);\n }\n \n void add_entry(btree_t* self,\n"
+  },
+  {
+   "id": "m62",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "edge_case",
+   "semantic_change": "Nodes whose stored key length is zero are no longer counted as real entries. They contribute only their children, as if an empty key were a placeholder rather than a stored node.",
+   "observable_effect": "Trees containing zero-length keys underreport their size, while trees with ordinary keys still count correctly.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -167,6 +167,10 @@\n size_t get_node_count(node_t* self) {\n     if (self == NULL) {\n         return 0;\n+    }\n+\n+    if (self->key_len == 0) {\n+        return get_node_count(self->child_left) + get_node_count(self->child_right);\n     }\n \n     return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n"
+  },
+  {
+   "id": "m63",
+   "function": "get_entry_count",
+   "reachable_via": "get_entry_count",
+   "fault_class": "state_update",
+   "semantic_change": "An empty tree now reports one entry instead of zero. The count only becomes accurate once the tree contains at least one node.",
+   "observable_effect": "A freshly created tree reports a non-zero entry count even before anything is inserted.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -273,6 +273,10 @@\n         return 0;\n     }\n \n+    if (self->node == NULL) {\n+        return 1;\n+    }\n+\n     return get_node_count(self->node);\n }\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "get_entry_count",
+   "reachable_via": "get_entry_count",
+   "fault_class": "arithmetic",
+   "semantic_change": "Non-empty trees now underreport by one because the root entry is subtracted from the total. Empty trees still report zero.",
+   "observable_effect": "A tree with one stored entry reports zero, and larger trees always report one fewer entry than they really contain.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -273,7 +273,7 @@\n         return 0;\n     }\n \n-    return get_node_count(self->node);\n+    return get_node_count(self->node) - (self->node == NULL ? 0 : 1);\n }\n \n void free_tree(btree_t** self) {\n"
+  },
+  {
+   "id": "m65",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "invariant",
+   "semantic_change": "The exported list starts out marked as already full, so the traversal stops immediately and writes nothing. The returned list claims to contain as many items as its capacity but actually holds none.",
+   "observable_effect": "Listing a non-empty tree yields a list whose length is already at capacity and whose entries were never populated.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -260,8 +260,8 @@\n     }\n \n     entry_list_t* list = btree_malloc(sizeof(entry_list_t));\n-    list->len = 0;\n     list->cap = get_entry_count(self);\n+    list->len = list->cap;\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n     list_node_entries(self->node, list);\n"
+  },
+  {
+   "id": "m66",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "state_update",
+   "semantic_change": "The returned list now advertises zero capacity regardless of how many entries exist. The traversal never appends anything because it sees a permanently full zero-capacity output list.",
+   "observable_effect": "Every call to list entries yields an empty result even when the tree contains data, because the fill routine believes there is no room.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -261,7 +261,7 @@\n \n     entry_list_t* list = btree_malloc(sizeof(entry_list_t));\n     list->len = 0;\n-    list->cap = get_entry_count(self);\n+    list->cap = 0;\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n     list_node_entries(self->node, list);\n"
+  },
+  {
+   "id": "m67",
+   "function": "list_node_entries",
+   "reachable_via": "list_node_entries",
+   "fault_class": "boundary",
+   "semantic_change": "The traversal stops one slot too early. The last available output position is treated as unusable, so the final node in an exactly-sized tree is skipped.",
+   "observable_effect": "When the output list is sized to the exact number of tree entries, the final entry never appears in the returned list.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -145,7 +145,7 @@\n \n     list_node_entries(self->child_left, list);\n \n-    if (list->len >= list->cap) {\n+    if (list->len + 1 >= list->cap) {\n         return;\n     }\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "list_node_entries",
+   "reachable_via": "list_node_entries",
+   "fault_class": "memory_bound",
+   "semantic_change": "Every listed key is shortened by one byte before it is copied into the output entry. Full keys are never emitted, even though the backing tree stores them.",
+   "observable_effect": "The keys in the returned listing come back one byte shorter than the nodes that were inserted, so consumers see truncated key data.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -151,8 +151,8 @@\n \n     entry_t* entry = btree_malloc(sizeof(entry_t));\n     entry->key.key = btree_malloc(self->key_len);\n-    entry->key.len = self->key_len;\n-    memcpy(entry->key.key, self->p_key, self->key_len);\n+    entry->key.len = self->key_len ? self->key_len - 1 : 0;\n+    memcpy(entry->key.key, self->p_key, entry->key.len);\n \n     entry->value.value = btree_malloc(self->value.len);\n     entry->value.len = self->value.len;\n"
+  },
+  {
+   "id": "m69",
+   "function": "list_node_entries",
+   "reachable_via": "list_node_entries",
+   "fault_class": "memory_bound",
+   "semantic_change": "Every listed value is shortened by one byte before it is copied into the output entry. The tree still holds the full payload, but the listing exposes only a prefix.",
+   "observable_effect": "Iterating over entries returns values that are one byte shorter than the stored ones, so serialized output and round-trips lose the final byte.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -155,8 +155,8 @@\n     memcpy(entry->key.key, self->p_key, self->key_len);\n \n     entry->value.value = btree_malloc(self->value.len);\n-    entry->value.len = self->value.len;\n-    memcpy(entry->value.value, self->value.value, self->value.len);\n+    entry->value.len = self->value.len ? self->value.len - 1 : 0;\n+    memcpy(entry->value.value, self->value.value, entry->value.len);\n \n     list->entries[list->len] = *entry;\n     list->len += 1;\n"
+  },
+  {
+   "id": "m70",
+   "function": "list_node_entries",
+   "reachable_via": "list_node_entries",
+   "fault_class": "state_update",
+   "semantic_change": "The insertion index is advanced before the entry is written, so the first slot is left empty and every stored listing item lands one position later than intended.",
+   "observable_effect": "The returned list reports a length that does not match the populated slots: the first entry is missing, later entries are shifted, and the final write can run past the end when the list is full.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -158,8 +158,8 @@\n     entry->value.len = self->value.len;\n     memcpy(entry->value.value, self->value.value, self->value.len);\n \n+    list->len += 1;\n     list->entries[list->len] = *entry;\n-    list->len += 1;\n \n     list_node_entries(self->child_right, list);\n } \n"
+  },
+  {
+   "id": "m71",
+   "function": "min_size",
+   "reachable_via": "min_size",
+   "fault_class": "boundary",
+   "semantic_change": "The smaller-bound helper now treats equal bounds as if no bytes or elements were allowed, instead of preserving the exact bound. Any call where both limits are the same collapses to zero.",
+   "observable_effect": "Exact-size keys, values, or other bounded inputs are truncated to length 0 instead of being accepted at their full size.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -31,6 +31,10 @@\n }\n \n size_t min_size(size_t a, size_t b) {\n+    if (a == b) {\n+        return 0;\n+    }\n+\n     if (a < b) {\n         return a;\n     }\n"
+  },
+  {
+   "id": "m72",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The checksum now combines each weighted byte with bitwise XOR instead of arithmetic accumulation, so byte interactions are no longer additive.",
+   "observable_effect": "Keys that previously produced distinct hashes can collide or separate differently, changing insertion order, lookups, and deletions that rely on the hash.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -43,7 +43,7 @@\n     uint8_t* byte_key = (uint8_t*) key;\n     for (size_t i=0; i<key_len; i++) {\n         key_sum = key_sum % UINT32_MAX;\n-        key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n+        key_sum ^= (byte_key[i] * (i + 1)) % UINT32_MAX;\n     }\n \n     return key_sum;\n"
+  },
+  {
+   "id": "m73",
+   "function": "calc_key_hash",
+   "reachable_via": "calc_key_hash",
+   "fault_class": "boundary",
+   "semantic_change": "The hash now processes only the first half of the supplied key bytes, so the latter half no longer contributes to identity.",
+   "observable_effect": "Two keys that differ only in their second half produce the same hash and can be routed to the same tree position.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -41,7 +41,7 @@\n uint32_t WEAK calc_key_hash(void* key, size_t key_len) {\n     uint32_t key_sum = 0;\n     uint8_t* byte_key = (uint8_t*) key;\n-    for (size_t i=0; i<key_len; i++) {\n+    for (size_t i=0; i<key_len / 2; i++) {\n         key_sum = key_sum % UINT32_MAX;\n         key_sum += (byte_key[i] * (i + 1)) % UINT32_MAX;\n     }\n"
+  },
+  {
+   "id": "m74",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stored key prefix is additionally limited by the payload length, so a short value can shorten the remembered key even when the key itself is longer and still valid.",
+   "observable_effect": "Inserting a long key with a shorter payload stores only part of the key, which can later make lookups and listings disagree with what was inserted.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -59,7 +59,7 @@\n node_t* new_node(void* key, size_t key_len, void* value, size_t value_len) {\n     node_t* node = btree_malloc(sizeof(node_t));\n \n-    node->key_len = min_size(BTREE_KEY_SIZE, key_len);\n+    node->key_len = min_size(BTREE_KEY_SIZE, min_size(key_len, value_len));\n     memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n"
+  },
+  {
+   "id": "m75",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "ordering",
+   "semantic_change": "The node hash is computed before the supplied key bytes are copied into the node, so the hash is taken from the zeroed buffer instead of from the caller's key.",
+   "observable_effect": "Inserted entries all hash as if they had an empty key, causing collisions, misplacement in the tree, and failed lookups for real keys.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -60,14 +60,13 @@\n     node_t* node = btree_malloc(sizeof(node_t));\n \n     node->key_len = min_size(BTREE_KEY_SIZE, key_len);\n+    node->key_hash = calc_key_hash(node->p_key, node->key_len);\n     memcpy(node->p_key, key, node->key_len);\n \n     node->value.value = btree_malloc(value_len);\n     node->value.len = value_len;\n \n     memcpy(node->value.value, value, node->value.len);\n-\n-    node->key_hash = calc_key_hash(node->p_key, node->key_len);\n \n     return node;\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "new_node",
+   "reachable_via": "new_node",
+   "fault_class": "boundary",
+   "semantic_change": "The stored hash ignores the final stored key byte whenever the key length is odd, as if the key were rounded down to an even boundary.",
+   "observable_effect": "Odd-length keys that differ only in their last byte now hash to the same value and can be treated as the same branch in the tree.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -67,7 +67,7 @@\n \n     memcpy(node->value.value, value, node->value.len);\n \n-    node->key_hash = calc_key_hash(node->p_key, node->key_len);\n+    node->key_hash = calc_key_hash(node->p_key, node->key_len - (node->key_len % 2));\n \n     return node;\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "condition",
+   "semantic_change": "Duplicate detection compares against only the existing node's stored prefix length instead of the incoming key's recorded length, so prefix matches are mistaken for exact matches.",
+   "observable_effect": "Inserting a different key that shares the current node's prefix can overwrite the current entry in place rather than becoming a separate entry.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -97,7 +97,7 @@\n     }\n \n     if (n_node->key_hash == self->key_hash) {\n-        if (memcmp(self->p_key, n_node->p_key, n_node->key_len) == 0) {\n+        if (memcmp(self->p_key, n_node->p_key, self->key_len) == 0) {\n             self->value.len = n_node->value.len;\n             memcpy(self->value.value, n_node->value.value, n_node->value.len);\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "state_update",
+   "semantic_change": "A matching key now replaces the existing value only when the new payload is at least as long as the old one; shorter replacements are silently ignored.",
+   "observable_effect": "Re-inserting the same key with a shorter value leaves the old value visible to later lookups.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -98,8 +98,10 @@\n \n     if (n_node->key_hash == self->key_hash) {\n         if (memcmp(self->p_key, n_node->p_key, n_node->key_len) == 0) {\n-            self->value.len = n_node->value.len;\n-            memcpy(self->value.value, n_node->value.value, n_node->value.len);\n+            if (n_node->value.len >= self->value.len) {\n+                self->value.len = n_node->value.len;\n+                memcpy(self->value.value, n_node->value.value, n_node->value.len);\n+            }\n \n             free_node(n_node);\n             return;\n"
+  },
+  {
+   "id": "m79",
+   "function": "add_node",
+   "reachable_via": "add_node",
+   "fault_class": "ordering",
+   "semantic_change": "Once the right branch is already occupied, larger-hash inserts are sent into the left branch instead of continuing on the right side.",
+   "observable_effect": "After some inserts have built up the right side, later larger-hash entries appear on the wrong side of the tree and the stored ordering no longer matches the hash order.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -92,7 +92,12 @@\n             return;\n         }\n \n-        add_node(self->child_right, n_node);\n+        if (self->child_left == NULL) {\n+            self->child_left = n_node;\n+            return;\n+        }\n+\n+        add_node(self->child_left, n_node);\n         return;\n     }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "boundary",
+   "semantic_change": "Lookups whose requested length reaches the storage limit are rejected before the tree is searched, instead of being accepted at full stored size.",
+   "observable_effect": "A key whose length is exactly at the supported maximum can be inserted but later cannot be found.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -187,6 +187,10 @@\n \n value_t* find_entry(btree_t* self, void* key, size_t key_len) {\n     if(self->node == NULL) {\n+        return NULL;\n+    }\n+\n+    if (key_len >= BTREE_KEY_SIZE) {\n         return NULL;\n     }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "find_value",
+   "reachable_via": "find_entry",
+   "fault_class": "boundary",
+   "semantic_change": "On a hash match, equality is decided using only the shorter of the stored and requested prefixes, so a prefix match is treated as a full key match.",
+   "observable_effect": "Different keys that share the same leading bytes can be returned as the same entry whenever their hashes collide.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -118,7 +118,7 @@\n value_t* find_value(node_t* self, uint32_t key_hash, void* key, size_t key_len) {\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     if (self->key_hash == key_hash) {\n-        if(memcmp(self->p_key, key, key_len) == 0) {\n+        if(memcmp(self->p_key, key, min_size(self->key_len, key_len)) == 0) {\n             return &self->value;\n         }\n     }\n"
+  },
+  {
+   "id": "m82",
+   "function": "find_value",
+   "reachable_via": "find_entry",
+   "fault_class": "return_value",
+   "semantic_change": "On a hash hit, only the first byte is checked before reporting a match.",
+   "observable_effect": "Colliding entries that share the first byte can be returned as the wrong value even though the rest of the key differs.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -118,7 +118,7 @@\n value_t* find_value(node_t* self, uint32_t key_hash, void* key, size_t key_len) {\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     if (self->key_hash == key_hash) {\n-        if(memcmp(self->p_key, key, key_len) == 0) {\n+        if(memcmp(self->p_key, key, min_size(1, key_len)) == 0) {\n             return &self->value;\n         }\n     }\n"
+  },
+  {
+   "id": "m83",
+   "function": "delete_node",
+   "reachable_via": "remove_entry",
+   "fault_class": "control_flow",
+   "semantic_change": "A two-child deletion copies the successor into the current node but never removes the successor from the tree.",
+   "observable_effect": "Deleting one entry leaves the successor duplicated in the right subtree, so the count does not drop by one and the entry may still be encountered later.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -236,7 +236,6 @@\n             root->value.len = temp->value.len;\n \n             // Delete the inorder successor\n-            root->child_right = delete_node(root->child_right, temp->key_hash, temp->p_key, temp->key_len);\n         }\n     }\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "delete_node",
+   "reachable_via": "remove_entry",
+   "fault_class": "control_flow",
+   "semantic_change": "The replacement node is taken from the immediate right child instead of from the leftmost node in the right subtree.",
+   "observable_effect": "Deleting a node with a deeper right subtree replaces it with the wrong successor, so the tree's sorted order and future lookups can change.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -224,9 +224,6 @@\n \n             // Node with two children\n             node_t* temp = root->child_right;\n-            while (temp && temp->child_left != NULL) {\n-                temp = temp->child_left;\n-            }\n \n             // Copy the inorder successor's content to this node\n             root->key_hash = temp->key_hash;\n"
+  },
+  {
+   "id": "m85",
+   "function": "delete_node",
+   "reachable_via": "remove_entry",
+   "fault_class": "memory_bound",
+   "semantic_change": "When replacing a deleted node with its successor, the key copy uses the deleted node's old key length instead of the successor's key length.",
+   "observable_effect": "If the successor key is longer than the deleted key, only a prefix is preserved and the replacement entry no longer matches its own full key.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -230,7 +230,7 @@\n \n             // Copy the inorder successor's content to this node\n             root->key_hash = temp->key_hash;\n-            memcpy(root->p_key, temp->p_key, temp->key_len);\n+            memcpy(root->p_key, temp->p_key, root->key_len);\n             root->key_len = temp->key_len;\n             memcpy(root->value.value, temp->value.value, temp->value.len);\n             root->value.len = temp->value.len;\n"
+  },
+  {
+   "id": "m86",
+   "function": "remove_entry",
+   "reachable_via": "remove_entry",
+   "fault_class": "boundary",
+   "semantic_change": "Deletion requests at the maximum supported key length are rejected before the tree is searched.",
+   "observable_effect": "An entry whose key length is exactly at the storage limit can be inserted but not removed through the public API.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -248,6 +248,10 @@\n         return;\n     }\n \n+    if (key_len >= BTREE_KEY_SIZE) {\n+        return;\n+    }\n+\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "remove_entry",
+   "reachable_via": "remove_entry",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty-key deletion is treated as a no-op, even when an empty key is actually present in the tree.",
+   "observable_effect": "Removing an inserted zero-length key fails and leaves the entry behind.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -248,6 +248,10 @@\n         return;\n     }\n \n+    if (key_len == 0) {\n+        return;\n+    }\n+\n     key_len = min_size(BTREE_KEY_SIZE, key_len);\n     uint32_t key_hash = calc_key_hash(key, key_len);\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "spec_misread",
+   "semantic_change": "Leaf nodes are no longer counted as real entries; only nodes that have at least one child contribute to the total.",
+   "observable_effect": "A tree made of single entries or mostly leaves reports too few stored items.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -166,6 +166,10 @@\n \n size_t get_node_count(node_t* self) {\n     if (self == NULL) {\n+        return 0;\n+    }\n+\n+    if (self->child_left == NULL && self->child_right == NULL) {\n         return 0;\n     }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "condition",
+   "semantic_change": "Only nodes with exactly one child contribute to the total; leaves and fully branched nodes are excluded.",
+   "observable_effect": "The reported node count becomes wildly wrong whenever the tree contains leaves or perfectly balanced nodes.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -169,7 +169,11 @@\n         return 0;\n     }\n \n-    return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    if ((self->child_left == NULL) != (self->child_right == NULL)) {\n+        return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    }\n+\n+    return get_node_count(self->child_left) + get_node_count(self->child_right);\n }\n \n void add_entry(btree_t* self,\n"
+  },
+  {
+   "id": "m90",
+   "function": "get_node_count",
+   "reachable_via": "get_node_count",
+   "fault_class": "state_update",
+   "semantic_change": "The recursive count no longer includes the right subtree at all.",
+   "observable_effect": "Any entry reachable only through right-hand links is omitted from the count returned to callers.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -169,7 +169,7 @@\n         return 0;\n     }\n \n-    return 1 + get_node_count(self->child_left) + get_node_count(self->child_right);\n+    return 1 + get_node_count(self->child_left);\n }\n \n void add_entry(btree_t* self,\n"
+  },
+  {
+   "id": "m91",
+   "function": "get_entry_count",
+   "reachable_via": "get_entry_count",
+   "fault_class": "state_update",
+   "semantic_change": "The public entry count is computed from the root's left subtree only, instead of from the whole tree.",
+   "observable_effect": "The root entry and every right-side entry disappear from the reported count.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -273,7 +273,7 @@\n         return 0;\n     }\n \n-    return get_node_count(self->node);\n+    return self->node == NULL ? 0 : get_node_count(self->node->child_left);\n }\n \n void free_tree(btree_t** self) {\n"
+  },
+  {
+   "id": "m92",
+   "function": "get_entry_count",
+   "reachable_via": "get_entry_count",
+   "fault_class": "state_update",
+   "semantic_change": "The public entry count is computed from the root's right subtree only, instead of from the whole tree.",
+   "observable_effect": "The root entry and every left-side entry disappear from the reported count.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -273,7 +273,7 @@\n         return 0;\n     }\n \n-    return get_node_count(self->node);\n+    return self->node == NULL ? 0 : get_node_count(self->node->child_right);\n }\n \n void free_tree(btree_t** self) {\n"
+  },
+  {
+   "id": "m93",
+   "function": "list_node_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "state_update",
+   "semantic_change": "Each exported entry writes the node's value into the key field and the key into the value field.",
+   "observable_effect": "A caller that lists entries sees every key and payload exchanged in the returned list.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -150,13 +150,13 @@\n     }\n \n     entry_t* entry = btree_malloc(sizeof(entry_t));\n-    entry->key.key = btree_malloc(self->key_len);\n-    entry->key.len = self->key_len;\n-    memcpy(entry->key.key, self->p_key, self->key_len);\n-\n-    entry->value.value = btree_malloc(self->value.len);\n-    entry->value.len = self->value.len;\n-    memcpy(entry->value.value, self->value.value, self->value.len);\n+    entry->key.key = btree_malloc(self->value.len);\n+    entry->key.len = self->value.len;\n+    memcpy(entry->key.key, self->value.value, self->value.len);\n+\n+    entry->value.value = btree_malloc(self->key_len);\n+    entry->value.len = self->key_len;\n+    memcpy(entry->value.value, self->p_key, self->key_len);\n \n     list->entries[list->len] = *entry;\n     list->len += 1;\n"
+  },
+  {
+   "id": "m94",
+   "function": "list_node_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "ordering",
+   "semantic_change": "The traversal still visits nodes in sorted order, but each discovered entry is written from the back of the output array toward the front.",
+   "observable_effect": "The returned list comes back reversed even though the tree walk itself is still in-order.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -158,7 +158,7 @@\n     entry->value.len = self->value.len;\n     memcpy(entry->value.value, self->value.value, self->value.len);\n \n-    list->entries[list->len] = *entry;\n+    list->entries[list->cap - list->len - 1] = *entry;\n     list->len += 1;\n \n     list_node_entries(self->child_right, list);\n"
+  },
+  {
+   "id": "m95",
+   "function": "list_node_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "edge_case",
+   "semantic_change": "Entries whose stored key length is zero are skipped during serialization.",
+   "observable_effect": "A real empty-key entry disappears from the exported list even though it is still present in the tree.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -144,6 +144,11 @@\n     }\n \n     list_node_entries(self->child_left, list);\n+\n+    if (self->key_len == 0) {\n+        list_node_entries(self->child_right, list);\n+        return;\n+    }\n \n     if (list->len >= list->cap) {\n         return;\n"
+  },
+  {
+   "id": "m96",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "state_update",
+   "semantic_change": "Exporting the whole tree begins at the root's right child instead of at the root.",
+   "observable_effect": "The root entry and every left-side entry are omitted from the returned listing.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -264,7 +264,7 @@\n     list->cap = get_entry_count(self);\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n-    list_node_entries(self->node, list);\n+    list_node_entries(self->node == NULL ? NULL : self->node->child_right, list);\n     return list;\n }\n \n"
+  },
+  {
+   "id": "m97",
+   "function": "list_entries",
+   "reachable_via": "list_entries",
+   "fault_class": "boundary",
+   "semantic_change": "The output buffer is sized using only the left subtree's size instead of the whole tree's size.",
+   "observable_effect": "Once the left side has been serialized, right-side entries are cut off early because the list is considered full.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -261,7 +261,7 @@\n \n     entry_list_t* list = btree_malloc(sizeof(entry_list_t));\n     list->len = 0;\n-    list->cap = get_entry_count(self);\n+    list->cap = self->node == NULL ? 0 : get_node_count(self->node->child_left);\n     list->entries = btree_malloc(sizeof(entry_t) * list->cap);\n \n     list_node_entries(self->node, list);\n"
+  },
+  {
+   "id": "m98",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "condition",
+   "semantic_change": "Once the tree is non-empty, any new entry whose hash is smaller than the root's hash is discarded instead of being inserted.",
+   "observable_effect": "Keys that belong on the left side of the tree simply never appear after insertion.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -179,6 +179,10 @@\n     node_t* n_node = new_node(key, key_len, value, value_len);\n     if (self->node == NULL) {\n         self->node = n_node;\n+        return;\n+    }\n+\n+    if (n_node->key_hash < self->node->key_hash) {\n         return;\n     }\n     \n"
+  },
+  {
+   "id": "m99",
+   "function": "add_entry",
+   "reachable_via": "add_entry",
+   "fault_class": "condition",
+   "semantic_change": "Once the tree is non-empty, any new entry whose hash is greater than or equal to the root's hash is discarded instead of being inserted.",
+   "observable_effect": "Entries that should go to the right side, and exact-hash duplicates that should update in place, disappear from the tree.",
+   "diff": "--- a/src/btree.c\n+++ b/src/btree.c\n@@ -179,6 +179,10 @@\n     node_t* n_node = new_node(key, key_len, value, value_len);\n     if (self->node == NULL) {\n         self->node = n_node;\n+        return;\n+    }\n+\n+    if (n_node->key_hash >= self->node->key_hash) {\n         return;\n     }\n     \n"
+  }
+ ]
+}

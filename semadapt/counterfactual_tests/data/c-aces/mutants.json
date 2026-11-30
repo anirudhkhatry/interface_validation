@@ -1,0 +1,934 @@
+{
+ "project": "c-aces",
+ "baseline": "c_aces",
+ "cbench": "c-aces",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "poly_fit",
+   "reachable_via": "fit",
+   "fault_class": "invariant",
+   "semantic_change": "The normalisation routine that trims a polynomial down to its true degree now only shifts the surviving coefficients into place; it no longer reduces each surviving coefficient modulo the channel modulus. Previously this routine was the single place where the coefficients of a freshly built polynomial were brought back into the range [0, mod). The difference is visible whenever any coefficient of the polynomial being normalised is at or above the modulus \u2014 most importantly after a polynomial multiplication, whose accumulation loop adds several already-reduced products together without reducing the running sum, and therefore relies on the normalisation step to do the final reduction.",
+   "observable_effect": "Normalising (and hence multiplying) polynomials yields coefficients that can be greater than or equal to the modulus instead of properly reduced residues; the leading-zero trimming and the resulting length are unchanged. Downstream, encryption/decryption values computed from products differ from the reference.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -67,7 +67,7 @@\n   uint64_t degree = poly_degree(poly);\n   uint64_t idx = poly->size - 1 - degree;\n   for (size_t i = 0; i + idx < poly->size; ++i)\n-    poly->coeffs[i] = poly->coeffs[i + idx] % mod;\n+    poly->coeffs[i] = poly->coeffs[i + idx];\n \n   poly->size -= idx;\n   return 0;\n"
+  },
+  {
+   "id": "m02",
+   "function": "set_aces",
+   "reachable_via": "set_aces",
+   "fault_class": "alloc_size",
+   "semantic_change": "The size requirement computed for the caller-supplied arena omits the storage for the final private-key polynomial f1 (dim coefficients). The arena is still carved up exactly as before \u2014 u gets dim+1 coefficients, x and f0 get dim*dim each, and f1 gets dim more \u2014 but the sufficiency check now demands dim coefficients fewer than the layout actually consumes. A caller passing a buffer whose size lies between the understated requirement and the true requirement is accepted instead of rejected, and the f1 slice is then placed beyond the end of the buffer.",
+   "observable_effect": "Initialising the key context with a buffer that is up to dim*sizeof(coefficient) bytes too small reports success rather than failure, and the f1 region lies outside the supplied memory (out-of-bounds write in C, out-of-range slice/panic in a bounds-checked port). For sufficiently large buffers behaviour is unchanged.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -5,7 +5,7 @@\n #include <string.h>\n \n int set_aces(Aces *aces, size_t dim, void *memory, size_t size) {\n-  size_t required = sizeof(Coeff) * (2 * dim + 1 + 2 * dim * dim) +\n+  size_t required = sizeof(Coeff) * (dim + 1 + 2 * dim * dim) +\n                     sizeof(Matrix2D) * dim + sizeof(Polynomial) * 2 * dim +\n                     sizeof(uint64_t) * dim * dim * dim;\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "generate_f1",
+   "reachable_via": "generate_f1",
+   "fault_class": "memory_bound",
+   "semantic_change": "Coefficients are stored highest-degree-first, so a polynomial that is shorter than its buffer must be anchored at the END of that buffer. When the reduced accumulator turns out shorter than the f1 slot, the code now shrinks f1's length but leaves its window starting at the front of the storage, and copies the reduced coefficients into the leading slots. Previously the window was advanced by the length difference so that the copied coefficients occupied the trailing slots. The difference appears whenever reduction modulo u makes the accumulator strictly shorter than dim.",
+   "observable_effect": "The generated f1 polynomial views a different region of its backing storage: the reduced coefficients sit in the low-index (high-degree) positions and the trailing coefficients of the original slot are left untouched, so f1's value is a different polynomial (effectively scaled by a power of the variable). Key generation therefore produces an f1 inconsistent with f0 and x, and the encrypt/decrypt round trip no longer recovers the message.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -137,7 +137,6 @@\n   poly_mod(&f_pre, u, channel->q);\n \n   size_t diff = f1->size - f_pre.size;\n-  f1->coeffs += diff;\n   f1->size -= diff;\n   memcpy(f1->coeffs, f_pre.coeffs, f_pre.size * sizeof(Coeff));\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "generate_error",
+   "reachable_via": "generate_error",
+   "fault_class": "arithmetic",
+   "semantic_change": "All three random-polynomial generators fill the coefficient array at random and then overwrite the last coefficient so that the sum of all coefficients equals a prescribed target modulo q (the message, p*k, or k respectively). The corrective value is computed as target minus the sum of the coefficients \u2014 but the sum includes the last coefficient, which is about to be replaced, so its old value must be added back. The mutant drops that add-back term in all three generators. The difference is visible whenever the randomly drawn last coefficient is nonzero (i.e. almost always).",
+   "observable_effect": "The generated polynomials no longer satisfy their defining invariant: the sum of coefficients modulo q equals target minus the discarded random last coefficient instead of target. Consequently an encrypted message decrypts to a wrong value, the vanisher no longer evaluates to a multiple of p, and the linear polynomial no longer evaluates to k.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -7,9 +7,7 @@\n   for (size_t i = 0; i < rm->size; ++i)\n     rm->coeffs[i] = randrange(0, q);\n \n-  Coeff shift =\n-      (rm->coeffs[rm->size - 1] + ((Coeff)message - (Coeff)coef_sum(rm))) %\n-      (Coeff)q;\n+  Coeff shift = ((Coeff)message - (Coeff)coef_sum(rm)) % (Coeff)q;\n   rm->coeffs[rm->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return 0;\n }\n@@ -19,8 +17,7 @@\n   for (size_t i = 0; i < e->size; ++i)\n     e->coeffs[i] = randrange(0, q);\n \n-  Coeff shift =\n-      (e->coeffs[e->size - 1] + (Coeff)p * k - coef_sum(e)) % (Coeff)q;\n+  Coeff shift = ((Coeff)p * k - coef_sum(e)) % (Coeff)q;\n   e->coeffs[e->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n@@ -30,7 +27,7 @@\n   for (size_t i = 0; i < b->size; ++i)\n     b->coeffs[i] = randrange(0, q);\n \n-  Coeff shift = (b->coeffs[b->size - 1] + k - coef_sum(b)) % (Coeff)q;\n+  Coeff shift = (k - coef_sum(b)) % (Coeff)q;\n   b->coeffs[b->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n"
+  },
+  {
+   "id": "m05",
+   "function": "aces_refresh",
+   "reachable_via": "aces_refresh",
+   "fault_class": "state_update",
+   "semantic_change": "Refreshing a ciphertext subtracts k*p from the second ciphertext component and then decreases the ciphertext's noise-level counter. The counter is expressed in units of p (a freshly encrypted ciphertext has level p, and addition adds the two levels), but the mutant decreases it by the absolute amount removed, k*p, instead of by k. The difference is visible for any refresh with k >= 1 whenever p > 1.",
+   "observable_effect": "After a refresh the ciphertext's reported level is far too small \u2014 for k=1 it drops by p instead of by 1, typically underflowing below zero (wrapping to a huge value for an unsigned counter) \u2014 while the ciphertext data itself is unchanged. Subsequent additions report nonsense levels.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -182,6 +182,6 @@\n \n int aces_refresh(const SharedInfo *info, CipherMessage *a, uint64_t k) {\n   poly_sub_scaler(&a->c2, k * info->channel.p, &a->c2, info->channel.q);\n-  a->level -= k;\n+  a->level -= k * info->channel.p;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m06",
+   "function": "swap_transform",
+   "reachable_via": "swap_transform",
+   "fault_class": "invariant",
+   "semantic_change": "The paired elementary transform is supposed to exchange two COLUMNS of the matrix and the two corresponding ROWS of its inverse, which is what keeps the pair mutually inverse. The mutant exchanges two rows of the matrix (the inverse side is untouched and still swaps rows), so the same operation is applied to the same axis on both matrices. The difference shows up on any matrix of dimension >= 2 that is not symmetric under that swap \u2014 in particular on the very first transform applied to a non-identity pair, and always once several transforms have been composed.",
+   "observable_effect": "The matrix and its companion stop being inverses of each other: multiplying them modulo q no longer yields the identity. Randomly generated invertible pairs are invalid, and key generation built on them produces a secret whose decryption relation fails.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -32,10 +32,10 @@\n   size_t source = randrange(1, dim - 1);\n   size_t target = randrange(0, source - 1);\n \n-  for (size_t row = 0; row < dim; ++row) {\n-    tmp = matrix2d_get(m, row, source);\n-    matrix2d_set(m, row, source, matrix2d_get(m, row, target));\n-    matrix2d_set(m, row, target, tmp);\n+  for (size_t col = 0; col < dim; ++col) {\n+    tmp = matrix2d_get(m, source, col);\n+    matrix2d_set(m, source, col, matrix2d_get(m, target, col));\n+    matrix2d_set(m, target, col, tmp);\n   }\n \n   memcpy(tmp_row, matrix2d_row(invm, source), sizeof(uint64_t) * dim);\n"
+  },
+  {
+   "id": "m07",
+   "function": "xgcd",
+   "reachable_via": "xgcd",
+   "fault_class": "stale_state",
+   "semantic_change": "The extended Euclidean algorithm keeps two generations of Bezout coefficients; the answer is the previous generation (the one paired with the surviving remainder), while the current generation is the pair belonging to the remainder that has just become zero. The mutant returns the current generation instead of the previous one. The gcd value itself is unchanged. The difference appears for every input pair that needs at least one division step.",
+   "observable_effect": "The returned coefficients no longer satisfy x*a + y*b = gcd; instead they satisfy x*a + y*b = 0 (they are the cofactors of the least common multiple, up to sign). Anything that uses them, such as computing a modular inverse of a random unit, returns a wrong inverse.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -64,7 +64,7 @@\n     prev_b = temp;\n   }\n \n-  Xgcd result = {.gcd = x, .a = prev_a, .b = prev_b};\n+  Xgcd result = {.gcd = x, .a = a, .b = b};\n   return result;\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "aces_decrypt",
+   "reachable_via": "aces_decrypt",
+   "fault_class": "ordering",
+   "semantic_change": "Decryption evaluates the residual polynomial at 1 (sums its coefficients) and must first reduce that value modulo the ciphertext modulus q, and only then modulo the plaintext modulus p. The mutant reduces modulo p first and then modulo q; since p < q the second reduction is a no-op, so the result is simply the coefficient sum modulo p. The two orders agree only when the coefficient sum is already below q, i.e. when no wrap-around occurred; whenever the sum exceeds q the discarded multiples of q contribute (q mod p) each and corrupt the answer.",
+   "observable_effect": "Decrypting a ciphertext returns a plaintext that differs from the encrypted message for essentially all inputs (any time the accumulated coefficient sum exceeds q), so the encrypt/decrypt round trip fails; only accidentally small sums still decrypt correctly.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -151,8 +151,8 @@\n   poly_fit(&c0Tx, aces->shared_info.channel.q);\n   poly_sub(&message->c2, &c0Tx, &c0Tx, aces->shared_info.channel.q);\n \n-  *result = (coef_sum(&c0Tx) % aces->shared_info.channel.q) %\n-            aces->shared_info.channel.p;\n+  *result = (coef_sum(&c0Tx) % aces->shared_info.channel.p) %\n+            aces->shared_info.channel.q;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "poly_add_scaler",
+   "reachable_via": "add_scaler",
+   "fault_class": "arithmetic",
+   "semantic_change": "Adding a scalar to every coefficient of a polynomial now subtracts it instead. Visible for any nonzero scalar.",
+   "observable_effect": "Each coefficient of the result is the original coefficient minus the scalar (mod the modulus) rather than plus, so adding a scalar behaves like subtracting one.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -186,6 +186,6 @@\n int poly_add_scaler(const Polynomial *poly, uint64_t scaler, Polynomial *result,\n                     uint64_t mod) {\n   for (size_t i = 0; i < poly->size; ++i)\n-    result->coeffs[i] = (poly->coeffs[i] + scaler) % mod;\n+    result->coeffs[i] = (poly->coeffs[i] - scaler) % mod;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "init_channel",
+   "reachable_via": "init",
+   "fault_class": "condition",
+   "semantic_change": "The channel-parameter validation checks that the ciphertext modulus q is larger than p squared (and coprime to p), and otherwise replaces q by (p+1) squared. The comparison direction is reversed, so the acceptance test now demands that q be SMALLER than p squared. Visible for any parameter pair that was previously valid.",
+   "observable_effect": "Channels created with perfectly valid parameters (q > p^2, coprime) have their modulus silently overwritten with (p+1)^2, so the stored q differs from the requested one; conversely some previously rejected small-q pairs are now kept as-is.",
+   "diff": "--- a/src/Channel.c\n+++ b/src/Channel.c\n@@ -8,7 +8,7 @@\n   channel->p = p;\n   channel->q = q;\n \n-  if (!(pow(p, 2) < q && are_coprime(p, q)))\n+  if (!(pow(p, 2) > q && are_coprime(p, q)))\n     channel->q = (uint64_t)pow(p + 1, 2);\n \n   return 0;\n"
+  },
+  {
+   "id": "m100",
+   "function": "generate_u",
+   "reachable_via": "generate_u",
+   "fault_class": "state_update",
+   "semantic_change": "The balancing coefficient is written and then immediately overwritten with zero. The intended final adjustment to make the coefficient sum balance is lost.",
+   "observable_effect": "The generated u polynomial no longer has its last coefficient chosen to cancel the sum.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -57,8 +57,8 @@\n     }\n   }\n \n+  u->coeffs[param->dim] = (int64_t)channel->q - (int64_t)coef_sum(u);\n   u->coeffs[param->dim] = 0;\n-  u->coeffs[param->dim] = (int64_t)channel->q - (int64_t)coef_sum(u);\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "generate_secret",
+   "reachable_via": "generate_secret",
+   "fault_class": "ordering",
+   "semantic_change": "The matrix product used to derive each secret relation now multiplies the operands in the opposite order. Because matrix multiplication is not commutative, the stored relation matrix changes even though the same two matrices are involved.",
+   "observable_effect": "The generated secret basis and its derived lambda matrices no longer match the intended relationship.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -100,7 +100,7 @@\n       }\n     }\n \n-    matrix2d_multiply(&invm, arr, matrix3d_get(lambda, i), channel->q);\n+    matrix2d_multiply(arr, &invm, matrix3d_get(lambda, i), channel->q);\n   }\n \n   return 0;\n"
+  },
+  {
+   "id": "m102",
+   "function": "aces_refresh",
+   "reachable_via": "aces_refresh",
+   "fault_class": "arithmetic",
+   "semantic_change": "Refreshing now subtracts k directly from the ciphertext payload instead of subtracting k times the plaintext modulus. The bookkeeping level still decreases by k, but the ciphertext itself is adjusted by the wrong amount.",
+   "observable_effect": "Refreshing a ciphertext changes the decrypted plaintext incorrectly whenever k is nonzero.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -181,7 +181,7 @@\n }\n \n int aces_refresh(const SharedInfo *info, CipherMessage *a, uint64_t k) {\n-  poly_sub_scaler(&a->c2, k * info->channel.p, &a->c2, info->channel.q);\n+  poly_sub_scaler(&a->c2, k, &a->c2, info->channel.q);\n   a->level -= k;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m103",
+   "function": "generate_f1",
+   "reachable_via": "init_aces",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the reduced private polynomial is written back into its fixed-size slot, the copy now uses the slot's original width instead of the polynomial's shortened logical length. Any coefficients beyond the reduced polynomial's true degree are therefore copied too, so the trailing part of the temporary buffer becomes part of the stored secret polynomial.",
+   "observable_effect": "After initialization, later encryptions depend on extra stale coefficients in f1 whenever reduction shortens the polynomial, so the same message can decrypt differently than before.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -139,7 +139,7 @@\n   size_t diff = f1->size - f_pre.size;\n   f1->coeffs += diff;\n   f1->size -= diff;\n-  memcpy(f1->coeffs, f_pre.coeffs, f_pre.size * sizeof(Coeff));\n+  memcpy(f1->coeffs, f_pre.coeffs, (f1->size + diff) * sizeof(Coeff));\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m104",
+   "function": "aces_encrypt",
+   "reachable_via": "aces_encrypt",
+   "fault_class": "memory_bound",
+   "semantic_change": "The first ciphertext component is now copied out using the full destination slot width instead of the reduced temporary polynomial's actual length. When the reduced product is shorter than the slot, the unused tail of the temporary buffer is treated as valid data and is serialized into the ciphertext component.",
+   "observable_effect": "Encrypting the same plaintext can now produce ciphertexts whose first component depends on leftover stack contents beyond the reduced polynomial, and decrypting such ciphertexts no longer yields the same result as before.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -111,7 +111,8 @@\n     poly_mul(&b, &aces->private_key.f0.polies[i], &tmp,\n              aces->shared_info.channel.q);\n     poly_mod(&tmp, &aces->shared_info.pk.u, aces->shared_info.channel.q);\n-    memcpy(result->c1.polies[i].coeffs, tmp.coeffs, tmp.size * sizeof(Coeff));\n+    memcpy(result->c1.polies[i].coeffs, tmp.coeffs,\n+           result->c1.polies[i].size * sizeof(Coeff));\n   }\n \n   // C2\n"
+  },
+  {
+   "id": "m11",
+   "function": "poly_mul",
+   "reachable_via": "mul",
+   "fault_class": "memory_bound",
+   "semantic_change": "Polynomial coefficients are stored highest-degree-first, so a product of degree d written into a destination of length L must start at offset L-d-1, i.e. it must be right-aligned so that its constant term lands in the very last slot of the destination. The mutant instead writes the product starting at the very first slot of the destination whenever the destination has room for it (only falling back to the right-aligned offset when the destination is exactly the needed length). The leftover slots at the tail stay zero, and the normalisation pass that runs afterwards only strips leading zeros, never trailing ones. The difference is visible whenever the destination polynomial is longer than the exact product length (degree(a)+degree(b)+1), which is the normal case: the library's callers routinely hand poly_mul a destination of length 2*dim while the operands have length dim, leaving one spare slot.",
+   "observable_effect": "Multiplying two polynomials into an over-sized destination yields the correct coefficients shifted toward the front, with (L - deg(a) - deg(b) - 1) spurious zero coefficients appended at the low-degree end \u2014 i.e. the reported result is the true product multiplied by x raised to the number of spare slots, instead of the true product. Evaluated at 1 the sum is unchanged, but the coefficient vector, the degree, and everything downstream (modular reduction against u, encryption, and therefore decryption of a message) differ.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -78,7 +78,8 @@\n   set_zero(result);\n   uint64_t deg1 = poly1->size - 1;\n   uint64_t deg2 = poly2->size - 1;\n-  uint64_t res_deg = result->size - deg2 - deg1 - 1;\n+  uint64_t res_deg =\n+      result->size >= deg1 + deg2 + 1 ? 0 : result->size - deg2 - deg1 - 1;\n \n   for (size_t i = 0; i < poly1->size; i++) {\n     for (size_t j = 0; j < poly2->size; j++) {\n"
+  },
+  {
+   "id": "m12",
+   "function": "poly_add",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "Addition and subtraction of two polynomials of different lengths must line up equal powers, which for a highest-degree-first coefficient layout means anchoring each operand at the END of the destination: operand coefficient j is combined into destination slot (destination_len - operand_len + j), and the leading slots that only one operand reaches are filled from that operand alone. The mutant anchors both operands at the START of the destination instead: operand coefficient j goes into destination slot j, and any destination slot beyond an operand's length treats that operand as zero. Equal-length operands are unaffected; the difference appears whenever the two operands, or an operand and the destination, have different lengths \u2014 then the shorter operand's terms are combined against the wrong powers, effectively multiplying it by x raised to the length difference before adding/subtracting.",
+   "observable_effect": "Adding (or subtracting) a short polynomial and a long one into a destination of the long length produces coefficients in the wrong positions: e.g. adding a degree-0 polynomial to a degree-3 one changes the leading (x^3) coefficient instead of the constant term. Callers that accumulate products of varying reduced degree (private-key component f1 construction, ciphertext addition, decryption's subtraction of the secret inner product) then produce entirely different polynomials and, for decryption, a wrong plaintext.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -105,12 +105,10 @@\n \n   if (poly1->size != poly2->size) {\n     size_t size = result->size;\n-    size_t diff1 = size - poly1->size;\n-    size_t diff2 = size - poly2->size;\n \n     for (size_t i = 0; i < size; ++i) {\n-      result->coeffs[i] = ((i >= diff1 ? poly1->coeffs[i - diff1] : 0) +\n-                           (i >= diff2 ? poly2->coeffs[i - diff2] : 0)) %\n+      result->coeffs[i] = ((i < poly1->size ? poly1->coeffs[i] : 0) +\n+                           (i < poly2->size ? poly2->coeffs[i] : 0)) %\n                           mod;\n     }\n     return 0;\n@@ -128,12 +126,10 @@\n \n   if (poly1->size != poly2->size) {\n     size_t size = result->size;\n-    size_t diff1 = size - poly1->size;\n-    size_t diff2 = size - poly2->size;\n \n     for (size_t i = 0; i < size; ++i) {\n-      result->coeffs[i] = ((i >= diff1 ? poly1->coeffs[i - diff1] : 0) -\n-                           (i >= diff2 ? poly2->coeffs[i - diff2] : 0)) %\n+      result->coeffs[i] = ((i < poly1->size ? poly1->coeffs[i] : 0) -\n+                           (i < poly2->size ? poly2->coeffs[i] : 0)) %\n                           mod;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m13",
+   "function": "generate_error",
+   "reachable_via": "generate_error",
+   "fault_class": "arithmetic",
+   "semantic_change": "The correction term now targets one unit above the requested message instead of the message itself. The generated noise polynomial still has the same shape, but its coefficient sum is shifted by +1 modulo q.",
+   "observable_effect": "A caller that inspects the polynomial, or decrypts a ciphertext built from it, will recover message+1 modulo q rather than the original message.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -8,7 +8,7 @@\n     rm->coeffs[i] = randrange(0, q);\n \n   Coeff shift =\n-      (rm->coeffs[rm->size - 1] + ((Coeff)message - (Coeff)coef_sum(rm))) %\n+      (rm->coeffs[rm->size - 1] + ((Coeff)message + 1 - (Coeff)coef_sum(rm))) %\n       (Coeff)q;\n   rm->coeffs[rm->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return 0;\n"
+  },
+  {
+   "id": "m14",
+   "function": "generate_vanisher",
+   "reachable_via": "generate_vanisher",
+   "fault_class": "arithmetic",
+   "semantic_change": "The vanishing polynomial is now adjusted to hit p*k+1 rather than p*k. The polynomial still looks random, but its total sum is off by one in the residue class that should cancel during decryption.",
+   "observable_effect": "Ciphertexts built with this vanisher leave a one-unit residue after decryption instead of vanishing cleanly.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -20,7 +20,7 @@\n     e->coeffs[i] = randrange(0, q);\n \n   Coeff shift =\n-      (e->coeffs[e->size - 1] + (Coeff)p * k - coef_sum(e)) % (Coeff)q;\n+      (e->coeffs[e->size - 1] + (Coeff)p * k + 1 - coef_sum(e)) % (Coeff)q;\n   e->coeffs[e->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "generate_linear",
+   "reachable_via": "generate_linear",
+   "fault_class": "arithmetic",
+   "semantic_change": "The linear polynomial is now corrected to sum to p*k instead of k. The returned scalar is still k, but the polynomial no longer matches that scalar in the intended modulus class.",
+   "observable_effect": "Any caller that checks the polynomial sum against the returned value will see a mismatch except when p is 1.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -30,7 +30,8 @@\n   for (size_t i = 0; i < b->size; ++i)\n     b->coeffs[i] = randrange(0, q);\n \n-  Coeff shift = (b->coeffs[b->size - 1] + k - coef_sum(b)) % (Coeff)q;\n+  Coeff shift = (b->coeffs[b->size - 1] + (Coeff)p * k - coef_sum(b)) %\n+                 (Coeff)q;\n   b->coeffs[b->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n"
+  },
+  {
+   "id": "m16",
+   "function": "generate_u",
+   "reachable_via": "generate_u",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructed polynomial is no longer forced to start with a leading 1. The random shape is otherwise preserved, but the normalizing convention for the first coefficient is lost.",
+   "observable_effect": "Callers will see a different first coefficient, and later code that assumes the polynomial is monic will behave differently.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -38,7 +38,7 @@\n int generate_u(const Channel *channel, const Parameters *param, Polynomial *u) {\n   uint64_t nonzeros = randrange(param->dim / 2, param->dim - 1);\n   uint64_t zeroes = param->dim - nonzeros;\n-  u->coeffs[0] = 1;\n+  u->coeffs[0] = 0;\n \n   for (size_t i = 1; i < param->dim;) {\n     if (nonzeros > 1) {\n"
+  },
+  {
+   "id": "m17",
+   "function": "generate_secret",
+   "reachable_via": "generate_secret",
+   "fault_class": "invariant",
+   "semantic_change": "The secret polynomials are filled from rows instead of columns of the random matrix. The same random values are used, but the basis orientation is reversed.",
+   "observable_effect": "The generated secret key differs from the intended transpose-based construction, so subsequent encryption and decryption no longer line up with the derived public data.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -80,7 +80,7 @@\n   secret->size = m.dim;\n   for (size_t i = 0; i < m.dim; ++i) {\n     for (size_t j = 0; j < m.dim; ++j) {\n-      secret->polies[i].coeffs[j] = matrix2d_get(&m, j, i);\n+      secret->polies[i].coeffs[j] = matrix2d_get(&m, i, j);\n     }\n   }\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "generate_f0",
+   "reachable_via": "generate_f0",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each private polynomial is now constant-valued instead of having independently sampled coefficients. The overall array still looks random at a glance, but every coefficient within one polynomial is identical.",
+   "observable_effect": "A caller will observe repeated coefficients in each generated polynomial rather than a full random spread.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -110,8 +110,9 @@\n                 PolyArray *f0) {\n   (void)param; // TODO: we need to consider N\n   for (size_t i = 0; i < f0->size; ++i) {\n+    uint64_t value = randrange(0, channel->q - 1);\n     for (size_t j = 0; j < f0->polies[i].size; j++)\n-      f0->polies[i].coeffs[j] = randrange(0, channel->q - 1);\n+      f0->polies[i].coeffs[j] = value;\n   }\n \n   return 0;\n"
+  },
+  {
+   "id": "m19",
+   "function": "generate_f1",
+   "reachable_via": "generate_f1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The accumulated polynomial is reduced by the first secret polynomial instead of by the intended public relation polynomial. The reduction still happens, but it uses the wrong modulus polynomial.",
+   "observable_effect": "The generated f1 coefficients differ from the intended quotient-ring representative, so later comparisons against the expected relation fail.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -134,7 +134,7 @@\n     poly_mul(&f0->polies[i], &x->polies[i], &tmp, channel->q);\n     poly_add(&f_pre, &tmp, &f_pre, channel->q);\n   }\n-  poly_mod(&f_pre, u, channel->q);\n+  poly_mod(&f_pre, &x->polies[0], channel->q);\n \n   size_t diff = f1->size - f_pre.size;\n   f1->coeffs += diff;\n"
+  },
+  {
+   "id": "m20",
+   "function": "set_aces",
+   "reachable_via": "set_aces",
+   "fault_class": "memory_bound",
+   "semantic_change": "The per-matrix storage slices for lambda now overlap instead of being disjoint. Each successive matrix starts only one row-width later, so later writes clobber earlier matrices.",
+   "observable_effect": "After initialization, the lambda matrices and any data derived from them become mutually corrupted, which shows up in the public key material and any ciphertext operations that depend on it.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -27,7 +27,7 @@\n \n   for (size_t i = 0; i < dim; ++i) {\n     lambda_mat[i].dim = dim;\n-    lambda_mat[i].data = lambda_mem + (i * dim * dim);\n+    lambda_mat[i].data = lambda_mem + (i * dim);\n   }\n   aces->shared_info.pk.lambda.size = dim;\n   aces->shared_info.pk.lambda.data = lambda_mat;\n"
+  },
+  {
+   "id": "m21",
+   "function": "init_aces",
+   "reachable_via": "init_aces",
+   "fault_class": "ordering",
+   "semantic_change": "The derived polynomial f1 is generated before the secret basis and f0 have been populated. It now depends on whatever stale contents happen to be in those structures at that moment.",
+   "observable_effect": "Initialization produces a private key whose f1 component is inconsistent with the later-generated secret key and f0 values, so encryption/decryption no longer match up.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -73,14 +73,14 @@\n   generate_u(&aces->shared_info.channel, &aces->shared_info.param,\n              &aces->shared_info.pk.u);\n \n+  generate_f1(&aces->shared_info.channel, &aces->shared_info.param,\n+              &aces->private_key.f0, &aces->private_key.x,\n+              &aces->shared_info.pk.u, &aces->private_key.f1);\n   generate_secret(&aces->shared_info.channel, &aces->shared_info.param,\n                   &aces->shared_info.pk.u, &aces->private_key.x,\n                   &aces->shared_info.pk.lambda);\n   generate_f0(&aces->shared_info.channel, &aces->shared_info.param,\n               &aces->private_key.f0);\n-  generate_f1(&aces->shared_info.channel, &aces->shared_info.param,\n-              &aces->private_key.f0, &aces->private_key.x,\n-              &aces->shared_info.pk.u, &aces->private_key.f1);\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "aces_encrypt",
+   "reachable_via": "aces_encrypt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The message-bearing polynomial and the vanishing noise polynomial are swapped. Encryption still produces a ciphertext-looking object, but the plaintext payload now sits in the wrong component.",
+   "observable_effect": "Decrypting the result no longer recovers the input message; instead, the part meant to vanish carries the plaintext contribution.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -97,9 +97,9 @@\n   set_polynomial(&e, mem + dim, dim);\n   set_polynomial(&b, mem + 2 * dim, dim);\n \n-  generate_error(aces->shared_info.channel.q, *message, &r_m);\n   generate_vanisher(aces->shared_info.channel.p, aces->shared_info.channel.q,\n-                    &e);\n+                    &r_m);\n+  generate_error(aces->shared_info.channel.q, *message, &e);\n   generate_linear(aces->shared_info.channel.p, aces->shared_info.channel.q, &b);\n \n   Coeff tmp_mem[2 * dim];\n"
+  },
+  {
+   "id": "m23",
+   "function": "aces_decrypt",
+   "reachable_via": "aces_decrypt",
+   "fault_class": "arithmetic",
+   "semantic_change": "The accumulated secret contribution is added back to the ciphertext instead of being removed from it. The final scalar is still computed the same way, but from the wrong residual polynomial.",
+   "observable_effect": "Decryption returns the wrong plaintext for any ciphertext with a nonzero hidden contribution.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -149,7 +149,7 @@\n   }\n \n   poly_fit(&c0Tx, aces->shared_info.channel.q);\n-  poly_sub(&message->c2, &c0Tx, &c0Tx, aces->shared_info.channel.q);\n+  poly_add(&message->c2, &c0Tx, &c0Tx, aces->shared_info.channel.q);\n \n   *result = (coef_sum(&c0Tx) % aces->shared_info.channel.q) %\n             aces->shared_info.channel.p;\n"
+  },
+  {
+   "id": "m24",
+   "function": "aces_add",
+   "reachable_via": "aces_add",
+   "fault_class": "state_update",
+   "semantic_change": "Ciphertext addition now keeps only the larger of the two noise levels rather than accumulating them. The polynomial components are still combined correctly, but the bookkeeping no longer reflects the true total cost.",
+   "observable_effect": "Any caller reading the level field after an addition sees a lower-than-expected value, especially when adding two similarly deep ciphertexts.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -166,7 +166,7 @@\n \n   poly_add(&a->c2, &b->c2, &result->c2, info->channel.q);\n   poly_mod(&result->c2, &info->pk.u, info->channel.q);\n-  result->level = a->level + b->level;\n+  result->level = a->level > b->level ? a->level : b->level;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "aces_mul",
+   "reachable_via": "aces_mul",
+   "fault_class": "spec_misread",
+   "semantic_change": "Ciphertext multiplication is mistakenly implemented as plain ciphertext addition. The function still returns success, but it performs the additive homomorphic operation rather than a product.",
+   "observable_effect": "A caller comparing multiplication against addition will get identical outputs, and any multiplication-specific expectation will fail.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -172,12 +172,7 @@\n \n int aces_mul(const CipherMessage *a, const CipherMessage *b,\n              const SharedInfo *info, CipherMessage *result) {\n-  // TODO: Implement it\n-  (void)a;\n-  (void)b;\n-  (void)info;\n-  (void)result;\n-  return 0;\n+  return aces_add(a, b, info, result);\n }\n \n int aces_refresh(const SharedInfo *info, CipherMessage *a, uint64_t k) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "aces_refresh",
+   "reachable_via": "aces_refresh",
+   "fault_class": "state_update",
+   "semantic_change": "The ciphertext payload is refreshed, but the stored level counter is left unchanged. The numeric noise is reduced while the bookkeeping still says it is as deep as before.",
+   "observable_effect": "After refresh, callers reading the level field see the old value even though the ciphertext has been adjusted.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -182,6 +182,5 @@\n \n int aces_refresh(const SharedInfo *info, CipherMessage *a, uint64_t k) {\n   poly_sub_scaler(&a->c2, k * info->channel.p, &a->c2, info->channel.q);\n-  a->level -= k;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m27",
+   "function": "init_channel",
+   "reachable_via": "init_channel",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the provided modulus is rejected, the fallback now uses p squared instead of the next square above p. The channel is still repaired, but to the wrong canonical modulus.",
+   "observable_effect": "Invalid parameter combinations yield a different q than before, changing all downstream arithmetic that depends on the corrected channel.",
+   "diff": "--- a/src/Channel.c\n+++ b/src/Channel.c\n@@ -9,7 +9,7 @@\n   channel->q = q;\n \n   if (!(pow(p, 2) < q && are_coprime(p, q)))\n-    channel->q = (uint64_t)pow(p + 1, 2);\n+    channel->q = (uint64_t)pow(p, 2);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "normal_rand",
+   "reachable_via": "normal_rand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function now returns a uniform sample in a fixed interval around the mean instead of a Gaussian sample. The output range is similar, but the distribution shape is completely different.",
+   "observable_effect": "Callers that draw many samples will see a flat distribution rather than the bell-shaped distribution they expect.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -8,28 +8,7 @@\n static double rand_val() { return (double)rand() / (double)RAND_MAX; }\n \n double normal_rand(double mean, double stddev) {\n-  double u, r, theta; // Variables for Box-Muller method\n-  double x;           // Normal(0, 1) rv\n-  double norm_rv;     // The adjusted normal rv\n-\n-  // Generate u\n-  u = 0.0;\n-  while (u == 0.0)\n-    u = rand_val();\n-\n-  r = sqrt(-2.0 * log(u));\n-\n-  // Generate theta\n-  theta = 0.0;\n-  while (theta == 0.0)\n-    theta = 2.0 * PI * rand_val();\n-\n-  x = r * cos(theta);\n-\n-  // Adjust x value for specified mean and variance\n-  norm_rv = (x * stddev) + mean;\n-\n-  return norm_rv;\n+  return (rand_val() * (2.0 * stddev)) + (mean - stddev);\n }\n \n uint64_t gcd(uint64_t x, uint64_t y) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "gcd",
+   "reachable_via": "gcd",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero input is now treated as producing zero rather than the nonzero operand. The algorithm still works for positive equal-size inputs, but the zero edge case is reinterpreted incorrectly.",
+   "observable_effect": "Calls such as gcd(0, n) now return 0 instead of n, which also breaks coprimality checks built on top of gcd.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -33,6 +33,8 @@\n }\n \n uint64_t gcd(uint64_t x, uint64_t y) {\n+  if (x == 0 || y == 0)\n+    return 0;\n   while (x != y) {\n     if (x > y)\n       x -= y;\n"
+  },
+  {
+   "id": "m30",
+   "function": "are_coprime",
+   "reachable_via": "are_coprime",
+   "fault_class": "condition",
+   "semantic_change": "The predicate now reports true exactly when the numbers are not coprime. The gcd is still computed correctly, but the boolean interpretation is inverted.",
+   "observable_effect": "Pairs that should be accepted as coprime are rejected, while non-coprime pairs are accepted.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -68,7 +68,7 @@\n   return result;\n }\n \n-int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 1); }\n+int are_coprime(uint64_t x, uint64_t y) { return gcd(x, y) > 1; }\n \n uint64_t randrange(uint64_t lower, uint64_t upper) {\n   return (rand() % (upper - lower + 1)) + lower;\n"
+  },
+  {
+   "id": "m31",
+   "function": "randrange",
+   "reachable_via": "randrange",
+   "fault_class": "boundary",
+   "semantic_change": "The upper endpoint is now treated as exclusive instead of inclusive. The function still returns values in the requested band, but it never produces the top value when the range has width greater than zero.",
+   "observable_effect": "Any caller that expects the upper bound to be reachable will never see it, changing the generated random coefficients and indices.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -71,7 +71,7 @@\n int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 1); }\n \n uint64_t randrange(uint64_t lower, uint64_t upper) {\n-  return (rand() % (upper - lower + 1)) + lower;\n+  return upper > lower ? (rand() % (upper - lower)) + lower : lower;\n }\n \n Pair randinverse(uint64_t value) {\n"
+  },
+  {
+   "id": "m32",
+   "function": "randinverse",
+   "reachable_via": "randinverse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function now returns the B\u00e9zout coefficient attached to the modulus instead of the coefficient attached to the sampled number. It still returns a pair of integers, but the second one is not the modular inverse of the first.",
+   "observable_effect": "A caller checking that first * second \u2261 1 mod value will get the wrong answer except in accidental symmetric cases.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -82,7 +82,7 @@\n   Xgcd result = xgcd(a, value);\n \n   Pair p = {.first = a,\n-            .second = result.a > 0 ? (uint64_t)result.a\n-                                   : (uint64_t)(result.a + (int64_t)value)};\n+            .second = result.b > 0 ? (uint64_t)result.b\n+                                   : (uint64_t)(result.b + (int64_t)value)};\n   return p;\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "xgcd",
+   "reachable_via": "xgcd",
+   "fault_class": "ordering",
+   "semantic_change": "The final Bezout coefficients are returned in the wrong slots. The gcd itself is still correct, but the coefficients now belong to the opposite input values.",
+   "observable_effect": "Any caller that uses the returned coefficients to reconstruct the gcd identity will fail, and modular inverses derived from the coefficients will be wrong.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -64,7 +64,7 @@\n     prev_b = temp;\n   }\n \n-  Xgcd result = {.gcd = x, .a = prev_a, .b = prev_b};\n+  Xgcd result = {.gcd = x, .a = prev_b, .b = prev_a};\n   return result;\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "matrix2d_multiply",
+   "reachable_via": "matrix2d_multiply",
+   "fault_class": "spec_misread",
+   "semantic_change": "The second matrix is read as if it were transposed. The multiplication still combines the same entries, but with rows and columns swapped on one side.",
+   "observable_effect": "Matrix products that should preserve an inverse relationship no longer do so, because the wrong orientation is used in every dot product.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -15,7 +15,7 @@\n       for (size_t k = 0; k < dim; k++) {\n         matrix2d_set(result, i, j,\n                      matrix2d_get(result, i, j) +\n-                         matrix2d_get(m, i, k) * matrix2d_get(invm, k, j));\n+                         matrix2d_get(m, i, k) * matrix2d_get(invm, j, k));\n       }\n       matrix2d_set(result, i, j, matrix2d_get(result, i, j) % mod);\n     }\n"
+  },
+  {
+   "id": "m35",
+   "function": "swap_transform",
+   "reachable_via": "swap_transform",
+   "fault_class": "invariant",
+   "semantic_change": "The inverse side now undergoes the same column swap as the matrix instead of the matching row swap. The paired transform still changes both matrices, but it no longer preserves their inverse relationship.",
+   "observable_effect": "A caller multiplying the transformed matrix by its supposed inverse will not get the identity matrix.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -38,10 +38,11 @@\n     matrix2d_set(m, row, target, tmp);\n   }\n \n-  memcpy(tmp_row, matrix2d_row(invm, source), sizeof(uint64_t) * dim);\n-  memcpy(matrix2d_row(invm, source), matrix2d_row(invm, target),\n-         sizeof(uint64_t) * dim);\n-  memcpy(matrix2d_row(invm, target), tmp_row, sizeof(uint64_t) * dim);\n+  for (size_t row = 0; row < dim; ++row) {\n+    tmp = matrix2d_get(invm, row, source);\n+    matrix2d_set(invm, row, source, matrix2d_get(invm, row, target));\n+    matrix2d_set(invm, row, target, tmp);\n+  }\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m36",
+   "function": "linear_mix_transform",
+   "reachable_via": "linear_mix_transform",
+   "fault_class": "ordering",
+   "semantic_change": "The mix operation is applied across rows instead of columns. The same numeric update is performed, but on the wrong matrix axis, so the intended inverse update no longer matches it.",
+   "observable_effect": "Matrices produced by this transform no longer behave like valid paired row/column updates under multiplication.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -54,12 +54,12 @@\n \n   for (size_t row = 0; row < dim; ++row) {\n     matrix2d_set(\n-        m, row, target,\n-        (matrix2d_get(m, row, target) + matrix2d_get(m, row, source) * scale) %\n+        m, target, row,\n+        (matrix2d_get(m, target, row) + matrix2d_get(m, source, row) * scale) %\n             mod);\n-    matrix2d_set(invm, source, row,\n-                 (matrix2d_get(invm, source, row) +\n-                  matrix2d_get(invm, target, row) * (mod - scale)) %\n+    matrix2d_set(invm, row, source,\n+                 (matrix2d_get(invm, row, source) +\n+                  matrix2d_get(invm, row, target) * (mod - scale)) %\n                      mod);\n   }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "scale_transform",
+   "reachable_via": "scale_transform",
+   "fault_class": "arithmetic",
+   "semantic_change": "The inverse matrix is scaled by the same factor as the forward matrix instead of by the multiplicative inverse. Both matrices are still rescaled, but they no longer cancel each other out.",
+   "observable_effect": "The returned pair ceases to be an actual inverse pair, so downstream validation that multiplies them together will fail.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -71,7 +71,7 @@\n   Pair scale = randinverse(mod);\n   for (size_t idx = 0; idx < dim * dim; ++idx) {\n     m->data[idx] = (m->data[idx] * scale.first) % mod;\n-    invm->data[idx] = (invm->data[idx] * scale.second) % mod;\n+    invm->data[idx] = (invm->data[idx] * scale.first) % mod;\n   }\n   return 1;\n }\n"
+  },
+  {
+   "id": "m38",
+   "function": "matrix2d_eye",
+   "reachable_via": "matrix2d_eye",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only the first row-sized chunk of storage is cleared before the diagonal is written. The rest of the matrix keeps whatever data was already in memory.",
+   "observable_effect": "Matrices larger than 1x1 are not fully zeroed before the diagonal is set, so off-diagonal entries can remain stale and visible to callers.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -78,7 +78,7 @@\n \n int matrix2d_eye(Matrix2D *m) {\n   size_t dim = m->dim;\n-  memset(m->data, 0, dim * dim * sizeof(uint64_t));\n+  memset(m->data, 0, dim * sizeof(uint64_t));\n \n   for (size_t row = 0; row < dim; ++row)\n     matrix2d_set(m, row, row, 1);\n"
+  },
+  {
+   "id": "m39",
+   "function": "fill_random_invertible_pairs",
+   "reachable_via": "fill_random_invertible_pairs",
+   "fault_class": "stale_state",
+   "semantic_change": "The pair is no longer reinitialized to the identity before random transforms are applied. Instead, whatever contents were already present in the matrices become the starting point.",
+   "observable_effect": "Callers can see that the result depends on stale input memory rather than on a clean identity basis, and the matrices may not even be invertible.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -91,9 +91,6 @@\n   const Transformer transformers[TRANSFORM_COUNT] = {\n       &swap_transform, &scale_transform, &linear_mix_transform};\n \n-  matrix2d_eye(m);\n-  matrix2d_eye(invm);\n-\n   for (size_t i = 0; i < iterations; ++i) {\n     size_t select = randrange(0, TRANSFORM_COUNT - 1);\n     transformers[select](m, invm, mod);\n"
+  },
+  {
+   "id": "m40",
+   "function": "set_zero",
+   "reachable_via": "set_zero",
+   "fault_class": "state_update",
+   "semantic_change": "The first coefficient is left untouched while the rest are cleared. The polynomial is partially reset rather than being fully zeroed.",
+   "observable_effect": "After calling set_zero, the constant term can still contain the previous value, which later computations will treat as live data.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -33,7 +33,8 @@\n }\n \n int set_zero(const Polynomial *p) {\n-  memset(p->coeffs, 0, p->size * sizeof(Coeff));\n+  if (p->size > 1)\n+    memset(p->coeffs + 1, 0, (p->size - 1) * sizeof(Coeff));\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "coef_sum",
+   "reachable_via": "coef_sum",
+   "fault_class": "edge_case",
+   "semantic_change": "The final coefficient is no longer included in the total. The sum still behaves normally for empty and one-element prefixes, but the trailing term is silently dropped.",
+   "observable_effect": "Any polynomial whose last coefficient is nonzero will report a smaller sum than expected, which directly affects the generators and decryptor built on top of this total.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -42,7 +42,7 @@\n     return 0;\n \n   int64_t sum = 0;\n-  for (size_t i = 0; i < poly->size; ++i)\n+  for (size_t i = 0; i + 1 < poly->size; ++i)\n     sum += poly->coeffs[i];\n \n   return sum;\n"
+  },
+  {
+   "id": "m42",
+   "function": "poly_equal",
+   "reachable_via": "poly_equal",
+   "fault_class": "boundary",
+   "semantic_change": "Equality is now decided by comparing only the shared prefix of the two coefficient arrays. Length differences and trailing coefficients are ignored once the shorter prefix matches.",
+   "observable_effect": "Polynomials of different lengths can compare equal whenever their common prefix matches, even if one has extra nonzero terms.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -92,10 +92,8 @@\n }\n \n int poly_equal(const Polynomial *poly1, const Polynomial *poly2) {\n-  if (poly1->size != poly2->size)\n-    return 0;\n-\n-  return 0 == memcmp(poly1->coeffs, poly2->coeffs, poly1->size * sizeof(Coeff));\n+  size_t size = poly1->size < poly2->size ? poly1->size : poly2->size;\n+  return 0 == memcmp(poly1->coeffs, poly2->coeffs, size * sizeof(Coeff));\n }\n \n int poly_add(const Polynomial *poly1, const Polynomial *poly2,\n"
+  },
+  {
+   "id": "m43",
+   "function": "generate_error",
+   "reachable_via": "aces_encrypt",
+   "fault_class": "boundary",
+   "semantic_change": "The corrective value is written into the first coefficient instead of the last one, so the generated polynomial no longer has the requested total sum modulo q.",
+   "observable_effect": "Encrypting a message can now produce a ciphertext that decrypts to the wrong plaintext because the error polynomial is normalized in the wrong slot.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -10,7 +10,7 @@\n   Coeff shift =\n       (rm->coeffs[rm->size - 1] + ((Coeff)message - (Coeff)coef_sum(rm))) %\n       (Coeff)q;\n-  rm->coeffs[rm->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n+  rm->coeffs[0] = shift > 0 ? shift : shift + (Coeff)q;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "generate_vanisher",
+   "reachable_via": "generate_vanisher",
+   "fault_class": "arithmetic",
+   "semantic_change": "The vanishing polynomial is now adjusted as if its target sum were zero, and the correction is stored in the first coefficient instead of the last.",
+   "observable_effect": "When the caller expects the polynomial to cancel a p-multiple term, decryption no longer sees that cancellation and messages can come back wrong.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -20,8 +20,8 @@\n     e->coeffs[i] = randrange(0, q);\n \n   Coeff shift =\n-      (e->coeffs[e->size - 1] + (Coeff)p * k - coef_sum(e)) % (Coeff)q;\n-  e->coeffs[e->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n+      (e->coeffs[e->size - 1] - coef_sum(e)) % (Coeff)q;\n+  e->coeffs[0] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "generate_linear",
+   "reachable_via": "generate_linear",
+   "fault_class": "boundary",
+   "semantic_change": "The scalar correction is written into the front of the polynomial instead of the end, so the returned k no longer matches the actual coefficient sum.",
+   "observable_effect": "Any caller that reuses the generated polynomial sees a different linear relation, which can change downstream ciphertext behavior.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -31,7 +31,7 @@\n     b->coeffs[i] = randrange(0, q);\n \n   Coeff shift = (b->coeffs[b->size - 1] + k - coef_sum(b)) % (Coeff)q;\n-  b->coeffs[b->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n+  b->coeffs[0] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "generate_u",
+   "reachable_via": "init",
+   "fault_class": "boundary",
+   "semantic_change": "The balancing term is written one slot too early, so the polynomial is normalized against the wrong coefficient position.",
+   "observable_effect": "Initialization produces a different public polynomial u, and the derived key material no longer matches the expected structure.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -58,7 +58,7 @@\n   }\n \n   u->coeffs[param->dim] = 0;\n-  u->coeffs[param->dim] = (int64_t)channel->q - (int64_t)coef_sum(u);\n+  u->coeffs[param->dim - 1] = (int64_t)channel->q - (int64_t)coef_sum(u);\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m47",
+   "function": "generate_secret",
+   "reachable_via": "init",
+   "fault_class": "ordering",
+   "semantic_change": "Each derived matrix is stored under the reverse lambda index instead of the matching one, so the secret basis is permuted.",
+   "observable_effect": "A caller that initializes the system and then encrypts/decrypts with the resulting key can see mismatched secret material and failed recovery.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -100,7 +100,7 @@\n       }\n     }\n \n-    matrix2d_multiply(&invm, arr, matrix3d_get(lambda, i), channel->q);\n+    matrix2d_multiply(&invm, arr, matrix3d_get(lambda, secret->size - i - 1), channel->q);\n   }\n \n   return 0;\n"
+  },
+  {
+   "id": "m48",
+   "function": "generate_f0",
+   "reachable_via": "init",
+   "fault_class": "boundary",
+   "semantic_change": "Coefficient sampling excludes zero, so the private polynomials are no longer uniform over the full residue range.",
+   "observable_effect": "Repeated initializations produce private polynomials with a different distribution, which changes the ciphertexts generated from the same inputs.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -111,7 +111,7 @@\n   (void)param; // TODO: we need to consider N\n   for (size_t i = 0; i < f0->size; ++i) {\n     for (size_t j = 0; j < f0->polies[i].size; j++)\n-      f0->polies[i].coeffs[j] = randrange(0, channel->q - 1);\n+      f0->polies[i].coeffs[j] = randrange(1, channel->q - 1);\n   }\n \n   return 0;\n"
+  },
+  {
+   "id": "m49",
+   "function": "generate_f1",
+   "reachable_via": "init",
+   "fault_class": "control_flow",
+   "semantic_change": "The first basis term is skipped when building the derived polynomial, so one whole component of the secret relation is ignored.",
+   "observable_effect": "Initialization yields an f1 that does not match the secret basis, and later decryption can no longer cancel the hidden relation correctly.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -129,7 +129,7 @@\n \n   set_zero(&f_pre);\n \n-  for (size_t i = 0; i < param->dim; ++i) {\n+  for (size_t i = 1; i < param->dim; ++i) {\n     set_polynomial(&tmp, mem, param->dim * 2);\n     poly_mul(&f0->polies[i], &x->polies[i], &tmp, channel->q);\n     poly_add(&f_pre, &tmp, &f_pre, channel->q);\n"
+  },
+  {
+   "id": "m50",
+   "function": "aces_encrypt",
+   "reachable_via": "aces_encrypt",
+   "fault_class": "ordering",
+   "semantic_change": "The message-bearing polynomial is added before the multiplication by b, so the ciphertext components are composed in the wrong order.",
+   "observable_effect": "Encrypting the same message now produces a ciphertext that decrypts differently because the payload is scaled together with the secret term.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -117,8 +117,8 @@\n   // C2\n   set_polynomial(&tmp, tmp_mem, 2 * dim);\n   poly_add(&aces->private_key.f1, &e, &result->c2, aces->shared_info.channel.q);\n+  poly_add(&result->c2, &r_m, &result->c2, aces->shared_info.channel.q);\n   poly_mul(&result->c2, &b, &tmp, aces->shared_info.channel.q);\n-  poly_add(&tmp, &r_m, &tmp, aces->shared_info.channel.q);\n   poly_mod(&tmp, &aces->shared_info.pk.u, aces->shared_info.channel.q);\n   memcpy(result->c2.coeffs, tmp.coeffs, tmp.size * sizeof(Coeff));\n \n"
+  },
+  {
+   "id": "m51",
+   "function": "aces_decrypt",
+   "reachable_via": "aces_decrypt",
+   "fault_class": "ordering",
+   "semantic_change": "The residual polynomial is formed by subtracting the ciphertext component from the secret contribution instead of the other way around.",
+   "observable_effect": "Decrypting a valid ciphertext can yield the additive inverse of the intended plaintext modulo p.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -149,7 +149,7 @@\n   }\n \n   poly_fit(&c0Tx, aces->shared_info.channel.q);\n-  poly_sub(&message->c2, &c0Tx, &c0Tx, aces->shared_info.channel.q);\n+  poly_sub(&c0Tx, &message->c2, &c0Tx, aces->shared_info.channel.q);\n \n   *result = (coef_sum(&c0Tx) % aces->shared_info.channel.q) %\n             aces->shared_info.channel.p;\n"
+  },
+  {
+   "id": "m52",
+   "function": "aces_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The ciphertext level is updated as a difference rather than an accumulated total.",
+   "observable_effect": "After adding two ciphertexts, the reported level is too small or even zero when the caller expects it to grow.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -166,7 +166,7 @@\n \n   poly_add(&a->c2, &b->c2, &result->c2, info->channel.q);\n   poly_mod(&result->c2, &info->pk.u, info->channel.q);\n-  result->level = a->level + b->level;\n+  result->level = a->level > b->level ? a->level - b->level : b->level - a->level;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "aces_mul",
+   "reachable_via": "aces_mul",
+   "fault_class": "error_path",
+   "semantic_change": "Ciphertext multiplication is rejected whenever both inputs carry any nonzero level, instead of behaving as a normal operation.",
+   "observable_effect": "A caller that multiplies two freshly encrypted values gets an error where success was expected.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -172,7 +172,8 @@\n \n int aces_mul(const CipherMessage *a, const CipherMessage *b,\n              const SharedInfo *info, CipherMessage *result) {\n-  // TODO: Implement it\n+  if (a->level != 0 && b->level != 0)\n+    return -1;\n   (void)a;\n   (void)b;\n   (void)info;\n"
+  },
+  {
+   "id": "m54",
+   "function": "aces_refresh",
+   "reachable_via": "aces_refresh",
+   "fault_class": "arithmetic",
+   "semantic_change": "Refreshing now adds k\u00b7p to the ciphertext payload instead of subtracting it.",
+   "observable_effect": "Refreshing a ciphertext changes the decrypted plaintext rather than merely reducing its noise budget.",
+   "diff": "--- a/src/Aces.c\n+++ b/src/Aces.c\n@@ -181,7 +181,7 @@\n }\n \n int aces_refresh(const SharedInfo *info, CipherMessage *a, uint64_t k) {\n-  poly_sub_scaler(&a->c2, k * info->channel.p, &a->c2, info->channel.q);\n+  poly_add_scaler(&a->c2, k * info->channel.p, &a->c2, info->channel.q);\n   a->level -= k;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m55",
+   "function": "normal_rand",
+   "reachable_via": "normal_rand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The scale parameter is treated as a variance instead of a standard deviation, so the distribution becomes much wider than intended.",
+   "observable_effect": "Repeated sampling with the same mean and scale produces values with the wrong spread.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -27,7 +27,7 @@\n   x = r * cos(theta);\n \n   // Adjust x value for specified mean and variance\n-  norm_rv = (x * stddev) + mean;\n+  norm_rv = (x * stddev * stddev) + mean;\n \n   return norm_rv;\n }\n"
+  },
+  {
+   "id": "m56",
+   "function": "xgcd",
+   "reachable_via": "xgcd",
+   "fault_class": "stale_state",
+   "semantic_change": "The function returns the loop remainder variable after termination instead of the surviving gcd.",
+   "observable_effect": "Every nontrivial gcd computation reports zero, which makes inverse computations and coprimality checks fail downstream.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -64,7 +64,7 @@\n     prev_b = temp;\n   }\n \n-  Xgcd result = {.gcd = x, .a = prev_a, .b = prev_b};\n+  Xgcd result = {.gcd = y, .a = prev_a, .b = prev_b};\n   return result;\n }\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "are_coprime",
+   "reachable_via": "are_coprime",
+   "fault_class": "condition",
+   "semantic_change": "Zero inputs are treated as automatically coprime even when their gcd is greater than one.",
+   "observable_effect": "A caller can get true for pairs like (0, 6), which should not be considered coprime.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -68,7 +68,7 @@\n   return result;\n }\n \n-int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 1); }\n+int are_coprime(uint64_t x, uint64_t y) { return gcd(x, y) == 1 || x == 0 || y == 0; }\n \n uint64_t randrange(uint64_t lower, uint64_t upper) {\n   return (rand() % (upper - lower + 1)) + lower;\n"
+  },
+  {
+   "id": "m58",
+   "function": "randrange",
+   "reachable_via": "randrange",
+   "fault_class": "boundary",
+   "semantic_change": "The returned range is shifted upward by one, so the lower endpoint is never produced.",
+   "observable_effect": "Calls that should be able to return the minimum value now always return something larger.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -71,7 +71,7 @@\n int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 1); }\n \n uint64_t randrange(uint64_t lower, uint64_t upper) {\n-  return (rand() % (upper - lower + 1)) + lower;\n+  return (rand() % (upper - lower + 1)) + lower + 1;\n }\n \n Pair randinverse(uint64_t value) {\n"
+  },
+  {
+   "id": "m59",
+   "function": "randinverse",
+   "reachable_via": "randinverse",
+   "fault_class": "ordering",
+   "semantic_change": "The extended gcd is computed with the arguments reversed, so the returned coefficient is no longer the inverse of the sampled value.",
+   "observable_effect": "A caller gets a pair whose second component fails the multiplicative-inverse check modulo the requested value.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -79,7 +79,7 @@\n   while (!are_coprime(a, value))\n     a = randrange(2, value - 1);\n \n-  Xgcd result = xgcd(a, value);\n+  Xgcd result = xgcd(value, a);\n \n   Pair p = {.first = a,\n             .second = result.a > 0 ? (uint64_t)result.a\n"
+  },
+  {
+   "id": "m60",
+   "function": "matrix2d_multiply",
+   "reachable_via": "init",
+   "fault_class": "stale_state",
+   "semantic_change": "The destination matrix is no longer cleared before accumulation, so multiplication reuses whatever values were already present in the output buffer.",
+   "observable_effect": "Repeated multiplications into the same buffer can produce different answers depending on its previous contents.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -11,7 +11,6 @@\n   size_t dim = m->dim;\n   for (size_t i = 0; i < dim; i++) {\n     for (size_t j = 0; j < dim; j++) {\n-      matrix2d_set(result, i, j, 0);\n       for (size_t k = 0; k < dim; k++) {\n         matrix2d_set(result, i, j,\n                      matrix2d_get(result, i, j) +\n"
+  },
+  {
+   "id": "m61",
+   "function": "swap_transform",
+   "reachable_via": "swap_transform",
+   "fault_class": "invariant",
+   "semantic_change": "The forward matrix now swaps rows while the inverse side still swaps rows too, so the paired transform no longer preserves inversehood.",
+   "observable_effect": "After a sequence of random transforms, the two matrices stop behaving as inverse pairs.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -32,10 +32,10 @@\n   size_t source = randrange(1, dim - 1);\n   size_t target = randrange(0, source - 1);\n \n-  for (size_t row = 0; row < dim; ++row) {\n-    tmp = matrix2d_get(m, row, source);\n-    matrix2d_set(m, row, source, matrix2d_get(m, row, target));\n-    matrix2d_set(m, row, target, tmp);\n+  for (size_t col = 0; col < dim; ++col) {\n+    tmp = matrix2d_get(m, source, col);\n+    matrix2d_set(m, source, col, matrix2d_get(m, target, col));\n+    matrix2d_set(m, target, col, tmp);\n   }\n \n   memcpy(tmp_row, matrix2d_row(invm, source), sizeof(uint64_t) * dim);\n"
+  },
+  {
+   "id": "m62",
+   "function": "linear_mix_transform",
+   "reachable_via": "linear_mix_transform",
+   "fault_class": "invariant",
+   "semantic_change": "The inverse update is applied to the wrong row, so the compensating transform no longer undoes the forward mix.",
+   "observable_effect": "Randomly generated matrix pairs drift away from the inverse relationship after a mix step.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -57,9 +57,9 @@\n         m, row, target,\n         (matrix2d_get(m, row, target) + matrix2d_get(m, row, source) * scale) %\n             mod);\n-    matrix2d_set(invm, source, row,\n-                 (matrix2d_get(invm, source, row) +\n-                  matrix2d_get(invm, target, row) * (mod - scale)) %\n+    matrix2d_set(invm, target, row,\n+                 (matrix2d_get(invm, target, row) +\n+                  matrix2d_get(invm, source, row) * (mod - scale)) %\n                      mod);\n   }\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "scale_transform",
+   "reachable_via": "scale_transform",
+   "fault_class": "invariant",
+   "semantic_change": "Only the forward matrix is rescaled, so the inverse side is left unchanged.",
+   "observable_effect": "The matrix pair stops composing to the identity after a scaling step.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -67,11 +67,11 @@\n }\n \n int scale_transform(Matrix2D *m, Matrix2D *invm, uint64_t mod) {\n+  (void)invm;\n   size_t dim = m->dim;\n   Pair scale = randinverse(mod);\n   for (size_t idx = 0; idx < dim * dim; ++idx) {\n     m->data[idx] = (m->data[idx] * scale.first) % mod;\n-    invm->data[idx] = (invm->data[idx] * scale.second) % mod;\n   }\n   return 1;\n }\n"
+  },
+  {
+   "id": "m64",
+   "function": "matrix2d_eye",
+   "reachable_via": "matrix2d_eye",
+   "fault_class": "boundary",
+   "semantic_change": "The identity is written on the anti-diagonal instead of the main diagonal.",
+   "observable_effect": "Callers that expect an identity matrix get a permutation matrix instead, which changes every downstream multiplication.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -81,7 +81,7 @@\n   memset(m->data, 0, dim * dim * sizeof(uint64_t));\n \n   for (size_t row = 0; row < dim; ++row)\n-    matrix2d_set(m, row, row, 1);\n+    matrix2d_set(m, row, dim - row - 1, 1);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m65",
+   "function": "fill_random_invertible_pairs",
+   "reachable_via": "fill_random_invertible_pairs",
+   "fault_class": "stale_state",
+   "semantic_change": "Only the forward matrix is reset to identity; the inverse matrix keeps whatever contents it already had.",
+   "observable_effect": "The generated pair no longer starts from a matching identity basis, so later transforms cannot guarantee mutual inversion.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -92,7 +92,6 @@\n       &swap_transform, &scale_transform, &linear_mix_transform};\n \n   matrix2d_eye(m);\n-  matrix2d_eye(invm);\n \n   for (size_t i = 0; i < iterations; ++i) {\n     size_t select = randrange(0, TRANSFORM_COUNT - 1);\n"
+  },
+  {
+   "id": "m66",
+   "function": "set_zero",
+   "reachable_via": "set_zero",
+   "fault_class": "state_update",
+   "semantic_change": "The last coefficient is left untouched when clearing a polynomial.",
+   "observable_effect": "After resetting, a caller can still read the previous trailing term instead of a fully zeroed polynomial.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -33,7 +33,8 @@\n }\n \n int set_zero(const Polynomial *p) {\n-  memset(p->coeffs, 0, p->size * sizeof(Coeff));\n+  if (p->size > 1)\n+    memset(p->coeffs, 0, (p->size - 1) * sizeof(Coeff));\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m67",
+   "function": "coef_sum",
+   "reachable_via": "coef_sum",
+   "fault_class": "boundary",
+   "semantic_change": "The first coefficient is omitted from the total.",
+   "observable_effect": "Any caller that sums a polynomial with a nonzero leading term gets a value that is too small.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -42,7 +42,7 @@\n     return 0;\n \n   int64_t sum = 0;\n-  for (size_t i = 0; i < poly->size; ++i)\n+  for (size_t i = 1; i < poly->size; ++i)\n     sum += poly->coeffs[i];\n \n   return sum;\n"
+  },
+  {
+   "id": "m68",
+   "function": "poly_degree",
+   "reachable_via": "degree",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function returns the storage index of the highest nonzero coefficient instead of the polynomial degree.",
+   "observable_effect": "A caller asking for the degree of a nontrivial polynomial gets a value tied to array position rather than to mathematical degree.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -52,9 +52,9 @@\n   if (poly->size == 0)\n     return 0;\n \n-  for (size_t i = 0; i < poly->size; ++i) {\n+  for (size_t i = poly->size; i-- > 0;) {\n     if (poly->coeffs[i] != 0)\n-      return poly->size - i - 1;\n+      return i;\n   }\n \n   return 0;\n"
+  },
+  {
+   "id": "m69",
+   "function": "poly_fit",
+   "reachable_via": "fit",
+   "fault_class": "edge_case",
+   "semantic_change": "The function now trims zero coefficients from the end of the storage instead of from the front, and it no longer compacts the surviving coefficients.",
+   "observable_effect": "Fitting a polynomial can leave leading zeros in place and report the wrong size for any polynomial with trailing zeros.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -64,10 +64,9 @@\n   if (!poly || poly->size == 0)\n     return -1;\n \n-  uint64_t degree = poly_degree(poly);\n-  uint64_t idx = poly->size - 1 - degree;\n-  for (size_t i = 0; i + idx < poly->size; ++i)\n-    poly->coeffs[i] = poly->coeffs[i + idx] % mod;\n+  uint64_t idx = 0;\n+  while (idx < poly->size && poly->coeffs[poly->size - idx - 1] == 0)\n+    idx++;\n \n   poly->size -= idx;\n   return 0;\n"
+  },
+  {
+   "id": "m70",
+   "function": "poly_mul",
+   "reachable_via": "mul",
+   "fault_class": "ordering",
+   "semantic_change": "The convolution is accumulated from the front of the buffer instead of being aligned to the polynomial's high-degree-first layout.",
+   "observable_effect": "Multiplying two polynomials now yields coefficients in the wrong positions, so even simple products come back scrambled.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -82,7 +82,7 @@\n \n   for (size_t i = 0; i < poly1->size; i++) {\n     for (size_t j = 0; j < poly2->size; j++) {\n-      result->coeffs[res_deg + i + j] +=\n+      result->coeffs[i + j] +=\n           (poly1->coeffs[i] * poly2->coeffs[j]) % mod;\n     }\n   }\n"
+  },
+  {
+   "id": "m71",
+   "function": "poly_add",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "When adding polynomials, the leading coefficient is copied from the first input instead of being summed, and unequal-length operands are aligned from the front rather than the back.",
+   "observable_effect": "Even ordinary additions can differ in the highest-degree term, and mixed-length additions place terms in the wrong positions.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -105,18 +105,23 @@\n \n   if (poly1->size != poly2->size) {\n     size_t size = result->size;\n-    size_t diff1 = size - poly1->size;\n-    size_t diff2 = size - poly2->size;\n+    size_t limit = poly1->size < poly2->size ? poly1->size : poly2->size;\n+    const Polynomial *longer = poly1->size > poly2->size ? poly1 : poly2;\n \n-    for (size_t i = 0; i < size; ++i) {\n-      result->coeffs[i] = ((i >= diff1 ? poly1->coeffs[i - diff1] : 0) +\n-                           (i >= diff2 ? poly2->coeffs[i - diff2] : 0)) %\n-                          mod;\n+    for (size_t i = 0; i < limit; ++i) {\n+      result->coeffs[i] = (poly1->coeffs[i] + poly2->coeffs[i]) % mod;\n     }\n+\n+    for (size_t i = limit; i < longer->size; ++i)\n+      result->coeffs[i] = longer->coeffs[i] % mod;\n+    for (size_t i = longer->size; i < size; ++i)\n+      result->coeffs[i] = 0;\n     return 0;\n   }\n \n-  for (size_t i = 0; i < poly1->size; ++i)\n+  if (poly1->size > 0)\n+    result->coeffs[0] = poly1->coeffs[0];\n+  for (size_t i = 1; i < poly1->size; ++i)\n     result->coeffs[i] = (poly1->coeffs[i] + poly2->coeffs[i]) % mod;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "poly_sub",
+   "reachable_via": "sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "The first coefficient is left unchanged, and mixed-length subtraction is aligned from the front instead of from the polynomial's true high-degree end.",
+   "observable_effect": "Subtraction gives the wrong top term and wrong placement whenever the operands do not have the same length.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -128,18 +128,23 @@\n \n   if (poly1->size != poly2->size) {\n     size_t size = result->size;\n-    size_t diff1 = size - poly1->size;\n-    size_t diff2 = size - poly2->size;\n+    size_t limit = poly1->size < poly2->size ? poly1->size : poly2->size;\n+    const Polynomial *longer = poly1->size > poly2->size ? poly1 : poly2;\n \n-    for (size_t i = 0; i < size; ++i) {\n-      result->coeffs[i] = ((i >= diff1 ? poly1->coeffs[i - diff1] : 0) -\n-                           (i >= diff2 ? poly2->coeffs[i - diff2] : 0)) %\n-                          mod;\n+    for (size_t i = 0; i < limit; ++i) {\n+      result->coeffs[i] = (poly1->coeffs[i] - poly2->coeffs[i]) % mod;\n     }\n+\n+    for (size_t i = limit; i < longer->size; ++i)\n+      result->coeffs[i] = longer->coeffs[i] % mod;\n+    for (size_t i = longer->size; i < size; ++i)\n+      result->coeffs[i] = 0;\n     return 0;\n   }\n \n-  for (size_t i = 0; i < poly1->size; ++i)\n+  if (poly1->size > 0)\n+    result->coeffs[0] = poly1->coeffs[0];\n+  for (size_t i = 1; i < poly1->size; ++i)\n     result->coeffs[i] = (poly1->coeffs[i] - poly2->coeffs[i]) % mod;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m73",
+   "function": "init_channel",
+   "reachable_via": "init",
+   "fault_class": "boundary",
+   "semantic_change": "When an input modulus is rejected, the fallback modulus jumps two squares above p instead of one square above p. The repaired channel is therefore initialised with a larger q than the spec intends.",
+   "observable_effect": "Calling init with an invalid q yields a different channel modulus, so later encryption and decryption run over the wrong arithmetic base.",
+   "diff": "--- a/src/Channel.c\n+++ b/src/Channel.c\n@@ -9,7 +9,7 @@\n   channel->q = q;\n \n   if (!(pow(p, 2) < q && are_coprime(p, q)))\n-    channel->q = (uint64_t)pow(p + 1, 2);\n+    channel->q = (uint64_t)pow(p + 2, 2);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m74",
+   "function": "normal_rand",
+   "reachable_via": "normal_rand",
+   "fault_class": "arithmetic",
+   "semantic_change": "The Gaussian sample uses the mean as the scale factor and the standard deviation as the offset. The distribution is centered and spread according to the wrong parameters whenever the two values differ.",
+   "observable_effect": "Sampling with a nonzero mean or a non-unit standard deviation produces values with the wrong center and variance.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -27,7 +27,7 @@\n   x = r * cos(theta);\n \n   // Adjust x value for specified mean and variance\n-  norm_rv = (x * stddev) + mean;\n+  norm_rv = (x * mean) + stddev;\n \n   return norm_rv;\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "gcd",
+   "reachable_via": "gcd",
+   "fault_class": "control_flow",
+   "semantic_change": "When the smaller operand is seen, it is copied into the larger slot instead of being subtracted away. The loop can stop too early and return a common operand rather than the true greatest common divisor.",
+   "observable_effect": "Inputs such as 12 and 18 now return 12 instead of 6.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -37,7 +37,7 @@\n     if (x > y)\n       x -= y;\n     else\n-      y -= x;\n+      y = x;\n   }\n \n   return x;\n"
+  },
+  {
+   "id": "m76",
+   "function": "are_coprime",
+   "reachable_via": "are_coprime",
+   "fault_class": "condition",
+   "semantic_change": "The predicate now treats gcd values of 2 as coprime. Only gcd values above 2 are rejected.",
+   "observable_effect": "Pairs whose greatest common divisor is exactly 2 are now reported as coprime.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -68,7 +68,7 @@\n   return result;\n }\n \n-int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 1); }\n+int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 2); }\n \n uint64_t randrange(uint64_t lower, uint64_t upper) {\n   return (rand() % (upper - lower + 1)) + lower;\n"
+  },
+  {
+   "id": "m77",
+   "function": "randrange",
+   "reachable_via": "randrange",
+   "fault_class": "boundary",
+   "semantic_change": "The generated value is shifted up by one across the whole interval. The lower endpoint is never produced, and the nominal upper bound can be exceeded by one.",
+   "observable_effect": "Calls that should be able to return the minimum instead start at the next integer, with the top value moving out of range.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -71,7 +71,7 @@\n int are_coprime(uint64_t x, uint64_t y) { return !(gcd(x, y) > 1); }\n \n uint64_t randrange(uint64_t lower, uint64_t upper) {\n-  return (rand() % (upper - lower + 1)) + lower;\n+  return (rand() % (upper - lower + 1)) + lower + 1;\n }\n \n Pair randinverse(uint64_t value) {\n"
+  },
+  {
+   "id": "m78",
+   "function": "xgcd",
+   "reachable_via": "xgcd",
+   "fault_class": "arithmetic",
+   "semantic_change": "The returned B\u00e9zout coefficients are forced to be nonnegative. Cases that require a negative coefficient to satisfy the identity now return the wrong coefficients even though the gcd itself is still correct.",
+   "observable_effect": "The equation a*x + b*y = gcd no longer holds for inputs whose correct coefficients have mixed signs.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -64,7 +64,9 @@\n     prev_b = temp;\n   }\n \n-  Xgcd result = {.gcd = x, .a = prev_a, .b = prev_b};\n+  Xgcd result = {.gcd = x,\n+                 .a = prev_a < 0 ? -prev_a : prev_a,\n+                 .b = prev_b < 0 ? -prev_b : prev_b};\n   return result;\n }\n \n"
+  },
+  {
+   "id": "m79",
+   "function": "randinverse",
+   "reachable_via": "randinverse",
+   "fault_class": "return_value",
+   "semantic_change": "The modular inverse is returned without normalising a negative B\u00e9zout coefficient into the modulus range. Whenever the extended-gcd coefficient is negative, the second component is no longer the true inverse modulo the value.",
+   "observable_effect": "Some returned pairs no longer satisfy first * second \u2261 1 (mod value), even though the function still reports success.",
+   "diff": "--- a/src/Common.c\n+++ b/src/Common.c\n@@ -82,7 +82,6 @@\n   Xgcd result = xgcd(a, value);\n \n   Pair p = {.first = a,\n-            .second = result.a > 0 ? (uint64_t)result.a\n-                                   : (uint64_t)(result.a + (int64_t)value)};\n+            .second = (uint64_t)result.a};\n   return p;\n }\n"
+  },
+  {
+   "id": "m80",
+   "function": "matrix2d_multiply",
+   "reachable_via": "matrix2d_multiply",
+   "fault_class": "boundary",
+   "semantic_change": "Each product term is reduced modulo mod, but the accumulated sum is no longer reduced before being stored. The result can therefore exceed the modulus even when the intended matrix product should be normalised.",
+   "observable_effect": "Matrix entries can be larger than the modulus and differ from the expected reduced product.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -15,9 +15,9 @@\n       for (size_t k = 0; k < dim; k++) {\n         matrix2d_set(result, i, j,\n                      matrix2d_get(result, i, j) +\n-                         matrix2d_get(m, i, k) * matrix2d_get(invm, k, j));\n+                         (matrix2d_get(m, i, k) *\n+                          matrix2d_get(invm, k, j)) % mod);\n       }\n-      matrix2d_set(result, i, j, matrix2d_get(result, i, j) % mod);\n     }\n   }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "linear_mix_transform",
+   "reachable_via": "linear_mix_transform",
+   "fault_class": "invariant",
+   "semantic_change": "The mix is applied to the source column instead of the target column, while the inverse-side update still assumes the target column changed. The forward and inverse updates no longer correspond to each other.",
+   "observable_effect": "The transformed matrices stop preserving the intended inverse relationship, so later matrix checks fail.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -54,8 +54,8 @@\n \n   for (size_t row = 0; row < dim; ++row) {\n     matrix2d_set(\n-        m, row, target,\n-        (matrix2d_get(m, row, target) + matrix2d_get(m, row, source) * scale) %\n+        m, row, source,\n+        (matrix2d_get(m, row, source) + matrix2d_get(m, row, source) * scale) %\n             mod);\n     matrix2d_set(invm, source, row,\n                  (matrix2d_get(invm, source, row) +\n"
+  },
+  {
+   "id": "m83",
+   "function": "scale_transform",
+   "reachable_via": "scale_transform",
+   "fault_class": "ordering",
+   "semantic_change": "The sampled inverse pair is applied to the opposite matrix on each side. The forward and inverse matrices are still rescaled, but by the wrong factor on each side of the pair.",
+   "observable_effect": "The returned matrices are different from the intended ones even though both scaling factors are multiplicative inverses.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -70,8 +70,8 @@\n   size_t dim = m->dim;\n   Pair scale = randinverse(mod);\n   for (size_t idx = 0; idx < dim * dim; ++idx) {\n-    m->data[idx] = (m->data[idx] * scale.first) % mod;\n-    invm->data[idx] = (invm->data[idx] * scale.second) % mod;\n+    m->data[idx] = (m->data[idx] * scale.second) % mod;\n+    invm->data[idx] = (invm->data[idx] * scale.first) % mod;\n   }\n   return 1;\n }\n"
+  },
+  {
+   "id": "m84",
+   "function": "matrix2d_eye",
+   "reachable_via": "matrix2d_eye",
+   "fault_class": "boundary",
+   "semantic_change": "The identity is written into the first column instead of onto the main diagonal. The matrix is no longer an identity matrix except in the trivial 1x1 case.",
+   "observable_effect": "A caller reading the matrix sees a column of ones rather than the expected diagonal ones.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -81,7 +81,7 @@\n   memset(m->data, 0, dim * dim * sizeof(uint64_t));\n \n   for (size_t row = 0; row < dim; ++row)\n-    matrix2d_set(m, row, row, 1);\n+    matrix2d_set(m, row, 0, 1);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m85",
+   "function": "fill_random_invertible_pairs",
+   "reachable_via": "fill_random_invertible_pairs",
+   "fault_class": "control_flow",
+   "semantic_change": "The transformer choice is no longer random; every iteration uses the first transform only. The pair still changes, but it is built from a single kind of elementary operation instead of the intended mix.",
+   "observable_effect": "Repeated calls produce matrices that follow a fixed swap-only pattern rather than a randomized sequence of transforms.",
+   "diff": "--- a/src/Matrix.c\n+++ b/src/Matrix.c\n@@ -95,7 +95,7 @@\n   matrix2d_eye(invm);\n \n   for (size_t i = 0; i < iterations; ++i) {\n-    size_t select = randrange(0, TRANSFORM_COUNT - 1);\n+    size_t select = 0;\n     transformers[select](m, invm, mod);\n   }\n   return 0;\n"
+  },
+  {
+   "id": "m86",
+   "function": "set_zero",
+   "reachable_via": "set_zero",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only the first half of the coefficient buffer is cleared. The back half keeps whatever data was already present instead of being reset to zero.",
+   "observable_effect": "After a reset, nonzero coefficients can still appear in the latter half of the polynomial storage.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -33,7 +33,7 @@\n }\n \n int set_zero(const Polynomial *p) {\n-  memset(p->coeffs, 0, p->size * sizeof(Coeff));\n+  memset(p->coeffs, 0, (p->size / 2) * sizeof(Coeff));\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "coef_sum",
+   "reachable_via": "coef_sum",
+   "fault_class": "edge_case",
+   "semantic_change": "The total stops halfway through the coefficient array. Coefficients stored in the second half no longer contribute to the returned sum.",
+   "observable_effect": "A polynomial's reported coefficient sum is too small whenever any nonzero terms live past the midpoint.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -42,7 +42,7 @@\n     return 0;\n \n   int64_t sum = 0;\n-  for (size_t i = 0; i < poly->size; ++i)\n+  for (size_t i = 0; i < poly->size / 2; ++i)\n     sum += poly->coeffs[i];\n \n   return sum;\n"
+  },
+  {
+   "id": "m88",
+   "function": "poly_degree",
+   "reachable_via": "degree",
+   "fault_class": "edge_case",
+   "semantic_change": "An all-zero polynomial is treated as having maximal degree instead of degree zero. The zero case no longer returns the conventional sentinel result.",
+   "observable_effect": "Calling degree on a zero polynomial now yields size minus one rather than 0.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -57,7 +57,7 @@\n       return poly->size - i - 1;\n   }\n \n-  return 0;\n+  return poly->size - 1;\n }\n \n int poly_fit(Polynomial *poly, uint64_t mod) {\n"
+  },
+  {
+   "id": "m89",
+   "function": "poly_fit",
+   "reachable_via": "fit",
+   "fault_class": "memory_bound",
+   "semantic_change": "The fit step trims one coefficient too many after shifting the surviving coefficients into place. Polynomials with leading zeros lose their highest surviving term and report a length that is one too short.",
+   "observable_effect": "A polynomial that should keep its top nonzero coefficient comes back shortened by one position.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -69,7 +69,7 @@\n   for (size_t i = 0; i + idx < poly->size; ++i)\n     poly->coeffs[i] = poly->coeffs[i + idx] % mod;\n \n-  poly->size -= idx;\n+  poly->size -= idx + 1;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "poly_mul",
+   "reachable_via": "mul",
+   "fault_class": "memory_bound",
+   "semantic_change": "The product is written one slot earlier in the destination buffer than intended. The whole polynomial is shifted toward the front, leaving the last slot unused and changing the visible coefficients.",
+   "observable_effect": "Multiplication results come back with the terms offset by one position compared with the correct product.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -78,7 +78,7 @@\n   set_zero(result);\n   uint64_t deg1 = poly1->size - 1;\n   uint64_t deg2 = poly2->size - 1;\n-  uint64_t res_deg = result->size - deg2 - deg1 - 1;\n+  uint64_t res_deg = result->size - deg2 - deg1 - 2;\n \n   for (size_t i = 0; i < poly1->size; i++) {\n     for (size_t j = 0; j < poly2->size; j++) {\n"
+  },
+  {
+   "id": "m91",
+   "function": "poly_add",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "Unequal-length additions are rejected outright instead of being aligned and summed. Calls that used to produce a valid result now fail whenever the inputs do not have the same size.",
+   "observable_effect": "Adding polynomials of different lengths now returns an error instead of a sum.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -103,18 +103,8 @@\n   if (poly1->size > result->size || poly2->size > result->size || mod == 0)\n     return -1;\n \n-  if (poly1->size != poly2->size) {\n-    size_t size = result->size;\n-    size_t diff1 = size - poly1->size;\n-    size_t diff2 = size - poly2->size;\n-\n-    for (size_t i = 0; i < size; ++i) {\n-      result->coeffs[i] = ((i >= diff1 ? poly1->coeffs[i - diff1] : 0) +\n-                           (i >= diff2 ? poly2->coeffs[i - diff2] : 0)) %\n-                          mod;\n-    }\n-    return 0;\n-  }\n+  if (poly1->size != poly2->size)\n+    return -1;\n \n   for (size_t i = 0; i < poly1->size; ++i)\n     result->coeffs[i] = (poly1->coeffs[i] + poly2->coeffs[i]) % mod;\n"
+  },
+  {
+   "id": "m92",
+   "function": "poly_sub",
+   "reachable_via": "sub",
+   "fault_class": "condition",
+   "semantic_change": "Unequal-length subtraction is rejected instead of aligning the operands. The function now treats mixed-size subtraction as invalid input.",
+   "observable_effect": "Subtracting polynomials of different lengths now returns an error instead of a result.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -126,18 +126,8 @@\n   if (poly1->size > result->size || poly2->size > result->size || mod == 0)\n     return -1;\n \n-  if (poly1->size != poly2->size) {\n-    size_t size = result->size;\n-    size_t diff1 = size - poly1->size;\n-    size_t diff2 = size - poly2->size;\n-\n-    for (size_t i = 0; i < size; ++i) {\n-      result->coeffs[i] = ((i >= diff1 ? poly1->coeffs[i - diff1] : 0) -\n-                           (i >= diff2 ? poly2->coeffs[i - diff2] : 0)) %\n-                          mod;\n-    }\n-    return 0;\n-  }\n+  if (poly1->size != poly2->size)\n+    return -1;\n \n   for (size_t i = 0; i < poly1->size; ++i)\n     result->coeffs[i] = (poly1->coeffs[i] - poly2->coeffs[i]) % mod;\n"
+  },
+  {
+   "id": "m93",
+   "function": "poly_lshift",
+   "reachable_via": "lshift",
+   "fault_class": "boundary",
+   "semantic_change": "A reduction step is refused when the dividend and divisor have the same degree. Exact-degree matches that should reduce once now stop one step too early.",
+   "observable_effect": "Modulo reduction leaves a remainder that is still reducible whenever the two polynomials start at the same degree.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -152,7 +152,7 @@\n   uint64_t degree1 = poly_degree(poly1);\n   uint64_t degree2 = poly_degree(poly2);\n \n-  if (degree1 < degree2)\n+  if (degree1 <= degree2)\n     return -1;\n \n   Coeff a_d = poly1->coeffs[0];\n"
+  },
+  {
+   "id": "m94",
+   "function": "poly_mod",
+   "reachable_via": "poly_mod",
+   "fault_class": "control_flow",
+   "semantic_change": "Only a single reduction step is performed. Polynomials that need repeated reduction modulo the divisor are left partially unreduced when the function returns.",
+   "observable_effect": "A polynomial that should be fully reduced by the modulus polynomial still contains reducible higher terms afterwards.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -171,8 +171,7 @@\n }\n \n int poly_mod(Polynomial *poly1, const Polynomial *poly2, uint64_t mod) {\n-  while (poly_lshift(poly1, poly2, poly1, mod) == 0) {\n-  }\n+  poly_lshift(poly1, poly2, poly1, mod);\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "poly_sub_scaler",
+   "reachable_via": "sub_scaler",
+   "fault_class": "arithmetic",
+   "semantic_change": "The scalar subtraction is applied only to the last coefficient instead of to every coefficient. All other coefficients are left unchanged.",
+   "observable_effect": "Only one coefficient drops by the scalar; the rest of the polynomial is unaffected.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -179,7 +179,8 @@\n int poly_sub_scaler(const Polynomial *poly, uint64_t scaler, Polynomial *result,\n                     uint64_t mod) {\n   for (size_t i = 0; i < poly->size; ++i)\n-    result->coeffs[i] = (poly->coeffs[i] - scaler) % mod;\n+    result->coeffs[i] = (i + 1 == poly->size ? (poly->coeffs[i] - scaler)\n+                                             : poly->coeffs[i]) % mod;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "poly_add_scaler",
+   "reachable_via": "add_scaler",
+   "fault_class": "arithmetic",
+   "semantic_change": "The scalar addition is applied only to the leading coefficient instead of to every coefficient. The rest of the polynomial remains unchanged.",
+   "observable_effect": "Only the first coefficient changes, so callers no longer get a uniform scalar shift.",
+   "diff": "--- a/src/Polynomial.c\n+++ b/src/Polynomial.c\n@@ -186,6 +186,7 @@\n int poly_add_scaler(const Polynomial *poly, uint64_t scaler, Polynomial *result,\n                     uint64_t mod) {\n   for (size_t i = 0; i < poly->size; ++i)\n-    result->coeffs[i] = (poly->coeffs[i] + scaler) % mod;\n+    result->coeffs[i] = (i == 0 ? (poly->coeffs[i] + scaler)\n+                                : poly->coeffs[i]) % mod;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m97",
+   "function": "generate_error",
+   "reachable_via": "generate_error",
+   "fault_class": "arithmetic",
+   "semantic_change": "The correction term no longer preserves the existing last coefficient when enforcing the target sum. The generated polynomial's total is therefore off whenever the random fill already gave the last slot a nonzero value.",
+   "observable_effect": "The resulting noise polynomial does not sum to the requested message modulo q.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -7,9 +7,7 @@\n   for (size_t i = 0; i < rm->size; ++i)\n     rm->coeffs[i] = randrange(0, q);\n \n-  Coeff shift =\n-      (rm->coeffs[rm->size - 1] + ((Coeff)message - (Coeff)coef_sum(rm))) %\n-      (Coeff)q;\n+  Coeff shift = ((Coeff)message - (Coeff)coef_sum(rm)) % (Coeff)q;\n   rm->coeffs[rm->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m98",
+   "function": "generate_vanisher",
+   "reachable_via": "generate_vanisher",
+   "fault_class": "arithmetic",
+   "semantic_change": "The p\u00b7k contribution is applied with the opposite sign. For k = 1, the total sum is pushed into the wrong residue class instead of the one that vanishes during decryption.",
+   "observable_effect": "The generated vanisher no longer cancels the plaintext component it was meant to cancel.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -20,7 +20,7 @@\n     e->coeffs[i] = randrange(0, q);\n \n   Coeff shift =\n-      (e->coeffs[e->size - 1] + (Coeff)p * k - coef_sum(e)) % (Coeff)q;\n+      (e->coeffs[e->size - 1] - (Coeff)p * k - coef_sum(e)) % (Coeff)q;\n   e->coeffs[e->size - 1] = shift > 0 ? shift : shift + (Coeff)q;\n   return k;\n }\n"
+  },
+  {
+   "id": "m99",
+   "function": "generate_linear",
+   "reachable_via": "generate_linear",
+   "fault_class": "boundary",
+   "semantic_change": "The sampled scalar can no longer reach the top of its intended range. The return value is biased low because the maximum k is never produced.",
+   "observable_effect": "A caller will never observe k equal to p, even though the original routine allowed it.",
+   "diff": "--- a/src/Aces-internal.c\n+++ b/src/Aces-internal.c\n@@ -26,7 +26,7 @@\n }\n \n uint64_t generate_linear(uint64_t p, uint64_t q, Polynomial *b) {\n-  int64_t k = randrange(0, p);\n+  int64_t k = randrange(0, p - 1);\n   for (size_t i = 0; i < b->size; ++i)\n     b->coeffs[i] = randrange(0, q);\n \n"
+  }
+ ]
+}

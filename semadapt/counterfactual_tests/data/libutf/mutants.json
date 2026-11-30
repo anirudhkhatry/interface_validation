@@ -1,0 +1,943 @@
+{
+ "project": "libutf",
+ "baseline": "libutf",
+ "cbench": "libutf",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "latin1_convert_to_utf8",
+   "reachable_via": "latin1_convert_to_utf8",
+   "fault_class": "memory_bound",
+   "semantic_change": "The bulk fast path of the Latin-1 to UTF-8 conversion inspects and then copies a block of 16 input bytes at a time, but the guard that decides whether a whole block is available now only requires that 8 bytes remain instead of 16. When between 8 and 15 bytes remain, the routine examines 16 bytes of input (8 of which are past the end of the input) and emits 16 output bytes, advancing the read position by 16 even though fewer input bytes existed. The difference is visible whenever the input length modulo 16 is at least 8, i.e. the trailing partial block holds 8..15 bytes.",
+   "observable_effect": "For inputs whose remaining tail is 8-15 bytes, the conversion reads past the end of the source buffer, writes more bytes than the destination is sized for, and returns a byte count larger than the true UTF-8 length (garbage bytes appended); in a bounds-checked port it aborts/panics on the out-of-range access.",
+   "diff": "--- a/src/latin1/convert-to-utf8.c\n+++ b/src/latin1/convert-to-utf8.c\n@@ -28,7 +28,7 @@\n   utf8_t *start = result;\n \n   while (pos < len) {\n-    if (pos + 16 <= len) {\n+    if (pos + 8 <= len) {\n       uint64_t v1;\n       memcpy(&v1, data + pos, sizeof(uint64_t));\n       uint64_t v2;\n"
+  },
+  {
+   "id": "m02",
+   "function": "latin1_length_from_utf8",
+   "reachable_via": "latin1_length_from_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "Computing how many Latin-1 characters a UTF-8 buffer represents is done by counting the bytes that begin a character. Previously a byte began a character unless its top two bits were '10' (a continuation byte), so both plain ASCII bytes and multi-byte lead bytes were counted. Now a byte is counted only if its high bit is clear, so any byte with the high bit set \u2014 including the lead byte of a two-byte sequence \u2014 is treated as a continuation byte and not counted. The difference shows up for any input containing a non-ASCII character.",
+   "observable_effect": "The reported Latin-1 length of UTF-8 text containing characters U+0080..U+00FF is too small by one per such character (e.g. the two-byte encoding of '\u00e9' contributes 0 instead of 1), so a buffer sized from this result is too short for the subsequent conversion.",
+   "diff": "--- a/src/latin1/length-from-utf8.c\n+++ b/src/latin1/length-from-utf8.c\n@@ -25,7 +25,7 @@\n   size_t counter = 0;\n \n   for (size_t i = 0; i < len; i++) {\n-    if ((int8_t) data[i] > -65) {\n+    if ((int8_t) data[i] >= 0) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m03",
+   "function": "utf16_length_from_utf8",
+   "reachable_via": "utf16_length_from_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "When counting how many UTF-16 code units a UTF-8 buffer needs, the extra unit for a surrogate pair is added for lead bytes strictly greater than 240 instead of greater than or equal to 240. Four-byte sequences whose lead byte is exactly 240 (code points U+10000..U+3FFFF) therefore contribute one unit instead of two.",
+   "observable_effect": "The predicted UTF-16 length is one too small for every code point in U+10000..U+3FFFF (for instance most emoji), so a destination buffer sized from it is undersized.",
+   "diff": "--- a/src/utf16/length-from-utf8.c\n+++ b/src/utf16/length-from-utf8.c\n@@ -29,7 +29,7 @@\n     if ((int8_t) data[i] > -65) {\n       counter++;\n     }\n-    if (data[i] >= 240) {\n+    if (data[i] > 240) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m04",
+   "function": "utf16_length_from_utf32",
+   "reachable_via": "utf16_length_from_utf32",
+   "fault_class": "boundary",
+   "semantic_change": "When counting the UTF-16 code units needed for UTF-32 input, a code point is treated as needing a surrogate pair when it is greater than or equal to 0xFFFF rather than strictly greater. The scalar value 0xFFFF, which fits in a single UTF-16 unit, is now counted as two units.",
+   "observable_effect": "Input containing U+FFFF yields a predicted UTF-16 length one too large per occurrence.",
+   "diff": "--- a/src/utf16/length-from-utf32.c\n+++ b/src/utf16/length-from-utf32.c\n@@ -26,7 +26,7 @@\n \n   for (size_t i = 0; i < len; i++) {\n     counter++;\n-    counter += data[i] > 0xffff;\n+    counter += data[i] >= 0xffff;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m05",
+   "function": "utf16le_convert_to_utf32",
+   "reachable_via": "utf16le_convert_to_utf32",
+   "fault_class": "memory_bound",
+   "semantic_change": "After seeing a high surrogate, the conversion checks that a second code unit is available before reading it. The check now compares the index of that second unit against the length as if the length were the last valid index rather than the count of units, so when the high surrogate is the very last unit of the input the check passes and the routine reads one unit beyond the end of the input.",
+   "observable_effect": "An input that ends with an unpaired high surrogate no longer reports failure (return of 0); instead it reads one element past the end of the source slice and either emits a bogus code point derived from adjacent memory or, in a bounds-checked port, aborts/panics.",
+   "diff": "--- a/src/utf16/convert-to-utf32.c\n+++ b/src/utf16/convert-to-utf32.c\n@@ -38,7 +38,7 @@\n       if (diff > 0x3ff) {\n         return 0;\n       }\n-      if (pos + 1 >= len) {\n+      if (pos + 1 > len) {\n         return 0;\n       }\n       word = utf_is_be() ? utf_swap_uint16(data[pos + 1]) : data[pos + 1];\n"
+  },
+  {
+   "id": "m06",
+   "function": "utf16le_convert_to_utf8",
+   "reachable_via": "utf16le_convert_to_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "The block fast path of UTF-16 to UTF-8 conversion copies four code units straight out as single bytes. The test that decides whether the block qualifies previously required every unit in the block to be below 0x80 (true ASCII, one UTF-8 byte each); it now only requires every unit to be below 0x100 (fits in one byte of storage). Units in the range 0x0080..0x00FF therefore take the fast path and are emitted as a single raw byte instead of the correct two-byte UTF-8 encoding. The difference appears whenever four consecutive units are all below 0x100 and at least one is 0x80 or above.",
+   "observable_effect": "Text mixing ASCII with Latin-1 supplement characters (e.g. '\u00e9', '\u00fc') that happens to fall in an aligned run of four sub-0x100 units produces a shorter output than the computed UTF-8 length and the output is not valid UTF-8; the same characters convert correctly when they sit in a partial trailing block, so the corruption is data-position dependent.",
+   "diff": "--- a/src/utf16/convert-to-utf8.c\n+++ b/src/utf16/convert-to-utf8.c\n@@ -34,7 +34,7 @@\n       uint64_t v;\n       memcpy(&v, data + pos, sizeof(uint64_t));\n       if (utf_is_be()) v = (v >> 8) | (v << (64 - 8));\n-      if ((v & 0xff80ff80ff80ff80) == 0) {\n+      if ((v & 0xff00ff00ff00ff00) == 0) {\n         size_t final_pos = pos + 4;\n         while (pos < final_pos) {\n           *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n"
+  },
+  {
+   "id": "m07",
+   "function": "utf16le_validate",
+   "reachable_via": "utf16le_validate",
+   "fault_class": "condition",
+   "semantic_change": "UTF-16 validation detects a surrogate code unit and then verifies that it forms a well-formed pair. It previously verified both halves: that the first unit is in the high-surrogate range 0xD800..0xDBFF and that the following unit is in the low-surrogate range 0xDC00..0xDFFF. The check on the first unit is dropped, so any surrogate unit \u2014 including a low surrogate \u2014 is accepted as the start of a pair as long as the unit after it is a low surrogate.",
+   "observable_effect": "Sequences that begin with a low surrogate, such as [0xDC00, 0xDC00] or [0xDFFF, 0xDC00], are reported valid instead of invalid; only a wrong second half is still rejected.",
+   "diff": "--- a/src/utf16/validate.c\n+++ b/src/utf16/validate.c\n@@ -34,10 +34,6 @@\n       if (pos + 1 >= len) {\n         return false;\n       }\n-      diff = word - 0xd800;\n-      if (diff > 0x3ff) {\n-        return false;\n-      }\n       word = utf_is_be() ? utf_swap_uint16(data[pos + 1]) : data[pos + 1];\n       diff = word - 0xdc00;\n       if (diff > 0x3ff) {\n"
+  },
+  {
+   "id": "m08",
+   "function": "utf32_validate",
+   "reachable_via": "utf32_validate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Everywhere UTF-32 input is checked for surrogate code points, the forbidden range is taken to be 0xD800..0xDBFF (the high-surrogate block) instead of the whole surrogate block 0xD800..0xDFFF. Low surrogates, U+DC00..U+DFFF, are consequently treated as ordinary scalar values: validation accepts them, conversion to UTF-16 emits them verbatim as a lone code unit, and conversion to UTF-8 encodes them as a three-byte sequence.",
+   "observable_effect": "A UTF-32 buffer containing a value in U+DC00..U+DFFF validates as true instead of false, converts to UTF-16 producing an unpaired low surrogate rather than reporting failure (0), and converts to UTF-8 producing the ill-formed three-byte encoding ED B0 80.. instead of failing.",
+   "diff": "--- a/src/utf32/validate.c\n+++ b/src/utf32/validate.c\n@@ -29,7 +29,7 @@\n \n   while (pos < len) {\n     word = data[pos];\n-    if (word > 0x10ffff || (word >= 0xd800 && word <= 0xdfff)) {\n+    if (word > 0x10ffff || (word >= 0xd800 && word <= 0xdbff)) {\n       return false;\n     }\n     pos++;\n--- a/src/utf32/convert-to-utf16.c\n+++ b/src/utf32/convert-to-utf16.c\n@@ -31,7 +31,7 @@\n   while (pos < len) {\n     word = data[pos];\n     if ((word & 0xffff0000) == 0) {\n-      if (word >= 0xd800 && word <= 0xdfff) {\n+      if (word >= 0xd800 && word <= 0xdbff) {\n         return 0;\n       }\n       *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n--- a/src/utf32/convert-to-utf8.c\n+++ b/src/utf32/convert-to-utf8.c\n@@ -48,7 +48,7 @@\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n     } else if ((word & 0xffff0000) == 0) {\n-      if (word >= 0xd800 && word <= 0xdfff) {\n+      if (word >= 0xd800 && word <= 0xdbff) {\n         return 0;\n       }\n       *result++ = (word >> 12) | 0b11100000;\n"
+  },
+  {
+   "id": "m09",
+   "function": "utf8_convert_to_utf16le",
+   "reachable_via": "utf8_convert_to_utf16le",
+   "fault_class": "ordering",
+   "semantic_change": "When a four-byte UTF-8 sequence is split into a surrogate pair, the code point must first have the 0x10000 bias removed and only then be split into its high and low ten-bit halves. The bias subtraction is now performed after the split, so both surrogates are derived from the unbiased scalar value. The difference is visible for every code point above U+FFFF.",
+   "observable_effect": "Supplementary-plane characters convert to the wrong UTF-16 pair: the high surrogate is 0x40 too large (e.g. U+1F600 yields D87D DE00 instead of D83D DE00), and for code points at or above U+104000 the high surrogate escapes the surrogate range entirely, so a round trip back to UTF-8/UTF-32 no longer reproduces the input.",
+   "diff": "--- a/src/utf8/convert-to-utf16.c\n+++ b/src/utf8/convert-to-utf16.c\n@@ -76,9 +76,9 @@\n                             ((data[pos + 1] & 0b00111111) << 12) |\n                             ((data[pos + 2] & 0b00111111) << 6) |\n                             (data[pos + 3] & 0b00111111);\n-      code_point -= 0x10000;\n       uint16_t high_surrogate = 0xd800 + (code_point >> 10);\n       uint16_t low_surrogate = 0xdc00 + (code_point & 0x3ff);\n+      code_point -= 0x10000;\n       if (utf_is_be()) {\n         high_surrogate = utf_swap_uint16(high_surrogate);\n         low_surrogate = utf_swap_uint16(low_surrogate);\n"
+  },
+  {
+   "id": "m10",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The truncation check for multi-byte UTF-8 sequences compares the position just past the sequence with the buffer length, treating that length as the index of the last usable byte rather than as the byte count. A sequence that ends exactly at the end of the buffer is now rejected as truncated; only sequences with at least one further byte after them are accepted. The difference appears whenever the final character of the input is a multi-byte character.",
+   "observable_effect": "Validation returns false for well-formed UTF-8 whose last character is non-ASCII (e.g. the two bytes C3 A9 alone, or any text ending in '\u00e9' or an emoji), while the same text with a trailing ASCII byte appended still validates.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -48,7 +48,7 @@\n     }\n     if ((word & 0b11100000) == 0b11000000) {\n       next_pos = pos + 2;\n-      if (next_pos > len) {\n+      if (next_pos >= len) {\n         return false;\n       }\n       if ((data[pos + 1] & 0b11000000) != 0b10000000) {\n@@ -61,7 +61,7 @@\n       }\n     } else if ((word & 0b11110000) == 0b11100000) {\n       next_pos = pos + 3;\n-      if (next_pos > len) {\n+      if (next_pos >= len) {\n         return false;\n       }\n       if ((data[pos + 1] & 0b11000000) != 0b10000000) {\n@@ -78,7 +78,7 @@\n       }\n     } else if ((word & 0b11111000) == 0b11110000) {\n       next_pos = pos + 4;\n-      if (next_pos > len) {\n+      if (next_pos >= len) {\n         return false;\n       }\n       if ((data[pos + 1] & 0b11000000) != 0b10000000) {\n"
+  },
+  {
+   "id": "m100",
+   "function": "utf32_convert_to_utf8",
+   "reachable_via": "utf32_convert_to_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "BMP UTF-32 values in U+0800..U+FFFF are serialized as four-byte UTF-8 sequences instead of three-byte sequences.",
+   "observable_effect": "Valid BMP scalars that should take three UTF-8 bytes now produce four-byte output.",
+   "diff": "--- a/src/utf32/convert-to-utf8.c\n+++ b/src/utf32/convert-to-utf8.c\n@@ -51,7 +51,8 @@\n       if (word >= 0xd800 && word <= 0xdfff) {\n         return 0;\n       }\n-      *result++ = (word >> 12) | 0b11100000;\n+      *result++ = (word >> 18) | 0b11110000;\n+      *result++ = ((word >> 12) & 0b111111) | 0b10000000;\n       *result++ = ((word >> 6) & 0b111111) | 0b10000000;\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n"
+  },
+  {
+   "id": "m102",
+   "function": "utf16_length_from_utf8",
+   "reachable_via": "utf16_length_from_utf8",
+   "fault_class": "memory_bound",
+   "semantic_change": "The UTF-8-to-UTF-16 size estimator now forgets to add the extra UTF-16 unit for four-byte sequences. Supplementary-plane characters are counted as if they fit in a single UTF-16 code unit, so the reported destination size is too small whenever the input contains them.",
+   "observable_effect": "Any UTF-8 input with a code point above U+FFFF now gets a UTF-16 length that is one code unit too short per supplementary character, which can cause callers to allocate an undersized buffer.",
+   "diff": "--- a/src/utf16/length-from-utf8.c\n+++ b/src/utf16/length-from-utf8.c\n@@ -30,7 +30,7 @@\n       counter++;\n     }\n     if (data[i] >= 240) {\n-      counter++;\n+      counter += 0;\n     }\n   }\n \n"
+  },
+  {
+   "id": "m103",
+   "function": "utf16le_validate",
+   "reachable_via": "utf16le_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The validator now treats the highest low-surrogate value as out of range. As a result, the well-formed surrogate pair for U+10FFFF is rejected even though every other part of the pair is valid.",
+   "observable_effect": "A UTF-16 buffer ending in the valid pair that encodes U+10FFFF now fails validation instead of being accepted.",
+   "diff": "--- a/src/utf16/validate.c\n+++ b/src/utf16/validate.c\n@@ -40,7 +40,7 @@\n       }\n       word = utf_is_be() ? utf_swap_uint16(data[pos + 1]) : data[pos + 1];\n       diff = word - 0xdc00;\n-      if (diff > 0x3ff) {\n+      if (diff >= 0x3ff) {\n         return false;\n       }\n       pos += 2;\n"
+  },
+  {
+   "id": "m104",
+   "function": "utf32_convert_to_utf16le",
+   "reachable_via": "utf32_convert_to_utf16le",
+   "fault_class": "boundary",
+   "semantic_change": "The UTF-32-to-UTF-16 converter now rejects the maximum legal Unicode scalar value instead of encoding it as a surrogate pair. Every code point below that ceiling still converts, but U+10FFFF alone is treated as invalid.",
+   "observable_effect": "Converting UTF-32 input containing U+10FFFF now returns failure where the original code produced the two UTF-16 code units for that scalar.",
+   "diff": "--- a/src/utf32/convert-to-utf16.c\n+++ b/src/utf32/convert-to-utf16.c\n@@ -36,7 +36,7 @@\n       }\n       *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n     } else {\n-      if (word > 0x10ffff) {\n+      if (word >= 0x10ffff) {\n         return 0;\n       }\n       word -= 0x10000;\n"
+  },
+  {
+   "id": "m105",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The UTF-8 validator now treats U+0080 as if it were an overlong or otherwise invalid two-byte sequence. All two-byte sequences above that point still validate, but the first non-ASCII code point is incorrectly rejected.",
+   "observable_effect": "A buffer containing the valid UTF-8 encoding of U+0080 now fails validation even though the original implementation accepted it.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -56,7 +56,7 @@\n       }\n       uint32_t code_point = ((word & 0b00011111) << 6) |\n                             (data[pos + 1] & 0b00111111);\n-      if ((code_point < 0x80) || (0x7ff < code_point)) {\n+      if ((code_point <= 0x80) || (0x7ff < code_point)) {\n         return false;\n       }\n     } else if ((word & 0b11110000) == 0b11100000) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "ascii_validate",
+   "reachable_via": "ascii_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The 16-byte fast path now inspects only the first 8 bytes of each block. Bytes in the second half of a block are no longer considered when deciding whether the input is ASCII.",
+   "observable_effect": "A buffer whose first 8 bytes are all below 0x80 but whose later bytes contain a high bit now validates successfully instead of being rejected.",
+   "diff": "--- a/src/ascii/validate.c\n+++ b/src/ascii/validate.c\n@@ -30,9 +30,7 @@\n   for (; pos + 16 <= len; pos += 16) {\n     uint64_t v1;\n     memcpy(&v1, data + pos, sizeof(uint64_t));\n-    uint64_t v2;\n-    memcpy(&v2, data + pos + sizeof(uint64_t), sizeof(uint64_t));\n-    uint64_t v = v1 | v2;\n+    uint64_t v = v1;\n     if ((v & 0x8080808080808080) != 0) {\n       return false;\n     }\n"
+  },
+  {
+   "id": "m12",
+   "function": "latin1_convert_to_utf16le",
+   "reachable_via": "latin1_convert_to_utf16le",
+   "fault_class": "memory_bound",
+   "semantic_change": "The source index now advances by two Latin-1 bytes per iteration instead of one. Every other input byte is skipped during conversion.",
+   "observable_effect": "For inputs longer than one byte, the UTF-16 output contains only the even-positioned source bytes and its reported length is roughly half of what it should be.",
+   "diff": "--- a/src/latin1/convert-to-utf16.c\n+++ b/src/latin1/convert-to-utf16.c\n@@ -30,7 +30,7 @@\n \n   while (pos < len) {\n     *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n-    pos++;\n+    pos += 2;\n   }\n \n   return result - start;\n"
+  },
+  {
+   "id": "m13",
+   "function": "latin1_convert_to_utf32",
+   "reachable_via": "latin1_convert_to_utf32",
+   "fault_class": "condition",
+   "semantic_change": "The conversion now treats Latin-1 as if it were ASCII-only and rejects every byte with the top bit set.",
+   "observable_effect": "Any input containing bytes from 0x80 through 0xFF now causes the conversion to fail instead of being preserved in UTF-32.",
+   "diff": "--- a/src/latin1/convert-to-utf32.c\n+++ b/src/latin1/convert-to-utf32.c\n@@ -27,6 +27,9 @@\n   utf32_t *start = result;\n \n   for (size_t i = 0; i < len; i++) {\n+    if (data[i] >= 0x80) {\n+      return 0;\n+    }\n     *result++ = data[i];\n   }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "latin1_convert_to_utf8",
+   "reachable_via": "latin1_convert_to_utf8",
+   "fault_class": "error_path",
+   "semantic_change": "Bytes above 0x7F are no longer expanded to two-byte UTF-8 sequences; they are copied through as single raw bytes.",
+   "observable_effect": "Any Latin-1 input containing 0x80..0xFF now produces invalid UTF-8 bytes and a shorter output than expected.",
+   "diff": "--- a/src/latin1/convert-to-utf8.c\n+++ b/src/latin1/convert-to-utf8.c\n@@ -44,14 +44,8 @@\n       }\n     }\n     unsigned char byte = data[pos];\n-    if ((byte & 0x80) == 0) {\n-      *result++ = byte;\n-      pos++;\n-    } else {\n-      *result++ = (byte >> 6) | 0b11000000;\n-      *result++ = (byte & 0b111111) | 0b10000000;\n-      pos++;\n-    }\n+    *result++ = byte;\n+    pos++;\n   }\n \n   return result - start;\n"
+  },
+  {
+   "id": "m15",
+   "function": "latin1_length_from_utf16le",
+   "reachable_via": "latin1_length_from_utf16le",
+   "fault_class": "error_path",
+   "semantic_change": "The length calculation becomes all-or-nothing: any code unit outside the Latin-1 range makes the function report failure instead of the full output length.",
+   "observable_effect": "A UTF-16 buffer with one non-Latin-1 code unit now yields zero instead of the number of code units that would be produced or preserved.",
+   "diff": "--- a/src/latin1/length-from-utf16.c\n+++ b/src/latin1/length-from-utf16.c\n@@ -22,5 +22,11 @@\n \n size_t\n latin1_length_from_utf16le (const utf16_t *data, size_t len) {\n+  for (size_t i = 0; i < len; i++) {\n+    if (data[i] > 0xff) {\n+      return 0;\n+    }\n+  }\n+\n   return len;\n }\n"
+  },
+  {
+   "id": "m16",
+   "function": "latin1_length_from_utf32",
+   "reachable_via": "latin1_length_from_utf32",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function now validates the input range and fails on any scalar above 0xFF rather than simply reporting the destination length.",
+   "observable_effect": "Passing UTF-32 data containing non-Latin-1 code points now returns zero instead of the source length.",
+   "diff": "--- a/src/latin1/length-from-utf32.c\n+++ b/src/latin1/length-from-utf32.c\n@@ -22,5 +22,11 @@\n \n size_t\n latin1_length_from_utf32 (const utf32_t *data, size_t len) {\n+  for (size_t i = 0; i < len; i++) {\n+    if (data[i] > 0xff) {\n+      return 0;\n+    }\n+  }\n+\n   return len;\n }\n"
+  },
+  {
+   "id": "m17",
+   "function": "latin1_length_from_utf8",
+   "reachable_via": "latin1_length_from_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "Only ASCII bytes are now counted as Latin-1 characters. Every non-ASCII UTF-8 byte is ignored instead of contributing one decoded character.",
+   "observable_effect": "UTF-8 inputs containing any multibyte character now report a length that is too small.",
+   "diff": "--- a/src/latin1/length-from-utf8.c\n+++ b/src/latin1/length-from-utf8.c\n@@ -25,7 +25,7 @@\n   size_t counter = 0;\n \n   for (size_t i = 0; i < len; i++) {\n-    if ((int8_t) data[i] > -65) {\n+    if ((int8_t) data[i] >= 0) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m18",
+   "function": "utf16le_convert_to_latin1",
+   "reachable_via": "utf16le_convert_to_latin1",
+   "fault_class": "return_value",
+   "semantic_change": "On encountering a non-Latin-1 UTF-16 unit, the converter now reports the number of bytes already written instead of signaling failure.",
+   "observable_effect": "A caller cannot tell that the conversion was invalid because the function returns a nonzero length even when the output was truncated or lossy.",
+   "diff": "--- a/src/utf16/convert-to-latin1.c\n+++ b/src/utf16/convert-to-latin1.c\n@@ -35,7 +35,7 @@\n     pos++;\n   }\n \n-  if (overflow & 0xff00) return 0;\n+  if (overflow & 0xff00) return result - start;\n \n   return result - start;\n }\n"
+  },
+  {
+   "id": "m19",
+   "function": "utf16le_convert_to_utf32",
+   "reachable_via": "utf16le_convert_to_utf32",
+   "fault_class": "control_flow",
+   "semantic_change": "A valid surrogate pair is now advanced over as if it were only one UTF-16 code unit. The low surrogate is left behind to be processed again.",
+   "observable_effect": "Supplementary-plane input now fails validation or produces an extra error when the low surrogate is revisited on the next loop iteration.",
+   "diff": "--- a/src/utf16/convert-to-utf32.c\n+++ b/src/utf16/convert-to-utf32.c\n@@ -48,7 +48,7 @@\n         return 0;\n       }\n       *result++ = value;\n-      pos += 2;\n+      pos++;\n     }\n   }\n \n"
+  },
+  {
+   "id": "m20",
+   "function": "utf16le_convert_to_utf8",
+   "reachable_via": "utf16le_convert_to_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "UTF-16 code units in the 0x80..0x7FF range are now encoded as three-byte UTF-8 sequences instead of two-byte sequences.",
+   "observable_effect": "Characters like U+0080 or U+07FF produce too many output bytes and the wrong UTF-8 representation.",
+   "diff": "--- a/src/utf16/convert-to-utf8.c\n+++ b/src/utf16/convert-to-utf8.c\n@@ -48,7 +48,8 @@\n       *result++ = word;\n       pos++;\n     } else if ((word & 0xf800) == 0) {\n-      *result++ = (word >> 6) | 0b11000000;\n+      *result++ = (word >> 12) | 0b11100000;\n+      *result++ = ((word >> 6) & 0b111111) | 0b10000000;\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n     } else if ((word & 0xf800) != 0xd800) {\n"
+  },
+  {
+   "id": "m21",
+   "function": "utf16_length_from_latin1",
+   "reachable_via": "utf16_length_from_latin1",
+   "fault_class": "return_value",
+   "semantic_change": "The length calculation now adds an extra code unit as if a terminator were part of the encoded payload.",
+   "observable_effect": "Every non-empty Latin-1 input reports one UTF-16 unit too many.",
+   "diff": "--- a/src/utf16/length-from-latin1.c\n+++ b/src/utf16/length-from-latin1.c\n@@ -22,5 +22,5 @@\n \n size_t\n utf16_length_from_latin1 (const utf8_t *data, size_t len) {\n-  return len;\n+  return len + 1;\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "utf16_length_from_utf32",
+   "reachable_via": "utf16_length_from_utf32",
+   "fault_class": "boundary",
+   "semantic_change": "Any scalar above 0x7F now gets treated as if it needed a second UTF-16 code unit, not just supplementary-plane values.",
+   "observable_effect": "BMP characters from U+0080 through U+FFFF are overcounted even though they fit in one UTF-16 unit.",
+   "diff": "--- a/src/utf16/length-from-utf32.c\n+++ b/src/utf16/length-from-utf32.c\n@@ -26,7 +26,7 @@\n \n   for (size_t i = 0; i < len; i++) {\n     counter++;\n-    counter += data[i] > 0xffff;\n+    counter += data[i] > 0x7f;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m23",
+   "function": "utf16_length_from_utf8",
+   "reachable_via": "utf16_length_from_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "Three-byte UTF-8 lead bytes are now counted as if they needed a second UTF-16 code unit, the same as supplementary-plane scalars.",
+   "observable_effect": "Inputs containing BMP characters encoded with three-byte UTF-8 now report one extra UTF-16 unit.",
+   "diff": "--- a/src/utf16/length-from-utf8.c\n+++ b/src/utf16/length-from-utf8.c\n@@ -29,7 +29,7 @@\n     if ((int8_t) data[i] > -65) {\n       counter++;\n     }\n-    if (data[i] >= 240) {\n+    if (data[i] >= 224) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m24",
+   "function": "utf16le_validate",
+   "reachable_via": "utf16le_validate",
+   "fault_class": "error_path",
+   "semantic_change": "A dangling high surrogate at the end of the buffer is treated as acceptable input instead of a validation failure.",
+   "observable_effect": "Truncated surrogate pairs now validate successfully when they should be rejected.",
+   "diff": "--- a/src/utf16/validate.c\n+++ b/src/utf16/validate.c\n@@ -32,7 +32,8 @@\n     word = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n     if ((word & 0xf800) == 0xd800) {\n       if (pos + 1 >= len) {\n-        return false;\n+        pos++;\n+        continue;\n       }\n       diff = word - 0xd800;\n       if (diff > 0x3ff) {\n"
+  },
+  {
+   "id": "m25",
+   "function": "utf32_convert_to_latin1",
+   "reachable_via": "utf32_convert_to_latin1",
+   "fault_class": "error_path",
+   "semantic_change": "The converter silently truncates every UTF-32 value to its low byte instead of rejecting values that do not fit in Latin-1.",
+   "observable_effect": "Inputs containing code points above 0xFF no longer fail; they produce lossy output and still report success.",
+   "diff": "--- a/src/utf32/convert-to-latin1.c\n+++ b/src/utf32/convert-to-latin1.c\n@@ -24,17 +24,14 @@\n size_t\n utf32_convert_to_latin1 (const utf32_t *data, size_t len, latin1_t *result) {\n   size_t pos = 0;\n-  uint32_t word, overflow = 0;\n+  uint32_t word;\n   latin1_t *start = result;\n \n   while (pos < len) {\n     word = data[pos];\n-    overflow |= word;\n     *result++ = word & 0xff;\n     pos++;\n   }\n \n-  if (overflow & 0xffffff00) return 0;\n-\n   return result - start;\n }\n"
+  },
+  {
+   "id": "m26",
+   "function": "utf32_convert_to_utf16le",
+   "reachable_via": "utf32_convert_to_utf16le",
+   "fault_class": "ordering",
+   "semantic_change": "Supplementary-plane code points are now split into surrogate pairs before subtracting the 0x10000 bias, so the halves are computed from the wrong scalar value.",
+   "observable_effect": "Any code point above 0xFFFF is encoded into the wrong UTF-16 pair.",
+   "diff": "--- a/src/utf32/convert-to-utf16.c\n+++ b/src/utf32/convert-to-utf16.c\n@@ -39,7 +39,6 @@\n       if (word > 0x10ffff) {\n         return 0;\n       }\n-      word -= 0x10000;\n       uint16_t high_surrogate = 0xd800 + (word >> 10);\n       uint16_t low_surrogate = 0xdc00 + (word & 0x3ff);\n       if (utf_is_be()) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "utf32_convert_to_utf8",
+   "reachable_via": "utf32_convert_to_utf8",
+   "fault_class": "ordering",
+   "semantic_change": "The fast path still copies two ASCII code points at a time, but it writes them in reverse order.",
+   "observable_effect": "ASCII input that hits the block path comes out with adjacent characters swapped.",
+   "diff": "--- a/src/utf32/convert-to-utf8.c\n+++ b/src/utf32/convert-to-utf8.c\n@@ -33,8 +33,8 @@\n       uint64_t v;\n       memcpy(&v, data + pos, sizeof(uint64_t));\n       if ((v & 0xffffff80ffffff80) == 0) {\n+        *result++ = data[pos + 1];\n         *result++ = data[pos];\n-        *result++ = data[pos + 1];\n         pos += 2;\n         continue;\n       }\n"
+  },
+  {
+   "id": "m28",
+   "function": "utf32_length_from_latin1",
+   "reachable_via": "utf32_length_from_latin1",
+   "fault_class": "return_value",
+   "semantic_change": "The function now behaves as though a terminator were part of the payload and reports one extra UTF-32 unit.",
+   "observable_effect": "Every input length is overreported by one.",
+   "diff": "--- a/src/utf32/length-from-latin1.c\n+++ b/src/utf32/length-from-latin1.c\n@@ -22,5 +22,5 @@\n \n size_t\n utf32_length_from_latin1 (const utf8_t *data, size_t len) {\n-  return len;\n+  return len + 1;\n }\n"
+  },
+  {
+   "id": "m29",
+   "function": "utf32_length_from_utf16le",
+   "reachable_via": "utf32_length_from_utf16le",
+   "fault_class": "memory_bound",
+   "semantic_change": "Every UTF-16 code unit is now counted as one UTF-32 scalar, so low surrogates are no longer skipped when they follow a high surrogate.",
+   "observable_effect": "Inputs containing surrogate pairs are overcounted by one UTF-32 unit per pair.",
+   "diff": "--- a/src/utf32/length-from-utf16.c\n+++ b/src/utf32/length-from-utf16.c\n@@ -24,12 +24,6 @@\n \n size_t\n utf32_length_from_utf16le (const utf16_t *data, size_t len) {\n-  size_t counter = 0;\n-\n-  for (size_t i = 0; i < len; i++) {\n-    uint16_t word = utf_is_be() ? utf_swap_uint16(data[i]) : data[i];\n-    counter += ((word & 0xfc00) != 0xdc00);\n-  }\n-\n-  return counter;\n+  (void)data;\n+  return len;\n }\n"
+  },
+  {
+   "id": "m30",
+   "function": "utf32_length_from_utf8",
+   "reachable_via": "utf32_length_from_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "The result is now the number of input bytes rather than the number of decoded UTF-32 scalars.",
+   "observable_effect": "Any multibyte UTF-8 sequence makes the reported length too large.",
+   "diff": "--- a/src/utf32/length-from-utf8.c\n+++ b/src/utf32/length-from-utf8.c\n@@ -23,13 +23,6 @@\n \n size_t\n utf32_length_from_utf8 (const utf8_t *data, size_t len) {\n-  size_t counter = 0;\n-\n-  for (size_t i = 0; i < len; i++) {\n-    if ((int8_t) data[i] > -65) {\n-      counter++;\n-    }\n-  }\n-\n-  return counter;\n+  (void)data;\n+  return len;\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "utf32_validate",
+   "reachable_via": "utf32_validate",
+   "fault_class": "condition",
+   "semantic_change": "Surrogate code points are no longer rejected. Only values above the Unicode ceiling are considered invalid.",
+   "observable_effect": "Inputs containing U+D800..U+DFFF now validate successfully when they should not.",
+   "diff": "--- a/src/utf32/validate.c\n+++ b/src/utf32/validate.c\n@@ -29,7 +29,7 @@\n \n   while (pos < len) {\n     word = data[pos];\n-    if (word > 0x10ffff || (word >= 0xd800 && word <= 0xdfff)) {\n+    if (word > 0x10ffff) {\n       return false;\n     }\n     pos++;\n"
+  },
+  {
+   "id": "m32",
+   "function": "utf8_convert_to_latin1",
+   "reachable_via": "utf8_convert_to_latin1",
+   "fault_class": "error_path",
+   "semantic_change": "The lower-bound check is gone, so overlong two-byte encodings of ASCII now slip through as valid Latin-1 conversions.",
+   "observable_effect": "Invalid UTF-8 such as overlong encodings of U+0000 no longer fail; they are converted into low Latin-1 bytes instead.",
+   "diff": "--- a/src/utf8/convert-to-latin1.c\n+++ b/src/utf8/convert-to-latin1.c\n@@ -56,7 +56,7 @@\n       }\n       uint32_t code_point = ((leading_byte & 0b00011111) << 6) |\n                             (data[pos + 1] & 0b00111111);\n-      if (code_point < 0x80 || 0xff < code_point) {\n+      if (0xff < code_point) {\n         return 0;\n       }\n       *result++ = code_point;\n"
+  },
+  {
+   "id": "m33",
+   "function": "utf8_convert_to_utf16le",
+   "reachable_via": "utf8_convert_to_utf16le",
+   "fault_class": "ordering",
+   "semantic_change": "A supplementary code point is now converted into only the first half of its surrogate pair. The low surrogate is dropped entirely.",
+   "observable_effect": "Characters above U+FFFF produce a single UTF-16 code unit instead of two, corrupting the output stream.",
+   "diff": "--- a/src/utf8/convert-to-utf16.c\n+++ b/src/utf8/convert-to-utf16.c\n@@ -78,13 +78,10 @@\n                             (data[pos + 3] & 0b00111111);\n       code_point -= 0x10000;\n       uint16_t high_surrogate = 0xd800 + (code_point >> 10);\n-      uint16_t low_surrogate = 0xdc00 + (code_point & 0x3ff);\n       if (utf_is_be()) {\n         high_surrogate = utf_swap_uint16(high_surrogate);\n-        low_surrogate = utf_swap_uint16(low_surrogate);\n       }\n       *result++ = high_surrogate;\n-      *result++ = low_surrogate;\n       pos += 4;\n     } else {\n       return 0;\n"
+  },
+  {
+   "id": "m34",
+   "function": "utf8_convert_to_utf32",
+   "reachable_via": "utf8_convert_to_utf32",
+   "fault_class": "condition",
+   "semantic_change": "Three-byte UTF-8 sequences that decode to surrogate code points are now accepted instead of being rejected.",
+   "observable_effect": "Ill-formed UTF-8 representing U+D800..U+DFFF is converted into UTF-32 output rather than failing.",
+   "diff": "--- a/src/utf8/convert-to-utf32.c\n+++ b/src/utf8/convert-to-utf32.c\n@@ -74,7 +74,7 @@\n       uint32_t code_point = ((leading_byte & 0b00001111) << 12) |\n                             ((data[pos + 1] & 0b00111111) << 6) |\n                             (data[pos + 2] & 0b00111111);\n-      if (code_point < 0x800 || 0xffff < code_point || (0xd7ff < code_point && code_point < 0xe000)) {\n+      if (code_point < 0x800 || 0xffff < code_point) {\n         return 0;\n       }\n       *result++ = code_point;\n"
+  },
+  {
+   "id": "m35",
+   "function": "utf8_length_from_latin1",
+   "reachable_via": "utf8_length_from_latin1",
+   "fault_class": "boundary",
+   "semantic_change": "Only Latin-1 bytes from 0xC0 upward are now counted as requiring two UTF-8 bytes. Bytes from 0x80 through 0xBF are undercounted.",
+   "observable_effect": "Latin-1 input containing values in the 0x80..0xBF range reports a UTF-8 length that is too small.",
+   "diff": "--- a/src/utf8/length-from-latin1.c\n+++ b/src/utf8/length-from-latin1.c\n@@ -25,7 +25,7 @@\n   size_t counter = len;\n \n   for (size_t i = 0; i < len; i++) {\n-    counter += data[i] >> 7;\n+    counter += data[i] > 0xbf;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m36",
+   "function": "utf8_length_from_utf16",
+   "reachable_via": "utf8_length_from_utf16",
+   "fault_class": "boundary",
+   "semantic_change": "Surrogate code units are now counted as three UTF-8 bytes each instead of contributing two bytes per surrogate half.",
+   "observable_effect": "Supplementary-plane UTF-16 input is overestimated, so the reported UTF-8 length is too large.",
+   "diff": "--- a/src/utf8/length-from-utf16.c\n+++ b/src/utf8/length-from-utf16.c\n@@ -36,7 +36,7 @@\n     } else if ((word <= 0xd7ff) || (word >= 0xe000)) {\n       counter += 3;\n     } else {\n-      counter += 2;\n+      counter += 3;\n     }\n   }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "utf8_length_from_utf32",
+   "reachable_via": "utf8_length_from_utf32",
+   "fault_class": "boundary",
+   "semantic_change": "The extra byte for supplementary-plane scalar values is no longer counted, so code points above 0xFFFF are treated as three-byte UTF-8 sequences.",
+   "observable_effect": "UTF-32 input containing non-BMP characters reports a UTF-8 length that is one byte too small per character.",
+   "diff": "--- a/src/utf8/length-from-utf32.c\n+++ b/src/utf8/length-from-utf32.c\n@@ -28,7 +28,6 @@\n     counter++;\n     counter += data[i] > 0x7f;\n     counter += data[i] > 0x7ff;\n-    counter += data[i] > 0xffff;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m38",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "condition",
+   "semantic_change": "Two-byte UTF-8 sequences are no longer checked for a proper continuation byte. The decoder trusts the second byte's payload bits without verifying its prefix.",
+   "observable_effect": "Malformed sequences like a lead byte followed by an ASCII byte now validate if the resulting code point falls in range.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -51,9 +51,6 @@\n       if (next_pos > len) {\n         return false;\n       }\n-      if ((data[pos + 1] & 0b11000000) != 0b10000000) {\n-        return false;\n-      }\n       uint32_t code_point = ((word & 0b00011111) << 6) |\n                             (data[pos + 1] & 0b00111111);\n       if ((code_point < 0x80) || (0x7ff < code_point)) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The maximum valid Unicode scalar value is now treated as out of range.",
+   "observable_effect": "UTF-8 encoding of U+10FFFF is rejected even though it should validate.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -94,7 +94,7 @@\n                             ((data[pos + 1] & 0b00111111) << 12) |\n                             ((data[pos + 2] & 0b00111111) << 6) |\n                             (data[pos + 3] & 0b00111111);\n-      if (code_point <= 0xffff || 0x10ffff < code_point) {\n+      if (code_point <= 0xffff || 0x10ffff <= code_point) {\n         return false;\n       }\n     } else {\n"
+  },
+  {
+   "id": "m40",
+   "function": "utf8_convert_to_utf16le",
+   "reachable_via": "utf8_convert_to_utf16le",
+   "fault_class": "ordering",
+   "semantic_change": "Two-byte UTF-8 sequences are decoded using only the low six bits from the continuation byte. The lead byte's contribution is dropped before the UTF-16 code unit is written.",
+   "observable_effect": "Any non-ASCII two-byte UTF-8 character turns into the wrong UTF-16 code unit.",
+   "diff": "--- a/src/utf8/convert-to-utf16.c\n+++ b/src/utf8/convert-to-utf16.c\n@@ -49,8 +49,7 @@\n       if (pos + 1 >= len) {\n         break;\n       }\n-      uint16_t code_point = ((leading_byte & 0b00011111) << 6) |\n-                            (data[pos + 1] & 0b00111111);\n+      uint16_t code_point = (data[pos + 1] & 0b00111111);\n       if (utf_is_be()) {\n         code_point = utf_swap_uint16(code_point);\n       }\n"
+  },
+  {
+   "id": "m41",
+   "function": "ascii_validate",
+   "reachable_via": "ascii_validate",
+   "fault_class": "condition",
+   "semantic_change": "The ASCII check now treats byte 0x80 as acceptable input instead of rejecting it. Any caller validating a buffer that contains exactly 0x80 will now get success where the original code reported non-ASCII data.",
+   "observable_effect": "Inputs containing the single byte 0x80 are accepted as valid ASCII, so downstream code may treat non-ASCII data as plain 7-bit text.",
+   "diff": "--- a/src/ascii/validate.c\n+++ b/src/ascii/validate.c\n@@ -38,7 +38,7 @@\n     }\n   }\n   for (; pos < len; pos++) {\n-    if (data[pos] >= 0b10000000) {\n+    if (data[pos] > 0b10000000) {\n       return false;\n     }\n   }\n"
+  },
+  {
+   "id": "m42",
+   "function": "latin1_convert_to_utf16le",
+   "reachable_via": "latin1_convert_to_utf16le",
+   "fault_class": "ordering",
+   "semantic_change": "The endianness decision is inverted: values are byte-swapped on little-endian hosts and left unswapped on big-endian hosts. The same Latin-1 byte stream now produces the wrong UTF-16 byte order on every platform.",
+   "observable_effect": "UTF-16 output bytes are swapped relative to the platform convention, so callers read different code units from the same Latin-1 input.",
+   "diff": "--- a/src/latin1/convert-to-utf16.c\n+++ b/src/latin1/convert-to-utf16.c\n@@ -29,7 +29,7 @@\n   utf16_t *start = result;\n \n   while (pos < len) {\n-    *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n+    *result++ = utf_is_be() ? data[pos] : utf_swap_uint16(data[pos]);\n     pos++;\n   }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "latin1_convert_to_utf32",
+   "reachable_via": "latin1_convert_to_utf32",
+   "fault_class": "type_width",
+   "semantic_change": "Latin-1 bytes are sign-extended instead of zero-extended when they are widened to UTF-32. Bytes 0x80 through 0xFF now become large unsigned code points instead of the corresponding Unicode scalars in U+0080..U+00FF.",
+   "observable_effect": "Any Latin-1 byte with the top bit set is converted to the wrong UTF-32 value, so round-tripping through UTF-32 changes the data.",
+   "diff": "--- a/src/latin1/convert-to-utf32.c\n+++ b/src/latin1/convert-to-utf32.c\n@@ -27,7 +27,7 @@\n   utf32_t *start = result;\n \n   for (size_t i = 0; i < len; i++) {\n-    *result++ = data[i];\n+    *result++ = (int8_t) data[i];\n   }\n \n   return result - start;\n"
+  },
+  {
+   "id": "m44",
+   "function": "latin1_convert_to_utf8",
+   "reachable_via": "latin1_convert_to_utf8",
+   "fault_class": "ordering",
+   "semantic_change": "Non-ASCII Latin-1 bytes are emitted in the wrong order: the UTF-8 continuation byte is written before the lead byte. The converter still writes two bytes, but the byte sequence is no longer valid UTF-8.",
+   "observable_effect": "Callers receive malformed UTF-8 for every input byte above 0x7F, and decoding the result yields an error instead of the original character.",
+   "diff": "--- a/src/latin1/convert-to-utf8.c\n+++ b/src/latin1/convert-to-utf8.c\n@@ -48,8 +48,8 @@\n       *result++ = byte;\n       pos++;\n     } else {\n+      *result++ = (byte & 0b111111) | 0b10000000;\n       *result++ = (byte >> 6) | 0b11000000;\n-      *result++ = (byte & 0b111111) | 0b10000000;\n       pos++;\n     }\n   }\n"
+  },
+  {
+   "id": "m45",
+   "function": "latin1_length_from_utf16le",
+   "reachable_via": "latin1_length_from_utf16le",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length estimator now assumes every UTF-16 code unit above ASCII expands to two Latin-1 output bytes. Instead of returning the source length, it grows with the number of non-ASCII code units.",
+   "observable_effect": "For UTF-16 inputs containing any code unit above 0x7F, the reported Latin-1 length is too large, so callers allocate more space than required.",
+   "diff": "--- a/src/latin1/length-from-utf16.c\n+++ b/src/latin1/length-from-utf16.c\n@@ -22,5 +22,11 @@\n \n size_t\n latin1_length_from_utf16le (const utf16_t *data, size_t len) {\n-  return len;\n+  size_t counter = len;\n+\n+  for (size_t i = 0; i < len; i++) {\n+    counter += data[i] > 0x7f;\n+  }\n+\n+  return counter;\n }\n"
+  },
+  {
+   "id": "m46",
+   "function": "latin1_length_from_utf32",
+   "reachable_via": "latin1_length_from_utf32",
+   "fault_class": "spec_misread",
+   "semantic_change": "UTF-32 code points above U+00FF are now counted as if they needed an extra Latin-1 output byte. The function no longer reports the source length for the whole input.",
+   "observable_effect": "Whenever the input contains a UTF-32 scalar outside the Latin-1 range, the returned length is one too large for that element.",
+   "diff": "--- a/src/latin1/length-from-utf32.c\n+++ b/src/latin1/length-from-utf32.c\n@@ -22,5 +22,11 @@\n \n size_t\n latin1_length_from_utf32 (const utf32_t *data, size_t len) {\n-  return len;\n+  size_t counter = len;\n+\n+  for (size_t i = 0; i < len; i++) {\n+    counter += data[i] > 0xff;\n+  }\n+\n+  return counter;\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "latin1_length_from_utf8",
+   "reachable_via": "latin1_length_from_utf8",
+   "fault_class": "condition",
+   "semantic_change": "The helper now counts every non-ASCII byte rather than counting the bytes that start a UTF-8 character. Multi-byte sequences are counted once per byte instead of once per decoded code point.",
+   "observable_effect": "UTF-8 input containing any continuation bytes yields a length that is too large, so callers allocate too much space for the Latin-1 destination.",
+   "diff": "--- a/src/latin1/length-from-utf8.c\n+++ b/src/latin1/length-from-utf8.c\n@@ -25,7 +25,7 @@\n   size_t counter = 0;\n \n   for (size_t i = 0; i < len; i++) {\n-    if ((int8_t) data[i] > -65) {\n+    if (data[i] & 0x80) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m48",
+   "function": "utf16le_convert_to_latin1",
+   "reachable_via": "utf16le_convert_to_latin1",
+   "fault_class": "return_value",
+   "semantic_change": "A non-Latin-1 UTF-16 code unit no longer causes conversion failure. Instead, the function reports the number of bytes already written, which looks like a successful partial conversion.",
+   "observable_effect": "Inputs containing any code unit above U+00FF stop being rejected and instead return a nonzero length as if the conversion had succeeded up to that point.",
+   "diff": "--- a/src/utf16/convert-to-latin1.c\n+++ b/src/utf16/convert-to-latin1.c\n@@ -35,7 +35,7 @@\n     pos++;\n   }\n \n-  if (overflow & 0xff00) return 0;\n+  if (overflow & 0xff00) return result - start;\n \n   return result - start;\n }\n"
+  },
+  {
+   "id": "m49",
+   "function": "utf16le_convert_to_utf32",
+   "reachable_via": "utf16le_convert_to_utf32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The low-surrogate offset used in the surrogate-pair reconstruction is wrong. Valid pairs are still recognized, but the reconstructed scalar value is shifted upward by a constant amount.",
+   "observable_effect": "Supplementary-plane UTF-16 input decodes to the wrong UTF-32 code point even though the pair structure itself is valid.",
+   "diff": "--- a/src/utf16/convert-to-utf32.c\n+++ b/src/utf16/convert-to-utf32.c\n@@ -42,7 +42,7 @@\n         return 0;\n       }\n       word = utf_is_be() ? utf_swap_uint16(data[pos + 1]) : data[pos + 1];\n-      uint32_t value = (diff << 10) + (word - 0xdc00) + 0x10000;\n+      uint32_t value = (diff << 10) + (word - 0xd800) + 0x10000;\n       diff = word - 0xdc00;\n       if (diff > 0x3ff) {\n         return 0;\n"
+  },
+  {
+   "id": "m50",
+   "function": "utf16le_convert_to_utf8",
+   "reachable_via": "utf16le_convert_to_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "UTF-16 code units in the 0x800..0xFFFF range are now encoded as two-byte UTF-8 sequences instead of three-byte sequences. The converter still advances one UTF-16 unit, but the serialized UTF-8 is too short and incorrect.",
+   "observable_effect": "Any BMP character above U+07FF is emitted as a malformed two-byte UTF-8 sequence instead of the correct three-byte form.",
+   "diff": "--- a/src/utf16/convert-to-utf8.c\n+++ b/src/utf16/convert-to-utf8.c\n@@ -52,8 +52,7 @@\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n     } else if ((word & 0xf800) != 0xd800) {\n-      *result++ = (word >> 12) | 0b11100000;\n-      *result++ = ((word >> 6) & 0b111111) | 0b10000000;\n+      *result++ = (word >> 6) | 0b11000000;\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n     } else {\n"
+  },
+  {
+   "id": "m51",
+   "function": "utf16_length_from_latin1",
+   "reachable_via": "utf16_length_from_latin1",
+   "fault_class": "boundary",
+   "semantic_change": "The length helper now adds an extra UTF-16 unit for every Latin-1 byte above ASCII. It no longer reports a one-for-one length for the whole input.",
+   "observable_effect": "Latin-1 bytes 0x80..0xFF make the reported UTF-16 length too large, so callers over-allocate for perfectly valid input.",
+   "diff": "--- a/src/utf16/length-from-latin1.c\n+++ b/src/utf16/length-from-latin1.c\n@@ -22,5 +22,11 @@\n \n size_t\n utf16_length_from_latin1 (const utf8_t *data, size_t len) {\n-  return len;\n+  size_t counter = len;\n+\n+  for (size_t i = 0; i < len; i++) {\n+    counter += data[i] > 0x7f;\n+  }\n+\n+  return counter;\n }\n"
+  },
+  {
+   "id": "m52",
+   "function": "utf16_length_from_utf32",
+   "reachable_via": "utf16_length_from_utf32",
+   "fault_class": "boundary",
+   "semantic_change": "UTF-32 code points above U+07FF are now treated as if they needed two UTF-16 code units. BMP scalars from U+0800 through U+FFFF are overcounted even though they fit in a single UTF-16 unit.",
+   "observable_effect": "UTF-32 input in the BMP above U+07FF reports a UTF-16 length one too large for each such scalar.",
+   "diff": "--- a/src/utf16/length-from-utf32.c\n+++ b/src/utf16/length-from-utf32.c\n@@ -26,7 +26,7 @@\n \n   for (size_t i = 0; i < len; i++) {\n     counter++;\n-    counter += data[i] > 0xffff;\n+    counter += data[i] > 0x7ff;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m53",
+   "function": "utf16_length_from_utf8",
+   "reachable_via": "utf16_length_from_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "Only UTF-8 lead bytes above 0xF0 are now counted as needing the second UTF-16 code unit. Four-byte sequences that begin with 0xF0 are undercounted by one UTF-16 unit.",
+   "observable_effect": "Valid UTF-8 supplementary-plane characters starting with 0xF0 produce a UTF-16 length that is too small.",
+   "diff": "--- a/src/utf16/length-from-utf8.c\n+++ b/src/utf16/length-from-utf8.c\n@@ -29,7 +29,7 @@\n     if ((int8_t) data[i] > -65) {\n       counter++;\n     }\n-    if (data[i] >= 240) {\n+    if (data[i] > 240) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m54",
+   "function": "utf16le_validate",
+   "reachable_via": "utf16le_validate",
+   "fault_class": "condition",
+   "semantic_change": "The low-surrogate check is moved to the high-surrogate range. Valid surrogate pairs are now rejected, while some high-surrogate values are incorrectly accepted as the second half of a pair.",
+   "observable_effect": "UTF-16 strings containing legitimate surrogate pairs fail validation even though they were previously accepted.",
+   "diff": "--- a/src/utf16/validate.c\n+++ b/src/utf16/validate.c\n@@ -39,7 +39,7 @@\n         return false;\n       }\n       word = utf_is_be() ? utf_swap_uint16(data[pos + 1]) : data[pos + 1];\n-      diff = word - 0xdc00;\n+      diff = word - 0xd800;\n       if (diff > 0x3ff) {\n         return false;\n       }\n"
+  },
+  {
+   "id": "m55",
+   "function": "utf32_convert_to_latin1",
+   "reachable_via": "utf32_convert_to_latin1",
+   "fault_class": "type_width",
+   "semantic_change": "Only values with bits above U+FFFF now trigger failure. BMP code points between U+0100 and U+FFFF are silently truncated to their low byte instead of being rejected.",
+   "observable_effect": "UTF-32 input in the BMP above Latin-1 no longer fails conversion; it produces lossy Latin-1 output instead.",
+   "diff": "--- a/src/utf32/convert-to-latin1.c\n+++ b/src/utf32/convert-to-latin1.c\n@@ -34,7 +34,7 @@\n     pos++;\n   }\n \n-  if (overflow & 0xffffff00) return 0;\n+  if (overflow & 0xffff0000) return 0;\n \n   return result - start;\n }\n"
+  },
+  {
+   "id": "m56",
+   "function": "utf32_convert_to_utf16le",
+   "reachable_via": "utf32_convert_to_utf16le",
+   "fault_class": "boundary",
+   "semantic_change": "Supplementary-plane scalars are now treated as invalid instead of being split into surrogate pairs. Any code point above U+FFFF causes the conversion to fail.",
+   "observable_effect": "Valid UTF-32 input such as emoji no longer converts to UTF-16; the function returns failure instead of a surrogate pair.",
+   "diff": "--- a/src/utf32/convert-to-utf16.c\n+++ b/src/utf32/convert-to-utf16.c\n@@ -36,7 +36,7 @@\n       }\n       *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n     } else {\n-      if (word > 0x10ffff) {\n+      if (word > 0xffff) {\n         return 0;\n       }\n       word -= 0x10000;\n"
+  },
+  {
+   "id": "m57",
+   "function": "utf32_convert_to_utf8",
+   "reachable_via": "utf32_convert_to_utf8",
+   "fault_class": "memory_bound",
+   "semantic_change": "The two-scalar ASCII fast path now activates when only one UTF-32 element remains. That allows the routine to read the second scalar past the end of the input instead of falling back to the slow path.",
+   "observable_effect": "On inputs whose length leaves a single UTF-32 value at the end, the conversion may read beyond the buffer and produce output based on adjacent memory or fail unpredictably.",
+   "diff": "--- a/src/utf32/convert-to-utf8.c\n+++ b/src/utf32/convert-to-utf8.c\n@@ -29,7 +29,7 @@\n   utf8_t *start = result;\n \n   while (pos < len) {\n-    if (pos + 2 <= len) {\n+    if (pos + 1 <= len) {\n       uint64_t v;\n       memcpy(&v, data + pos, sizeof(uint64_t));\n       if ((v & 0xffffff80ffffff80) == 0) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "utf32_length_from_latin1",
+   "reachable_via": "utf32_length_from_latin1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length helper now assumes every non-ASCII Latin-1 byte expands to an extra UTF-32 slot. It no longer reports the one-to-one length that UTF-32 conversion actually needs.",
+   "observable_effect": "Latin-1 input containing bytes above 0x7F produces a UTF-32 length that is too large, causing over-allocation.",
+   "diff": "--- a/src/utf32/length-from-latin1.c\n+++ b/src/utf32/length-from-latin1.c\n@@ -22,5 +22,11 @@\n \n size_t\n utf32_length_from_latin1 (const utf8_t *data, size_t len) {\n-  return len;\n+  size_t counter = len;\n+\n+  for (size_t i = 0; i < len; i++) {\n+    counter += data[i] > 0x7f;\n+  }\n+\n+  return counter;\n }\n"
+  },
+  {
+   "id": "m59",
+   "function": "utf32_length_from_utf16le",
+   "reachable_via": "utf32_length_from_utf16le",
+   "fault_class": "boundary",
+   "semantic_change": "Every UTF-16 code unit now counts at least once, and high surrogates add an extra count on top of that. A valid surrogate pair is therefore reported as three UTF-32 scalars instead of one.",
+   "observable_effect": "Inputs containing surrogate pairs report a UTF-32 length that is too large by one per pair.",
+   "diff": "--- a/src/utf32/length-from-utf16.c\n+++ b/src/utf32/length-from-utf16.c\n@@ -28,7 +28,7 @@\n \n   for (size_t i = 0; i < len; i++) {\n     uint16_t word = utf_is_be() ? utf_swap_uint16(data[i]) : data[i];\n-    counter += ((word & 0xfc00) != 0xdc00);\n+    counter += 1 + ((word & 0xfc00) == 0xd800);\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m60",
+   "function": "utf32_length_from_utf8",
+   "reachable_via": "utf32_length_from_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "Only the lead bytes of four-byte UTF-8 sequences now add an extra count. Supplementary-plane scalars are treated as if they needed one more UTF-32 slot than they really do.",
+   "observable_effect": "UTF-8 inputs containing four-byte characters report a UTF-32 length that is one too large for each such character.",
+   "diff": "--- a/src/utf32/length-from-utf8.c\n+++ b/src/utf32/length-from-utf8.c\n@@ -26,7 +26,7 @@\n   size_t counter = 0;\n \n   for (size_t i = 0; i < len; i++) {\n-    if ((int8_t) data[i] > -65) {\n+    if (data[i] >= 0xf0) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m61",
+   "function": "utf32_validate",
+   "reachable_via": "utf32_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The validator now rejects every scalar above U+FFFF, not just values above the Unicode ceiling or surrogate code points. Valid supplementary-plane code points are treated as invalid.",
+   "observable_effect": "Any UTF-32 input containing an emoji or other supplementary-plane scalar fails validation even though it is legal Unicode.",
+   "diff": "--- a/src/utf32/validate.c\n+++ b/src/utf32/validate.c\n@@ -29,7 +29,7 @@\n \n   while (pos < len) {\n     word = data[pos];\n-    if (word > 0x10ffff || (word >= 0xd800 && word <= 0xdfff)) {\n+    if (word > 0xffff || (word >= 0xd800 && word <= 0xdfff)) {\n       return false;\n     }\n     pos++;\n"
+  },
+  {
+   "id": "m62",
+   "function": "utf8_convert_to_latin1",
+   "reachable_via": "utf8_convert_to_latin1",
+   "fault_class": "ordering",
+   "semantic_change": "After a valid two-byte UTF-8 sequence is decoded, the converter now stores the first byte of the sequence instead of the decoded Latin-1 value. The validation still succeeds, but the written byte is the wrong one.",
+   "observable_effect": "Any non-ASCII UTF-8 character that should round-trip to Latin-1 yields the lead byte instead of the decoded character value.",
+   "diff": "--- a/src/utf8/convert-to-latin1.c\n+++ b/src/utf8/convert-to-latin1.c\n@@ -59,7 +59,7 @@\n       if (code_point < 0x80 || 0xff < code_point) {\n         return 0;\n       }\n-      *result++ = code_point;\n+      *result++ = leading_byte;\n       pos += 2;\n     } else {\n       return 0;\n"
+  },
+  {
+   "id": "m63",
+   "function": "utf8_convert_to_utf16le",
+   "reachable_via": "utf8_convert_to_utf16le",
+   "fault_class": "memory_bound",
+   "semantic_change": "The ASCII fast path now runs when only seven bytes remain, even though it still reads eight bytes. That makes the converter inspect memory past the end of the input instead of dropping to the scalar path.",
+   "observable_effect": "Buffers whose tail is shorter than eight bytes can cause the conversion to read beyond the provided range and produce output based on adjacent memory or fault.",
+   "diff": "--- a/src/utf8/convert-to-utf16.c\n+++ b/src/utf8/convert-to-utf16.c\n@@ -29,7 +29,7 @@\n   utf16_t *start = result;\n \n   while (pos < len) {\n-    if (pos + 8 <= len) {\n+    if (pos + 7 <= len) {\n       uint64_t v;\n       memcpy(&v, data + pos, sizeof(uint64_t));\n       if ((v & 0x8080808080808080) == 0) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "utf8_convert_to_utf32",
+   "reachable_via": "utf8_convert_to_utf32",
+   "fault_class": "error_path",
+   "semantic_change": "The upper-bound validity check for four-byte UTF-8 sequences is dropped. Code points above U+10FFFF are now accepted and written through as if they were legal Unicode scalars.",
+   "observable_effect": "Invalid UTF-8 sequences that decode to values above the Unicode maximum no longer fail; they are converted into UTF-32 output instead.",
+   "diff": "--- a/src/utf8/convert-to-utf32.c\n+++ b/src/utf8/convert-to-utf32.c\n@@ -96,7 +96,7 @@\n                             ((data[pos + 1] & 0b00111111) << 12) |\n                             ((data[pos + 2] & 0b00111111) << 6) |\n                             (data[pos + 3] & 0b00111111);\n-      if (code_point <= 0xffff || 0x10ffff < code_point) {\n+      if (code_point <= 0xffff) {\n         return 0;\n       }\n       *result++ = code_point;\n"
+  },
+  {
+   "id": "m65",
+   "function": "utf8_length_from_latin1",
+   "reachable_via": "utf8_length_from_latin1",
+   "fault_class": "boundary",
+   "semantic_change": "Every byte above ASCII is now counted as if it needed three UTF-8 bytes instead of two. Non-ASCII Latin-1 input therefore inflates the predicted UTF-8 length by two per byte.",
+   "observable_effect": "Latin-1 strings containing bytes 0x80..0xFF report a UTF-8 length that is too large, so callers allocate more than necessary.",
+   "diff": "--- a/src/utf8/length-from-latin1.c\n+++ b/src/utf8/length-from-latin1.c\n@@ -25,7 +25,9 @@\n   size_t counter = len;\n \n   for (size_t i = 0; i < len; i++) {\n-    counter += data[i] >> 7;\n+    if (data[i] >= 0x80) {\n+      counter += 2;\n+    }\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m66",
+   "function": "utf8_length_from_utf16le",
+   "reachable_via": "utf8_length_from_utf16",
+   "fault_class": "spec_misread",
+   "semantic_change": "UTF-16 code units in the 0x80..0x7FF range are now counted as three UTF-8 bytes instead of two. Only ASCII still gets the right size, while small BMP characters are overestimated.",
+   "observable_effect": "Characters like U+00A2 and U+07FF produce a UTF-8 length that is one byte too large.",
+   "diff": "--- a/src/utf8/length-from-utf16.c\n+++ b/src/utf8/length-from-utf16.c\n@@ -32,7 +32,7 @@\n     if (word <= 0x7f) {\n       counter++;\n     } else if (word <= 0x7ff) {\n-      counter += 2;\n+      counter += 3;\n     } else if ((word <= 0xd7ff) || (word >= 0xe000)) {\n       counter += 3;\n     } else {\n"
+  },
+  {
+   "id": "m67",
+   "function": "utf8_length_from_utf32",
+   "reachable_via": "utf8_length_from_utf32",
+   "fault_class": "spec_misread",
+   "semantic_change": "Every non-ASCII UTF-32 scalar is now treated as if it needed four UTF-8 bytes. BMP characters above U+007F are overestimated just like supplementary-plane scalars.",
+   "observable_effect": "Any UTF-32 input containing a non-ASCII code point produces a UTF-8 length that is too large, with the worst case being a four-byte estimate for values that should take two or three bytes.",
+   "diff": "--- a/src/utf8/length-from-utf32.c\n+++ b/src/utf8/length-from-utf32.c\n@@ -26,9 +26,9 @@\n \n   for (size_t i = 0; i < len; i++) {\n     counter++;\n-    counter += data[i] > 0x7f;\n-    counter += data[i] > 0x7ff;\n-    counter += data[i] > 0xffff;\n+    if (data[i] > 0x7f) {\n+      counter += 3;\n+    }\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m68",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "condition",
+   "semantic_change": "The 3-byte validation branch no longer rejects UTF-8 encodings of surrogate code points. Sequences that decode to U+D800..U+DFFF are now treated as valid UTF-8.",
+   "observable_effect": "Invalid surrogate-containing UTF-8 inputs pass validation when they previously failed.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -73,7 +73,7 @@\n       uint32_t code_point = ((word & 0b00001111) << 12) |\n                             ((data[pos + 1] & 0b00111111) << 6) |\n                             (data[pos + 2] & 0b00111111);\n-      if ((code_point < 0x800) || (0xffff < code_point) || (0xd7ff < code_point && code_point < 0xe000)) {\n+      if ((code_point < 0x800) || (0xffff < code_point)) {\n         return false;\n       }\n     } else if ((word & 0b11111000) == 0b11110000) {\n"
+  },
+  {
+   "id": "m69",
+   "function": "utf32_convert_to_utf8",
+   "reachable_via": "utf32_convert_to_utf8",
+   "fault_class": "control_flow",
+   "semantic_change": "The ASCII fast path now consumes only one UTF-32 scalar while writing two UTF-8 bytes. The second scalar in the pair is written again on the next loop iteration, so the output stream advances incorrectly.",
+   "observable_effect": "For runs of ASCII UTF-32 input, the UTF-8 output contains duplicated or shifted bytes because the converter reprocesses one scalar from each fast-path pair.",
+   "diff": "--- a/src/utf32/convert-to-utf8.c\n+++ b/src/utf32/convert-to-utf8.c\n@@ -35,7 +35,7 @@\n       if ((v & 0xffffff80ffffff80) == 0) {\n         *result++ = data[pos];\n         *result++ = data[pos + 1];\n-        pos += 2;\n+        pos += 1;\n         continue;\n       }\n     }\n"
+  },
+  {
+   "id": "m70",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum valid value for a four-byte UTF-8 sequence is now treated as U+20000 instead of U+10000. All supplementary-plane code points from U+10000 through U+1FFFF are rejected as if they were overlong encodings.",
+   "observable_effect": "Valid UTF-8 text containing code points in the first half of the supplementary planes fails validation.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -94,7 +94,7 @@\n                             ((data[pos + 1] & 0b00111111) << 12) |\n                             ((data[pos + 2] & 0b00111111) << 6) |\n                             (data[pos + 3] & 0b00111111);\n-      if (code_point <= 0xffff || 0x10ffff < code_point) {\n+      if (code_point < 0x20000 || 0x10ffff < code_point) {\n         return false;\n       }\n     } else {\n"
+  },
+  {
+   "id": "m71",
+   "function": "ascii_validate",
+   "reachable_via": "ascii_validate",
+   "fault_class": "condition",
+   "semantic_change": "The validator now treats the NUL byte as invalid ASCII data instead of accepting it like any other 7-bit character.",
+   "observable_effect": "A length-delimited buffer containing 0x00 now fails validation where the original function returned success.",
+   "diff": "--- a/src/ascii/validate.c\n+++ b/src/ascii/validate.c\n@@ -38,7 +38,7 @@\n     }\n   }\n   for (; pos < len; pos++) {\n-    if (data[pos] >= 0b10000000) {\n+    if (data[pos] == 0 || data[pos] >= 0b10000000) {\n       return false;\n     }\n   }\n"
+  },
+  {
+   "id": "m72",
+   "function": "latin1_convert_to_utf16le",
+   "reachable_via": "latin1_convert_to_utf16le",
+   "fault_class": "edge_case",
+   "semantic_change": "The copier now stops as soon as it sees a zero byte, as if the input were NUL-terminated text rather than length-delimited data.",
+   "observable_effect": "Any Latin-1 input containing 0x00 is truncated at that point instead of being copied in full.",
+   "diff": "--- a/src/latin1/convert-to-utf16.c\n+++ b/src/latin1/convert-to-utf16.c\n@@ -29,6 +29,9 @@\n   utf16_t *start = result;\n \n   while (pos < len) {\n+    if (data[pos] == 0) {\n+      break;\n+    }\n     *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n     pos++;\n   }\n"
+  },
+  {
+   "id": "m73",
+   "function": "latin1_convert_to_utf32",
+   "reachable_via": "latin1_convert_to_utf32",
+   "fault_class": "type_width",
+   "semantic_change": "The widening step now clears the top bit of each Latin-1 byte before storing it in UTF-32, so bytes 0x80..0xFF collapse into the ASCII range.",
+   "observable_effect": "High-bit Latin-1 input round-trips to the wrong scalar values instead of preserving U+0080..U+00FF.",
+   "diff": "--- a/src/latin1/convert-to-utf32.c\n+++ b/src/latin1/convert-to-utf32.c\n@@ -27,7 +27,7 @@\n   utf32_t *start = result;\n \n   for (size_t i = 0; i < len; i++) {\n-    *result++ = data[i];\n+    *result++ = data[i] & 0x7f;\n   }\n \n   return result - start;\n"
+  },
+  {
+   "id": "m74",
+   "function": "latin1_convert_to_utf8",
+   "reachable_via": "latin1_convert_to_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "Bytes with the high bit set are expanded into three UTF-8 bytes instead of the two bytes required for Latin-1.",
+   "observable_effect": "Every non-ASCII Latin-1 byte produces a too-long UTF-8 sequence.",
+   "diff": "--- a/src/latin1/convert-to-utf8.c\n+++ b/src/latin1/convert-to-utf8.c\n@@ -48,7 +48,8 @@\n       *result++ = byte;\n       pos++;\n     } else {\n-      *result++ = (byte >> 6) | 0b11000000;\n+      *result++ = 0b11100000 | (byte >> 12);\n+      *result++ = ((byte >> 6) & 0b111111) | 0b10000000;\n       *result++ = (byte & 0b111111) | 0b10000000;\n       pos++;\n     }\n"
+  },
+  {
+   "id": "m75",
+   "function": "latin1_length_from_utf16le",
+   "reachable_via": "latin1_length_from_utf16le",
+   "fault_class": "return_value",
+   "semantic_change": "A trailing zero code unit is now counted as an extra output unit, as if a terminator belonged to the payload.",
+   "observable_effect": "Latin-1 buffers whose last UTF-16 code unit is zero are reported one unit longer than before.",
+   "diff": "--- a/src/latin1/length-from-utf16.c\n+++ b/src/latin1/length-from-utf16.c\n@@ -22,5 +22,5 @@\n \n size_t\n latin1_length_from_utf16le (const utf16_t *data, size_t len) {\n-  return len;\n+  return len + (len > 0 && data[len - 1] == 0);\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "latin1_length_from_utf32",
+   "reachable_via": "latin1_length_from_utf32",
+   "fault_class": "return_value",
+   "semantic_change": "A leading zero code point is now counted as an extra output unit, as if the first element were a terminator marker.",
+   "observable_effect": "UTF-32 inputs that begin with U+0000 are reported one unit longer than before.",
+   "diff": "--- a/src/latin1/length-from-utf32.c\n+++ b/src/latin1/length-from-utf32.c\n@@ -22,5 +22,5 @@\n \n size_t\n latin1_length_from_utf32 (const utf32_t *data, size_t len) {\n-  return len;\n+  return len + (len > 0 && data[0] == 0);\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "latin1_length_from_utf8",
+   "reachable_via": "latin1_length_from_utf8",
+   "fault_class": "boundary",
+   "semantic_change": "The counter now treats the 0xBF continuation byte as though it began a character, so some valid multibyte sequences are overcounted.",
+   "observable_effect": "UTF-8 inputs containing 0xBF as a continuation byte report a Latin-1 output length that is one too large.",
+   "diff": "--- a/src/latin1/length-from-utf8.c\n+++ b/src/latin1/length-from-utf8.c\n@@ -25,7 +25,7 @@\n   size_t counter = 0;\n \n   for (size_t i = 0; i < len; i++) {\n-    if ((int8_t) data[i] > -65) {\n+    if ((int8_t) data[i] >= -65) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m78",
+   "function": "utf16_length_from_latin1",
+   "reachable_via": "utf16_length_from_latin1",
+   "fault_class": "return_value",
+   "semantic_change": "A trailing zero byte is now counted as an extra UTF-16 output unit, as if it were part of a C-style terminator convention.",
+   "observable_effect": "Latin-1 inputs ending in 0x00 produce a UTF-16 length that is one too large.",
+   "diff": "--- a/src/utf16/length-from-latin1.c\n+++ b/src/utf16/length-from-latin1.c\n@@ -22,5 +22,5 @@\n \n size_t\n utf16_length_from_latin1 (const utf8_t *data, size_t len) {\n-  return len;\n+  return len + (len > 0 && data[len - 1] == 0);\n }\n"
+  },
+  {
+   "id": "m79",
+   "function": "utf16_length_from_utf32",
+   "reachable_via": "utf16_length_from_utf32",
+   "fault_class": "boundary",
+   "semantic_change": "A scalar value of exactly U+10000 is no longer treated as needing a surrogate pair, so that one supplementary-plane value is undercounted.",
+   "observable_effect": "UTF-32 input containing U+10000 produces a UTF-16 length that is one too small.",
+   "diff": "--- a/src/utf16/length-from-utf32.c\n+++ b/src/utf16/length-from-utf32.c\n@@ -26,7 +26,7 @@\n \n   for (size_t i = 0; i < len; i++) {\n     counter++;\n-    counter += data[i] > 0xffff;\n+    counter += data[i] > 0x10000;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m80",
+   "function": "utf16_length_from_utf8",
+   "reachable_via": "utf16_length_from_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length estimate now adds a second UTF-16 unit for every byte with the high bit set, so multibyte characters are counted per byte rather than per code point.",
+   "observable_effect": "Any non-ASCII UTF-8 input yields a UTF-16 length that is too large.",
+   "diff": "--- a/src/utf16/length-from-utf8.c\n+++ b/src/utf16/length-from-utf8.c\n@@ -29,7 +29,7 @@\n     if ((int8_t) data[i] > -65) {\n       counter++;\n     }\n-    if (data[i] >= 240) {\n+    if (data[i] >= 128) {\n       counter++;\n     }\n   }\n"
+  },
+  {
+   "id": "m81",
+   "function": "utf16le_convert_to_latin1",
+   "reachable_via": "utf16le_convert_to_latin1",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero UTF-16 code unit now terminates the conversion successfully, truncating the output instead of preserving embedded NUL data.",
+   "observable_effect": "UTF-16 inputs containing U+0000 stop converting at that point and return a shorter length.",
+   "diff": "--- a/src/utf16/convert-to-latin1.c\n+++ b/src/utf16/convert-to-latin1.c\n@@ -30,6 +30,7 @@\n \n   while (pos < len) {\n     word = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n+    if (word == 0) return result - start;\n     overflow |= word;\n     *result++ = word & 0xff;\n     pos++;\n"
+  },
+  {
+   "id": "m82",
+   "function": "utf16le_convert_to_utf32",
+   "reachable_via": "utf16le_convert_to_utf32",
+   "fault_class": "spec_misread",
+   "semantic_change": "A valid surrogate pair is copied to UTF-32 as the high-surrogate code unit itself rather than as the combined scalar value.",
+   "observable_effect": "Inputs containing supplementary-plane characters now decode to surrogate code points instead of the intended Unicode scalar.",
+   "diff": "--- a/src/utf16/convert-to-utf32.c\n+++ b/src/utf16/convert-to-utf32.c\n@@ -42,7 +42,7 @@\n         return 0;\n       }\n       word = utf_is_be() ? utf_swap_uint16(data[pos + 1]) : data[pos + 1];\n-      uint32_t value = (diff << 10) + (word - 0xdc00) + 0x10000;\n+      uint32_t value = 0xd800 + diff;\n       diff = word - 0xdc00;\n       if (diff > 0x3ff) {\n         return 0;\n"
+  },
+  {
+   "id": "m83",
+   "function": "utf16le_convert_to_utf8",
+   "reachable_via": "utf16le_convert_to_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "BMP UTF-16 values in the three-byte UTF-8 range are serialized as four-byte UTF-8 sequences instead of three-byte sequences.",
+   "observable_effect": "Characters from U+0800 through U+D7FF and U+E000 through U+FFFF produce UTF-8 output that is one byte too long.",
+   "diff": "--- a/src/utf16/convert-to-utf8.c\n+++ b/src/utf16/convert-to-utf8.c\n@@ -52,7 +52,8 @@\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n     } else if ((word & 0xf800) != 0xd800) {\n-      *result++ = (word >> 12) | 0b11100000;\n+      *result++ = (word >> 18) | 0b11110000;\n+      *result++ = ((word >> 12) & 0b111111) | 0b10000000;\n       *result++ = ((word >> 6) & 0b111111) | 0b10000000;\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n"
+  },
+  {
+   "id": "m84",
+   "function": "utf16le_validate",
+   "reachable_via": "utf16le_validate",
+   "fault_class": "condition",
+   "semantic_change": "Only high surrogates now trigger the pair check, so lone low surrogates are treated as ordinary BMP characters.",
+   "observable_effect": "UTF-16 input containing a standalone low surrogate now validates successfully instead of failing.",
+   "diff": "--- a/src/utf16/validate.c\n+++ b/src/utf16/validate.c\n@@ -30,7 +30,7 @@\n \n   while (pos < len) {\n     word = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n-    if ((word & 0xf800) == 0xd800) {\n+    if ((word & 0xfc00) == 0xd800) {\n       if (pos + 1 >= len) {\n         return false;\n       }\n"
+  },
+  {
+   "id": "m85",
+   "function": "utf32_convert_to_latin1",
+   "reachable_via": "utf32_convert_to_latin1",
+   "fault_class": "type_width",
+   "semantic_change": "UTF-32 values in U+0100..U+01FF are no longer rejected and are silently truncated to their low byte instead of causing failure.",
+   "observable_effect": "Those BMP scalars now convert successfully, but the resulting Latin-1 byte is wrong.",
+   "diff": "--- a/src/utf32/convert-to-latin1.c\n+++ b/src/utf32/convert-to-latin1.c\n@@ -34,7 +34,7 @@\n     pos++;\n   }\n \n-  if (overflow & 0xffffff00) return 0;\n+  if (overflow & 0xfffffe00) return 0;\n \n   return result - start;\n }\n"
+  },
+  {
+   "id": "m86",
+   "function": "utf32_convert_to_utf16le",
+   "reachable_via": "utf32_convert_to_utf16le",
+   "fault_class": "condition",
+   "semantic_change": "UTF-32 surrogate code points are copied straight into UTF-16 output instead of being rejected as invalid scalars.",
+   "observable_effect": "Inputs containing U+D800..U+DFFF now convert successfully and emit those surrogate code units.",
+   "diff": "--- a/src/utf32/convert-to-utf16.c\n+++ b/src/utf32/convert-to-utf16.c\n@@ -31,9 +31,6 @@\n   while (pos < len) {\n     word = data[pos];\n     if ((word & 0xffff0000) == 0) {\n-      if (word >= 0xd800 && word <= 0xdfff) {\n-        return 0;\n-      }\n       *result++ = utf_is_be() ? utf_swap_uint16(data[pos]) : data[pos];\n     } else {\n       if (word > 0x10ffff) {\n"
+  },
+  {
+   "id": "m87",
+   "function": "utf32_convert_to_utf8",
+   "reachable_via": "utf32_convert_to_utf8",
+   "fault_class": "error_path",
+   "semantic_change": "UTF-32 surrogate code points are now encoded as if they were ordinary BMP characters, so conversion succeeds where it used to fail.",
+   "observable_effect": "A UTF-32 input containing U+D800..U+DFFF no longer returns failure and instead produces UTF-8 bytes.",
+   "diff": "--- a/src/utf32/convert-to-utf8.c\n+++ b/src/utf32/convert-to-utf8.c\n@@ -48,9 +48,6 @@\n       *result++ = (word & 0b111111) | 0b10000000;\n       pos++;\n     } else if ((word & 0xffff0000) == 0) {\n-      if (word >= 0xd800 && word <= 0xdfff) {\n-        return 0;\n-      }\n       *result++ = (word >> 12) | 0b11100000;\n       *result++ = ((word >> 6) & 0b111111) | 0b10000000;\n       *result++ = (word & 0b111111) | 0b10000000;\n"
+  },
+  {
+   "id": "m88",
+   "function": "utf32_length_from_latin1",
+   "reachable_via": "utf32_length_from_latin1",
+   "fault_class": "return_value",
+   "semantic_change": "A trailing zero byte is now counted as an extra UTF-32 output element, as if a terminator belonged to the payload.",
+   "observable_effect": "Latin-1 buffers ending in 0x00 report a UTF-32 length that is one too large.",
+   "diff": "--- a/src/utf32/length-from-latin1.c\n+++ b/src/utf32/length-from-latin1.c\n@@ -22,5 +22,5 @@\n \n size_t\n utf32_length_from_latin1 (const utf8_t *data, size_t len) {\n-  return len;\n+  return len + (len > 0 && data[len - 1] == 0);\n }\n"
+  },
+  {
+   "id": "m89",
+   "function": "utf32_length_from_utf16le",
+   "reachable_via": "utf32_length_from_utf16le",
+   "fault_class": "arithmetic",
+   "semantic_change": "Low surrogate code units are now counted twice, so a valid surrogate pair is reported as two UTF-32 scalars instead of one.",
+   "observable_effect": "UTF-16 input containing supplementary-plane characters yields a UTF-32 length that is one too large.",
+   "diff": "--- a/src/utf32/length-from-utf16.c\n+++ b/src/utf32/length-from-utf16.c\n@@ -29,6 +29,7 @@\n   for (size_t i = 0; i < len; i++) {\n     uint16_t word = utf_is_be() ? utf_swap_uint16(data[i]) : data[i];\n     counter += ((word & 0xfc00) != 0xdc00);\n+    counter += ((word & 0xfc00) == 0xdc00);\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m90",
+   "function": "utf32_length_from_utf8",
+   "reachable_via": "utf32_length_from_utf8",
+   "fault_class": "spec_misread",
+   "semantic_change": "Every UTF-8 lead byte at 0xE0 or above now adds an extra UTF-32 unit, so three- and four-byte sequences are overcounted.",
+   "observable_effect": "Valid UTF-8 containing BMP or supplementary multibyte characters yields a UTF-32 length that is too large.",
+   "diff": "--- a/src/utf32/length-from-utf8.c\n+++ b/src/utf32/length-from-utf8.c\n@@ -29,6 +29,9 @@\n     if ((int8_t) data[i] > -65) {\n       counter++;\n     }\n+    if (data[i] >= 0xe0) {\n+      counter++;\n+    }\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m91",
+   "function": "utf32_validate",
+   "reachable_via": "utf32_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The validator now rejects U+10FFFF itself, treating the Unicode maximum as out of range.",
+   "observable_effect": "A UTF-32 buffer containing exactly U+10FFFF fails validation where it previously passed.",
+   "diff": "--- a/src/utf32/validate.c\n+++ b/src/utf32/validate.c\n@@ -29,7 +29,7 @@\n \n   while (pos < len) {\n     word = data[pos];\n-    if (word > 0x10ffff || (word >= 0xd800 && word <= 0xdfff)) {\n+    if (word >= 0x10ffff || (word >= 0xd800 && word <= 0xdfff)) {\n       return false;\n     }\n     pos++;\n"
+  },
+  {
+   "id": "m92",
+   "function": "utf8_convert_to_latin1",
+   "reachable_via": "utf8_convert_to_latin1",
+   "fault_class": "error_path",
+   "semantic_change": "Three-byte UTF-8 sequences that decode to U+0080..U+00FF are now accepted and written to Latin-1 instead of being rejected as invalid for this conversion path.",
+   "observable_effect": "Overlong three-byte encodings of Latin-1 bytes now round-trip successfully instead of returning failure.",
+   "diff": "--- a/src/utf8/convert-to-latin1.c\n+++ b/src/utf8/convert-to-latin1.c\n@@ -61,6 +61,24 @@\n       }\n       *result++ = code_point;\n       pos += 2;\n+    } else if ((leading_byte & 0b11110000) == 0b11100000) {\n+      if (pos + 2 >= len) {\n+        return 0;\n+      }\n+      if ((data[pos + 1] & 0b11000000) != 0b10000000) {\n+        return 0;\n+      }\n+      if ((data[pos + 2] & 0b11000000) != 0b10000000) {\n+        return 0;\n+      }\n+      uint32_t code_point = ((leading_byte & 0b00001111) << 12) |\n+                            ((data[pos + 1] & 0b00111111) << 6) |\n+                            (data[pos + 2] & 0b00111111);\n+      if (code_point > 0xff) {\n+        return 0;\n+      }\n+      *result++ = code_point;\n+      pos += 3;\n     } else {\n       return 0;\n     }\n"
+  },
+  {
+   "id": "m93",
+   "function": "utf8_convert_to_utf16le",
+   "reachable_via": "utf8_convert_to_utf16le",
+   "fault_class": "memory_bound",
+   "semantic_change": "The three-byte UTF-8 path now treats a buffer with exactly two continuation bytes remaining as complete, so it proceeds instead of rejecting the truncated sequence.",
+   "observable_effect": "A UTF-8 buffer that ends one byte short of a full three-byte character can now read one byte past the end of the input.",
+   "diff": "--- a/src/utf8/convert-to-utf16.c\n+++ b/src/utf8/convert-to-utf16.c\n@@ -57,7 +57,7 @@\n       *result++ = code_point;\n       pos += 2;\n     } else if ((leading_byte & 0b11110000) == 0b11100000) {\n-      if (pos + 2 >= len) {\n+      if (pos + 2 > len) {\n         break;\n       }\n       uint16_t code_point = ((leading_byte & 0b00001111) << 12) |\n"
+  },
+  {
+   "id": "m94",
+   "function": "utf8_convert_to_utf32",
+   "reachable_via": "utf8_convert_to_utf32",
+   "fault_class": "memory_bound",
+   "semantic_change": "The four-byte UTF-8 path now treats a buffer with exactly three continuation bytes remaining as complete, so it proceeds instead of rejecting the truncated sequence.",
+   "observable_effect": "A UTF-8 buffer ending one byte short of a four-byte character can now read one byte past the end of the input.",
+   "diff": "--- a/src/utf8/convert-to-utf32.c\n+++ b/src/utf8/convert-to-utf32.c\n@@ -80,7 +80,7 @@\n       *result++ = code_point;\n       pos += 3;\n     } else if ((leading_byte & 0b11111000) == 0b11110000) {\n-      if (pos + 3 >= len) {\n+      if (pos + 3 > len) {\n         return 0;\n       }\n       if ((data[pos + 1] & 0b11000000) != 0b10000000) {\n"
+  },
+  {
+   "id": "m95",
+   "function": "utf8_length_from_latin1",
+   "reachable_via": "utf8_length_from_latin1",
+   "fault_class": "boundary",
+   "semantic_change": "The length estimate now treats DEL (0x7F) as if it required two UTF-8 bytes, so the ASCII boundary byte is overcounted.",
+   "observable_effect": "Latin-1 input containing 0x7F reports a UTF-8 length that is one too large.",
+   "diff": "--- a/src/utf8/length-from-latin1.c\n+++ b/src/utf8/length-from-latin1.c\n@@ -25,7 +25,7 @@\n   size_t counter = len;\n \n   for (size_t i = 0; i < len; i++) {\n-    counter += data[i] >> 7;\n+    counter += data[i] >= 0x7f;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m96",
+   "function": "utf8_length_from_utf16le",
+   "reachable_via": "utf8_length_from_utf16le",
+   "fault_class": "spec_misread",
+   "semantic_change": "UTF-16 code units above U+07FF are now counted as four UTF-8 bytes instead of three, so valid BMP characters are overestimated.",
+   "observable_effect": "Inputs containing U+0800..U+FFFF produce a UTF-8 length that is one too large per character.",
+   "diff": "--- a/src/utf8/length-from-utf16.c\n+++ b/src/utf8/length-from-utf16.c\n@@ -34,7 +34,7 @@\n     } else if (word <= 0x7ff) {\n       counter += 2;\n     } else if ((word <= 0xd7ff) || (word >= 0xe000)) {\n-      counter += 3;\n+      counter += 4;\n     } else {\n       counter += 2;\n     }\n"
+  },
+  {
+   "id": "m97",
+   "function": "utf8_length_from_utf32",
+   "reachable_via": "utf8_length_from_utf32",
+   "fault_class": "boundary",
+   "semantic_change": "Supplementary-plane UTF-32 scalars are now counted as five UTF-8 bytes instead of four, so every code point above U+FFFF is overestimated.",
+   "observable_effect": "UTF-32 input containing U+10000..U+10FFFF reports a UTF-8 length that is one too large per scalar.",
+   "diff": "--- a/src/utf8/length-from-utf32.c\n+++ b/src/utf8/length-from-utf32.c\n@@ -29,6 +29,7 @@\n     counter += data[i] > 0x7f;\n     counter += data[i] > 0x7ff;\n     counter += data[i] > 0xffff;\n+    counter += data[i] > 0xffff;\n   }\n \n   return counter;\n"
+  },
+  {
+   "id": "m98",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "boundary",
+   "semantic_change": "The ASCII fast path now stops at 0x7E, so the valid DEL byte 0x7F is rejected as invalid UTF-8.",
+   "observable_effect": "A buffer containing only 0x7F now fails UTF-8 validation where the original function returned success.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -42,7 +42,7 @@\n       }\n     }\n     word = data[pos];\n-    while (word < 0b10000000) {\n+    while (word < 0b01111111) {\n       if (++pos == len) return true;\n       word = data[pos];\n     }\n"
+  },
+  {
+   "id": "m99",
+   "function": "utf8_validate",
+   "reachable_via": "utf8_validate",
+   "fault_class": "boundary",
+   "semantic_change": "Two-byte UTF-8 sequences for U+0080 are now rejected, so the first non-ASCII Latin-1 code point no longer validates.",
+   "observable_effect": "The sequence C2 80 now fails validation even though it decodes to a legal scalar.",
+   "diff": "--- a/src/utf8/validate.c\n+++ b/src/utf8/validate.c\n@@ -56,7 +56,7 @@\n       }\n       uint32_t code_point = ((word & 0b00011111) << 6) |\n                             (data[pos + 1] & 0b00111111);\n-      if ((code_point < 0x80) || (0x7ff < code_point)) {\n+      if ((code_point <= 0x80) || (0x7ff < code_point)) {\n         return false;\n       }\n     } else if ((word & 0b11110000) == 0b11100000) {\n"
+  }
+ ]
+}

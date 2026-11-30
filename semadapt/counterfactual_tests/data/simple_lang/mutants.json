@@ -1,0 +1,97 @@
+{
+ "project": "simple_lang",
+ "baseline": "simple_lang",
+ "cbench": "simple_lang",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "tokenize",
+   "reachable_via": "tokenize",
+   "fault_class": "boundary",
+   "semantic_change": "When the lexer has finished scanning a run of digits or a run of letters, the scan position points one character *past* the last character of the token (a half-open range). The length used to cut the token text out of the source is now computed as if that position were the *last* character of the token, i.e. end-start+1 instead of end-start. As a result every number literal and every identifier/keyword text carries one extra source character (the delimiter that stopped the scan: a space, '=', '+', ';', ...), unless the token ends exactly at end of input, where the text is unchanged. Because keyword recognition compares the extracted text against the exact words 'let' and 'dis', a 'let'/'dis' followed by anything other than end-of-input is no longer recognised as a keyword and is classified as an identifier instead.",
+   "observable_effect": "Token values printed or inspected after lexing contain a trailing extra character (e.g. \"let \", \"x=\", \"1;\"), keywords are mis-classified as identifiers, and parsing a normal program such as \"let x = 1; dis x;\" fails with an unexpected-token/expected-'=' error instead of succeeding.",
+   "diff": "--- a/LangKernel/lexer.c\n+++ b/LangKernel/lexer.c\n@@ -39,7 +39,7 @@\n         else if (isdigit(source[pos])) {\n             int start = pos;\n             while (isdigit(source[pos])) { pos++; }\n-            char* num = strndup(&source[start], pos-start);\n+            char* num = strndup(&source[start], pos-start+1);\n             tokens[index] = *new_token(TOKEN_INT, num);\n             index++;\n             free(num);\n@@ -47,7 +47,7 @@\n         else if (isalpha(source[pos])) {\n             int start = pos;\n             while (isalpha(source[pos])) { pos++; }\n-            char* indent = strndup(&source[start], pos-start);\n+            char* indent = strndup(&source[start], pos-start+1);\n             if (strcmp(indent, \"let\") == 0) {\n                 tokens[index] = *new_token(TOKEN_LET, indent);\n                 index++;\n"
+  },
+  {
+   "id": "m02",
+   "function": "parse_expression",
+   "reachable_via": "parse_expression",
+   "fault_class": "spec_misread",
+   "semantic_change": "Chains of '+'/'-' operators are now grouped right-to-left instead of left-to-right. Instead of folding each new operand onto the accumulated left-hand tree, the parser consumes one operator and then parses the whole remainder of the expression as its right operand. For a single operator nothing changes; for two or more operators the tree shape (and therefore the evaluated result whenever subtraction is involved) differs: a-b-c is parsed as a-(b-c) rather than (a-b)-c.",
+   "observable_effect": "The AST for \"dis 5-3-1;\" nests to the right, and evaluating it prints 3 instead of 1; the emitted bytecode operand order for multi-operator expressions is likewise different.",
+   "diff": "--- a/LangKernel/parser.c\n+++ b/LangKernel/parser.c\n@@ -42,14 +42,13 @@\n {\n     ASTNode* left = parse_primary();\n     Token* token = lookahead();\n-    while (token->type == TOKEN_PLUS || token->type == TOKEN_MINUS) {\n+    if (token->type == TOKEN_PLUS || token->type == TOKEN_MINUS) {\n         token = consume();\n-        ASTNode* right = parse_primary();\n+        ASTNode* right = parse_expression();\n         ASTNode* node = new_ast_node(token->type, token->value);\n         node->left = left;\n         node->right = right;\n-        left = node;\n-        token = lookahead();\n+        return node;\n     }\n     return left;\n }\n"
+  },
+  {
+   "id": "m03",
+   "function": "consume",
+   "reachable_via": "consume",
+   "fault_class": "boundary",
+   "semantic_change": "Consuming a token now advances the read position first and returns the token at the new position, instead of returning the token at the current position and then advancing. Every consume therefore yields the token one place further on, and the very first token of the input is never returned to any caller.",
+   "observable_effect": "Calling consume repeatedly skips the first token and returns each following token; parsing any program misreads the token stream (e.g. \"let x = 1;\" is seen as starting with the identifier) and ends in a parse error / wrong AST.",
+   "diff": "--- a/LangKernel/parser.c\n+++ b/LangKernel/parser.c\n@@ -20,7 +20,7 @@\n // consume a token\n Token*\n consume() {\n-    return &tokens[pos++];\n+    return &tokens[++pos];\n }\n \n ASTNode*\n"
+  },
+  {
+   "id": "m04",
+   "function": "parse_statement",
+   "reachable_via": "parse_statement",
+   "fault_class": "spec_misread",
+   "semantic_change": "For a declaration statement the name attached to the declaration node is taken from the statement's leading keyword token rather than from the identifier token that follows it. Declarations therefore all bind the literal name of the keyword ('let') instead of the programmer's variable name; plain assignment statements are unaffected.",
+   "observable_effect": "The AST for \"let x = 1;\" shows the declaration name as \"let\", the compiled bytecode stores into a variable called \"let\", and a later \"dis x;\" cannot find x, so evaluation prints a wrong value (whatever is on the stack / 0) instead of 1.",
+   "diff": "--- a/LangKernel/parser.c\n+++ b/LangKernel/parser.c\n@@ -73,7 +73,7 @@\n             fprintf(stderr, \"Expected ';' at end of statement\\n\");\n             exit(1);\n         }\n-        ASTNode* node = new_ast_node(TOKEN_LET, identifier->value);\n+        ASTNode* node = new_ast_node(TOKEN_LET, token->value);\n         node->left = expr;\n         return node;\n     }\n"
+  },
+  {
+   "id": "m05",
+   "function": "compile_statement",
+   "reachable_via": "compile_statement",
+   "fault_class": "ordering",
+   "semantic_change": "For declarations and assignments the store-to-variable instruction is emitted *before* the instructions that compute the right-hand side, instead of after them. The generated program therefore pops a value off the operand stack before that value has been pushed, and afterwards leaves the computed value on the stack.",
+   "observable_effect": "The bytecode listing for \"let x = 5;\" begins with STORE_NAME and ends with the expression's instructions; evaluating \"let x = 5; dis x;\" prints 0 (an unset/leftover stack slot) instead of 5, and the operand stack is left unbalanced.",
+   "diff": "--- a/LangKernel/compiler.c\n+++ b/LangKernel/compiler.c\n@@ -51,8 +51,8 @@\n     *instr_count = 0;\n \n     if (ast -> type == TOKEN_LET || ast -> type == TOKEN_ASSIGN) {\n+        emit(instructions, instr_count, STORE_NAME, ast -> value);\n         compile_expression(ast -> left, instructions, instr_count);\n-        emit(instructions, instr_count, STORE_NAME, ast -> value);\n     }\n     else if (ast -> type == TOKEN_DIS) {\n         compile_expression(ast -> left, instructions, instr_count);\n"
+  },
+  {
+   "id": "m06",
+   "function": "compile_expression",
+   "reachable_via": "compile_expression",
+   "fault_class": "ordering",
+   "semantic_change": "For a subtraction node the two operand subtrees are emitted in the opposite order: the right operand is pushed first and the left operand second. Since the subtraction instruction subtracts the top of the stack from the value beneath it, the compiled subtraction now computes right minus left. Addition is unaffected (order irrelevant), so only expressions containing '-' change.",
+   "observable_effect": "The bytecode for \"dis 5-3;\" loads 3 before 5, and evaluating it prints -2 instead of 2.",
+   "diff": "--- a/LangKernel/compiler.c\n+++ b/LangKernel/compiler.c\n@@ -34,8 +34,8 @@\n         emit(instructions, count, BINARY_ADD, NULL);\n     }\n     else if (node -> type == TOKEN_MINUS) {\n+        compile_expression(node -> right, instructions, count);\n         compile_expression(node -> left, instructions, count);\n-        compile_expression(node -> right, instructions, count);\n         emit(instructions, count, BINARY_SUB, NULL);\n     }\n }\n"
+  },
+  {
+   "id": "m07",
+   "function": "emit",
+   "reachable_via": "emit",
+   "fault_class": "state_update",
+   "semantic_change": "Appending an instruction now advances the instruction counter before storing, so the instruction is written at the slot *after* the one the counter designated. Slot 0 of the instruction buffer is never written and stays at its initial/unset value, each emitted instruction lands one slot too high, and the reported instruction count is one less than the highest slot actually used \u2014 so the most recently emitted instruction is not included in the reported program.",
+   "observable_effect": "Every compiled statement's instruction listing starts with one bogus/unset instruction and is missing its last real instruction (e.g. the STORE_NAME or STK_DIS that ends the statement); evaluating such a program produces no output or a wrong result, and the buffer is written one slot beyond the region the count covers.",
+   "diff": "--- a/LangKernel/compiler.c\n+++ b/LangKernel/compiler.c\n@@ -11,8 +11,8 @@\n void\n emit(Instruction * instructions, int * count, OpCode opcode, const char* operand)\n {\n+    (*count)++;\n     instructions[*count] = *new_instruction(opcode, operand);\n-    (*count)++;\n }\n \n \n"
+  },
+  {
+   "id": "m08",
+   "function": "eval",
+   "reachable_via": "eval",
+   "fault_class": "stale_state",
+   "semantic_change": "Storing to a variable no longer looks for an existing binding with the same name: it always appends a brand-new binding at the end of the frame's variable table. Because variable lookup scans the table from the beginning and stops at the first name match, the original (oldest) binding keeps winning, so re-assigning a variable has no effect on any later read of it. The variable table also grows by one entry per store instead of per distinct name.",
+   "observable_effect": "Evaluating \"let x = 1; x = 2; dis x;\" prints 1 instead of 2; a frame that stores to the same name many times fills its variable table with duplicate entries.",
+   "diff": "--- a/LangKernel/vm.c\n+++ b/LangKernel/vm.c\n@@ -69,17 +69,9 @@\n                 }\n                 break;\n             case STORE_NAME:\n-                for (int i = 0; i < frame->var_count; i++) {\n-                    if (strcmp(frame->var_names[i], instr.operand) == 0) {\n-                        frame->variables[i] = frame->stack[frame->sp--];\n-                        break;\n-                    }\n-                }\n-                if (frame->var_count == 0 || strcmp(frame->var_names[frame->var_count - 1], instr.operand) != 0) {\n-                    frame->var_names[frame->var_count] = strdup(instr.operand);\n-                    frame->variables[frame->var_count] = frame->stack[frame->sp--];\n-                    frame->var_count++;\n-                }\n+                frame->var_names[frame->var_count] = strdup(instr.operand);\n+                frame->variables[frame->var_count] = frame->stack[frame->sp--];\n+                frame->var_count++;\n                 break;\n             case BINARY_ADD:\n                 frame->stack[frame->sp - 1] = frame->stack[frame->sp - 1] + frame->stack[frame->sp];\n"
+  },
+  {
+   "id": "m09",
+   "function": "compile_asts",
+   "reachable_via": "compile_asts",
+   "fault_class": "edge_case",
+   "semantic_change": "When the per-statement instruction blocks are concatenated into one program, the first statement's block is copied twice: once by the initial copy that seeds the output buffer and again as the first iteration of the concatenation loop, which no longer starts at the second statement. The total instruction count reported to the caller is still the true sum of the per-statement counts, so the concatenated program is one block longer than the buffer/count says: the program a caller sees is 'statement 1, statement 1 again, statement 2, ...' truncated at the reported count, and the trailing instructions of the last statement are lost. A single-statement program is unaffected in what the caller reads (the duplicate falls past the reported count) but the extra block is still written beyond the reserved space.",
+   "observable_effect": "For a two-or-more-statement program the emitted bytecode repeats the first statement's instructions and drops the same number of instructions from the end; evaluating \"let x = 1; dis x;\" style programs runs the first statement twice and never reaches the display instruction, and space is written past the end of the allocated program buffer.",
+   "diff": "--- a/LangKernel/compiler.c\n+++ b/LangKernel/compiler.c\n@@ -85,7 +85,7 @@\n     Instruction * all_instr = (Instruction *) malloc(sizeof(Instruction) * *total_instr_count);\n     memcpy(all_instr, instr_of_all[0], sizeof(Instruction) * instr_count_of_all[0]);\n     int copied_count = instr_count_of_all[0];\n-    for (int i=1; asts[i] != NULL ; i++) {\n+    for (int i=0; asts[i] != NULL ; i++) {\n         memcpy(&all_instr[copied_count], instr_of_all[i],\n                sizeof(Instruction) * instr_count_of_all[i]);\n         copied_count += instr_count_of_all[i];\n"
+  },
+  {
+   "id": "m10",
+   "function": "lookahead",
+   "reachable_via": "lookahead",
+   "fault_class": "boundary",
+   "semantic_change": "Peeking at the next token returns the token one place beyond the next unconsumed token, i.e. it skips the token that is actually about to be consumed.",
+   "observable_effect": "The parser's operator test in expressions inspects the wrong token: \"dis 1+2;\" no longer sees the '+' and fails with an expected-';' error, while single-term statements still parse; a direct lookahead call returns the token after the current one.",
+   "diff": "--- a/LangKernel/parser.c\n+++ b/LangKernel/parser.c\n@@ -14,7 +14,7 @@\n // look ahead token\n Token*\n lookahead() {\n-    return &tokens[pos];\n+    return &tokens[pos + 1];\n }\n \n // consume a token\n"
+  }
+ ]
+}

@@ -1,0 +1,952 @@
+{
+ "project": "totp",
+ "baseline": "totp",
+ "cbench": "totp",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "memory_bound",
+   "semantic_change": "The fill loop treats the byte-count argument as the index of the last byte to write instead of the number of bytes to write, so it fills n+1 bytes: the whole requested region plus one extra byte immediately after it. Visible whenever the caller inspects (or owns) the byte just past the region, and for a zero-length request, which now writes one byte instead of none.",
+   "observable_effect": "The byte immediately following the requested region is overwritten with the fill value (or the operation traps/panics if that byte lies outside the caller's buffer); a zero-length fill still modifies one byte. Internally, SHA-1's zero-padding step also clears one byte beyond the padded block length.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<=n; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m02",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copy loop reads the length argument as the index of the final byte to copy rather than as a count, so only the first n-1 bytes are transferred and the final byte of the destination region is left holding its previous contents. A zero-length copy still copies nothing.",
+   "observable_effect": "After a copy of n bytes, the destination's last byte does not match the source; e.g. copying 4 bytes leaves the 4th destination byte unchanged. Through the HMAC path this means the last byte of the message (and the last byte of the inner digest) is never placed into the hashing buffer, so HMAC-SHA1, HOTP and TOTP results are wrong.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -17,7 +17,7 @@\n \n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i+1<n; i++)\t\t/* n = index of last byte */\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n \treturn dst;\n"
+  },
+  {
+   "id": "m03",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "boundary",
+   "semantic_change": "The string-length function returns the number of bytes needed to store the string including its terminating NUL, i.e. one more than the number of characters. Visible for every input, including the empty string, which now reports length 1.",
+   "observable_effect": "strlen(\"abc\") reports 4 and strlen(\"\") reports 1. Because base32 decoding validates that the input length is a multiple of 8, every base32 string is now rejected and from_base32 returns 0 for previously valid input.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -30,5 +30,5 @@\n \n \tfor (i=0; s[i]; i++) ;\n \n-\treturn i;\n+\treturn i+1;\n }\n"
+  },
+  {
+   "id": "m04",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The padded message size reserves room only for the 8-byte length field, forgetting that the mandatory 0x80 stop byte also needs a byte of its own: the padded length is rounded up from message_length+8 instead of message_length+9. For message lengths that are exactly 56 modulo 64 the padded length now equals message_length+8, so the 8-byte big-endian bit-length written at the end of the last block lands directly on top of the 0x80 stop byte and erases it; a whole extra 64-byte block that the specification requires is never added.",
+   "observable_effect": "SHA-1 of messages whose length is 56, 120, 184, ... bytes is wrong (the padding stop bit is missing), while all other lengths hash correctly. The required output-buffer capacity for those lengths is also 64 bytes smaller, so calls that would previously have been rejected for insufficient capacity now succeed with a wrong digest.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -23,9 +23,9 @@\n \t/* 5.1.1 (padding) */\n \n \t/* add 1 byte for stop bit, 8 for length, pad to 64 bytes */\n-\tif (len > SIZE_MAX-9-63)\n+\tif (len > SIZE_MAX-8-63)\n \t\treturn TOTP_EBOUNDS;\n-\tnew_len = (len+9+63)/64*64;\t/* ceil len+9 to 64 multiple */\n+\tnew_len = (len+8+63)/64*64;\t/* ceil len+8 to 64 multiple */\n \tif (new_len > cap)\n \t\treturn TOTP_EBOUNDS;\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "ordering",
+   "semantic_change": "In the compression round the five working variables must all be shifted using their values from the start of the round. Here the second variable is overwritten with the first before the third is computed, so the third variable receives the 30-bit left rotation of the *new* second variable (the old first variable) instead of the old second variable. Every round of every block is affected.",
+   "observable_effect": "All SHA-1 digests are wrong, and therefore all HMAC-SHA1, HOTP and TOTP outputs are wrong, for every input including the empty message.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -53,8 +53,8 @@\n \t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : b^c^d;\n \n \t\t\tT = rotl(a,5) + f + e + k[t/20] + w[t];\n-\t\t\te = d; d = c; c = rotl(b,30);\n-\t\t\tb = a; a = T;\n+\t\t\te = d; d = c; b = a;\n+\t\t\tc = rotl(b,30); a = T;\n \t\t}\n \n \t\th[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;\n"
+  },
+  {
+   "id": "m06",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "stale_state",
+   "semantic_change": "The outer hash of the HMAC construction should cover the 64-byte outer-padded key followed by the fixed 20-byte inner digest. Instead it reuses the caller's message length: it hashes the 64-byte padded key plus `len` bytes, where `len` is the length of the original message. When the message is shorter than 20 bytes only a prefix of the inner digest is hashed; when it is longer, bytes beyond the 20-byte digest (leftover buffer content) are hashed as well.",
+   "observable_effect": "HMAC-SHA1 produces a wrong tag for every message whose length is not exactly 20 bytes; in particular HOTP and TOTP (which hash an 8-byte counter) hash only the first 8 bytes of the inner digest and therefore return wrong 6-digit codes. Messages of exactly 20 bytes still give the correct tag.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -82,7 +82,7 @@\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n \tmemcpy(&buf[64], hash, 20);\n-\tsha1(buf, 64+20, sizeof(buf), hash);\n+\tsha1(buf, 64+len, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n }\n"
+  },
+  {
+   "id": "m07",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "spec_misread",
+   "semantic_change": "Dynamic truncation must take its 4-bit offset from the low nibble of the *last* byte of the 20-byte HMAC digest. Here the offset is taken from the low nibble of the *first* byte instead. The four big-endian bytes read at that offset, and hence the truncated value, generally differ.",
+   "observable_effect": "HOTP and TOTP return a different 6-digit code for almost every key/counter pair; they agree with the correct implementation only in the roughly 1-in-16 cases where the first and last digest bytes happen to share their low nibble.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -96,7 +96,7 @@\n \tunpack64(counter, data);\n \thmac_sha1(key, data, 8, hash);\n \n-\ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n+\ttrunc = pack32(&hash[hash[0] & 0xF]) & 0x7FFFFFFF;\n \n \treturn (int)(trunc % 1000000);\n }\n"
+  },
+  {
+   "id": "m08",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The time step counter is computed by rounding the Unix timestamp up to the next multiple of the 30-second period instead of truncating it down. The counter therefore advances one step early: the interval [1,30] maps to step 1 where it should map to step 0 for [1,29] and step 1 only at 30.",
+   "observable_effect": "TOTP returns the code of the following time window for every timestamp that is not an exact multiple of 30 (e.g. t=1..29 return the code for step 1 instead of step 0); it agrees with the correct implementation only when the timestamp is an exact multiple of 30.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, (time + 29) / 30);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m09",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "alloc_size",
+   "semantic_change": "The required output capacity is computed as 4 decoded bytes per 8 input characters instead of the correct 5, so the guard under-states the space the decoder actually needs. Each 8-character group still writes 5 bytes, so a caller whose buffer holds exactly 4 bytes per group (or anything between 4 and 5 bytes per group) passes the check and the decoder writes past the end of the buffer \u2014 one byte of overrun per group.",
+   "observable_effect": "A decode into a buffer of size 4*groups is accepted instead of rejected and writes 5*groups bytes, corrupting memory after the buffer (or trapping/panicking on a bounds-checked buffer). For a single 8-character group, a 4-byte buffer no longer returns the 0 failure indicator.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -116,7 +116,7 @@\n \n \tif (strlen(s) % 8)\n \t\treturn 0;\n-\tif (cap < (strlen(s)+1)/8*5)\n+\tif (cap < (strlen(s)+1)/8*4)\n \t\treturn 0;\n \n \tfor (i=0; s[i*8]; i++) {\n"
+  },
+  {
+   "id": "m10",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "boundary",
+   "semantic_change": "The number of decoded bytes contributed by a padded final group is computed by rounding the 5-bits-per-character total up to whole bytes instead of down: 2 characters are reported as 2 bytes rather than 1, 4 as 3 rather than 2, 5 as 4 rather than 3, and 7 as 5 rather than 4. Only inputs that end with '=' padding are affected; unpadded inputs still report the correct length.",
+   "observable_effect": "For any padded base32 string the returned decoded length is one byte too large, and that extra byte is the partially-filled byte holding only leftover zero bits (e.g. decoding \"MY======\" reports 2 bytes instead of 1). Callers that use the returned length as a key length get an extra trailing zero byte, changing derived HMAC/HOTP results.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -133,10 +133,10 @@\n \t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n \t\tbuf[i*5+4] = (v[6] << 5) | v[7];\n \n-\t\tif (s[i*8+2] == '=') return i*5 + 1;\n-\t\tif (s[i*8+4] == '=') return i*5 + 2;\n-\t\tif (s[i*8+5] == '=') return i*5 + 3;\n-\t\tif (s[i*8+7] == '=') return i*5 + 4;\n+\t\tif (s[i*8+2] == '=') return i*5 + 2;\n+\t\tif (s[i*8+4] == '=') return i*5 + 3;\n+\t\tif (s[i*8+5] == '=') return i*5 + 4;\n+\t\tif (s[i*8+7] == '=') return i*5 + 5;\n \t}\n \n \treturn i*5;\n"
+  },
+  {
+   "id": "m100",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "condition",
+   "semantic_change": "The decoder now accepts 8 and 9 as if they were valid Base32 digits.",
+   "observable_effect": "Inputs containing 8 or 9 no longer fail immediately; they decode to bytes using the extra, nonstandard symbols.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -125,6 +125,7 @@\n \t\t\telse if (c>='A' && c<='Z') v[j] = c-'A';\n \t\t\telse if (c>='a' && c<='z') v[j] = c-'a';\n \t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n+\t\t\telse if (c>='8' && c<='9') v[j] = c-'8' + 30;\n \t\t\telse return 0;\n \n \t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n"
+  },
+  {
+   "id": "m101",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fifth decoded byte is assembled with the wrong bit split, shifting the high part one bit too little.",
+   "observable_effect": "Every complete 8-character block decodes its fifth byte incorrectly, so the output differs even when the rest of the block is valid.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -131,7 +131,7 @@\n \t\tbuf[i*5+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n \t\tbuf[i*5+2] = (v[3] << 4) | (v[4] >> 1);\n \t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n-\t\tbuf[i*5+4] = (v[6] << 5) | v[7];\n+\t\tbuf[i*5+4] = (v[6] << 4) | v[7];\n \n \t\tif (s[i*8+2] == '=') return i*5 + 1;\n \t\tif (s[i*8+4] == '=') return i*5 + 2;\n"
+  },
+  {
+   "id": "m102",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "boundary",
+   "semantic_change": "For inputs that end cleanly without padding, the reported decoded length is one byte too short.",
+   "observable_effect": "A caller that trusts the returned length will drop the last decoded byte from any unpadded Base32 string.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -139,5 +139,5 @@\n \t\tif (s[i*8+7] == '=') return i*5 + 4;\n \t}\n \n-\treturn i*5;\n+\treturn i*5 - (i ? 1 : 0);\n }\n"
+  },
+  {
+   "id": "m103",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "memory_bound",
+   "semantic_change": "The fill loop advances by two positions, so the requested region is treated as a sequence of two-byte steps rather than individual bytes.",
+   "observable_effect": "For any fill longer than one byte, only every other byte is overwritten; the bytes in between keep their previous contents instead of all becoming the fill value.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<n; i += 2)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m104",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copy loop stops halfway through the requested byte count, as if the length named the number of 16-bit elements instead of bytes.",
+   "observable_effect": "For copies longer than one byte, the destination receives only the first half of the source range and the tail bytes remain unchanged.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -17,7 +17,7 @@\n \n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<n/2; i++)\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n \treturn dst;\n"
+  },
+  {
+   "id": "m105",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "return_value",
+   "semantic_change": "The result is treated as the index of the last character rather than the number of characters, so the final count is decremented by one for non-empty strings.",
+   "observable_effect": "Any non-empty string reports one less than its true length; a single-character string returns 0.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -30,5 +30,5 @@\n \n \tfor (i=0; s[i]; i++) ;\n \n-\treturn i;\n+\treturn i ? i - 1 : 0;\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "control_flow",
+   "semantic_change": "The compression pass starts at the second message block instead of the first, so the initial 64-byte block is never mixed into the digest.",
+   "observable_effect": "Any message that should span at least one padded block hashes to the wrong value; a one-block message degenerates to the unprocessed initial state.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -38,7 +38,7 @@\n \th[3] = 0x10325476; h[4] = 0xC3D2E1F0;\n \n \t/* 6.1.2 */\n-\tfor (i=0; i < new_len/64; i++) {\n+\tfor (i=1; i < new_len/64; i++) {\n \t\tfor (t=0; t<16; t++)\n \t\t\tw[t] = pack32(&buf[i*64 + t*4]);\n \t\tfor (; t<80; t++)\n"
+  },
+  {
+   "id": "m107",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "stale_state",
+   "semantic_change": "The outer HMAC pass is built from the original message payload again instead of from the inner digest, so the second hash no longer commits to the result of the first.",
+   "observable_effect": "Whenever the message length differs from 20 or the message bytes differ from the inner hash, the returned MAC changes from the correct HMAC value.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -81,8 +81,8 @@\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n-\tmemcpy(&buf[64], hash, 20);\n-\tsha1(buf, 64+20, sizeof(buf), hash);\n+\tmemcpy(&buf[64], data, len);\n+\tsha1(buf, 64+len, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n }\n"
+  },
+  {
+   "id": "m108",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "type_width",
+   "semantic_change": "Only the low 32 bits of the counter are encoded for HMAC input, so the high half is silently discarded.",
+   "observable_effect": "Counters that differ only in their upper 32 bits now generate the same one-time code.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -93,7 +93,7 @@\n \tuint8_t data[8], hash[20];\n \tuint32_t trunc;\n \n-\tunpack64(counter, data);\n+\tunpack64(counter & 0xFFFFFFFFULL, data);\n \thmac_sha1(key, data, 8, hash);\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n"
+  },
+  {
+   "id": "m109",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The timestamp is multiplied by the 30-second period before calling the one-time-password generator, instead of being converted to a 30-second step index.",
+   "observable_effect": "The code changes far too quickly: timestamps that should fall in the same 30-second window usually produce different outputs.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time * 30);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m11",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "memory_bound",
+   "semantic_change": "The base32 decoder's output-capacity guard now demands one byte more than the decoding actually produces: for an input of N characters (N a multiple of 8) it requires capacity of at least N/8*5 + 1 bytes instead of N/8*5. Decoding itself is unchanged. The difference is visible whenever the caller supplies an output buffer whose size is exactly the number of bytes the input decodes to (5 bytes per 8 input characters): instead of decoding and returning the decoded length, the function now rejects the call and reports failure (returns a decoded length of 0, writing nothing). Buffers with at least one spare byte behave as before.",
+   "observable_effect": "Decoding a well-formed base32 string into an exactly-sized output buffer \u2014 e.g. 16 characters into a 10-byte buffer \u2014 returns 0 (failure) and leaves the buffer untouched, where previously it filled 10 bytes and returned 10. Enlarging the buffer by one byte makes it succeed again.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -116,7 +116,7 @@\n \n \tif (strlen(s) % 8)\n \t\treturn 0;\n-\tif (cap < (strlen(s)+1)/8*5)\n+\tif (cap < (strlen(s)+1)/8*5 + 1)\n \t\treturn 0;\n \n \tfor (i=0; s[i*8]; i++) {\n"
+  },
+  {
+   "id": "m110",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each 8-character block is decoded into a 4-byte stride rather than a 5-byte stride, so the final decoded length is one byte per full block too short.",
+   "observable_effect": "Valid base32 text still decodes, but every full block produces only four output bytes instead of five, so the caller sees a shorter and differently packed result.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -127,17 +127,16 @@\n \t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n \t\t\telse return 0;\n \n-\t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n-\t\tbuf[i*5+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n-\t\tbuf[i*5+2] = (v[3] << 4) | (v[4] >> 1);\n-\t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n-\t\tbuf[i*5+4] = (v[6] << 5) | v[7];\n+\t\tbuf[i*4]   = (v[0] << 3) | (v[1] >> 2);\n+\t\tbuf[i*4+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n+\t\tbuf[i*4+2] = (v[3] << 4) | (v[4] >> 1);\n+\t\tbuf[i*4+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n \n-\t\tif (s[i*8+2] == '=') return i*5 + 1;\n-\t\tif (s[i*8+4] == '=') return i*5 + 2;\n-\t\tif (s[i*8+5] == '=') return i*5 + 3;\n-\t\tif (s[i*8+7] == '=') return i*5 + 4;\n+\t\tif (s[i*8+2] == '=') return i*4 + 1;\n+\t\tif (s[i*8+4] == '=') return i*4 + 2;\n+\t\tif (s[i*8+5] == '=') return i*4 + 3;\n+\t\tif (s[i*8+7] == '=') return i*4 + 4;\n \t}\n \n-\treturn i*5;\n+\treturn i*4;\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "boundary",
+   "semantic_change": "In SHA-1 message padding, the 64-bit big-endian bit-length trailer is placed one byte too early. It should occupy the final eight bytes of the padded message (starting at offset padded_length-8); it is now written starting at offset padded_length-9, so it ends one byte before the end and the very last byte of the padded message stays zero. Where the message is long enough that offset padded_length-9 coincides with the position of the mandatory 0x80 stop byte (message lengths of 55 modulo 64), the misplaced length field also overwrites that stop byte. Everything else \u2014 padding length, stop byte, compression rounds \u2014 is unchanged.",
+   "observable_effect": "Every SHA-1 digest is wrong: hashing any input, including the empty message, yields a different 20-byte digest than the standard one. Because the HMAC and OTP paths build on it, HMAC-SHA1 tags and HOTP/TOTP codes also differ from the published test vectors.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -31,7 +31,7 @@\n \n \tmemset(buf+len, 0, new_len-len);\n \tbuf[len] = 1<<7;\n-\tunpack64(len*8, &buf[new_len-8]);\n+\tunpack64(len*8, &buf[new_len-1-8]);\n \n \t/* 5.3.1 */\n \th[0] = 0x67452301; h[1] = 0xEFCDAB89; h[2] = 0x98BADCFE;\n"
+  },
+  {
+   "id": "m13",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "boundary",
+   "semantic_change": "The fill starts at byte 1 instead of byte 0, so the first byte of the requested region is left unchanged while the rest are filled normally.",
+   "observable_effect": "Any nonzero-length fill leaves the first byte at its previous value instead of overwriting it with the requested byte.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=1; i<n; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m14",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "condition",
+   "semantic_change": "A zero fill is treated as a no-op, so the write loop is skipped whenever the byte value is 0.",
+   "observable_effect": "Calling memset with a zero byte no longer clears the target region; its previous contents remain visible.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,8 +5,9 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n-\t\t((uint8_t *)s)[i] = (uint8_t)c;\n+\tif (c)\n+\t\tfor (i=0; i<n; i++)\n+\t\t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "return_value",
+   "semantic_change": "The function now returns a pointer to the byte just past the filled region instead of returning the original destination pointer.",
+   "observable_effect": "Callers that use the return value get an advanced pointer rather than the buffer base.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -8,7 +8,7 @@\n \tfor (i=0; i<n; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n-\treturn s;\n+\treturn (uint8_t *)s + n;\n }\n \n void *\n"
+  },
+  {
+   "id": "m16",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loop treats the length as the last valid index rather than a count, so it writes one byte beyond the requested region.",
+   "observable_effect": "The byte immediately after the requested span is overwritten as well, which is visible when the caller owns or inspects adjacent storage.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<=n; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m17",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "boundary",
+   "semantic_change": "Copying now starts at offset 1, so the first destination byte is never overwritten.",
+   "observable_effect": "For any nonzero copy length, the first byte in the destination keeps its previous value instead of matching the source.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -17,7 +17,7 @@\n \n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=1; i<n; i++)\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n \treturn dst;\n"
+  },
+  {
+   "id": "m18",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "edge_case",
+   "semantic_change": "A NUL byte at the start of the source is treated as if there were nothing to copy, so the function returns early instead of copying raw bytes.",
+   "observable_effect": "Binary data whose first byte is 0 is left unchanged in the destination even when the caller requested a nonzero-length copy.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -17,6 +17,8 @@\n \n \tsize_t i;\n \n+\tif (n > 0 && ((uint8_t *)src)[0] == 0)\n+\t\treturn dst;\n \tfor (i=0; i<n; i++)\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n"
+  },
+  {
+   "id": "m19",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "return_value",
+   "semantic_change": "The function returns a pointer to the byte after the copied region instead of returning the original destination pointer.",
+   "observable_effect": "Any caller that uses the return value receives an advanced pointer rather than the destination base.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -20,7 +20,7 @@\n \tfor (i=0; i<n; i++)\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n-\treturn dst;\n+\treturn (uint8_t *)dst + n;\n }\n \n size_t\n"
+  },
+  {
+   "id": "m20",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copy loop includes index n, so it copies one extra byte past the requested count.",
+   "observable_effect": "One byte beyond the source and destination ranges is read and written, which changes adjacent memory for any nonzero length.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -17,7 +17,7 @@\n \n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<=n; i++)\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n \treturn dst;\n"
+  },
+  {
+   "id": "m21",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "boundary",
+   "semantic_change": "The scan stops at a newline character instead of continuing until the terminating NUL byte.",
+   "observable_effect": "Strings containing '\\n' report a shorter length than their actual byte length.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && s[i] != '\\n'; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "boundary",
+   "semantic_change": "The scan stops at carriage return instead of only stopping at the terminating NUL byte.",
+   "observable_effect": "Strings containing '\\r' are reported as shorter than they really are.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && s[i] != '\\r'; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m23",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function now treats a space character as a terminator and stops counting there.",
+   "observable_effect": "Any string containing a space reports only the prefix length up to that first space.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && s[i] != ' '; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m24",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "condition",
+   "semantic_change": "The scan stops at the first ASCII control character instead of scanning until the terminating NUL byte.",
+   "observable_effect": "Strings that contain control characters such as tab or bell report a shorter length than the actual byte count.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && (unsigned char)s[i] > 31; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "type_width",
+   "semantic_change": "The padding trailer records the message length in bytes instead of in bits, so the 64-bit length field is written with the wrong unit.",
+   "observable_effect": "Every nonempty message hashes to a different digest because the final length block encodes the wrong bit count.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -31,7 +31,7 @@\n \n \tmemset(buf+len, 0, new_len-len);\n \tbuf[len] = 1<<7;\n-\tunpack64(len*8, &buf[new_len-8]);\n+\tunpack64(len, &buf[new_len-8]);\n \n \t/* 5.3.1 */\n \th[0] = 0x67452301; h[1] = 0xEFCDAB89; h[2] = 0x98BADCFE;\n"
+  },
+  {
+   "id": "m26",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The padding marker is written into the low bit instead of the high bit of the stop byte.",
+   "observable_effect": "All hashes change because the padded message being compressed is not the SHA-1 padded form anymore.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -30,7 +30,7 @@\n \t\treturn TOTP_EBOUNDS;\n \n \tmemset(buf+len, 0, new_len-len);\n-\tbuf[len] = 1<<7;\n+\tbuf[len] = 1;\n \tunpack64(len*8, &buf[new_len-8]);\n \n \t/* 5.3.1 */\n"
+  },
+  {
+   "id": "m27",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "ordering",
+   "semantic_change": "The 16 message words of each block are loaded in reverse order, so the compression function sees the block backwards.",
+   "observable_effect": "Any message with real data in the block hashes to the wrong digest because the word order is reversed.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -40,7 +40,7 @@\n \t/* 6.1.2 */\n \tfor (i=0; i < new_len/64; i++) {\n \t\tfor (t=0; t<16; t++)\n-\t\t\tw[t] = pack32(&buf[i*64 + t*4]);\n+\t\t\tw[t] = pack32(&buf[i*64 + (15 - t)*4]);\n \t\tfor (; t<80; t++)\n \t\t\tw[t] = rotl(w[t-3]^w[t-8]^w[t-14]^w[t-16], 1);\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "control_flow",
+   "semantic_change": "The first 20 rounds use the XOR-based mixing function instead of the choose function, so the phase-specific control flow is wrong.",
+   "observable_effect": "Every SHA-1 digest changes, because the first quarter of the compression round computes different intermediate values.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -48,7 +48,7 @@\n \n \t\tfor (t=0; t<80; t++) {\n \t\t\t/* 4.1.1 (f function) */\n-\t\t\tf = t < 20 ? (b&c) ^ (~b&d) :\n+\t\t\tf = t < 20 ? b^c^d :\n \t\t\t    t < 40 ? b^c^d :\n \t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : b^c^d;\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The additive constant changes after 21 rounds instead of 20, so each SHA-1 phase lasts one round too long.",
+   "observable_effect": "All digests are wrong, and the difference becomes visible in any input that exercises the round boundaries.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -52,7 +52,7 @@\n \t\t\t    t < 40 ? b^c^d :\n \t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : b^c^d;\n \n-\t\t\tT = rotl(a,5) + f + e + k[t/20] + w[t];\n+\t\t\tT = rotl(a,5) + f + e + k[t/21] + w[t];\n \t\t\te = d; d = c; c = rotl(b,30);\n \t\t\tb = a; a = T;\n \t\t}\n"
+  },
+  {
+   "id": "m30",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "invariant",
+   "semantic_change": "The per-block chaining state is overwritten instead of accumulated, so the previous hash value is discarded after each block.",
+   "observable_effect": "Multi-block messages hash as if only the final block mattered, breaking the digest for any message longer than one block.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -57,7 +57,7 @@\n \t\t\tb = a; a = T;\n \t\t}\n \n-\t\th[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;\n+\t\th[0] = a; h[1] = b; h[2] = c; h[3] = d; h[4] = e;\n \t}\n \n \tfor (i=0; i<5; i++)\n"
+  },
+  {
+   "id": "m31",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The input-length guard rejects a message of exactly 64 bytes instead of allowing it.",
+   "observable_effect": "A 64-byte data message now returns an error where the original code would produce an HMAC.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -73,7 +73,7 @@\n \tuint8_t buf[196];\n \tsize_t i;\n \n-\tif (len > 64)\n+\tif (len >= 64)\n \t\treturn TOTP_EBOUNDS;\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x36;\n"
+  },
+  {
+   "id": "m32",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The inner HMAC pad uses the outer-pad constant, so the first SHA-1 pass is built from the wrong keyed block.",
+   "observable_effect": "Every HMAC result differs from the correct value, even when the message length is valid.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -76,7 +76,7 @@\n \tif (len > 64)\n \t\treturn TOTP_EBOUNDS;\n \n-\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x36;\n+\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n \tmemcpy(&buf[64], data, len);\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The outer HMAC pad uses the inner-pad constant, so the second SHA-1 pass is built from the wrong keyed block.",
+   "observable_effect": "Every HMAC result differs from the correct value, because the outer digest is computed with the wrong pad.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -80,7 +80,7 @@\n \tmemcpy(&buf[64], data, len);\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n-\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n+\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x36;\n \tmemcpy(&buf[64], hash, 20);\n \tsha1(buf, 64+20, sizeof(buf), hash);\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "stale_state",
+   "semantic_change": "The outer hash is fed only the first 16 bytes of the inner digest, leaving the last four bytes of the buffer as whatever was already there.",
+   "observable_effect": "The HMAC output is wrong and can depend on stale bytes left in the buffer instead of on the full 20-byte inner SHA-1 digest.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -81,8 +81,8 @@\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n-\tmemcpy(&buf[64], hash, 20);\n-\tsha1(buf, 64+20, sizeof(buf), hash);\n+\tmemcpy(&buf[64], hash, 16);\n+\tsha1(buf, 64+16, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n }\n"
+  },
+  {
+   "id": "m35",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dynamic truncation offset is taken from the high nibble of the last digest byte instead of the low nibble.",
+   "observable_effect": "The extracted 31-bit value, and therefore the OTP, differs from the correct code for most digests.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -96,7 +96,7 @@\n \tunpack64(counter, data);\n \thmac_sha1(key, data, 8, hash);\n \n-\ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n+\ttrunc = pack32(&hash[(hash[19] >> 4) & 0xF]) & 0x7FFFFFFF;\n \n \treturn (int)(trunc % 1000000);\n }\n"
+  },
+  {
+   "id": "m36",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The moving counter is halved before hashing, so two successive counters collapse to the same HOTP input.",
+   "observable_effect": "The OTP now stays the same across pairs of adjacent counters instead of changing every counter step.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -93,7 +93,7 @@\n \tuint8_t data[8], hash[20];\n \tuint32_t trunc;\n \n-\tunpack64(counter, data);\n+\tunpack64(counter / 2, data);\n \thmac_sha1(key, data, 8, hash);\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n"
+  },
+  {
+   "id": "m37",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "return_value",
+   "semantic_change": "The function returns the full 31-bit truncated value instead of reducing it to a six-digit decimal code.",
+   "observable_effect": "Callers can now receive values larger than 999999, rather than the intended 6-digit OTP.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -98,7 +98,7 @@\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n \n-\treturn (int)(trunc % 1000000);\n+\treturn (int)trunc;\n }\n \n int\n"
+  },
+  {
+   "id": "m38",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The time step is computed with a 60-second period instead of the intended 30-second period.",
+   "observable_effect": "The TOTP code only changes once per minute, so half of the expected step transitions disappear.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time / 60);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m39",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "boundary",
+   "semantic_change": "The computed time-step index is shifted up by one, so every timestamp maps to the next counter value instead of the current one.",
+   "observable_effect": "Every TOTP code is one step ahead of the correct code, including at the start of each 30-second window.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time / 30 + 1);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m40",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "condition",
+   "semantic_change": "Lowercase base32 letters are no longer accepted, so only uppercase letters and digits decode successfully.",
+   "observable_effect": "Valid lowercase encodings now return 0 instead of decoding to bytes.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -123,7 +123,6 @@\n \t\tfor (j=0; j<8; j++)\n \t\t\tif ((c = s[i*8+j]) == '=') v[j] = 0;\n \t\t\telse if (c>='A' && c<='Z') v[j] = c-'A';\n-\t\t\telse if (c>='a' && c<='z') v[j] = c-'a';\n \t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n \t\t\telse return 0;\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The digits 2 through 7 are mapped to 0 through 5 instead of to 26 through 31.",
+   "observable_effect": "Any encoded block containing base32 digits decodes to the wrong bytes.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -124,7 +124,7 @@\n \t\t\tif ((c = s[i*8+j]) == '=') v[j] = 0;\n \t\t\telse if (c>='A' && c<='Z') v[j] = c-'A';\n \t\t\telse if (c>='a' && c<='z') v[j] = c-'a';\n-\t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n+\t\t\telse if (c>='2' && c<='7') v[j] = c-'2';\n \t\t\telse return 0;\n \n \t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n"
+  },
+  {
+   "id": "m42",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "boundary",
+   "semantic_change": "The input-length check now expects the encoded text to be grouped by fives instead of by eights, so most valid base32 strings are rejected immediately.",
+   "observable_effect": "Correctly padded base32 strings of the normal 8-character block sizes now fail the precheck and return 0.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -114,7 +114,7 @@\n \tuint8_t v[8];\n \tchar c;\n \n-\tif (strlen(s) % 8)\n+\tif (strlen(s) % 5)\n \t\treturn 0;\n \tif (cap < (strlen(s)+1)/8*5)\n \t\treturn 0;\n"
+  },
+  {
+   "id": "m43",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fill byte is taken from the length argument instead of the caller's byte value, so the function writes n copies of n rather than n copies of c.",
+   "observable_effect": "Any nonzero-length call fills the region with the wrong byte pattern, so callers reading the buffer see a value derived from the length instead of the requested fill byte.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -6,7 +6,7 @@\n \tsize_t i;\n \n \tfor (i=0; i<n; i++)\n-\t\t((uint8_t *)s)[i] = (uint8_t)c;\n+\t\t((uint8_t *)s)[i] = (uint8_t)n;\n \n \treturn s;\n }\n"
+  },
+  {
+   "id": "m44",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "boundary",
+   "semantic_change": "The loop treats the byte count as though it were one past the final writable index, so the last requested byte is left unchanged instead of being filled.",
+   "observable_effect": "For any nonempty fill, the final byte of the target region keeps its old contents while the prefix is updated normally.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i+1<n; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m45",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "edge_case",
+   "semantic_change": "The copy stops at the first zero byte in the source, so binary data is truncated as if memcpy were a string function.",
+   "observable_effect": "If the source buffer contains an embedded NUL, bytes after that point are not copied and the destination keeps its old contents there.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -17,8 +17,11 @@\n \n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<n; i++) {\n+\t\tif (((uint8_t *)src)[i] == 0)\n+\t\t\tbreak;\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n+\t}\n \n \treturn dst;\n }\n"
+  },
+  {
+   "id": "m46",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "return_value",
+   "semantic_change": "The function returns the source pointer instead of the destination pointer.",
+   "observable_effect": "Callers that use the return value to chain operations or compare it against the destination see the wrong address even though the bytes were copied.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -20,7 +20,7 @@\n \tfor (i=0; i<n; i++)\n \t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n \n-\treturn dst;\n+\treturn (void *)src;\n }\n \n size_t\n"
+  },
+  {
+   "id": "m47",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "condition",
+   "semantic_change": "The scan stops at the first byte with the high bit set, so only ASCII bytes are counted.",
+   "observable_effect": "Strings containing non-ASCII bytes report a shorter length than their true byte count.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && (uint8_t)s[i] < 0x80; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m48",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "edge_case",
+   "semantic_change": "The scan treats ASCII SUB (0x1A) as a terminator, so strings containing that control character stop counting early.",
+   "observable_effect": "Any input with a 0x1A byte yields a length that ends at that byte instead of continuing to the NUL terminator.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && s[i] != 0x1A; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m49",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "state_update",
+   "semantic_change": "The last two SHA-1 chaining values are initialized in the wrong order, so the hash starts from the wrong state.",
+   "observable_effect": "Every digest differs from the correct SHA-1 result, even for very short messages.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -35,7 +35,7 @@\n \n \t/* 5.3.1 */\n \th[0] = 0x67452301; h[1] = 0xEFCDAB89; h[2] = 0x98BADCFE;\n-\th[3] = 0x10325476; h[4] = 0xC3D2E1F0;\n+\th[3] = 0xC3D2E1F0; h[4] = 0x10325476;\n \n \t/* 6.1.2 */\n \tfor (i=0; i < new_len/64; i++) {\n"
+  },
+  {
+   "id": "m50",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The padding stop bit is written to the final byte of the padded block instead of immediately after the message bytes.",
+   "observable_effect": "Messages that require padding hash to a different digest because the 0x80 marker lands in the wrong place.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -30,7 +30,7 @@\n \t\treturn TOTP_EBOUNDS;\n \n \tmemset(buf+len, 0, new_len-len);\n-\tbuf[len] = 1<<7;\n+\tbuf[new_len-1] = 1<<7;\n \tunpack64(len*8, &buf[new_len-8]);\n \n \t/* 5.3.1 */\n"
+  },
+  {
+   "id": "m51",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "invariant",
+   "semantic_change": "The last message-schedule word is overwritten with zero after loading, so each block is compressed with its tail word erased.",
+   "observable_effect": "Any digest for data spanning at least one block changes because the schedule no longer uses the correct final 32 bits of the block.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -41,6 +41,7 @@\n \tfor (i=0; i < new_len/64; i++) {\n \t\tfor (t=0; t<16; t++)\n \t\t\tw[t] = pack32(&buf[i*64 + t*4]);\n+\t\tw[15] = 0;\n \t\tfor (; t<80; t++)\n \t\t\tw[t] = rotl(w[t-3]^w[t-8]^w[t-14]^w[t-16], 1);\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The expanded message schedule pulls from the wrong earlier word, so later rounds depend on a different block history.",
+   "observable_effect": "Once the compression enters the expanded schedule, all digests differ from the correct SHA-1 output.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -42,7 +42,7 @@\n \t\tfor (t=0; t<16; t++)\n \t\t\tw[t] = pack32(&buf[i*64 + t*4]);\n \t\tfor (; t<80; t++)\n-\t\t\tw[t] = rotl(w[t-3]^w[t-8]^w[t-14]^w[t-16], 1);\n+\t\t\tw[t] = rotl(w[t-4]^w[t-8]^w[t-14]^w[t-16], 1);\n \n \t\ta=h[0]; b=h[1]; c=h[2]; d=h[3]; e=h[4];\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The additive constants advance every 16 rounds instead of every 20, so the SHA-1 phase boundaries are wrong.",
+   "observable_effect": "Every digest changes because the compression function switches constants at the wrong round numbers.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -52,7 +52,7 @@\n \t\t\t    t < 40 ? b^c^d :\n \t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : b^c^d;\n \n-\t\t\tT = rotl(a,5) + f + e + k[t/20] + w[t];\n+\t\t\tT = rotl(a,5) + f + e + k[t/16] + w[t];\n \t\t\te = d; d = c; c = rotl(b,30);\n \t\t\tb = a; a = T;\n \t\t}\n"
+  },
+  {
+   "id": "m54",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "ordering",
+   "semantic_change": "The 30-bit rotation is applied to the wrong working variable during the state shift, so the round update no longer follows the SHA-1 recurrence.",
+   "observable_effect": "All digests differ because one of the five working variables is updated from the wrong predecessor value.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -53,7 +53,7 @@\n \t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : b^c^d;\n \n \t\t\tT = rotl(a,5) + f + e + k[t/20] + w[t];\n-\t\t\te = d; d = c; c = rotl(b,30);\n+\t\t\te = d; d = c; c = rotl(a,30);\n \t\t\tb = a; a = T;\n \t\t}\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "stale_state",
+   "semantic_change": "The inner SHA-1 pass hashes only the padded key block and ignores the caller's message payload.",
+   "observable_effect": "Different messages with the same key produce the same intermediate digest, so the final MAC no longer depends on the message contents.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -78,7 +78,7 @@\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x36;\n \tmemcpy(&buf[64], data, len);\n-\tsha1(buf, 64+len, sizeof(buf), hash);\n+\tsha1(buf, 64, sizeof(buf), hash);\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n \tmemcpy(&buf[64], hash, 20);\n"
+  },
+  {
+   "id": "m56",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "stale_state",
+   "semantic_change": "The outer SHA-1 pass hashes only the outer-padded key block and ignores the inner digest entirely.",
+   "observable_effect": "The final MAC depends only on the key pad and not on the message or inner hash, so every input with the same key collides.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -82,7 +82,7 @@\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n \tmemcpy(&buf[64], hash, 20);\n-\tsha1(buf, 64+20, sizeof(buf), hash);\n+\tsha1(buf, 64, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n }\n"
+  },
+  {
+   "id": "m57",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The inner digest is copied four bytes too early, overlapping the end of the outer key block.",
+   "observable_effect": "The final MAC changes because the second SHA-1 pass sees the digest shifted into the wrong position.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -81,7 +81,7 @@\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n-\tmemcpy(&buf[64], hash, 20);\n+\tmemcpy(&buf[60], hash, 20);\n \tsha1(buf, 64+20, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n"
+  },
+  {
+   "id": "m58",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The outer HMAC block uses the raw key bytes instead of the 0x5C outer pad.",
+   "observable_effect": "The final MAC changes for every key because the second SHA-1 invocation is built from the wrong padded key material.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -80,7 +80,7 @@\n \tmemcpy(&buf[64], data, len);\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n-\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n+\tfor (i=0; i<64; i++) buf[i] = key[i];\n \tmemcpy(&buf[64], hash, 20);\n \tsha1(buf, 64+20, sizeof(buf), hash);\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "type_width",
+   "semantic_change": "Only the upper half of the counter is encoded into the HMAC input, so counters that differ only in the low 32 bits collapse to the same HOTP input.",
+   "observable_effect": "Large counter values generate repeated codes whenever their top 32 bits stay the same.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -93,7 +93,7 @@\n \tuint8_t data[8], hash[20];\n \tuint32_t trunc;\n \n-\tunpack64(counter, data);\n+\tunpack64(counter >> 32, data);\n \thmac_sha1(key, data, 8, hash);\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n"
+  },
+  {
+   "id": "m60",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "boundary",
+   "semantic_change": "The dynamic truncation offset is taken from the second-to-last digest byte instead of the last one.",
+   "observable_effect": "Most HMAC outputs are truncated at a different offset, producing a different six-digit code.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -96,7 +96,7 @@\n \tunpack64(counter, data);\n \thmac_sha1(key, data, 8, hash);\n \n-\ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n+\ttrunc = pack32(&hash[hash[18] & 0xF]) & 0x7FFFFFFF;\n \n \treturn (int)(trunc % 1000000);\n }\n"
+  },
+  {
+   "id": "m61",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "return_value",
+   "semantic_change": "The result is reduced modulo 100,000,000 instead of 1,000,000, so the API returns an 8-digit OTP instead of the required 6-digit one.",
+   "observable_effect": "Callers expecting a six-digit HOTP receive values outside the 000000-999999 range.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -98,7 +98,7 @@\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n \n-\treturn (int)(trunc % 1000000);\n+\treturn (int)(trunc % 100000000);\n }\n \n int\n"
+  },
+  {
+   "id": "m62",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "boundary",
+   "semantic_change": "The moving counter is incremented before it is encoded, so each request is answered with the code for the next counter value.",
+   "observable_effect": "Every HOTP result is shifted forward by one step, making the code for counter n appear at counter n-1 instead.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -93,7 +93,7 @@\n \tuint8_t data[8], hash[20];\n \tuint32_t trunc;\n \n-\tunpack64(counter, data);\n+\tunpack64(counter + 1, data);\n \thmac_sha1(key, data, 8, hash);\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n"
+  },
+  {
+   "id": "m63",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "spec_misread",
+   "semantic_change": "The timestamp is passed directly to HOTP without converting it to a 30-second time step.",
+   "observable_effect": "The code changes every second instead of staying constant across each 30-second window.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m64",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The timestamp is rounded to the nearest 30-second step instead of truncated downward.",
+   "observable_effect": "Times in the second half of each 30-second interval advance to the next TOTP code too early.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, (time + 15) / 30);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m65",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "boundary",
+   "semantic_change": "The timestamp is shifted back by one second before division, so each 30-second boundary changes one second late.",
+   "observable_effect": "For example, time 30 still maps to the old step instead of advancing to the next one.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time == 0 ? 0 : (time - 1) / 30);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m69",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first decoded byte is assembled with the wrong bit split between the first two 5-bit symbols.",
+   "observable_effect": "Every decoded block starts with the wrong byte, even when the input is otherwise valid.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -127,7 +127,7 @@\n \t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n \t\t\telse return 0;\n \n-\t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n+\t\tbuf[i*5]   = (v[0] << 2) | (v[1] >> 3);\n \t\tbuf[i*5+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n \t\tbuf[i*5+2] = (v[3] << 4) | (v[4] >> 1);\n \t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n"
+  },
+  {
+   "id": "m70",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second decoded byte is built from misaligned bit shifts, so the middle of each 8-character group is unpacked incorrectly.",
+   "observable_effect": "Valid base32 input decodes to a different second byte for each 5-byte chunk.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -128,7 +128,7 @@\n \t\t\telse return 0;\n \n \t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n-\t\tbuf[i*5+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n+\t\tbuf[i*5+1] = (v[1] << 5) | (v[2] << 2) | (v[3] >> 3);\n \t\tbuf[i*5+2] = (v[3] << 4) | (v[4] >> 1);\n \t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n \t\tbuf[i*5+4] = (v[6] << 5) | v[7];\n"
+  },
+  {
+   "id": "m71",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The third decoded byte uses the wrong source symbol for its high bits, so the third byte of each group is shifted from the wrong 5-bit field.",
+   "observable_effect": "Decoded bytes differ whenever the third 5-bit symbol in a block is nonzero.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -129,7 +129,7 @@\n \n \t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n \t\tbuf[i*5+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n-\t\tbuf[i*5+2] = (v[3] << 4) | (v[4] >> 1);\n+\t\tbuf[i*5+2] = (v[2] << 4) | (v[4] >> 1);\n \t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n \t\tbuf[i*5+4] = (v[6] << 5) | v[7];\n \n"
+  },
+  {
+   "id": "m72",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fourth decoded byte uses the wrong shift amounts, so the lower part of each block is unpacked at the wrong bit positions.",
+   "observable_effect": "Any valid block whose later symbols are nonzero decodes to the wrong fourth byte.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -130,7 +130,7 @@\n \t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n \t\tbuf[i*5+1] = (v[1] << 6) | (v[2] << 1) | (v[3] >> 4);\n \t\tbuf[i*5+2] = (v[3] << 4) | (v[4] >> 1);\n-\t\tbuf[i*5+3] = (v[4] << 7) | (v[5] << 2) | (v[6] >> 3);\n+\t\tbuf[i*5+3] = (v[4] << 6) | (v[5] << 3) | (v[6] >> 2);\n \t\tbuf[i*5+4] = (v[6] << 5) | v[7];\n \n \t\tif (s[i*8+2] == '=') return i*5 + 1;\n"
+  },
+  {
+   "id": "m73",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "edge_case",
+   "semantic_change": "The fill now stops at the first zero byte already present in the destination instead of writing the full requested span.",
+   "observable_effect": "If the caller fills a buffer that contains an embedded NUL, bytes after that NUL are left unchanged instead of being overwritten.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<n && ((uint8_t *)s)[i]; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m74",
+   "function": "memset",
+   "reachable_via": "memset",
+   "fault_class": "condition",
+   "semantic_change": "The fill now stops as soon as it encounters a byte that already matches the fill value, instead of writing the whole region regardless of its initial contents.",
+   "observable_effect": "A partially prefilled buffer can retain stale bytes after the first matching byte even though the caller asked for the entire range to be set.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -5,7 +5,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; i<n; i++)\n+\tfor (i=0; i<n && ((uint8_t *)s)[i] != (uint8_t)c; i++)\n \t\t((uint8_t *)s)[i] = (uint8_t)c;\n \n \treturn s;\n"
+  },
+  {
+   "id": "m75",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "boundary",
+   "semantic_change": "Each copied byte is taken from the next source position instead of the corresponding source position, so the whole copy is shifted by one byte.",
+   "observable_effect": "The destination receives the source data with the first byte dropped and an extra byte read past the end at the tail.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -18,7 +18,7 @@\n \tsize_t i;\n \n \tfor (i=0; i<n; i++)\n-\t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n+\t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i+1];\n \n \treturn dst;\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "memcpy",
+   "reachable_via": "memcpy",
+   "fault_class": "boundary",
+   "semantic_change": "The copy now starts writing at the second destination byte instead of the first, leaving the first byte untouched and extending one byte past the requested range.",
+   "observable_effect": "A caller copying a byte array sees the first output byte preserved from whatever was already there, while the last write lands past the intended region.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -18,7 +18,7 @@\n \tsize_t i;\n \n \tfor (i=0; i<n; i++)\n-\t\t((uint8_t *)dst)[i] = ((uint8_t *)src)[i];\n+\t\t((uint8_t *)dst)[i+1] = ((uint8_t *)src)[i];\n \n \treturn dst;\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "spec_misread",
+   "semantic_change": "The scan now stops at a slash character as if it were a terminator, rather than continuing until the NUL byte.",
+   "observable_effect": "Strings containing '/' report only the prefix before that character.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && s[i] != '/'; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m78",
+   "function": "strlen",
+   "reachable_via": "strlen",
+   "fault_class": "spec_misread",
+   "semantic_change": "The scan now stops at a colon character as if it were string terminator.",
+   "observable_effect": "Any string containing ':' reports only the prefix before the colon.",
+   "diff": "--- a/std.c\n+++ b/std.c\n@@ -28,7 +28,7 @@\n {\n \tsize_t i;\n \n-\tfor (i=0; s[i]; i++) ;\n+\tfor (i=0; s[i] && s[i] != ':'; i++) ;\n \n \treturn i;\n }\n"
+  },
+  {
+   "id": "m80",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The mandatory stop bit is written one byte late, leaving an extra zero byte before it.",
+   "observable_effect": "The padded message layout is wrong for every nonempty input, so the resulting hash differs from the correct SHA-1 digest.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -30,7 +30,7 @@\n \t\treturn TOTP_EBOUNDS;\n \n \tmemset(buf+len, 0, new_len-len);\n-\tbuf[len] = 1<<7;\n+\tbuf[len+1] = 1<<7;\n \tunpack64(len*8, &buf[new_len-8]);\n \n \t/* 5.3.1 */\n"
+  },
+  {
+   "id": "m81",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The 64-bit message-length trailer begins one byte too late, so it no longer occupies the final eight bytes of the padded block.",
+   "observable_effect": "Any input with padding produces a different digest because the length field overlaps the wrong part of the block and spills past the intended trailer area.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -31,7 +31,7 @@\n \n \tmemset(buf+len, 0, new_len-len);\n \tbuf[len] = 1<<7;\n-\tunpack64(len*8, &buf[new_len-8]);\n+\tunpack64(len*8, &buf[new_len-7]);\n \n \t/* 5.3.1 */\n \th[0] = 0x67452301; h[1] = 0xEFCDAB89; h[2] = 0x98BADCFE;\n"
+  },
+  {
+   "id": "m82",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "boundary",
+   "semantic_change": "A buffer that is exactly the required size is now rejected instead of being accepted.",
+   "observable_effect": "Calls that provide a destination buffer whose capacity exactly matches the padded message length fail with an out-of-bounds error even though they should succeed.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -26,7 +26,7 @@\n \tif (len > SIZE_MAX-9-63)\n \t\treturn TOTP_EBOUNDS;\n \tnew_len = (len+9+63)/64*64;\t/* ceil len+9 to 64 multiple */\n-\tif (new_len > cap)\n+\tif (new_len >= cap)\n \t\treturn TOTP_EBOUNDS;\n \n \tmemset(buf+len, 0, new_len-len);\n"
+  },
+  {
+   "id": "m83",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "ordering",
+   "semantic_change": "The five 32-bit state words are written to the digest in reverse order.",
+   "observable_effect": "Every SHA-1 digest byte string is permuted, so callers see a completely different hash even when the internal state is otherwise correct.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -61,7 +61,7 @@\n \t}\n \n \tfor (i=0; i<5; i++)\n-\t\tunpack32(h[i], &hash[i*4]);\n+\t\tunpack32(h[4-i], &hash[i*4]);\n \n \treturn TOTP_OK;\n }\n"
+  },
+  {
+   "id": "m84",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "control_flow",
+   "semantic_change": "The final 20 rounds use the majority function instead of the XOR-based mixing function.",
+   "observable_effect": "Any digest whose last round phase matters changes, which is effectively all nontrivial SHA-1 inputs.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -50,7 +50,7 @@\n \t\t\t/* 4.1.1 (f function) */\n \t\t\tf = t < 20 ? (b&c) ^ (~b&d) :\n \t\t\t    t < 40 ? b^c^d :\n-\t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : b^c^d;\n+\t\t\t    t < 60 ? (b&c) ^ (b&d) ^ (c&d) : (b&c) ^ (b&d) ^ (c&d);\n \n \t\t\tT = rotl(a,5) + f + e + k[t/20] + w[t];\n \t\t\te = d; d = c; c = rotl(b,30);\n"
+  },
+  {
+   "id": "m85",
+   "function": "sha1",
+   "reachable_via": "sha1",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 64-bit length field is written eight bytes too early, into the padding area before the trailer rather than into the final eight bytes of the block.",
+   "observable_effect": "Hashes become wrong for any input because the padded block no longer has the SHA-1 length encoding in the required final position.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -31,7 +31,7 @@\n \n \tmemset(buf+len, 0, new_len-len);\n \tbuf[len] = 1<<7;\n-\tunpack64(len*8, &buf[new_len-8]);\n+\tunpack64(len*8, &buf[new_len-16]);\n \n \t/* 5.3.1 */\n \th[0] = 0x67452301; h[1] = 0xEFCDAB89; h[2] = 0x98BADCFE;\n"
+  },
+  {
+   "id": "m87",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "boundary",
+   "semantic_change": "The inner padded key is only formed for 63 bytes, leaving the last byte of the 64-byte key block unchanged.",
+   "observable_effect": "Any nontrivial key can produce a different HMAC because one byte of the padded block is no longer derived from the key.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -76,7 +76,7 @@\n \tif (len > 64)\n \t\treturn TOTP_EBOUNDS;\n \n-\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x36;\n+\tfor (i=0; i<63; i++) buf[i] = key[i] ^ 0x36;\n \tmemcpy(&buf[64], data, len);\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first half of the outer padded key is formed; the remaining bytes of the block are whatever was already in the buffer.",
+   "observable_effect": "The outer HMAC pass depends on stale buffer contents for bytes 32 through 63, so many keys yield the wrong MAC.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -80,7 +80,7 @@\n \tmemcpy(&buf[64], data, len);\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n-\tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n+\tfor (i=0; i<32; i++) buf[i] = key[i] ^ 0x5C;\n \tmemcpy(&buf[64], hash, 20);\n \tsha1(buf, 64+20, sizeof(buf), hash);\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "stale_state",
+   "semantic_change": "The second SHA-1 pass hashes only the inner digest bytes and ignores the outer padded key block entirely.",
+   "observable_effect": "The API returns a digest of the inner hash alone rather than a real HMAC, so every caller sees the wrong value.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -82,7 +82,7 @@\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n \tmemcpy(&buf[64], hash, 20);\n-\tsha1(buf, 64+20, sizeof(buf), hash);\n+\tsha1(&buf[64], 20, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n }\n"
+  },
+  {
+   "id": "m90",
+   "function": "hmac_sha1",
+   "reachable_via": "hmac_sha1",
+   "fault_class": "ordering",
+   "semantic_change": "The inner digest is copied to the start of the buffer instead of being appended after the outer-padded key block.",
+   "observable_effect": "The second hash runs over the wrong layout and produces a value that no longer matches HMAC-SHA1.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -81,7 +81,7 @@\n \tsha1(buf, 64+len, sizeof(buf), hash);\n \n \tfor (i=0; i<64; i++) buf[i] = key[i] ^ 0x5C;\n-\tmemcpy(&buf[64], hash, 20);\n+\tmemcpy(buf, hash, 20);\n \tsha1(buf, 64+20, sizeof(buf), hash);\n \n \treturn TOTP_OK;\n"
+  },
+  {
+   "id": "m91",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "type_width",
+   "semantic_change": "The moving counter is encoded as seven bytes instead of eight, dropping one byte from the HMAC input.",
+   "observable_effect": "Counters that differ only in the missing byte collapse to the same OTP, and many large counters are hashed incorrectly.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -94,7 +94,7 @@\n \tuint32_t trunc;\n \n \tunpack64(counter, data);\n-\thmac_sha1(key, data, 8, hash);\n+\thmac_sha1(key, data, 7, hash);\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "type_width",
+   "semantic_change": "The sign-bit clear is omitted, so the 31-bit dynamic truncation value can keep its top bit.",
+   "observable_effect": "For digests whose selected 32-bit chunk has the high bit set, the OTP calculation can become negative or otherwise differ from the required nonnegative 31-bit value.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -96,7 +96,7 @@\n \tunpack64(counter, data);\n \thmac_sha1(key, data, 8, hash);\n \n-\ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n+\ttrunc = pack32(&hash[hash[19] & 0xF]);\n \n \treturn (int)(trunc % 1000000);\n }\n"
+  },
+  {
+   "id": "m93",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "return_value",
+   "semantic_change": "The six-digit reduction is replaced with division, so the function returns the quotient instead of the decimal code.",
+   "observable_effect": "Callers no longer get a 6-digit OTP; they get a much smaller integer that changes at completely different thresholds.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -98,7 +98,7 @@\n \n \ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n \n-\treturn (int)(trunc % 1000000);\n+\treturn (int)(trunc / 1000000);\n }\n \n int\n"
+  },
+  {
+   "id": "m94",
+   "function": "hotp",
+   "reachable_via": "hotp",
+   "fault_class": "boundary",
+   "semantic_change": "The dynamic truncation reads the 32-bit chunk starting one byte later than the RFC offset selects.",
+   "observable_effect": "Any OTP derived from a digest whose offset is not at the end changes, and some offsets read past the intended 4-byte window.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -96,7 +96,7 @@\n \tunpack64(counter, data);\n \thmac_sha1(key, data, 8, hash);\n \n-\ttrunc = pack32(&hash[hash[19] & 0xF]) & 0x7FFFFFFF;\n+\ttrunc = pack32(&hash[(hash[19] & 0xF) + 1]) & 0x7FFFFFFF;\n \n \treturn (int)(trunc % 1000000);\n }\n"
+  },
+  {
+   "id": "m95",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "boundary",
+   "semantic_change": "Exactly on 30-second boundaries, the counter advances to the next step instead of staying on the current one.",
+   "observable_effect": "Timestamps such as 30, 60, 90, ... seconds produce the code for the following time step rather than the current step.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time / 30 + (time % 30 == 0));\n }\n \n size_t\n"
+  },
+  {
+   "id": "m96",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "spec_misread",
+   "semantic_change": "The timestamp remainder is passed to HOTP instead of the 30-second time-step index.",
+   "observable_effect": "The code repeats every 30 seconds using the seconds-within-the-period rather than the correct moving counter.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, time % 30);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m97",
+   "function": "totp",
+   "reachable_via": "totp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The time step is converted back into whole seconds before being passed to HOTP, so the counter is no longer the step index.",
+   "observable_effect": "The generated code depends on the rounded-down timestamp itself rather than the intended 30-second counter.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -104,7 +104,7 @@\n int\n totp(const uint8_t key[64], uint64_t time)\n {\n-\treturn hotp(key, time / 30);\n+\treturn hotp(key, (time / 30) * 30);\n }\n \n size_t\n"
+  },
+  {
+   "id": "m98",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "Uppercase letters are mapped one value too high in the Base32 alphabet.",
+   "observable_effect": "Any encoded string containing A-Z decodes to the wrong bytes, with A now producing 1 instead of 0.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -122,7 +122,7 @@\n \tfor (i=0; s[i*8]; i++) {\n \t\tfor (j=0; j<8; j++)\n \t\t\tif ((c = s[i*8+j]) == '=') v[j] = 0;\n-\t\t\telse if (c>='A' && c<='Z') v[j] = c-'A';\n+\t\t\telse if (c>='A' && c<='Z') v[j] = c-'A' + 1;\n \t\t\telse if (c>='a' && c<='z') v[j] = c-'a';\n \t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n \t\t\telse return 0;\n"
+  },
+  {
+   "id": "m99",
+   "function": "from_base32",
+   "reachable_via": "from_base32",
+   "fault_class": "arithmetic",
+   "semantic_change": "The digit symbols 2 through 7 are mapped one value too low.",
+   "observable_effect": "Any Base32 input containing digits in that range decodes to incorrect output bytes.",
+   "diff": "--- a/totp.c\n+++ b/totp.c\n@@ -124,7 +124,7 @@\n \t\t\tif ((c = s[i*8+j]) == '=') v[j] = 0;\n \t\t\telse if (c>='A' && c<='Z') v[j] = c-'A';\n \t\t\telse if (c>='a' && c<='z') v[j] = c-'a';\n-\t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 26;\n+\t\t\telse if (c>='2' && c<='7') v[j] = c-'2' + 25;\n \t\t\telse return 0;\n \n \t\tbuf[i*5]   = (v[0] << 3) | (v[1] >> 2);\n"
+  }
+ ]
+}

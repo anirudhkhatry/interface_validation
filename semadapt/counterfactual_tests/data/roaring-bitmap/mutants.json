@@ -1,0 +1,943 @@
+{
+ "project": "roaring-bitmap",
+ "baseline": "roaring_bitmap",
+ "cbench": "roaring-bitmap",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "rset_truncate / rset_is_empty",
+   "reachable_via": "add",
+   "fault_class": "edge_case",
+   "semantic_change": "The set has one more logical state (empty ... full, 65537 states) than the 16-bit cardinality field can hold, so the empty set is encoded as an otherwise-impossible combination: a cardinality value together with the maximum item (65535) in the first array slot. The impossible combination is chosen as cardinality 1 instead of cardinality 2, in both the writer (the truncate/clear operation) and the reader (the is-empty test). But cardinality 1 with 65535 in the first slot is a perfectly legal state: it is the one-element set {65535}. Consequently the set {65535} is indistinguishable from the empty set.",
+   "observable_effect": "Clearing a set then adding only the item 65535 yields a set whose reported cardinality is 0 instead of 1, that reports it does not contain 65535, that compares equal to an empty set, and whose next insertion silently discards the 65535 (adding 65535 then 7 gives the set {7}, not {7, 65535}).",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -32,7 +32,7 @@\n     // second item that could be greater than the item in the first slot, i.e.\n     // the state is invalid.\n \n-    return set->buffer[0] == 2 && set->buffer[1] == max_item;\n+    return set->buffer[0] == 1 && set->buffer[1] == max_item;\n }\n \n static bool INLINE rset_is_full(const rset_t *set)\n@@ -69,7 +69,7 @@\n \n bool rset_truncate(rset_t *set)\n {\n-    set->buffer[0] = 2;\n+    set->buffer[0] = 1;\n     set->buffer[1] = max_item;\n     return true;\n }\n"
+  },
+  {
+   "id": "m02",
+   "function": "rset_add_array",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When inserting a new value into the middle or the front of the sorted array representation, the block of existing elements from the insertion position to the end of the array must be shifted up by one slot. The shift is now computed over a half-open range that stops one element short: the element currently occupying the last used slot is not moved. The new value is still written at the insertion position and the cardinality is still incremented, so the largest existing element is overwritten/lost and the slot beyond the previous end is left holding whatever was there before.",
+   "observable_effect": "Inserting values in descending order loses data: add 5 then add 3 gives a set of reported cardinality 2 that no longer contains 5 and whose second element is stale/uninitialised. Any insertion that is not an append corrupts the tail of the set, so contains() and equals() disagree with the sequence of adds.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -202,10 +202,10 @@\n     }\n     if (UNLIKELY(cardinality == set->size && !rset_grow(set)))\n         return false;\n-    if (cardinality + 1 > i) {\n+    if (cardinality > i) {\n         memmove(set->buffer + i + 1,\n                 set->buffer + i,\n-                (cardinality + 1 - i) * sizeof(uint16_t));\n+                (cardinality - i) * sizeof(uint16_t));\n     }\n     set->buffer[i] = item;\n     *set->buffer += 1;\n"
+  },
+  {
+   "id": "m03",
+   "function": "rset_intersection_array",
+   "reachable_via": "intersection",
+   "fault_class": "boundary",
+   "semantic_change": "After the sorted-array intersection routine returns the position of its write cursor, the number of elements produced is computed as the distance from the very start of the buffer to that cursor, i.e. the leading cardinality slot is counted as if it were an element. The resulting set therefore reports one element more than was actually written, and the extra trailing slot holds stale data. The empty-result special case also stops firing, because a produced count of zero is now reported as one, so an empty intersection is never normalised into the canonical empty set.",
+   "observable_effect": "Intersecting two disjoint array-backed sets yields a set with cardinality 1 (containing garbage) instead of cardinality 0; intersecting overlapping sets yields cardinality n+1 where the true intersection has n elements, and the extra element is unpredictable, so equals() against the expected result fails.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -433,7 +433,7 @@\n         sse_intersection(a->buffer + 1, *a->buffer,\n                          b->buffer + 1, *b->buffer,\n                          result->buffer + 1);\n-    *result->buffer = end - result->buffer - 1;\n+    *result->buffer = end - result->buffer;\n     if (!*result->buffer)\n         rset_truncate(result);\n     return true;\n"
+  },
+  {
+   "id": "m04",
+   "function": "rset_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "spec_misread",
+   "semantic_change": "The shortcut for intersecting with the universal (full) set propagates the wrong operand: when the first operand is the full set the result is set to the first operand (i.e. the full set) instead of to the second operand, and symmetrically when the second operand is full the result becomes the full set instead of the first operand.",
+   "observable_effect": "Intersecting any set with a filled set returns a filled set: cardinality 65536 and contains() true for every item, instead of returning the other operand unchanged.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -458,9 +458,9 @@\n     if (rset_is_empty(a) || rset_is_empty(b)) // A & 0 => 0\n         return rset_truncate(result);\n     if (rset_is_full(a)) // A & U => A\n+        return rset_copy_to(a, result);\n+    else if (rset_is_full(b))\n         return rset_copy_to(b, result);\n-    else if (rset_is_full(b))\n-        return rset_copy_to(a, result);\n     if (rset_is_array(a) && rset_is_array(b))\n         return rset_intersection_array(a, b, result);\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "rset_invert",
+   "reachable_via": "invert",
+   "fault_class": "arithmetic",
+   "semantic_change": "The complement operation computes the new cardinality as (largest item value) minus the old cardinality instead of (number of possible items) minus the old cardinality \u2014 i.e. the size of the universe is taken to be 65535 rather than 65536. Every non-empty, non-full complement therefore reports one element fewer than it holds, and because the stored element list is unchanged, the count and the data no longer agree.",
+   "observable_effect": "Complementing a set of n elements (0 < n < 65536) gives a set whose reported cardinality is 65535-n instead of 65536-n; membership queries against the complemented set are computed from that count and so give a wrong answer for at least one item near the end of the stored list, and complementing a single-element set no longer yields cardinality 65535.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -346,7 +346,7 @@\n         return rset_truncate(result);\n     if (!rset_copy_to(set, result))\n         return false;\n-    *result->buffer = max_cardinality - *result->buffer;\n+    *result->buffer = max_item - *result->buffer;\n     if (rset_is_bitset(result))\n         rset_invert_bitset(result);\n     return true;\n"
+  },
+  {
+   "id": "m06",
+   "function": "rset_equals",
+   "reachable_via": "equals",
+   "fault_class": "memory_bound",
+   "semantic_change": "The content comparison starts one slot too early \u2014 at the cardinality header rather than at the first stored element \u2014 while still comparing the same number of slots. Since the two sets are already known to have equal cardinality, the leading slot always matches, so the comparison effectively examines only the first n-1 stored elements and never looks at the last one.",
+   "observable_effect": "Two sets with the same cardinality that differ only in their largest element (or, for the bitset representation, only in the highest block of items) are reported as equal: {1,2,3} equals {1,2,4}.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -307,7 +307,7 @@\n     if (cardinality != rset_cardinality(comparison))\n         return false;\n     unsigned length = rset_length_for(cardinality);\n-    return !length || !memcmp(set->buffer + 1, comparison->buffer + 1, length);\n+    return !length || !memcmp(set->buffer, comparison->buffer, length);\n }\n \n bool rset_contains(const rset_t *set, uint16_t item)\n"
+  },
+  {
+   "id": "m07",
+   "function": "rset_length_for / rset_length",
+   "reachable_via": "length",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serialized length of a set is reported as a count of 16-bit slots (header slot plus payload slots) instead of a count of bytes \u2014 exactly half the true byte size. Every consumer of that value still treats it as a byte count: the import/copy path copies that many bytes out of the exported buffer, and the equality comparison compares that many bytes of payload. Producer and consumers therefore disagree by a factor of two.",
+   "observable_effect": "The public length accessor returns half the size of the exported representation. Copying a set only reproduces the first half of its data \u2014 the copy keeps the original cardinality but its later elements are stale/uninitialised, so it does not compare equal to, and does not contain the same items as, the original. Equality also inspects only the first half of the payload, so sets differing only in their upper half are reported equal.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -130,12 +130,12 @@\n         cardinality = max_cardinality - cardinality;\n     else if (cardinality > low_cutoff)\n         cardinality = low_cutoff;\n-    return sizeof(uint16_t) * cardinality;\n+    return cardinality;\n }\n \n unsigned rset_length(const rset_t *set)\n {\n-    return sizeof(uint16_t) + rset_length_for(rset_cardinality(set));\n+    return 1 + rset_length_for(rset_cardinality(set));\n }\n \n static bool rset_grow_to(rset_t *set, unsigned size)\n"
+  },
+  {
+   "id": "m08",
+   "function": "rset_contains",
+   "reachable_via": "contains",
+   "fault_class": "edge_case",
+   "semantic_change": "The membership test no longer special-cases the empty set. The empty set is stored as the impossible combination 'cardinality 2 with the maximum item 65535 in the first slot', so an empty set is now treated as an ordinary two-element sorted array whose first element is 65535 and whose second slot is uninitialised. The sentinel value is thus treated as real data.",
+   "observable_effect": "A newly created, truncated, or emptied-by-intersection set reports that it contains the item 65535 (and possibly whatever stale value sits in the second slot), even though its cardinality is 0 and it compares equal to any other empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -314,8 +314,6 @@\n {\n     if (rset_is_full(set))\n         return true;\n-    if (rset_is_empty(set))\n-        return false;\n     if (rset_is_array(set))\n         return rset_contains_array(set, item);\n     if (rset_is_inverted_array(set))\n"
+  },
+  {
+   "id": "m09",
+   "function": "rset_contains_array",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The binary search over the sorted element list stops as soon as the low and high bounds meet, so the final remaining candidate position is never examined. Any item that would only be found when the search window has narrowed to a single slot is reported absent.",
+   "observable_effect": "Membership queries return false for items that are present: a one-element set reports containing nothing, and in larger array-backed sets roughly one item in every search path is missed. For the inverted-array representation the same search is negated, so absent items are reported present.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -251,7 +251,7 @@\n         cardinality = max_cardinality - cardinality;\n     uint16_t *array = set->buffer + 1;\n     int first = 0, last = cardinality - 1, middle = (first + last) / 2;\n-    while (first <= last) {\n+    while (first < last) {\n         if (array[middle] == item)\n             return true;\n         if (array[middle] < item)\n"
+  },
+  {
+   "id": "m10",
+   "function": "naive_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "condition",
+   "semantic_change": "In the sorted merge that walks two element lists to produce their intersection, the 'advance the left cursor' branch now also fires when the two current elements are equal, so the equality branch that emits a matching element is never reached: matches are skipped instead of collected.",
+   "observable_effect": "Intersecting two small array-backed sets always produces an empty set, whatever their overlap.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -360,7 +360,7 @@\n     const uint16_t* const restrict a_end = a + a_size;\n     const uint16_t* const restrict b_end = b + b_size;\n     while (a < a_end && b < b_end) {\n-        if (*a < *b) {\n+        if (*a <= *b) {\n             a++;\n         } else if (*b < *a) {\n             b++;\n"
+  },
+  {
+   "id": "m100",
+   "function": "rset_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "spec_misread",
+   "semantic_change": "Intersecting with a full first operand now returns the universal set instead of preserving the other operand. The full-set shortcut is treated as if universal input should dominate the result.",
+   "observable_effect": "When the left operand is full, the intersection result becomes full even if the right operand is smaller.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -458,7 +458,7 @@\n     if (rset_is_empty(a) || rset_is_empty(b)) // A & 0 => 0\n         return rset_truncate(result);\n     if (rset_is_full(a)) // A & U => A\n-        return rset_copy_to(b, result);\n+        return rset_fill(result);\n     else if (rset_is_full(b))\n         return rset_copy_to(a, result);\n     if (rset_is_array(a) && rset_is_array(b))\n"
+  },
+  {
+   "id": "m101",
+   "function": "rset_import",
+   "reachable_via": "import",
+   "fault_class": "state_update",
+   "semantic_change": "When no serialized image is supplied, import now initializes the set as universal instead of empty.",
+   "observable_effect": "Importing a null or zero-length buffer yields a full set: cardinality() reports 65536 and contains() returns true for every item instead of producing the empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -97,7 +97,7 @@\n     if (buffer && length)\n         memcpy(set->buffer, buffer, length);\n     else\n-        rset_truncate(set);\n+        rset_fill(set);\n     return set;\n }\n \n"
+  },
+  {
+   "id": "m102",
+   "function": "rset_length_for",
+   "reachable_via": "length",
+   "fault_class": "memory_bound",
+   "semantic_change": "The dense bitmap representation is treated as if it needed one fewer 16-bit word than it really does.",
+   "observable_effect": "For sets that are large enough to use the bitmap form, length() under-reports the serialized size by two bytes, so round-tripping through export/copy can drop the last bitmap word.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -129,7 +129,7 @@\n     else if (cardinality >= high_cutoff)\n         cardinality = max_cardinality - cardinality;\n     else if (cardinality > low_cutoff)\n-        cardinality = low_cutoff;\n+        cardinality = low_cutoff - 1;\n     return sizeof(uint16_t) * cardinality;\n }\n \n"
+  },
+  {
+   "id": "m103",
+   "function": "rset_cardinality",
+   "reachable_via": "cardinality",
+   "fault_class": "return_value",
+   "semantic_change": "Near-full inverted-array sets are decoded as if the stored header counted missing items instead of present items.",
+   "observable_effect": "A set that contains almost every value is reported as tiny instead of almost full, and the reported size changes as items are added or removed near the upper cutoff.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -64,6 +64,8 @@\n         return max_cardinality;\n     if (rset_is_empty(set))\n         return 0;\n+    if (rset_is_inverted_array(set))\n+        return max_cardinality - *set->buffer;\n     return *set->buffer;\n }\n \n"
+  },
+  {
+   "id": "m104",
+   "function": "rset_equals",
+   "reachable_via": "equals",
+   "fault_class": "memory_bound",
+   "semantic_change": "Equality no longer checks the whole payload; it only compares the final stored 16-bit word after the header.",
+   "observable_effect": "Two sets with the same cardinality and same last element can compare equal even when earlier elements differ, so equals() can accept non-identical sets.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -307,7 +307,7 @@\n     if (cardinality != rset_cardinality(comparison))\n         return false;\n     unsigned length = rset_length_for(cardinality);\n-    return !length || !memcmp(set->buffer + 1, comparison->buffer + 1, length);\n+    return !length || !memcmp(set->buffer + 1 + (length / sizeof(uint16_t) - 1), comparison->buffer + 1 + (length / sizeof(uint16_t) - 1), sizeof(uint16_t));\n }\n \n bool rset_contains(const rset_t *set, uint16_t item)\n"
+  },
+  {
+   "id": "m105",
+   "function": "rset_invert",
+   "reachable_via": "invert",
+   "fault_class": "control_flow",
+   "semantic_change": "The payload inversion step is gated on the source representation rather than the complemented result representation.",
+   "observable_effect": "Inverting an array-encoded set leaves its elements untouched while rewriting the header, so the returned set still contains the original members instead of the complement.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -346,9 +346,9 @@\n         return rset_truncate(result);\n     if (!rset_copy_to(set, result))\n         return false;\n+    if (rset_is_bitset(set))\n+        rset_invert_bitset(result);\n     *result->buffer = max_cardinality - *result->buffer;\n-    if (rset_is_bitset(result))\n-        rset_invert_bitset(result);\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m106",
+   "function": "rset_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the operands are not both sparse arrays, the function returns whichever input has fewer members instead of computing the overlap.",
+   "observable_effect": "Intersecting a sparse set with a dense or inverted set can return an entire operand even when the real intersection is smaller or empty, so callers can observe non-empty results for disjoint inputs.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -464,21 +464,7 @@\n     if (rset_is_array(a) && rset_is_array(b))\n         return rset_intersection_array(a, b, result);\n \n-    // TODO: convert both operands to bitsets if necessary\n-\n-    if (!rset_grow_to(result, max_size))\n-        return false;\n-    unsigned cardinality = rset_intersection_bitset(a, b, result);\n-\n-    if (!cardinality)\n-        return rset_truncate(result);\n-    if (cardinality == max_cardinality)\n-        return rset_fill(result);\n-\n-    *result->buffer = cardinality;\n-    return true;\n-\n-    // TODO: convert back to an array or inverted array as necessary\n-\n-    return false;\n-}\n+    if (rset_cardinality(a) <= rset_cardinality(b))\n+        return rset_copy_to(a, result);\n+    return rset_copy_to(b, result);\n+}\n"
+  },
+  {
+   "id": "m11",
+   "function": "rset_cardinality",
+   "reachable_via": "cardinality",
+   "fault_class": "return_value",
+   "semantic_change": "A full set is reported using the raw header word instead of the universal-set count, so the full sentinel is decoded as zero rather than 65536.",
+   "observable_effect": "Calling cardinality on a full set returns 0, and length calculations that depend on cardinality also become wrong for the universal set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -61,7 +61,7 @@\n unsigned rset_cardinality(const rset_t *set)\n {\n     if (rset_is_full(set))\n-        return max_cardinality;\n+        return *set->buffer;\n     if (rset_is_empty(set))\n         return 0;\n     return *set->buffer;\n"
+  },
+  {
+   "id": "m12",
+   "function": "rset_truncate",
+   "reachable_via": "truncate",
+   "fault_class": "edge_case",
+   "semantic_change": "The empty-set sentinel is written with the wrong second slot, so the special impossible encoding for empty is no longer produced.",
+   "observable_effect": "After truncate, the set is not recognized as empty by readers that look for the sentinel, so cardinality and membership queries no longer behave like an empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -70,7 +70,7 @@\n bool rset_truncate(rset_t *set)\n {\n     set->buffer[0] = 2;\n-    set->buffer[1] = max_item;\n+    set->buffer[1] = 0;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "rset_fill",
+   "reachable_via": "fill",
+   "fault_class": "state_update",
+   "semantic_change": "The fill helper stores a nonzero header instead of the full-set sentinel, so it no longer marks the set as universal.",
+   "observable_effect": "After fill, the set is reported as having one element rather than containing every possible element.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -76,7 +76,7 @@\n \n bool rset_fill(rset_t *set)\n {\n-    set->buffer[0] = 0;\n+    set->buffer[0] = 1;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "rset_import",
+   "reachable_via": "import",
+   "fault_class": "alloc_size",
+   "semantic_change": "Import allocates only the payload area and forgets the header slot, so imported sets have one element less storage than their size field says they do.",
+   "observable_effect": "An imported set can be driven out of bounds one insertion earlier than it should be, and copying or growing from it uses inconsistent capacity information.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -88,7 +88,7 @@\n     unsigned size = length ? length : 1;\n     if (size > max_size)\n         size = max_size;\n-    set->buffer = malloc(sizeof(uint16_t) * (1 + size));\n+    set->buffer = malloc(sizeof(uint16_t) * size);\n     if (!set->buffer) {\n         free(set);\n         return NULL;\n"
+  },
+  {
+   "id": "m15",
+   "function": "rset_export",
+   "reachable_via": "export",
+   "fault_class": "spec_misread",
+   "semantic_change": "Export now hands back the payload pointer instead of the start of the serialized representation, so the cardinality header is omitted from the exported view.",
+   "observable_effect": "A caller reading exported bytes sees element data where the header should be, and round-tripping through export and import no longer preserves the set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -114,7 +114,7 @@\n \n const void *rset_export(const rset_t *set)\n {\n-    return set->buffer;\n+    return set->buffer + 1;\n }\n \n rset_t *rset_copy(const rset_t *set)\n"
+  },
+  {
+   "id": "m16",
+   "function": "rset_copy",
+   "reachable_via": "copy",
+   "fault_class": "spec_misread",
+   "semantic_change": "Copy uses the logical cardinality as the byte length of the serialized image, so non-array representations are copied with far too little data.",
+   "observable_effect": "Copying a bitset or inverted-array set loses most of its contents, while small array sets may appear to work.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -119,7 +119,7 @@\n \n rset_t *rset_copy(const rset_t *set)\n {\n-    return rset_import(rset_export(set), rset_length(set));\n+    return rset_import(rset_export(set), rset_cardinality(set));\n }\n \n static unsigned INLINE rset_length_for(unsigned cardinality)\n"
+  },
+  {
+   "id": "m17",
+   "function": "rset_length_for",
+   "reachable_via": "length",
+   "fault_class": "arithmetic",
+   "semantic_change": "Near-full sets are sized as if they stored every possible item, not as if they stored only the missing complement.",
+   "observable_effect": "The reported serialized length of large sets jumps to the maximum instead of shrinking near the full boundary, which makes copy and import paths use the wrong byte count.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -127,7 +127,7 @@\n     if (!cardinality)\n         cardinality = 1;\n     else if (cardinality >= high_cutoff)\n-        cardinality = max_cardinality - cardinality;\n+        cardinality = max_cardinality;\n     else if (cardinality > low_cutoff)\n         cardinality = low_cutoff;\n     return sizeof(uint16_t) * cardinality;\n"
+  },
+  {
+   "id": "m18",
+   "function": "rset_grow_to",
+   "reachable_via": "add",
+   "fault_class": "alloc_size",
+   "semantic_change": "A resize request now allocates only the payload slots and forgets the leading header slot, so the resized buffer is still one element too small.",
+   "observable_effect": "After growth, inserting at the new capacity can overrun the allocation or fail earlier than expected because the destination still lacks room for the count word.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -142,7 +142,7 @@\n {\n     if (set->size >= size)\n         return true;\n-    uint16_t *buffer = realloc(set->buffer, sizeof(uint16_t) * (1 + size));\n+    uint16_t *buffer = realloc(set->buffer, sizeof(uint16_t) * size);\n     if (!buffer)\n         return false;\n     set->buffer = buffer;\n"
+  },
+  {
+   "id": "m19",
+   "function": "rset_grow",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Automatic growth rounds the new capacity down by one slot, so each resize leaves less headroom than intended.",
+   "observable_effect": "Repeated insertions hit the growth path more often and can run out of room one insertion earlier than the unmutated library.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -152,7 +152,7 @@\n \n static bool NOINLINE rset_grow(rset_t *set)\n {\n-    unsigned size = set->size * growth_factor;\n+    unsigned size = set->size * growth_factor - 1;\n     if (size > max_size)\n         size = max_size;\n     return rset_grow_to(set, size);\n"
+  },
+  {
+   "id": "m20",
+   "function": "rset_convert_array_to_bitset",
+   "reachable_via": "add",
+   "fault_class": "type_width",
+   "semantic_change": "The array-to-bitset conversion only preserves the low three bits of each item within a word, so values that differ in the upper bits collide.",
+   "observable_effect": "After the set crosses into bitset representation, contains and add can no longer distinguish many distinct items that share the same low three bits.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -165,7 +165,7 @@\n     if (!bitset)\n         return false;\n     for (unsigned i = 0; i < max_size; i++)\n-        bitset[array[i] >> 4] |= 1 << (array[i] & 0xF);\n+        bitset[array[i] >> 4] |= 1 << (array[i] & 0x7);\n     memcpy(array, bitset, max_size * sizeof(uint16_t));\n     free(bitset);\n     return true;\n"
+  },
+  {
+   "id": "m21",
+   "function": "rset_convert_bitset_to_inverted_array",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "The complement builder copies present bits instead of absent bits, so the supposedly inverted array becomes a list of members rather than missing values.",
+   "observable_effect": "Once a near-full set flips into inverted-array representation, contains and add start behaving as if the complement list were the set itself.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -179,7 +179,7 @@\n     uint16_t *ptr = array, *bitset = set->buffer + 1;\n     for (unsigned bit = 0, i = 0; i < max_size; i++)\n         for (unsigned j = 0; j < 16; j++, bit++)\n-            if (!(bitset[i] & (1 << j)))\n+            if (bitset[i] & (1 << j))\n                 *ptr++ = bit;\n     memcpy(bitset, array, max_size * sizeof(uint16_t));\n     free(array);\n"
+  },
+  {
+   "id": "m22",
+   "function": "rset_add_array",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The duplicate check no longer short-circuits insertion, so an existing value is inserted again and the set count grows anyway.",
+   "observable_effect": "Adding the same item twice to an array-represented set makes the cardinality increase and can place duplicate entries in the sorted list.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -196,7 +196,7 @@\n             if (set->buffer[i] < item)\n                 continue;\n             if (set->buffer[i] == item)\n-                return true;\n+                break;\n             break;\n         }\n     }\n"
+  },
+  {
+   "id": "m23",
+   "function": "rset_add_bitset",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "Bitset insertion now increments the count only when the bit was already set, so new elements are ignored while duplicates are counted again.",
+   "observable_effect": "In bitset mode, adding a fresh item leaves the set unchanged, but adding the same item again increases the reported cardinality.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -216,7 +216,7 @@\n {\n     unsigned offset = (item >> 4) + 1;\n     unsigned bit = 1 << (item & 0xF);\n-    if (!(set->buffer[offset] & bit)) {\n+    if (set->buffer[offset] & bit) {\n         set->buffer[offset] |= bit;\n         *set->buffer += 1;\n     }\n"
+  },
+  {
+   "id": "m24",
+   "function": "rset_add_inverted_array",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "Removing a missing item from the complement list no longer updates the cardinality, so a successful add leaves the set thinking the item is still absent.",
+   "observable_effect": "Adding an item to a near-full set can appear to succeed but membership and cardinality stay inconsistent with the actual contents.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -238,7 +238,6 @@\n             break;\n         memmove(array + i, array + i + 1,\n                 (cardinality - i) * sizeof(uint16_t));\n-        *set->buffer += 1;\n         return true;\n     }\n     return true;\n"
+  },
+  {
+   "id": "m25",
+   "function": "rset_contains_array",
+   "reachable_via": "contains",
+   "fault_class": "spec_misread",
+   "semantic_change": "Inverted-array sets are treated as though they store zero elements, so the membership search immediately behaves like an empty list search.",
+   "observable_effect": "Near-full sets that use the complement representation report every query as absent, even for items that are definitely present.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -248,7 +248,7 @@\n {\n     unsigned cardinality = *set->buffer;\n     if (cardinality > high_cutoff)\n-        cardinality = max_cardinality - cardinality;\n+        cardinality = 0;\n     uint16_t *array = set->buffer + 1;\n     int first = 0, last = cardinality - 1, middle = (first + last) / 2;\n     while (first <= last) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "rset_contains_bitset",
+   "reachable_via": "contains",
+   "fault_class": "return_value",
+   "semantic_change": "Bitset membership returns the whole 16-bit bucket as a boolean instead of the targeted bit, so any set bit in that bucket makes every item in the bucket appear present.",
+   "observable_effect": "Contains reports false positives for values that share a word with any stored element, even when their individual bit is clear.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -265,7 +265,7 @@\n \n static bool INLINE rset_contains_bitset(const rset_t *set, uint16_t item)\n {\n-    return set->buffer[(item >> 4) + 1] & (1 << (item & 0xF));\n+    return set->buffer[(item >> 4) + 1];\n }\n \n bool rset_add(rset_t *set, uint16_t item)\n"
+  },
+  {
+   "id": "m27",
+   "function": "rset_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "Encountering the empty sentinel now re-truncates the set instead of clearing it into the normal array representation, so the first insertion starts from a phantom maximum element.",
+   "observable_effect": "Adding to a truncated empty set can produce a set that still behaves as if 65535 were already present, which changes both cardinality and membership answers.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -274,7 +274,7 @@\n         return true;\n \n     if (UNLIKELY(rset_is_empty(set)))\n-        *set->buffer = 0;\n+        rset_truncate(set);\n \n     unsigned cardinality = *set->buffer;\n     if (UNLIKELY(cardinality == low_cutoff)) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "rset_equals",
+   "reachable_via": "equals",
+   "fault_class": "condition",
+   "semantic_change": "Equality now short-circuits to true whenever either operand is universal, before checking cardinality or contents.",
+   "observable_effect": "A full set compares equal to any other set, not just to another full set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -303,6 +303,8 @@\n \n bool rset_equals(const rset_t *set, const rset_t *comparison)\n {\n+    if (rset_is_full(set) || rset_is_full(comparison))\n+        return true;\n     unsigned cardinality = rset_cardinality(set);\n     if (cardinality != rset_cardinality(comparison))\n         return false;\n"
+  },
+  {
+   "id": "m29",
+   "function": "rset_contains",
+   "reachable_via": "contains",
+   "fault_class": "spec_misread",
+   "semantic_change": "The inverted-array case stops negating the lookup result, so membership is reported using the complement list directly.",
+   "observable_effect": "Near-full sets report missing items as present and present items as absent.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -319,7 +319,7 @@\n     if (rset_is_array(set))\n         return rset_contains_array(set, item);\n     if (rset_is_inverted_array(set))\n-        return !rset_contains_array(set, item);\n+        return rset_contains_array(set, item);\n     return rset_contains_bitset(set, item);\n }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "rset_copy_to",
+   "reachable_via": "copy",
+   "fault_class": "invariant",
+   "semantic_change": "Copying skips the header slot and leaves the destination's old cardinality in place while replacing only the payload.",
+   "observable_effect": "A copied set can report the wrong cardinality even when its elements look copied, which then breaks invert and intersection built on top of it.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -327,7 +327,7 @@\n {\n     if (!rset_grow_to(dest, set->size))\n         return false;\n-    memcpy(dest->buffer, set->buffer, rset_length(set));\n+    memcpy(dest->buffer + 1, set->buffer + 1, rset_length(set) - sizeof(uint16_t));\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "rset_invert_bitset",
+   "reachable_via": "invert",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first half of the bitset words are flipped during inversion, so items in the upper half of the universe are left unchanged.",
+   "observable_effect": "Inverting a set that uses higher-valued items leaves those items with their original membership instead of complementing them.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -334,7 +334,7 @@\n static void INLINE rset_invert_bitset(rset_t *set)\n {\n     uint16_t *bitset = set->buffer + 1;\n-    for (unsigned i = 0; i < max_size; i++)\n+    for (unsigned i = 0; i < max_size / 2; i++)\n         bitset[i] = ~bitset[i];\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "rset_invert",
+   "reachable_via": "invert",
+   "fault_class": "control_flow",
+   "semantic_change": "The payload inversion step runs only when the result still looks like an array, so most nontrivial complements keep the original bit pattern with only the header adjusted.",
+   "observable_effect": "Inverting a medium-sized set produces a result whose reported cardinality changes, but whose contents are largely still the original set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -347,7 +347,7 @@\n     if (!rset_copy_to(set, result))\n         return false;\n     *result->buffer = max_cardinality - *result->buffer;\n-    if (rset_is_bitset(result))\n+    if (rset_is_array(result))\n         rset_invert_bitset(result);\n     return true;\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "naive_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "condition",
+   "semantic_change": "The merge advances the larger cursor instead of the smaller one on mismatches, so it can skip over matches that should have been collected.",
+   "observable_effect": "The sorted-array intersection path misses common items or returns too few results when the inputs are not already aligned item-for-item.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -361,9 +361,9 @@\n     const uint16_t* const restrict b_end = b + b_size;\n     while (a < a_end && b < b_end) {\n         if (*a < *b) {\n+            b++;\n+        } else if (*b < *a) {\n             a++;\n-        } else if (*b < *a) {\n-            b++;\n         } else {\n             *result++ = *a++;\n             b++;\n"
+  },
+  {
+   "id": "m34",
+   "function": "sse_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "ordering",
+   "semantic_change": "The SIMD prefix count is no longer added to the output pointer before the scalar tail runs, so the tail writes over the earlier vector-produced intersection.",
+   "observable_effect": "For array intersections large enough to use the SIMD path, the returned results are corrupted because later scalar matches overwrite the earlier vector matches.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -419,7 +419,6 @@\n     a_size -= i_a;\n     b += i_b;\n     b_size -= i_b;\n-    result += count;\n     return naive_intersection(a, a_size, b, b_size, result);\n }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "rset_intersection_array",
+   "reachable_via": "intersection",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty array intersection is normalized to the full-set sentinel instead of the empty sentinel.",
+   "observable_effect": "Intersecting two disjoint array sets returns a universal set rather than an empty one.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -435,7 +435,7 @@\n                          result->buffer + 1);\n     *result->buffer = end - result->buffer - 1;\n     if (!*result->buffer)\n-        rset_truncate(result);\n+        rset_fill(result);\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "rset_intersection_bitset",
+   "reachable_via": "intersection",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bitset path now copies only the left operand into the result, so the second operand no longer constrains the answer.",
+   "observable_effect": "When both inputs are bitsets, the reported intersection is just the first set, regardless of the second set's contents.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -447,7 +447,7 @@\n     uint16_t *bitset_result = result->buffer + 1;\n     unsigned cardinality = 0;\n     for (unsigned i = 0; i < max_size; i++) {\n-        bitset_result[i] = bitset_a[i] & bitset_b[i];\n+        bitset_result[i] = bitset_a[i];\n         cardinality += __builtin_popcount(bitset_result[i]);\n     }\n     return cardinality;\n"
+  },
+  {
+   "id": "m37",
+   "function": "rset_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "edge_case",
+   "semantic_change": "The empty-intersection shortcut now returns the universal set instead of the empty set.",
+   "observable_effect": "Intersecting anything with an empty set yields a full set rather than an empty result.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -456,7 +456,7 @@\n bool rset_intersection(const rset_t *a, const rset_t *b, rset_t *result)\n {\n     if (rset_is_empty(a) || rset_is_empty(b)) // A & 0 => 0\n-        return rset_truncate(result);\n+        return rset_fill(result);\n     if (rset_is_full(a)) // A & U => A\n         return rset_copy_to(b, result);\n     else if (rset_is_full(b))\n"
+  },
+  {
+   "id": "m38",
+   "function": "rset_is_full",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The full-set test recognizes the wrong header value, so true universal sets are never detected and the one-element state is treated as full instead.",
+   "observable_effect": "Operations that special-case the full set, such as contains and add, stop recognizing actual full sets and start misbehaving on the wrong cardinality.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -37,7 +37,7 @@\n \n static bool INLINE rset_is_full(const rset_t *set)\n {\n-    return set->buffer[0] == 0;\n+    return set->buffer[0] == 1;\n }\n \n static bool INLINE rset_is_bitset(const rset_t *set)\n"
+  },
+  {
+   "id": "m40",
+   "function": "rset_is_inverted_array",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "Anything at or above the array/bitset threshold is treated as an inverted array, so mid-sized bitsets are dispatched to the complement search path.",
+   "observable_effect": "Once a set grows past the bitset cutoff, contains and other consumers start interpreting its payload as a list of missing items instead of as a bitset.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -55,7 +55,7 @@\n static bool INLINE rset_is_inverted_array(const rset_t *set)\n {\n     unsigned cardinality = *set->buffer;\n-    return cardinality > high_cutoff;\n+    return cardinality >= low_cutoff;\n }\n \n unsigned rset_cardinality(const rset_t *set)\n"
+  },
+  {
+   "id": "m41",
+   "function": "rset_cardinality",
+   "reachable_via": "cardinality",
+   "fault_class": "edge_case",
+   "semantic_change": "A one-element set is now mistaken for the empty set, so the reported cardinality drops to zero whenever the stored count is exactly one.",
+   "observable_effect": "Singleton sets are reported as empty, which changes length calculations, equality, and any caller that branches on cardinality.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -63,6 +63,8 @@\n     if (rset_is_full(set))\n         return max_cardinality;\n     if (rset_is_empty(set))\n+        return 0;\n+    if (*set->buffer == 1)\n         return 0;\n     return *set->buffer;\n }\n"
+  },
+  {
+   "id": "m42",
+   "function": "rset_length",
+   "reachable_via": "length",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serialized length is reported without the leading cardinality header, so every exported image is two bytes shorter than it should be.",
+   "observable_effect": "Callers that use the reported length to copy or compare exported data will miss the header word and misread or truncate the set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -135,7 +135,7 @@\n \n unsigned rset_length(const rset_t *set)\n {\n-    return sizeof(uint16_t) + rset_length_for(rset_cardinality(set));\n+    return rset_length_for(rset_cardinality(set));\n }\n \n static bool rset_grow_to(rset_t *set, unsigned size)\n"
+  },
+  {
+   "id": "m43",
+   "function": "rset_import",
+   "reachable_via": "import",
+   "fault_class": "memory_bound",
+   "semantic_change": "Import now copies only half of the supplied byte stream, as if the length were counted in 16-bit items instead of bytes.",
+   "observable_effect": "Imported nontrivial sets lose trailing bytes, so larger sets come back missing elements or with a corrupted representation.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -95,7 +95,7 @@\n     }\n     set->size = size;\n     if (buffer && length)\n-        memcpy(set->buffer, buffer, length);\n+        memcpy(set->buffer, buffer, length / sizeof(uint16_t));\n     else\n         rset_truncate(set);\n     return set;\n"
+  },
+  {
+   "id": "m44",
+   "function": "rset_copy",
+   "reachable_via": "copy",
+   "fault_class": "spec_misread",
+   "semantic_change": "Copying now starts one 16-bit slot into the exported image, so the destination imports payload bytes as if they were the header.",
+   "observable_effect": "Copies of non-empty sets report the wrong cardinality and may contain the wrong members because the serialized header is missing.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -119,7 +119,7 @@\n \n rset_t *rset_copy(const rset_t *set)\n {\n-    return rset_import(rset_export(set), rset_length(set));\n+    return rset_import((const void *)((const uint16_t *)rset_export(set) + 1), rset_length(set) - sizeof(uint16_t));\n }\n \n static unsigned INLINE rset_length_for(unsigned cardinality)\n"
+  },
+  {
+   "id": "m45",
+   "function": "rset_is_array",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The exact transition point at the array/bitset boundary is no longer considered an array.",
+   "observable_effect": "A set whose cardinality is exactly the threshold is dispatched down the wrong representation path, so later membership and insertion operations behave as if it were not a sorted array.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -49,7 +49,7 @@\n static bool INLINE rset_is_array(const rset_t *set)\n {\n     unsigned cardinality = *set->buffer;\n-    return cardinality <= low_cutoff;\n+    return cardinality < low_cutoff;\n }\n \n static bool INLINE rset_is_inverted_array(const rset_t *set)\n"
+  },
+  {
+   "id": "m46",
+   "function": "rset_is_bitset",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The exact boundary value is now classified as a bitset instead of an array.",
+   "observable_effect": "At the threshold cardinality, the structure is interpreted as dense storage one step too early, so lookups and insertions read the wrong layout.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -43,7 +43,7 @@\n static bool INLINE rset_is_bitset(const rset_t *set)\n {\n     unsigned cardinality = *set->buffer;\n-    return cardinality > low_cutoff && cardinality <= high_cutoff;\n+    return cardinality >= low_cutoff && cardinality <= high_cutoff;\n }\n \n static bool INLINE rset_is_array(const rset_t *set)\n"
+  },
+  {
+   "id": "m47",
+   "function": "rset_is_inverted_array",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The inverted-array representation now starts one step earlier, treating the exact cutoff as a complement list.",
+   "observable_effect": "Sets at the transition cardinality are searched as inverted arrays even though they still have the pre-transition layout, so membership checks go wrong.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -55,7 +55,7 @@\n static bool INLINE rset_is_inverted_array(const rset_t *set)\n {\n     unsigned cardinality = *set->buffer;\n-    return cardinality > high_cutoff;\n+    return cardinality >= high_cutoff;\n }\n \n unsigned rset_cardinality(const rset_t *set)\n"
+  },
+  {
+   "id": "m48",
+   "function": "rset_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The empty-set sentinel is no longer cleared into the normal array representation; instead, insertion into an empty set turns it into the full-set sentinel and stops.",
+   "observable_effect": "The first add against an empty set reports success but does not add the requested item, and subsequent lookups see the set as universal.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -273,8 +273,10 @@\n     if (UNLIKELY(rset_is_full(set)))\n         return true;\n \n-    if (UNLIKELY(rset_is_empty(set)))\n-        *set->buffer = 0;\n+    if (UNLIKELY(rset_is_empty(set))) {\n+        rset_fill(set);\n+        return true;\n+    }\n \n     unsigned cardinality = *set->buffer;\n     if (UNLIKELY(cardinality == low_cutoff)) {\n"
+  },
+  {
+   "id": "m49",
+   "function": "rset_add_array",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When inserting into the middle of the sorted array, the existing tail is shifted one slot too far to the right, leaving a gap between the inserted item and the displaced elements.",
+   "observable_effect": "Middle inserts corrupt sorted order and can duplicate or skip elements, so later membership and equality checks see the wrong contents.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -203,9 +203,9 @@\n     if (UNLIKELY(cardinality == set->size && !rset_grow(set)))\n         return false;\n     if (cardinality + 1 > i) {\n-        memmove(set->buffer + i + 1,\n+        memmove(set->buffer + i + 2,\n                 set->buffer + i,\n-                (cardinality + 1 - i) * sizeof(uint16_t));\n+                (cardinality - i) * sizeof(uint16_t));\n     }\n     set->buffer[i] = item;\n     *set->buffer += 1;\n"
+  },
+  {
+   "id": "m50",
+   "function": "rset_add_bitset",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "The dense representation is addressed as if the header word were part of the bitmap payload, so each inserted item marks the wrong 16-bit bucket.",
+   "observable_effect": "Adds to bitset-form sets corrupt the header or the wrong bucket, so cardinality and membership diverge from the caller's requested items.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -214,7 +214,7 @@\n \n static bool INLINE rset_add_bitset(rset_t *set, uint16_t item)\n {\n-    unsigned offset = (item >> 4) + 1;\n+    unsigned offset = (item >> 4);\n     unsigned bit = 1 << (item & 0xF);\n     if (!(set->buffer[offset] & bit)) {\n         set->buffer[offset] |= bit;\n"
+  },
+  {
+   "id": "m51",
+   "function": "rset_add_inverted_array",
+   "reachable_via": "add",
+   "fault_class": "ordering",
+   "semantic_change": "When removing an item from the complement list, the tail is shifted in the wrong direction, so the missing-value list is not actually closed up.",
+   "observable_effect": "Adding an element to a dense inverted-array set can leave the element still listed as missing, so later contains checks continue to report it absent.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -236,7 +236,7 @@\n             continue;\n         if (array[i] > item)\n             break;\n-        memmove(array + i, array + i + 1,\n+        memmove(array + i + 1, array + i,\n                 (cardinality - i) * sizeof(uint16_t));\n         *set->buffer += 1;\n         return true;\n"
+  },
+  {
+   "id": "m52",
+   "function": "rset_contains_array",
+   "reachable_via": "contains",
+   "fault_class": "edge_case",
+   "semantic_change": "Singleton arrays are now treated as if they never contain anything.",
+   "observable_effect": "Any one-element sorted set returns false for membership even when queried with its only element.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -247,6 +247,8 @@\n static bool INLINE rset_contains_array(const rset_t *set, uint16_t item)\n {\n     unsigned cardinality = *set->buffer;\n+    if (cardinality == 1)\n+        return false;\n     if (cardinality > high_cutoff)\n         cardinality = max_cardinality - cardinality;\n     uint16_t *array = set->buffer + 1;\n"
+  },
+  {
+   "id": "m53",
+   "function": "rset_contains_bitset",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "Bitset membership now reads the word before the correct bucket, so each lookup consults the wrong 16-item block.",
+   "observable_effect": "Items near word boundaries are reported present or absent according to the adjacent bucket instead of the bucket that actually contains them.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -265,7 +265,7 @@\n \n static bool INLINE rset_contains_bitset(const rset_t *set, uint16_t item)\n {\n-    return set->buffer[(item >> 4) + 1] & (1 << (item & 0xF));\n+    return set->buffer[(item >> 4)] & (1 << (item & 0xF));\n }\n \n bool rset_add(rset_t *set, uint16_t item)\n"
+  },
+  {
+   "id": "m54",
+   "function": "rset_contains",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "Dense sets are searched with the sorted-array algorithm instead of the bitset algorithm.",
+   "observable_effect": "Once a set crosses into bitset form, membership checks stop looking at the bitmap and begin interpreting bitmap words as sorted items, producing wrong answers.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -320,7 +320,7 @@\n         return rset_contains_array(set, item);\n     if (rset_is_inverted_array(set))\n         return !rset_contains_array(set, item);\n-    return rset_contains_bitset(set, item);\n+    return rset_contains_array(set, item);\n }\n \n static bool rset_copy_to(const rset_t *set, rset_t *dest)\n"
+  },
+  {
+   "id": "m55",
+   "function": "rset_copy_to",
+   "reachable_via": "copy",
+   "fault_class": "invariant",
+   "semantic_change": "Only the header word is copied into the destination, leaving the payload from the destination's previous contents in place.",
+   "observable_effect": "Operations such as invert and intersection produce results whose cardinality changes but whose actual elements come from stale destination data.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -327,7 +327,7 @@\n {\n     if (!rset_grow_to(dest, set->size))\n         return false;\n-    memcpy(dest->buffer, set->buffer, rset_length(set));\n+    memcpy(dest->buffer, set->buffer, sizeof(uint16_t));\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "rset_invert_bitset",
+   "reachable_via": "invert",
+   "fault_class": "boundary",
+   "semantic_change": "The first 16-bit bucket is skipped during inversion, so the lowest items in the universe are left unchanged.",
+   "observable_effect": "Complements of bitset-form sets disagree with the original set on items 0-15 while the rest of the universe is inverted normally.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -334,7 +334,7 @@\n static void INLINE rset_invert_bitset(rset_t *set)\n {\n     uint16_t *bitset = set->buffer + 1;\n-    for (unsigned i = 0; i < max_size; i++)\n+    for (unsigned i = 1; i < max_size; i++)\n         bitset[i] = ~bitset[i];\n }\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "rset_invert",
+   "reachable_via": "invert",
+   "fault_class": "edge_case",
+   "semantic_change": "The complement of the universal set is now treated as universal again instead of empty.",
+   "observable_effect": "Inverting a full set yields a full set, so the operation stops being its own logical complement at the upper edge of the domain.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -343,7 +343,7 @@\n     if (rset_is_empty(set)) // ~0 => U\n         return rset_fill(result);\n     if (rset_is_full(set)) // ~U => 0\n-        return rset_truncate(result);\n+        return rset_fill(result);\n     if (!rset_copy_to(set, result))\n         return false;\n     *result->buffer = max_cardinality - *result->buffer;\n"
+  },
+  {
+   "id": "m58",
+   "function": "naive_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "condition",
+   "semantic_change": "Each matching element is written twice instead of once when the two input lists align on the same value.",
+   "observable_effect": "Intersections of sorted-array sets contain duplicate values and report an inflated cardinality whenever a match is found.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -366,6 +366,7 @@\n             b++;\n         } else {\n             *result++ = *a++;\n+            *result++ = *(a - 1);\n             b++;\n         }\n     }\n"
+  },
+  {
+   "id": "m59",
+   "function": "sse_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "control_flow",
+   "semantic_change": "The scalar tail phase is dropped entirely after the SIMD prefix, so only the vectorized prefix contributes to the result.",
+   "observable_effect": "Intersections whose lengths are not multiples of the SIMD block size lose any matches in the remainder of the lists.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -420,7 +420,7 @@\n     b += i_b;\n     b_size -= i_b;\n     result += count;\n-    return naive_intersection(a, a_size, b, b_size, result);\n+    return result;\n }\n \n static bool rset_intersection_array(const rset_t *a, const rset_t *b,\n"
+  },
+  {
+   "id": "m60",
+   "function": "rset_intersection_array",
+   "reachable_via": "intersection",
+   "fault_class": "error_path",
+   "semantic_change": "An empty array-array intersection is now reported as a failure instead of a valid empty result.",
+   "observable_effect": "Calling intersection on disjoint sorted-array sets returns false even though the correct mathematical result is simply the empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -435,7 +435,7 @@\n                          result->buffer + 1);\n     *result->buffer = end - result->buffer - 1;\n     if (!*result->buffer)\n-        rset_truncate(result);\n+        return false;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "rset_intersection_bitset",
+   "reachable_via": "intersection",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dense-set intersection now computes the union of the two bitmaps instead of the overlap.",
+   "observable_effect": "Bitset intersections return every element that is present in either operand, so the result is too large whenever the inputs differ.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -447,7 +447,7 @@\n     uint16_t *bitset_result = result->buffer + 1;\n     unsigned cardinality = 0;\n     for (unsigned i = 0; i < max_size; i++) {\n-        bitset_result[i] = bitset_a[i] & bitset_b[i];\n+        bitset_result[i] = bitset_a[i] | bitset_b[i];\n         cardinality += __builtin_popcount(bitset_result[i]);\n     }\n     return cardinality;\n"
+  },
+  {
+   "id": "m62",
+   "function": "rset_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "control_flow",
+   "semantic_change": "Any operand being an array now forces the array-only intersection path, even if the other operand is still in bitset or inverted-array form.",
+   "observable_effect": "Mixed-representation intersections are evaluated as if both operands were sorted arrays, so the result becomes garbage once a dense or inverted set is involved.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -461,7 +461,7 @@\n         return rset_copy_to(b, result);\n     else if (rset_is_full(b))\n         return rset_copy_to(a, result);\n-    if (rset_is_array(a) && rset_is_array(b))\n+    if (rset_is_array(a) || rset_is_array(b))\n         return rset_intersection_array(a, b, result);\n \n     // TODO: convert both operands to bitsets if necessary\n"
+  },
+  {
+   "id": "m63",
+   "function": "rset_convert_array_to_bitset",
+   "reachable_via": "add",
+   "fault_class": "edge_case",
+   "semantic_change": "The first stored item is dropped when the sorted array is converted into a bitset.",
+   "observable_effect": "A set that crosses the dense-form threshold silently loses its smallest element, so later membership checks fail for that item only.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -164,7 +164,7 @@\n     uint16_t *array = set->buffer + 1;\n     if (!bitset)\n         return false;\n-    for (unsigned i = 0; i < max_size; i++)\n+    for (unsigned i = 1; i < max_size; i++)\n         bitset[array[i] >> 4] |= 1 << (array[i] & 0xF);\n     memcpy(array, bitset, max_size * sizeof(uint16_t));\n     free(bitset);\n"
+  },
+  {
+   "id": "m64",
+   "function": "rset_convert_bitset_to_inverted_array",
+   "reachable_via": "invert",
+   "fault_class": "ordering",
+   "semantic_change": "The complement list is filled with reflected values instead of the missing values themselves, so the sparse inverted-array representation is no longer sorted or correct.",
+   "observable_effect": "Inverted-array sets report the wrong members and fail binary-search membership tests because the payload is in the wrong order and contains the wrong numbers.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -180,7 +180,7 @@\n     for (unsigned bit = 0, i = 0; i < max_size; i++)\n         for (unsigned j = 0; j < 16; j++, bit++)\n             if (!(bitset[i] & (1 << j)))\n-                *ptr++ = bit;\n+                *ptr++ = max_item - bit;\n     memcpy(bitset, array, max_size * sizeof(uint16_t));\n     free(array);\n     return true;\n"
+  },
+  {
+   "id": "m65",
+   "function": "rset_grow_to",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "A resize request that reaches the maximum internal capacity is rejected instead of being allowed.",
+   "observable_effect": "Once a set needs the final growth step, further insertions fail even though there is still valid storage space to expand into.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -142,6 +142,8 @@\n {\n     if (set->size >= size)\n         return true;\n+    if (size == max_size)\n+        return false;\n     uint16_t *buffer = realloc(set->buffer, sizeof(uint16_t) * (1 + size));\n     if (!buffer)\n         return false;\n"
+  },
+  {
+   "id": "m66",
+   "function": "rset_length_for",
+   "reachable_via": "length",
+   "fault_class": "edge_case",
+   "semantic_change": "The empty set is treated as having no serialized payload at all instead of one header slot.",
+   "observable_effect": "Length calculations for empty sets shrink by two bytes, which changes copy sizes and any caller that serializes an empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -125,7 +125,7 @@\n static unsigned INLINE rset_length_for(unsigned cardinality)\n {\n     if (!cardinality)\n-        cardinality = 1;\n+        cardinality = 0;\n     else if (cardinality >= high_cutoff)\n         cardinality = max_cardinality - cardinality;\n     else if (cardinality > low_cutoff)\n"
+  },
+  {
+   "id": "m67",
+   "function": "rset_truncate",
+   "reachable_via": "truncate",
+   "fault_class": "edge_case",
+   "semantic_change": "Truncation now produces a one-element set containing the maximum item instead of the empty sentinel.",
+   "observable_effect": "Clearing a set leaves it non-empty, so callers see a singleton where they expected the empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -69,7 +69,7 @@\n \n bool rset_truncate(rset_t *set)\n {\n-    set->buffer[0] = 2;\n+    set->buffer[0] = 1;\n     set->buffer[1] = max_item;\n     return true;\n }\n"
+  },
+  {
+   "id": "m68",
+   "function": "rset_fill",
+   "reachable_via": "fill",
+   "fault_class": "state_update",
+   "semantic_change": "Filling the set writes a dense-array threshold value instead of the universal-set sentinel.",
+   "observable_effect": "A filled set is no longer recognized as full, so membership and cardinality behave like an ordinary mid-sized array with uninitialised payload.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -76,7 +76,7 @@\n \n bool rset_fill(rset_t *set)\n {\n-    set->buffer[0] = 0;\n+    set->buffer[0] = low_cutoff;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "rset_export",
+   "reachable_via": "export",
+   "fault_class": "return_value",
+   "semantic_change": "Exporting a universal set now returns a null pointer instead of the serialized buffer.",
+   "observable_effect": "Callers cannot export full sets at all, and any follow-up copy or serialization path that depends on export sees a null source.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -114,6 +114,8 @@\n \n const void *rset_export(const rset_t *set)\n {\n+    if (rset_is_full(set))\n+        return NULL;\n     return set->buffer;\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "rset_new",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The constructor now converts the freshly created set into the universal set before returning it.",
+   "observable_effect": "Newly constructed sets start out full instead of empty, so the first membership query succeeds for every item and the first add becomes a no-op.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -103,7 +103,10 @@\n \n rset_t *rset_new()\n {\n-    return rset_import(NULL, default_size);\n+    rset_t *set = rset_import(NULL, default_size);\n+    if (set)\n+        rset_fill(set);\n+    return set;\n }\n \n void rset_free(rset_t *set)\n"
+  },
+  {
+   "id": "m71",
+   "function": "rset_is_empty",
+   "reachable_via": "truncate",
+   "fault_class": "edge_case",
+   "semantic_change": "The empty-set sentinel is recognized as a one-word header with a zero payload word instead of the original impossible encoding. A set produced by truncation or imported in that shape is now treated as empty under this new representation.",
+   "observable_effect": "Truncated sets are serialized differently and the empty-state test now matches the new encoding rather than the original sentinel.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -32,7 +32,7 @@\n     // second item that could be greater than the item in the first slot, i.e.\n     // the state is invalid.\n \n-    return set->buffer[0] == 2 && set->buffer[1] == max_item;\n+    return set->buffer[0] == 1 && set->buffer[1] == 0;\n }\n \n static bool INLINE rset_is_full(const rset_t *set)\n"
+  },
+  {
+   "id": "m72",
+   "function": "rset_is_full",
+   "reachable_via": "cardinality",
+   "fault_class": "boundary",
+   "semantic_change": "The universal-set check now treats a nearly-full cardinality word value as if it were the full-set sentinel. A set with 65535 items is now misclassified as universal.",
+   "observable_effect": "A set missing exactly one element can be reported as full, so membership tests for the missing element return present and operations that special-case full sets take the wrong shortcut.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -37,7 +37,7 @@\n \n static bool INLINE rset_is_full(const rset_t *set)\n {\n-    return set->buffer[0] == 0;\n+    return set->buffer[0] == max_item;\n }\n \n static bool INLINE rset_is_bitset(const rset_t *set)\n"
+  },
+  {
+   "id": "m73",
+   "function": "rset_is_bitset",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The dense bitmap representation excludes the upper threshold value as well as the lower one. A set whose count lands exactly on the upper transition point is no longer treated as a bitset.",
+   "observable_effect": "Insertion around the representation boundary uses the wrong layout for exactly-threshold sizes, which changes later membership and iteration behavior.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -43,7 +43,7 @@\n static bool INLINE rset_is_bitset(const rset_t *set)\n {\n     unsigned cardinality = *set->buffer;\n-    return cardinality > low_cutoff && cardinality <= high_cutoff;\n+    return cardinality > low_cutoff && cardinality < high_cutoff;\n }\n \n static bool INLINE rset_is_array(const rset_t *set)\n"
+  },
+  {
+   "id": "m74",
+   "function": "rset_is_inverted_array",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The complement-list representation starts one step later than it should. A set at the exact upper transition point is now treated as a bitset instead of an inverted array.",
+   "observable_effect": "Membership queries and conversions around the near-full boundary take the wrong representation-specific path.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -55,7 +55,7 @@\n static bool INLINE rset_is_inverted_array(const rset_t *set)\n {\n     unsigned cardinality = *set->buffer;\n-    return cardinality > high_cutoff;\n+    return cardinality > high_cutoff + 1;\n }\n \n unsigned rset_cardinality(const rset_t *set)\n"
+  },
+  {
+   "id": "m75",
+   "function": "rset_cardinality",
+   "reachable_via": "cardinality",
+   "fault_class": "return_value",
+   "semantic_change": "The empty-set cardinality is reported as one instead of zero. Any caller that reads the size of a truncated or otherwise empty set sees a phantom element count.",
+   "observable_effect": "A set that should have cardinality 0 reports cardinality 1, so size-based logic and any serialized length derived from it are wrong.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -63,7 +63,7 @@\n     if (rset_is_full(set))\n         return max_cardinality;\n     if (rset_is_empty(set))\n-        return 0;\n+        return 1;\n     return *set->buffer;\n }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "rset_truncate",
+   "reachable_via": "truncate",
+   "fault_class": "state_update",
+   "semantic_change": "Truncation now writes a one-element array encoding containing zero instead of the intended empty-set sentinel. The set is no longer represented as the special impossible empty state.",
+   "observable_effect": "After truncation, exported bytes and any code that inspects the header/payload observe a singleton zero-valued array rather than an empty set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -69,8 +69,8 @@\n \n bool rset_truncate(rset_t *set)\n {\n-    set->buffer[0] = 2;\n-    set->buffer[1] = max_item;\n+    set->buffer[0] = 1;\n+    set->buffer[1] = 0;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "rset_fill",
+   "reachable_via": "fill",
+   "fault_class": "state_update",
+   "semantic_change": "Filling the set now writes the same one-element encoding used for a singleton rather than the universal-set sentinel. The operation no longer marks the set as containing every item.",
+   "observable_effect": "A caller that fills a set and then checks cardinality or membership sees an empty-or-singleton style state instead of a full set.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -76,7 +76,8 @@\n \n bool rset_fill(rset_t *set)\n {\n-    set->buffer[0] = 0;\n+    set->buffer[0] = 1;\n+    set->buffer[1] = 0;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "rset_import",
+   "reachable_via": "import",
+   "fault_class": "memory_bound",
+   "semantic_change": "Import now treats the serialized image as if the final 16-bit slot were a trailer to be discarded. The imported set loses the last stored word of the source image.",
+   "observable_effect": "Importing a serialized set and then exporting or querying it drops the highest payload word, so the final element or top bitmap bucket disappears.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -94,9 +94,10 @@\n         return NULL;\n     }\n     set->size = size;\n-    if (buffer && length)\n-        memcpy(set->buffer, buffer, length);\n-    else\n+    if (buffer && length) {\n+        memcpy(set->buffer, buffer, length - sizeof(uint16_t));\n+        set->buffer[(length / sizeof(uint16_t)) - 1] = 0;\n+    } else\n         rset_truncate(set);\n     return set;\n }\n"
+  },
+  {
+   "id": "m79",
+   "function": "rset_export",
+   "reachable_via": "export",
+   "fault_class": "return_value",
+   "semantic_change": "Export now refuses to hand out the serialized image of a full set and returns a null pointer instead. Non-full sets are unaffected.",
+   "observable_effect": "Calling export on a universal set yields NULL, so a caller cannot inspect or copy the serialized full-set state.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -114,6 +114,8 @@\n \n const void *rset_export(const rset_t *set)\n {\n+    if (rset_is_full(set))\n+        return NULL;\n     return set->buffer;\n }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "rset_copy",
+   "reachable_via": "copy",
+   "fault_class": "memory_bound",
+   "semantic_change": "Copy now imports one 16-bit slot less than the serialized length indicates. The last word of the source representation is omitted from the duplicate.",
+   "observable_effect": "A copied set can lose its final element or its highest bitmap word, so the copy is not equal to the original even when allocation succeeds.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -119,7 +119,7 @@\n \n rset_t *rset_copy(const rset_t *set)\n {\n-    return rset_import(rset_export(set), rset_length(set));\n+    return rset_import(rset_export(set), rset_length(set) - sizeof(uint16_t));\n }\n \n static unsigned INLINE rset_length_for(unsigned cardinality)\n"
+  },
+  {
+   "id": "m81",
+   "function": "rset_length_for",
+   "reachable_via": "length",
+   "fault_class": "spec_misread",
+   "semantic_change": "The mid-range bitmap representation is sized as though it needed twice as many 16-bit slots as before. Dense sets report a payload length that is far too large.",
+   "observable_effect": "The serialized length of a bitset-sized set is inflated, which changes length queries and any copy/import path that uses that size.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -129,7 +129,7 @@\n     else if (cardinality >= high_cutoff)\n         cardinality = max_cardinality - cardinality;\n     else if (cardinality > low_cutoff)\n-        cardinality = low_cutoff;\n+        cardinality = low_cutoff * 2;\n     return sizeof(uint16_t) * cardinality;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "rset_length",
+   "reachable_via": "length",
+   "fault_class": "arithmetic",
+   "semantic_change": "The serialized image length now counts the header twice. Every length report is inflated by one extra 16-bit word.",
+   "observable_effect": "Any caller that asks for the exported size sees a value two bytes too large, and copy/import code that trusts it processes too much data.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -135,7 +135,7 @@\n \n unsigned rset_length(const rset_t *set)\n {\n-    return sizeof(uint16_t) + rset_length_for(rset_cardinality(set));\n+    return sizeof(uint16_t) * 2 + rset_length_for(rset_cardinality(set));\n }\n \n static bool rset_grow_to(rset_t *set, unsigned size)\n"
+  },
+  {
+   "id": "m83",
+   "function": "rset_grow",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Automatic growth increases capacity additively instead of multiplicatively. The buffer expands by only a small constant amount each time it fills.",
+   "observable_effect": "Repeated insertions hit the growth limit much sooner, so operations that should keep succeeding start failing or thrashing on resize.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -152,7 +152,7 @@\n \n static bool NOINLINE rset_grow(rset_t *set)\n {\n-    unsigned size = set->size * growth_factor;\n+    unsigned size = set->size + growth_factor;\n     if (size > max_size)\n         size = max_size;\n     return rset_grow_to(set, size);\n"
+  },
+  {
+   "id": "m84",
+   "function": "rset_convert_array_to_bitset",
+   "reachable_via": "add",
+   "fault_class": "type_width",
+   "semantic_change": "The array-to-bitset conversion uses the low nibble as the bitmap word index instead of the high nibble. Values that differ only above the low four bits collide in the same bucket.",
+   "observable_effect": "After crossing the array-to-bitset threshold, distinct items map to the wrong word and membership queries can report the wrong items as present.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -165,7 +165,7 @@\n     if (!bitset)\n         return false;\n     for (unsigned i = 0; i < max_size; i++)\n-        bitset[array[i] >> 4] |= 1 << (array[i] & 0xF);\n+        bitset[array[i] & 0xF] |= 1 << (array[i] & 0xF);\n     memcpy(array, bitset, max_size * sizeof(uint16_t));\n     free(bitset);\n     return true;\n"
+  },
+  {
+   "id": "m85",
+   "function": "rset_convert_bitset_to_inverted_array",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "The complement-list builder starts numbering missing values from one instead of zero. The value 0 is never emitted, and every later missing item is shifted upward by one.",
+   "observable_effect": "After a bitset is converted to an inverted array, membership around the low end of the universe is wrong, especially for item 0.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -177,7 +177,7 @@\n     if (!array)\n         return false;\n     uint16_t *ptr = array, *bitset = set->buffer + 1;\n-    for (unsigned bit = 0, i = 0; i < max_size; i++)\n+    for (unsigned bit = 1, i = 0; i < max_size; i++)\n         for (unsigned j = 0; j < 16; j++, bit++)\n             if (!(bitset[i] & (1 << j)))\n                 *ptr++ = bit;\n"
+  },
+  {
+   "id": "m86",
+   "function": "rset_add_array",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When inserting into the sorted array, the tail shift is one element too short. The last element that should move to make room is instead overwritten by the new item.",
+   "observable_effect": "Inserting into the middle of an array-sized set can silently drop the previous last element or scramble the order, changing later membership and equality results.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -205,7 +205,7 @@\n     if (cardinality + 1 > i) {\n         memmove(set->buffer + i + 1,\n                 set->buffer + i,\n-                (cardinality + 1 - i) * sizeof(uint16_t));\n+                (cardinality - i) * sizeof(uint16_t));\n     }\n     set->buffer[i] = item;\n     *set->buffer += 1;\n"
+  },
+  {
+   "id": "m87",
+   "function": "rset_add_bitset",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "Dense-set insertions are written into the next bitmap bucket instead of the correct one. Every value is stored as if the universe had an extra empty leading bucket.",
+   "observable_effect": "Items 0-15 and all subsequent values are recorded in the wrong 16-item block, so membership queries report the wrong values as present.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -214,7 +214,7 @@\n \n static bool INLINE rset_add_bitset(rset_t *set, uint16_t item)\n {\n-    unsigned offset = (item >> 4) + 1;\n+    unsigned offset = (item >> 4) + 2;\n     unsigned bit = 1 << (item & 0xF);\n     if (!(set->buffer[offset] & bit)) {\n         set->buffer[offset] |= bit;\n"
+  },
+  {
+   "id": "m88",
+   "function": "rset_add_inverted_array",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The fast path for removing a missing value from the complement list checks the wrong end of the array. The last missing value is no longer recognized as removable by the shortcut.",
+   "observable_effect": "Adding back the highest missing item in an inverted-array set fails to update the representation correctly, so later membership queries still treat it as absent.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -226,7 +226,7 @@\n static bool INLINE rset_add_inverted_array(rset_t *set, uint16_t item)\n {\n     unsigned cardinality = max_cardinality - *set->buffer;\n-    if (set->buffer[cardinality] == item) {\n+    if (set->buffer[cardinality - 1] == item) {\n         *set->buffer += 1;\n         return true;\n     }\n"
+  },
+  {
+   "id": "m89",
+   "function": "rset_contains_array",
+   "reachable_via": "contains",
+   "fault_class": "boundary",
+   "semantic_change": "The binary search only covers the lower half of the sorted array. Elements stored in the upper half are never examined.",
+   "observable_effect": "Membership tests on array-sized sets fail for items beyond the midpoint of the stored list.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -250,7 +250,7 @@\n     if (cardinality > high_cutoff)\n         cardinality = max_cardinality - cardinality;\n     uint16_t *array = set->buffer + 1;\n-    int first = 0, last = cardinality - 1, middle = (first + last) / 2;\n+    int first = 0, last = cardinality / 2, middle = (first + last) / 2;\n     while (first <= last) {\n         if (array[middle] == item)\n             return true;\n"
+  },
+  {
+   "id": "m90",
+   "function": "rset_contains_bitset",
+   "reachable_via": "contains",
+   "fault_class": "return_value",
+   "semantic_change": "Dense-set membership is inverted. A bit that is present is reported absent, and an unset bit is reported present.",
+   "observable_effect": "Any caller checking membership in a bitset-sized set gets the opposite answer for items in those buckets.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -265,7 +265,7 @@\n \n static bool INLINE rset_contains_bitset(const rset_t *set, uint16_t item)\n {\n-    return set->buffer[(item >> 4) + 1] & (1 << (item & 0xF));\n+    return !(set->buffer[(item >> 4) + 1] & (1 << (item & 0xF)));\n }\n \n bool rset_add(rset_t *set, uint16_t item)\n"
+  },
+  {
+   "id": "m91",
+   "function": "rset_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "An empty set is normalized to a one-element header instead of being cleared into the ordinary zero-cardinality form. The first insertion therefore starts from a phantom existing value.",
+   "observable_effect": "Adding the first element to an empty set leaves an extra zero-valued element behind, so the set reports more elements than were inserted.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -274,7 +274,7 @@\n         return true;\n \n     if (UNLIKELY(rset_is_empty(set)))\n-        *set->buffer = 0;\n+        *set->buffer = 1;\n \n     unsigned cardinality = *set->buffer;\n     if (UNLIKELY(cardinality == low_cutoff)) {\n"
+  },
+  {
+   "id": "m92",
+   "function": "rset_equals",
+   "reachable_via": "equals",
+   "fault_class": "memory_bound",
+   "semantic_change": "Equality now checks only the first payload word after the header instead of the whole serialized payload. Two sets with the same first element but different later elements are treated as equal.",
+   "observable_effect": "Distinct sets that share their first stored item can compare equal, while differences later in the buffer are ignored.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -307,7 +307,7 @@\n     if (cardinality != rset_cardinality(comparison))\n         return false;\n     unsigned length = rset_length_for(cardinality);\n-    return !length || !memcmp(set->buffer + 1, comparison->buffer + 1, length);\n+    return !length || !memcmp(set->buffer + 1, comparison->buffer + 1, sizeof(uint16_t));\n }\n \n bool rset_contains(const rset_t *set, uint16_t item)\n"
+  },
+  {
+   "id": "m93",
+   "function": "rset_contains",
+   "reachable_via": "contains",
+   "fault_class": "spec_misread",
+   "semantic_change": "Inverted-array sets are no longer interpreted as complements; they are probed as if they were ordinary bitsets. The membership answer is taken from the wrong representation entirely.",
+   "observable_effect": "Once a set crosses into the complement-list form, membership checks become wrong for most items because the stored payload is not a bitmap.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -319,7 +319,7 @@\n     if (rset_is_array(set))\n         return rset_contains_array(set, item);\n     if (rset_is_inverted_array(set))\n-        return !rset_contains_array(set, item);\n+        return rset_contains_bitset(set, item);\n     return rset_contains_bitset(set, item);\n }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "rset_invert_bitset",
+   "reachable_via": "invert",
+   "fault_class": "boundary",
+   "semantic_change": "Only the upper half of the bitmap words are complemented. Bits in the lower half of the universe are left unchanged during inversion.",
+   "observable_effect": "Complementing a bitset-sized set leaves items near zero unchanged while only flipping the high-addressed items.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -334,7 +334,7 @@\n static void INLINE rset_invert_bitset(rset_t *set)\n {\n     uint16_t *bitset = set->buffer + 1;\n-    for (unsigned i = 0; i < max_size; i++)\n+    for (unsigned i = max_size / 2; i < max_size; i++)\n         bitset[i] = ~bitset[i];\n }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "rset_invert",
+   "reachable_via": "invert",
+   "fault_class": "spec_misread",
+   "semantic_change": "The complement shortcuts are swapped so that the empty set stays empty and the universal set stays universal. The special cases no longer produce the logical complement at the extremes.",
+   "observable_effect": "Inverting an empty set yields an empty result and inverting a full set yields a full result instead of the expected opposite states.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -341,9 +341,9 @@\n bool rset_invert(const rset_t *set, rset_t *result)\n {\n     if (rset_is_empty(set)) // ~0 => U\n+        return rset_truncate(result);\n+    if (rset_is_full(set)) // ~U => 0\n         return rset_fill(result);\n-    if (rset_is_full(set)) // ~U => 0\n-        return rset_truncate(result);\n     if (!rset_copy_to(set, result))\n         return false;\n     *result->buffer = max_cardinality - *result->buffer;\n"
+  },
+  {
+   "id": "m96",
+   "function": "naive_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "condition",
+   "semantic_change": "When the left input is smaller than the right, the smaller element is written to the output even though it is not part of the intersection. The merge now leaks prefix elements into the result.",
+   "observable_effect": "Intersecting two sorted lists can produce extra values that appear in only one operand, so the result is larger than the true overlap.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -361,7 +361,7 @@\n     const uint16_t* const restrict b_end = b + b_size;\n     while (a < a_end && b < b_end) {\n         if (*a < *b) {\n-            a++;\n+            *result++ = *a++;\n         } else if (*b < *a) {\n             b++;\n         } else {\n"
+  },
+  {
+   "id": "m97",
+   "function": "sse_intersection",
+   "reachable_via": "intersection",
+   "fault_class": "ordering",
+   "semantic_change": "The scalar tail starts one output slot later than the SIMD prefix has filled. A gap is left between the vector-produced matches and the remainder of the result.",
+   "observable_effect": "Intersections that use the SIMD prefix can lose or misplace the first scalar tail element because the write cursor is advanced too far.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -419,7 +419,7 @@\n     a_size -= i_a;\n     b += i_b;\n     b_size -= i_b;\n-    result += count;\n+    result += count + 1;\n     return naive_intersection(a, a_size, b, b_size, result);\n }\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "rset_intersection_bitset",
+   "reachable_via": "intersection",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dense-set intersection computes a union instead of an overlap. Any bit set in either input is copied into the result.",
+   "observable_effect": "Intersecting two bitset-sized sets produces too many elements, including members that exist in only one operand.",
+   "diff": "--- a/rset.c\n+++ b/rset.c\n@@ -447,7 +447,7 @@\n     uint16_t *bitset_result = result->buffer + 1;\n     unsigned cardinality = 0;\n     for (unsigned i = 0; i < max_size; i++) {\n-        bitset_result[i] = bitset_a[i] & bitset_b[i];\n+        bitset_result[i] = bitset_a[i] | bitset_b[i];\n         cardinality += __builtin_popcount(bitset_result[i]);\n     }\n     return cardinality;\n"
+  }
+ ]
+}

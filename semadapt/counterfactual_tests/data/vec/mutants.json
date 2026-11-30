@@ -1,0 +1,115 @@
+{
+ "project": "vec",
+ "baseline": "vec",
+ "cbench": "vec",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "vec_expand_",
+   "reachable_via": "vec_expand",
+   "fault_class": "boundary",
+   "semantic_change": "The 'do I have room for one more element?' test is written as 'is the current element count already larger than the capacity?' instead of 'would the count after adding one exceed the capacity?'. As a result, when the container is exactly full (count equals capacity) the growth step decides no reallocation is needed and returns success without enlarging the buffer; the caller then stores an element in a slot that does not exist. Growth still happens correctly in no other situation, because count never exceeds capacity.",
+   "observable_effect": "Calling the expand operation on a container whose length equals its capacity leaves the capacity unchanged (e.g. capacity stays 1 after the first element, instead of becoming 2), and the element the caller subsequently writes lands outside the allocated region.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -9,7 +9,7 @@\n \n \n int vec_expand_(char **data, int *length, int *capacity, int memsz) {\n-  if (*length + 1 > *capacity) {\n+  if (*length > *capacity) {\n     void *ptr;\n     int n = (*capacity == 0) ? 1 : *capacity << 1;\n     ptr = realloc(*data, n * memsz);\n"
+  },
+  {
+   "id": "m02",
+   "function": "vec_reserve_",
+   "reachable_via": "vec_reserve",
+   "fault_class": "invariant",
+   "semantic_change": "The reserve operation decides whether reallocation is needed by comparing the requested size against the number of elements currently stored, instead of against the currently allocated capacity. Consequently reserve resizes the storage to exactly the requested amount and records that as the new capacity whenever the request exceeds the element count \u2014 even when the existing capacity is already larger, which shrinks the container's capacity \u2014 and it does nothing at all when the request is less than or equal to the element count.",
+   "observable_effect": "Reserving a size smaller than the existing capacity but larger than the current length reduces the reported capacity to the requested value instead of leaving it alone (e.g. capacity 100, length 0, reserve 10 ends with capacity 10 rather than 100).",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -23,7 +23,7 @@\n \n int vec_reserve_(char **data, int *length, int *capacity, int memsz, int n) {\n   (void) length;\n-  if (n > *capacity) {\n+  if (n > *length) {\n     void *ptr = realloc(*data, n * memsz);\n     if (ptr == NULL) return -1;\n     *data = ptr;\n"
+  },
+  {
+   "id": "m03",
+   "function": "vec_reserve_po2_",
+   "reachable_via": "vec_reserve_po2",
+   "fault_class": "spec_misread",
+   "semantic_change": "The power-of-two reservation rounds the requested size *down* to the nearest power of two instead of *up*. A request that is not itself a power of two therefore reserves less room than asked for; requests that are already powers of two are unaffected.",
+   "observable_effect": "Reserving a power-of-two capacity for 5 elements yields capacity 4 instead of 8; reserving for 3 yields 2 instead of 4. Subsequently filling the container up to the requested number of elements over-runs the reserved storage or forces unexpected reallocations.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -38,7 +38,7 @@\n ) {\n   int n2 = 1;\n   if (n == 0) return 0;\n-  while (n2 < n) n2 <<= 1;\n+  while (n2 * 2 <= n) n2 <<= 1;\n   return vec_reserve_(data, length, capacity, memsz, n2);\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "vec_compact_",
+   "reachable_via": "vec_compact",
+   "fault_class": "edge_case",
+   "semantic_change": "Compacting an empty container is treated as 'nothing to do': the backing allocation is kept and the capacity is left at whatever it was, instead of releasing the storage and resetting capacity to zero. Compaction of a non-empty container is unchanged.",
+   "observable_effect": "After emptying a container that had grown (e.g. push several elements, then clear or pop them all) and compacting it, the reported capacity is still the old grown value instead of 0, and the buffer is still allocated rather than released.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -45,9 +45,6 @@\n \n int vec_compact_(char **data, int *length, int *capacity, int memsz) {\n   if (*length == 0) {\n-    free(*data);\n-    *data = NULL;\n-    *capacity = 0;\n     return 0;\n   } else {\n     void *ptr;\n"
+  },
+  {
+   "id": "m05",
+   "function": "vec_insert_",
+   "reachable_via": "vec_insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "When opening a hole at the insertion index, the block of trailing elements that gets shifted one slot to the right is computed as if the range to move were half-open at both ends: it moves one element too few, stopping before the last element of the container. The final element is therefore never relocated, and the slot it should have moved into is left holding whatever was there before.",
+   "observable_effect": "Inserting anywhere other than at the very end loses the last element: inserting 'v' at index 1 of [a,b,c] yields [a,v,b,<stale/uninitialised>] instead of [a,v,b,c]. Inserting at the end is unaffected.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -68,7 +68,7 @@\n   if (err) return err;\n   memmove(*data + (idx + 1) * memsz,\n           *data + idx * memsz,\n-          (*length - idx) * memsz);\n+          (*length - idx - 1) * memsz);\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "vec_splice_",
+   "reachable_via": "vec_splice",
+   "fault_class": "spec_misread",
+   "semantic_change": "The second argument of the splice is interpreted as an absolute end index (one past the last removed element) rather than as a number of elements. The tail is therefore taken from absolute position `count` and has `len - count` elements, instead of being taken from `start + count` with `len - start - count` elements, while the caller still shortens the container by `count`. The two agree only when the removal starts at index 0.",
+   "observable_effect": "Splicing 2 elements starting at index 1 of [0,1,2,3,4] produces [0,2,3] instead of [0,3,4]: the wrong elements are removed and the tail is shifted by the wrong amount. Splices starting at index 0 still behave correctly. When the start index exceeds the count, the copy writes past the end of the current contents.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -78,8 +78,8 @@\n ) {\n   (void) capacity;\n   memmove(*data + start * memsz,\n-          *data + (start + count) * memsz,\n-          (*length - start - count) * memsz);\n+          *data + count * memsz,\n+          (*length - count) * memsz);\n }\n \n \n"
+  },
+  {
+   "id": "m07",
+   "function": "vec_swapsplice_",
+   "reachable_via": "vec_swapsplice",
+   "fault_class": "boundary",
+   "semantic_change": "The swap-removal fills the hole with the block of `count` elements ending at the *last valid index* rather than the block of `count` elements ending at the end of the container: the source window is taken one slot too early. The genuinely last element is thus never moved into the hole, and an element that was supposed to stay is copied in instead.",
+   "observable_effect": "Swap-removing 1 element at index 0 of [1,2,3] yields [2,2] instead of [3,2]; swap-removing 2 at index 0 of [1,2,3,4] yields [2,3] instead of [3,4]. When the removal covers the whole container the source window starts before the beginning of the buffer.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -88,7 +88,7 @@\n ) {\n   (void) capacity;\n   memmove(*data + start * memsz,\n-          *data + (*length - count) * memsz,\n+          *data + (*length - count - 1) * memsz,\n           count * memsz);\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "vec_swap_",
+   "reachable_via": "vec_swap",
+   "fault_class": "state_update",
+   "semantic_change": "The exchange of two elements is performed as a one-way copy: the second element's value is written into the first position and also written back to the second position, so the first element's original value is destroyed instead of being transferred. After the operation both positions hold the value that was at the second index.",
+   "observable_effect": "Swapping indices 0 and 1 of [a,b] gives [b,b] instead of [b,a]; the element originally at the first index is lost and duplicated content appears. Swapping an index with itself is still a no-op.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -105,8 +105,8 @@\n   b = (unsigned char*) *data + idx2 * memsz;\n   count = memsz;\n   while (count--) {\n-    tmp = *a;\n-    *a = *b;\n+    tmp = *b;\n+    *a = tmp;\n     *b = tmp;\n     a++, b++;\n   }\n"
+  },
+  {
+   "id": "m09",
+   "function": "vec_reserve_po2_",
+   "reachable_via": "vec_reserve_po2",
+   "fault_class": "boundary",
+   "semantic_change": "The power-of-two reservation always rounds up to a power of two strictly greater than the requested size, so a request that is already a power of two is doubled.",
+   "observable_effect": "Reserving a power-of-two capacity for 4 elements ends with capacity 8 instead of 4; reserving for 1 gives 2 instead of 1. Non-power-of-two requests are unaffected.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -38,7 +38,7 @@\n ) {\n   int n2 = 1;\n   if (n == 0) return 0;\n-  while (n2 < n) n2 <<= 1;\n+  while (n2 <= n) n2 <<= 1;\n   return vec_reserve_(data, length, capacity, memsz, n2);\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "vec_swap_",
+   "reachable_via": "vec_swap",
+   "fault_class": "condition",
+   "semantic_change": "The early-exit guard that skips work when the two indices are the same is inverted, so the swap does nothing whenever the indices differ and only 'swaps' an element with itself.",
+   "observable_effect": "Swapping two distinct indices leaves the container completely unchanged.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -100,7 +100,7 @@\n   int count;\n   (void) length;\n   (void) capacity;\n-  if (idx1 == idx2) return;\n+  if (idx1 != idx2) return;\n   a = (unsigned char*) *data + idx1 * memsz;\n   b = (unsigned char*) *data + idx2 * memsz;\n   count = memsz;\n"
+  },
+  {
+   "id": "m11",
+   "function": "vec_splice_",
+   "reachable_via": "vec_splice",
+   "fault_class": "memory_bound",
+   "semantic_change": "The removal-by-shift is performed in the wrong direction. Instead of copying the block of elements occupying positions [start + count, len) so that it begins at position start (pulling the tail forward over the removed range), the implementation copies the block occupying positions [start, len - count) so that it begins at position start + count (pushing that block backwards, away from the gap). The number of elements moved is unchanged (len - start - count). After the length is then reduced by count, the surviving contents are: the original elements at positions 0..start+count-1 left exactly where they were, followed by the original elements starting at position start shifted up by count. In effect the operation drops elements from the end of the vector and duplicates elements around `start`, instead of deleting the requested range. The difference is visible whenever count > 0 and start + count < len; when count is 0 or when the removed range ends exactly at the end of the vector, nothing moves in either version and the result is identical.",
+   "observable_effect": "For a vector [a, b, c, d, e], splicing out 2 elements at index 1 produces [a, b, c] instead of [a, d, e]; splicing 2 elements at index 0 produces [a, b, a] instead of [c, d, e]. Removing a suffix (e.g. 2 elements at index 3) still gives the correct [a, b, c], so only mid-vector removals expose the fault.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -77,8 +77,8 @@\n                  int start, int count\n ) {\n   (void) capacity;\n-  memmove(*data + start * memsz,\n-          *data + (start + count) * memsz,\n+  memmove(*data + (start + count) * memsz,\n+          *data + start * memsz,\n           (*length - start - count) * memsz);\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "vec_swapsplice_",
+   "reachable_via": "vec_swapsplice",
+   "fault_class": "ordering",
+   "semantic_change": "The unordered (swap) removal is implemented as a repeated single-element swap-removal taken from the back, rather than as one move of the trailing block. The hole at [start, start + count) is filled element by element: the slot at start receives the last element of the vector, the slot at start + 1 receives the second-to-last, and so on, so the trailing block is written into the hole in reverse order instead of preserving its relative order. Each element copy also reads the current (possibly already overwritten) contents, so when the hole and the trailing block overlap the two versions diverge further. For count of 0 or 1 the behaviour is identical to the correct version; the difference only appears when two or more elements are removed and the trailing block that fills the hole contains at least two distinct elements.",
+   "observable_effect": "For a vector [a, b, c, d, e, f], swap-splicing 2 elements at index 0 yields [f, e, c, d] instead of [e, f, c, d]; with an overlapping case such as [a, b, c, d] removing 2 elements at index 1 it yields [a, d] instead of [a, c]. Single-element removals and removals of a suffix still give the expected result.",
+   "diff": "--- a/src/vec.c\n+++ b/src/vec.c\n@@ -86,10 +86,13 @@\n void vec_swapsplice_(char **data, int *length, int *capacity, int memsz,\n                      int start, int count\n ) {\n+  int i;\n   (void) capacity;\n-  memmove(*data + start * memsz,\n-          *data + (*length - count) * memsz,\n-          count * memsz);\n+  for (i = 0; i < count; i++) {\n+    memmove(*data + (start + i) * memsz,\n+            *data + (*length - 1 - i) * memsz,\n+            memsz);\n+  }\n }\n \n \n"
+  }
+ ]
+}

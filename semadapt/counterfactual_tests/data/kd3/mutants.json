@@ -1,0 +1,115 @@
+{
+ "project": "kd3",
+ "baseline": "kd3",
+ "cbench": "kd3",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "kdtree_search",
+   "reachable_via": "search",
+   "fault_class": "spec_misread",
+   "semantic_change": "The radius-style search builds its query box from the given extent as if that extent were the full edge length of the cube rather than the distance from the centre to each face. The box handed to the box-search routine is therefore half as wide in every dimension: it spans centre \u00b1 extent/2 instead of centre \u00b1 extent. Any point whose distance from the centre along some axis is greater than half the given extent, but not greater than the extent, is silently excluded.",
+   "observable_effect": "A cube search with a given apothem returns only the points lying within half that apothem of the centre; neighbours at, say, 0.6 * apothem in x are missing from the result set, while results for a query with extent 0 or with all points very close to the centre are unchanged.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -183,9 +183,9 @@\n                    double x, double y, double z, double apothem) {\n   assert(apothem >= 0.0);\n   kdtree_search_space(tree, iter_ptr, \n-                      x - apothem, x + apothem,\n-                      y - apothem, y + apothem,\n-                      z - apothem, z + apothem);\n+                      x - (apothem / 2.0), x + (apothem / 2.0),\n+                      y - (apothem / 2.0), y + (apothem / 2.0),\n+                      z - (apothem / 2.0), z + (apothem / 2.0));\n }\n \n /* search tree for points that fall within the 3d box defined by\n"
+  },
+  {
+   "id": "m02",
+   "function": "_iterator_reset",
+   "reachable_via": "reset",
+   "fault_class": "state_update",
+   "semantic_change": "Resetting a result collector for reuse now only rewinds the read cursor to the beginning; the stored element count is left untouched. Because appends write at the current element count, the results of a subsequent search are appended after the previous results instead of replacing them. Reading the collector afterwards yields the concatenation of every search performed with that object since it was created.",
+   "observable_effect": "Reusing the same iterator/result object for a second search returns the first search's hits followed by the second search's hits (and the object keeps growing with each reuse), instead of exactly the second search's hits. A freshly created collector behaves correctly.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -461,7 +461,6 @@\n /* resets and iterator so its memory can be reused */\n inline static void _iterator_reset(kdtree_iterator *iter) {\n   assert(iter != NULL);\n-  iter->size = 0;\n   iter->current = 0;\n }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "kdtree_iterator_get_next",
+   "reachable_via": "get_next",
+   "fault_class": "boundary",
+   "semantic_change": "The end-of-iteration test treats the stored element count as the index of the last valid element rather than as the count of elements. Consequently the iteration yields one element beyond the populated region \u2014 reading the slot at index equal to the element count \u2014 before finally signalling the end. The extra value is whatever happens to occupy that slot (uninitialised or left over from a previous, longer result set), or an out-of-range access if the container refuses it.",
+   "observable_effect": "Draining an iterator over N results produces N+1 values: the N correct indices followed by a spurious one, and only then the end marker. With a collector reused after a longer search the spurious value is a stale index from that earlier search.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -247,7 +247,7 @@\n /* returns the next entry in the iteration, or KDTREE_END if the\n  * end is reached */\n size_t kdtree_iterator_get_next(kdtree_iterator *iter) {\n-  if (iter->current == iter->size) return KDTREE_END;\n+  if (iter->current > iter->size) return KDTREE_END;\n   return iter->data[iter->current++];\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "_iterator_push",
+   "reachable_via": "push",
+   "fault_class": "memory_bound",
+   "semantic_change": "The append routine decides the backing storage is full only once the element count has already passed the capacity, i.e. capacity is read as 'index of the last usable slot' instead of 'number of usable slots'. When the container holds exactly `capacity` elements, no growth happens and the new element is written into the slot one past the end of the allocation; growth then occurs on the following append.",
+   "observable_effect": "Pushing exactly capacity+1 elements (e.g. a search returning more hits than the collector's initial capacity) writes one slot beyond the allocated buffer \u2014 heap corruption, a crash, or an out-of-range panic in a bounds-checked port \u2014 instead of growing first. Result sets smaller than the initial capacity behave normally.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -467,7 +467,7 @@\n \n /* add a new value into the iterator. Resize memory if full */\n inline static void _iterator_push(kdtree_iterator *iter, size_t value) {\n-  if (iter->size == iter->capacity) { /* full. need to grow capacity */\n+  if (iter->size > iter->capacity) { /* full. need to grow capacity */\n     assert(KDTREE_ITERATOR_GROWTH_RATIO > 1.0);\n     iter->capacity *= KDTREE_ITERATOR_GROWTH_RATIO;\n     iter->data = realloc(iter->data, sizeof(size_t) * iter->capacity);\n"
+  },
+  {
+   "id": "m05",
+   "function": "_search_kdtree",
+   "reachable_via": "search_space",
+   "fault_class": "stale_state",
+   "semantic_change": "When descending a branch node, the bounding region handed to the right child is derived from the region that was just narrowed for the left child, and only its lower bound along the split axis is updated. The upper bound along that axis is left at the split value instead of being restored to the parent's upper bound, so the right child is told its region is the degenerate slab [split, split] along that axis rather than [split, parent max].",
+   "observable_effect": "Searches whose query box lies entirely above a split value along the corresponding axis find nothing in the right subtree \u2014 those points are simply missing from the results \u2014 and, conversely, because the right child's region looks tiny it is sometimes judged fully contained in the query box, causing every point under it to be reported even if it lies outside the box. Queries that straddle the split value or that cover everything still look right.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -406,7 +406,6 @@\n   _explore_branch(tree, root->left, depth, search_space, &new_domain, iter);\n   \n   /* explore right branch */\n-  new_domain.dim[axis].max = domain->dim[axis].max; /* reset */\n   new_domain.dim[axis].min = root->split;\n   _explore_branch(tree, root->right, depth, search_space, &new_domain, iter);\n }\n"
+  },
+  {
+   "id": "m06",
+   "function": "kdtree_search_space",
+   "reachable_via": "search_space",
+   "fault_class": "invariant",
+   "semantic_change": "The bounding region attributed to the tree's root before the recursive descent is initialised to the query box instead of to all of space. Since the recursion only ever narrows this region, every node's region is now considered a subset of the query box, so the 'this node's region is entirely inside the query, report all of its points without testing them' shortcut fires immediately at the top of the tree.",
+   "observable_effect": "A search returns essentially every point in the tree, including points far outside the requested box, rather than only those inside it. Queries that happen to cover all the data are unaffected.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -221,13 +221,13 @@\n   search_space.dim[DIM_Z].min = z_min;\n   search_space.dim[DIM_Z].max = z_max;\n \n-  /* set initial domain to infinite space */\n-  domain.dim[DIM_X].min = -DBL_MAX;\n-  domain.dim[DIM_X].max =  DBL_MAX;\n-  domain.dim[DIM_Y].min = -DBL_MAX;\n-  domain.dim[DIM_Y].max =  DBL_MAX;\n-  domain.dim[DIM_Z].min = -DBL_MAX;\n-  domain.dim[DIM_Z].max =  DBL_MAX;\n+  /* set initial domain to the search space */\n+  domain.dim[DIM_X].min = x_min;\n+  domain.dim[DIM_X].max = x_max;\n+  domain.dim[DIM_Y].min = y_min;\n+  domain.dim[DIM_Y].max = y_max;\n+  domain.dim[DIM_Z].min = z_min;\n+  domain.dim[DIM_Z].max = z_max;\n \n   /* search tree */\n   _search_kdtree(tree, tree->root, 0, &search_space, &domain, iter);\n"
+  },
+  {
+   "id": "m07",
+   "function": "_report_all_leaves / _explore_branch",
+   "reachable_via": "search",
+   "fault_class": "spec_misread",
+   "semantic_change": "A leaf stores the slot number of its point inside the tree's internal, repeatedly re-sorted point array; that slot is not the index of the point in the caller's input arrays, which is carried as a separate field of the stored point. Both places that emit a hit now report the internal slot number directly instead of looking up the point and reporting its original input index. Every reported identifier is therefore a permutation artefact of the build's sorting rather than the caller's index.",
+   "observable_effect": "Searches return the right number of hits but the wrong identifiers: indices refer to positions in the tree's internal ordering, so the caller resolves them to different points (or to points outside the query box). Only inputs where the build's sort happens to leave every point in its original position give correct results.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -359,7 +359,7 @@\n                                const struct tree_node *node,\n                                kdtree_iterator *iter) {\n   if (_is_leaf_node(node)) {\n-    _iterator_push(iter, tree->points[node->idx].idx);\n+    _iterator_push(iter, node->idx);\n   } else {\n     _report_all_leaves(tree, node->left, iter);\n     _report_all_leaves(tree, node->right, iter);\n@@ -375,7 +375,7 @@\n                                    kdtree_iterator *iter) {\n   if (_is_leaf_node(node)) {\n     if (_point_in_search_space(tree->points + node->idx, search_space)) {\n-    _iterator_push(iter, tree->points[node->idx].idx);\n+    _iterator_push(iter, node->idx);\n     }\n   } else if (_search_area_intersects(search_space, domain)) {\n     if (_completely_enclosed(search_space, domain)) {\n"
+  },
+  {
+   "id": "m08",
+   "function": "_build_kdtree",
+   "reachable_via": "build",
+   "fault_class": "boundary",
+   "semantic_change": "When a node's point range is sorted along the current axis to find the median, the number of elements handed to the sort is computed as (last - first) rather than (last - first + 1) \u2014 the inclusive end of the range is treated as exclusive. The final point of every range is left out of the ordering, so it stays wherever it was and can end up on the wrong side of the chosen split value; the median itself is also taken from a range that is one element short.",
+   "observable_effect": "The tree is built with some points stored in a subtree whose bounding region does not contain them. Searches then miss those points whenever the pruning logic skips that subtree, so a query box that provably contains a point can return without it. Small inputs where every range happens to be already ordered still give correct results.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -429,7 +429,7 @@\n    *   to determine median in linear time, but that can get rather\n    *   complicated. Will consider if this proves to be an issue.\n   */\n-  qsort((void*)(tree->points + idx_from), count,\n+  qsort((void*)(tree->points + idx_from), count - 1,\n          sizeof(struct data_point), func_select[axis]);\n   \n   /* determine point where axis will be split */\n"
+  },
+  {
+   "id": "m09",
+   "function": "_next_node",
+   "reachable_via": "build",
+   "fault_class": "memory_bound",
+   "semantic_change": "The allocator that hands out tree nodes from the pre-sized node pool advances its cursor before handing out the slot instead of after, so the first node comes from slot 1 and slot 0 is never used. Since the pool is sized to exactly the number of nodes a complete build needs, the final node of every build is taken from one slot past the end of the pool.",
+   "observable_effect": "Building any tree writes one node past the end of the node storage: an out-of-range access (panic in a bounds-checked port) or silent heap corruption on the last node allocated, which is reached for every input with two or more points.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -278,7 +278,7 @@\n /* get pointer to the next available node within the node data cache */\n inline static struct tree_node* _next_node(kdtree *tree) {\n   assert(tree->next_node < tree->max_nodes);\n-  return &tree->node_data[tree->next_node++];\n+  return &tree->node_data[++tree->next_node];\n }\n \n /* return a branch node */\n"
+  },
+  {
+   "id": "m10",
+   "function": "_point_in_search_space",
+   "reachable_via": "search_space",
+   "fault_class": "boundary",
+   "semantic_change": "The per-point containment test against the query box becomes half-open on the lower bound of the first axis: a point whose first coordinate is exactly equal to the box's minimum is now rejected, while the maximum side and the other two axes remain inclusive.",
+   "observable_effect": "Points lying exactly on the low-x face of the query box are omitted from the results; every other point is unaffected. Visible for grid-aligned data or for a search centred on one point with an extent equal to another point's separation in x.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -308,7 +308,7 @@\n inline static int _point_in_search_space(const struct data_point *point,\n                                          const struct space *search_space) {\n   return ((point->x <= search_space->dim[DIM_X].max) &&\n-          (point->x >= search_space->dim[DIM_X].min) &&\n+          (point->x > search_space->dim[DIM_X].min) &&\n \n           (point->y <= search_space->dim[DIM_Y].max) &&\n           (point->y >= search_space->dim[DIM_Y].min) &&\n"
+  },
+  {
+   "id": "m14",
+   "function": "_explore_branch",
+   "reachable_via": "search_space",
+   "fault_class": "condition",
+   "semantic_change": "When the recursive range search reaches a node that holds a single point (a leaf), it decides whether to emit that point by testing the leaf's *bounding region* against the query box instead of testing the point's own three coordinates. Because a leaf's bounding region is only bounded by the split planes of its ancestors (it is generally much larger than the point itself, and unbounded in any axis that has not been split on both sides above it), a point is emitted whenever its enclosing cell merely overlaps the query box. The difference is visible whenever the query box overlaps a leaf's cell but does not contain the point stored in it: that point is reported as a hit although it lies outside the query box. Interior nodes are unaffected, and no genuine hit is ever lost.",
+   "observable_effect": "A search returns extra point indices: points whose coordinates lie outside the requested box (often well outside it along an axis that was never split near them) appear in the result list alongside the correct hits, so the result count is too large and some returned points fail a direct coordinate check against the query box.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -374,7 +374,7 @@\n                                    const struct space *domain,\n                                    kdtree_iterator *iter) {\n   if (_is_leaf_node(node)) {\n-    if (_point_in_search_space(tree->points + node->idx, search_space)) {\n+    if (_search_area_intersects(search_space, domain)) {\n     _iterator_push(iter, tree->points[node->idx].idx);\n     }\n   } else if (_search_area_intersects(search_space, domain)) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "kdtree_build",
+   "reachable_via": "build",
+   "fault_class": "memory_bound",
+   "semantic_change": "The point range handed to the recursive tree builder is one element short: the builder's upper index is inclusive, but the caller subtracts one more as though it were an exclusive end. The tree is therefore constructed over only the first count-1 of the count input points; the coordinates of the final point are still copied into the internal store but no leaf ever refers to it. Every subsequent search is performed on a tree that is missing the last input point.",
+   "observable_effect": "The point with the highest input index (the last element of the caller's coordinate arrays) is never returned by any search, even when the query box clearly contains it; results for all other points are unchanged. With exactly two input points the tree degenerates to a single leaf as its root, which the search entry point rejects/aborts instead of returning a result.",
+   "diff": "--- a/kd3/kdtree.c\n+++ b/kd3/kdtree.c\n@@ -171,7 +171,7 @@\n   }\n \n   /* build tree and store ptr to root node */\n-  tree->root = _build_kdtree(0, count - 1, 0, tree);\n+  tree->root = _build_kdtree(0, count - 2, 0, tree);\n \n }\n \n"
+  }
+ ]
+}

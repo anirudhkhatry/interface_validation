@@ -1,0 +1,430 @@
+{
+ "project": "hamta",
+ "baseline": "hamta",
+ "cbench": "hamta",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "hamt_fnv1_hash",
+   "reachable_via": "hamt_fnv1_hash, hamt_int_hash, hamt_str_hash",
+   "fault_class": "ordering",
+   "semantic_change": "The hash function's per-byte step is reordered: instead of first multiplying the running hash by the FNV prime and then XOR-ing in the byte (FNV-1), it now XORs the byte in first and then multiplies (FNV-1a). The same reordering is applied in both the generic byte-buffer hash and the NUL-terminated-string hash, since it is one misunderstanding of which FNV variant is specified. The seed, the prime and the word width are unchanged.",
+   "observable_effect": "Hashing any non-empty input returns a different 32-bit value than before (e.g. the hash of a one-byte or four-byte key differs), for both the byte-length hash and the string hash. Map behaviour stays functionally correct but the internal bucket layout, and therefore the order in which entries are printed, changes.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -53,8 +53,8 @@\n unsigned int hamt_fnv1_hash(void *key, size_t len) {\n     unsigned int hash = FNV_BASE;\n     for (size_t i = 0; i < len; i++) {\n+        hash ^= ((char*) key)[i];\n         hash *= FNV_PRIME;\n-        hash ^= ((char*) key)[i];\n     }\n     return hash;\n }\n@@ -67,8 +67,8 @@\n unsigned int hamt_str_hash(void *key) {\n     unsigned int hash = FNV_BASE;\n     for (; *(char*) key != 0; key ++) {\n+        hash ^= *(char*) key;\n         hash *= FNV_PRIME;\n-        hash ^= *(char*) key;\n     }\n     return hash;\n }\n"
+  },
+  {
+   "id": "m02",
+   "function": "hamt_get_symbol",
+   "reachable_via": "hamt_get_symbol, hamt_set, hamt_search, hamt_remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "The extraction of the per-level chunk of the hash now indexes from the least significant end of the hash instead of the most significant end. Level 0 used to yield the top CHUNK_SIZE bits of the 32-bit hash; it now yields the bottom CHUNK_SIZE bits, level 1 the next CHUNK_SIZE bits up, and so on, with the top-most level still yielding only the bits that remain within 32 bits.",
+   "observable_effect": "For a given hash and level the returned symbol differs (for example, for level 0 the caller now gets hash mod 64 rather than hash divided by 2^26 on a 64-bit build). Map lookups still work, but every internal chunk index and hence the printed tree shape changes.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -81,10 +81,10 @@\n     if (left_plus_chunk > 32)\n         right = 0;\n \n-    unsigned int symbol = hash << left;\n+    unsigned int symbol = hash >> left;\n     // UINTPTR_MAX is 0xffffffff on 32bit and 0xffffffffffffffff\n     assert((symbol & UINTPTR_MAX) == symbol);\n-    symbol >>= (right + left);\n+    symbol &= (1u << (32 - left - right)) - 1;\n \n     // assert(symbol < 32);\n     return symbol;\n"
+  },
+  {
+   "id": "m03",
+   "function": "hamt_int_equals",
+   "reachable_via": "hamt_int_equals, hamt_search, hamt_set, hamt_remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "Integer-key equality now compares the two key handles themselves for identity instead of comparing the integer values they refer to. Two distinct storage locations holding the same integer are reported as different keys; only the very same handle compares equal.",
+   "observable_effect": "Looking up a key using a freshly created copy of an integer that is already stored returns 'not found' instead of the stored entry; inserting the same integer value through a second handle adds a duplicate entry and grows the size instead of replacing the existing one; removing by a copied key fails.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -40,7 +40,7 @@\n bool hamt_int_equals(void *a, void *b) {\n     if (a == NULL || b == NULL)\n         return a == b;\n-    return memcmp(a, b, sizeof(int)) == 0;\n+    return a == b;\n }\n \n bool hamt_str_equals(void *a, void *b) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "hamt_node_insert",
+   "reachable_via": "hamt_set, hamt_node_insert",
+   "fault_class": "alloc_size",
+   "semantic_change": "When a new child has to be added to an internal node, the replacement children array is allocated with room for the current number of children instead of the current number plus one, even though one extra entry is then written and every existing entry is copied. The array is one slot too small for the data that is stored into it.",
+   "observable_effect": "Any insert that adds a new child to an already-branching node writes one entry past the end of the freshly allocated block; the last child (or the newly inserted one) lands outside the allocation. Under a bounds-checked allocator or in a bounds-checked port this is an out-of-range write/panic; otherwise later lookups of the entries in that node can return corrupted keys or values.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -179,7 +179,7 @@\n \n         // set new bit\n         node->sub.bitmap |= 1 << symbol;\n-        hamt_node_t *new_children = (hamt_node_t*) malloc(sizeof(hamt_node_t) * (children_size + 1));\n+        hamt_node_t *new_children = (hamt_node_t*) malloc(sizeof(hamt_node_t) * children_size);\n \n         // copy over children until the spot for the new guy\n         int i;\n"
+  },
+  {
+   "id": "m05",
+   "function": "hamt_node_search",
+   "reachable_via": "hamt_search, hamt_node_search",
+   "fault_class": "memory_bound",
+   "semantic_change": "The lookup translates a chunk symbol into an index in the node's compacted children array using the number of occupied slots with a *smaller* symbol, i.e. it assumes children are laid out in ascending symbol order. The insertion code actually lays them out in descending symbol order (index = number of occupied slots with a larger symbol). Reader and writer therefore disagree about the array ordering.",
+   "observable_effect": "As soon as an internal node holds two or more children, lookups for keys stored under that node reach the wrong slot: the search returns 'not found' or returns the entry belonging to a different key. When the target symbol is the largest occupied one, the computed index equals the number of children and the search reads one slot past the end of the children array.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -118,7 +118,7 @@\n         if (child_exists) {\n             // position of child is popcount of 1-bits to the left of bitmap at\n             // keyed position\n-            int child_position = __builtin_popcount(shifted >> 1);\n+            int child_position = __builtin_popcount(node->sub.bitmap & ((1u << symbol) - 1));\n             return hamt_node_search(&children[child_position], hash, lvl + 1, key, equals_fn);\n         }\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "hamt_node_remove",
+   "reachable_via": "hamt_remove, hamt_node_remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "When a leaf is removed from an internal node, the occupancy bitmap is updated by clearing the bit whose index is the leaf's position in the compacted children array, rather than the bit whose index is the leaf's chunk symbol. The children array is still rebuilt without the removed leaf, so the bitmap and the array no longer describe the same set of children.",
+   "observable_effect": "Removing a key from a node whose symbol differs from its slot index leaves the occupancy bitmap claiming a child that no longer exists (and possibly dropping a bit for a child that does exist). Subsequent lookups, inserts and prints of that subtree consult a bitmap whose population count exceeds the real number of children, producing missing entries, entries returned for keys that were never inserted, or reads past the end of the shrunken children array.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -218,7 +218,7 @@\n                 assert(children_size);\n \n                 // clear the leaf's bit\n-                node->sub.bitmap &= ~(1 << symbol);\n+                node->sub.bitmap &= ~(1 << child_position);\n                 children_size--;\n \n                 removed = true;\n"
+  },
+  {
+   "id": "m07",
+   "function": "hamt_node_destroy",
+   "reachable_via": "hamt_destroy, hamt_node_destroy",
+   "fault_class": "invariant",
+   "semantic_change": "Teardown now hands only each entry's key to the user-supplied deallocation callback; the entry's value is never handed over. The ownership contract is treated as 'the map owns keys, the caller owns values' instead of 'the map owns both'.",
+   "observable_effect": "Destroying a map with a deallocation callback invokes the callback once per entry rather than twice, so callers that count or record deallocations see exactly half the expected calls and no value pointer is ever passed; all stored values are leaked.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -276,7 +276,6 @@\n         free(children);\n     } else if (deallocate_fn != NULL) {\n         deallocate_fn(node->leaf.key);\n-        deallocate_fn(node->leaf.value);\n     }\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "hamt_remove",
+   "reachable_via": "hamt_remove, hamt_size",
+   "fault_class": "state_update",
+   "semantic_change": "The stored element count is decremented on every removal attempt on a non-empty map, no longer only when an entry was actually found and unlinked. The success flag returned to the caller is unchanged.",
+   "observable_effect": "Removing a key that is not present in a map of two or more entries still reports failure, but the reported size drops by one; after enough failed removals the map reports size 0 (or a negative count) while still containing entries, at which point the next insert overwrites the root as if the map were empty and existing entries become unreachable.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -361,8 +361,7 @@\n     } else\n         removed = hamt_node_remove(trie->root, hash, 0, key, trie->equals_fn, removed_kv);\n \n-    if (removed)\n-        trie->size--;\n+    trie->size--;\n \n     return removed;\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "hamt_str_equals",
+   "reachable_via": "hamt_str_equals, hamt_search, hamt_set, hamt_remove",
+   "fault_class": "condition",
+   "semantic_change": "String-key equality is inverted for non-null arguments: two strings are reported equal exactly when their lexicographic comparison is non-zero, i.e. identical strings compare unequal and differing strings compare equal.",
+   "observable_effect": "Calling the string equality predicate with two identical strings returns false and with two different strings returns true. Through the map, looking up a stored string key fails while a lookup that happens to land on a leaf holding a different string returns that leaf's entry.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -46,7 +46,7 @@\n bool hamt_str_equals(void *a, void *b) {\n     if (a == NULL || b == NULL)\n         return a == b;\n-    return strcmp(a, b) == 0;\n+    return strcmp(a, b) != 0;\n }\n \n // FNV-1 Hash function\n"
+  },
+  {
+   "id": "m10",
+   "function": "hamt_node_print",
+   "reachable_via": "hamt_print, hamt_node_print",
+   "fault_class": "boundary",
+   "semantic_change": "The indentation loop that emits two spaces per tree level now emits one space more than the level requires, at every level including the root.",
+   "observable_effect": "Every line of the printed tree, including the root's bitmap line and the '{key -> value}' leaf lines, is prefixed by one extra space compared with the expected output.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -281,7 +281,7 @@\n }\n \n void hamt_node_print(hamt_node_t *node, int lvl, str_fn_t str_fn) {\n-    for (int i = 0; i < lvl * 2; i++)\n+    for (int i = 0; i <= lvl * 2; i++)\n         putchar(' ');\n \n     if (is_leaf(node)) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "hamt_set",
+   "reachable_via": "hamt_set",
+   "fault_class": "return_value",
+   "semantic_change": "The boolean result of the insert-or-replace operation is inverted in meaning, consistently at both of its exit points. The documented contract is 'true means an existing entry with the same key was displaced, and the displaced key/value pair has been handed back to the caller (who now owns it)'. The mutant instead reports 'true means a brand new key was added to the map'. So storing a key that is not present now returns true (it used to return false, and no displaced pair is written out), and storing a key that is already present now returns false even though the previously stored key/value pair was written into the out-parameter and is the caller's responsibility. The very first store into an empty map likewise reports true instead of false.",
+   "observable_effect": "Every call that adds a fresh key returns the opposite boolean from before, and every call that overwrites an existing key returns the opposite boolean from before. A caller that uses the flag to decide whether the returned displaced pair is meaningful will treat the displaced pair as absent on overwrites and as present on fresh inserts.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -329,7 +329,7 @@\n         trie->root->leaf.key = key;\n         trie->root->leaf.value = value;\n         trie->size = 1;\n-        return false;\n+        return true;\n     }\n \n     inserted = hamt_node_insert(trie->root, hash, 0, key, value, trie->hash_fn, trie->equals_fn, conflict_kv);\n@@ -337,7 +337,7 @@\n     if (inserted)\n         trie->size ++;\n \n-    return !inserted;\n+    return inserted;\n }\n \n \n"
+  },
+  {
+   "id": "m12",
+   "function": "hamt_node_insert",
+   "reachable_via": "hamt_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "Storing a key that is already present no longer overwrites the stored entry. The map keeps the first value it ever associated with that key, and the pair that was just offered by the caller is what gets reported back through the 'conflicting pair' out-parameter. In other words the operation silently becomes insert-if-absent instead of insert-or-replace, and the pair handed back to the caller is the new pair rather than the displaced old one. The map size is still unchanged, so only the stored value and the reported pair differ.",
+   "observable_effect": "After storing key K with value V1 and then storing key K with value V2, a lookup of K yields V1 instead of V2, and the pair reported as displaced by the second store is (K, V2) instead of (K, V1).",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -136,11 +136,8 @@\n \n     if (is_leaf(node)) {\n         if (equals_fn(node->leaf.key, key)) {\n-            conflict_kv->key = node->leaf.key;\n-            conflict_kv->value = node->leaf.value;\n-\n-            node->leaf.key = key;\n-            node->leaf.value = value;\n+            conflict_kv->key = key;\n+            conflict_kv->value = value;\n \n             assert(is_leaf(node));\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "hamt_node_search",
+   "reachable_via": "hamt_search",
+   "fault_class": "condition",
+   "semantic_change": "The lookup treats arriving at an entry (a leaf) as proof that the searched key was found, and stops comparing the stored key with the requested key. Since the descent only follows hash chunks, an entry whose hash shares the traversed prefix \u2014 or the single entry of a one-element map, which is reached without any descent at all \u2014 is returned for a key that is not in the map at all. Lookups for keys that are present still return the right entry; lookups for absent keys that land on an occupied slot return somebody else's key/value pair instead of reporting 'not found'.",
+   "observable_effect": "Searching a map that holds exactly one entry for any other key returns that entry instead of nothing. More generally, a lookup of an absent key whose hash path terminates at an occupied slot returns a pair whose key is not the requested key.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -107,8 +107,7 @@\n     assert(node != NULL);\n \n     if (is_leaf(node)) {\n-        if (equals_fn(node->leaf.key, key))\n-            return (key_value_t*) node;\n+        return (key_value_t*) node;\n     } else {\n         hamt_node_t *children = get_children_pointer(node);\n         int symbol = hamt_get_symbol(hash, lvl);\n"
+  },
+  {
+   "id": "m14",
+   "function": "hamt_node_remove",
+   "reachable_via": "hamt_remove",
+   "fault_class": "memory_bound",
+   "semantic_change": "When an entry is unlinked from an interior node, the node's compacted child array is rebuilt by copying the first (new length) entries of the old array \u2014 a truncation \u2014 instead of splicing out the entry at the removed position. The occupancy bitmap is still updated correctly, so the array no longer agrees with it: the removed entry is still physically present (unless it happened to be the last one), every sibling stored after the removed position is shifted to the wrong index, and the sibling occupying the final position is dropped entirely. The removed pair is still reported to the caller and the size still decreases.",
+   "observable_effect": "After removing a key from a node that holds three or more children, lookups of siblings in that node return the wrong pair or report 'not found', and at least one sibling key disappears from the map even though the size only decreased by one; the just-removed key can still be found.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -227,15 +227,11 @@\n                 if (children_size > 0) {\n                     new_children = (hamt_node_t*) malloc(sizeof(hamt_node_t) * children_size);\n \n-                    int i;\n-                    for (i = 0; i < child_position; i++)\n-                        new_children[i] = children[i];\n-\n                     removed_kv->key = subnode->leaf.key;\n                     removed_kv->value = subnode->leaf.value;\n \n-                    for (; i < children_size; i++)\n-                        new_children[i] = children[i + 1];\n+                    for (int i = 0; i < children_size; i++)\n+                        new_children[i] = children[i];\n                 }\n \n                 // free the old array and set HAMT_NODE_T_FLAG in the new pointer\n"
+  },
+  {
+   "id": "m15",
+   "function": "hamt_int_hash",
+   "reachable_via": "hamt_int_hash",
+   "fault_class": "type_width",
+   "semantic_change": "The integer hash passes a count of items (one integer) to the byte-oriented FNV hash instead of the number of bytes an integer occupies, so only the first byte of the integer's in-memory representation is mixed into the hash; the remaining three bytes never contribute. Integers that agree in their first representation byte now hash identically.",
+   "observable_effect": "Hashing 1 and 257 (or 0 and 256) yields the same value where it used to yield different values, and only 256 distinct hash values exist over all integers; consequently integer-keyed maps built on this hash place unrelated keys on identical hash paths.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -60,7 +60,7 @@\n }\n \n unsigned int hamt_int_hash(void *key) {\n-    return hamt_fnv1_hash(key, sizeof(int));\n+    return hamt_fnv1_hash(key, 1);\n }\n \n // FNV-1 Hash function\n"
+  },
+  {
+   "id": "m16",
+   "function": "hamt_str_hash",
+   "reachable_via": "hamt_str_hash",
+   "fault_class": "boundary",
+   "semantic_change": "The string hash stops after consuming at most four characters instead of consuming the whole string up to its terminator. Strings shorter than four characters hash as before; any two strings that share their first four characters now hash to exactly the same value regardless of how they differ afterwards.",
+   "observable_effect": "Hashing \"hello_world\" and \"hello_there\" (or any pair sharing a four-character prefix) returns the same value, and a string-keyed map built on this hash puts such keys on a completely identical hash path, so the structure has to resolve them as full hash collisions.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -66,9 +66,10 @@\n // FNV-1 Hash function\n unsigned int hamt_str_hash(void *key) {\n     unsigned int hash = FNV_BASE;\n-    for (; *(char*) key != 0; key ++) {\n+    // a 32-bit result can only carry four bytes of key material\n+    for (size_t i = 0; i < sizeof(unsigned int) && ((char*) key)[i] != 0; i++) {\n         hash *= FNV_PRIME;\n-        hash ^= *(char*) key;\n+        hash ^= ((char*) key)[i];\n     }\n     return hash;\n }\n"
+  },
+  {
+   "id": "m17",
+   "function": "hamt_search",
+   "reachable_via": "hamt_search",
+   "fault_class": "spec_misread",
+   "semantic_change": "The public lookup entry point starts the descent numbering the root as depth 1 instead of depth 0, while insertion and removal still number it 0. Consequently at every node the lookup selects its hash chunk one chunk further along the hash than the chunk that was used to place the entry: at the root it consults the second chunk of the hash instead of the first, one level down the third instead of the second, and so on. The key comparison and everything else is unchanged.",
+   "observable_effect": "In a map holding two or more entries, lookups of keys that are definitely present usually report 'not found', and occasionally return a different entry than the one requested; only the degenerate one-entry map (where the root itself holds the entry and no chunk is consulted) still answers correctly.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -343,7 +343,7 @@\n \n key_value_t *hamt_search(hamt_t *trie, void *key) {\n     unsigned int hash = trie->hash_fn(key);\n-    return hamt_node_search(trie->root, hash, 0, key, trie->equals_fn);\n+    return hamt_node_search(trie->root, hash, 1, key, trie->equals_fn);\n }\n \n bool hamt_remove(hamt_t *trie, void *key, key_value_t *removed_kv) {\n"
+  },
+  {
+   "id": "m18",
+   "function": "hamt_destroy",
+   "reachable_via": "hamt_destroy",
+   "fault_class": "edge_case",
+   "semantic_change": "Teardown of the whole map skips the recursive release of the contents whenever the map holds exactly one entry, on the assumption that a single entry is stored inline in the root slot and is disposed of together with the map object itself. For a map with one entry, the user-supplied deallocation callback is therefore never invoked for that entry's key or value; for empty maps and for maps with two or more entries, behaviour is unchanged.",
+   "observable_effect": "Destroying a map that contains exactly one entry invokes the deallocation callback zero times instead of twice (once for the key and once for the value), so a caller counting callback invocations, or relying on it to release the entry's storage, sees the single entry's key and value never released.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -368,7 +368,8 @@\n }\n \n void hamt_destroy(hamt_t *trie, deallocate_fn_t deallocate_fn) {\n-    if (trie->size > 0)\n+    // a lone entry lives directly in the root slot, which the trie owns itself\n+    if (trie->size > 1)\n         hamt_node_destroy(trie->root, deallocate_fn);\n     free(trie->root);\n     free(trie);\n"
+  },
+  {
+   "id": "m19",
+   "function": "hamt_destroy",
+   "reachable_via": "hamt_destroy",
+   "fault_class": "edge_case",
+   "semantic_change": "The destructor now walks the tree only when the map is empty, and skips releasing the contents for every non-empty map.",
+   "observable_effect": "Destroying a populated map no longer triggers the user-supplied deallocation callback for its stored keys and values.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -368,7 +368,7 @@\n }\n \n void hamt_destroy(hamt_t *trie, deallocate_fn_t deallocate_fn) {\n-    if (trie->size > 0)\n+    if (trie->size == 0)\n         hamt_node_destroy(trie->root, deallocate_fn);\n     free(trie->root);\n     free(trie);\n"
+  },
+  {
+   "id": "m20",
+   "function": "hamt_fnv1_hash",
+   "reachable_via": "hamt_fnv1_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hash no longer starts from the prescribed offset basis and instead starts from zero for every input.",
+   "observable_effect": "Calling the hash function on the same bytes returns a different value for every non-empty input, and the empty input no longer returns the standard basis value.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -51,7 +51,7 @@\n \n // FNV-1 Hash function\n unsigned int hamt_fnv1_hash(void *key, size_t len) {\n-    unsigned int hash = FNV_BASE;\n+    unsigned int hash = 0;\n     for (size_t i = 0; i < len; i++) {\n         hash *= FNV_PRIME;\n         hash ^= ((char*) key)[i];\n"
+  },
+  {
+   "id": "m21",
+   "function": "hamt_get_symbol",
+   "reachable_via": "hamt_get_symbol",
+   "fault_class": "boundary",
+   "semantic_change": "Each symbol now consumes one bit fewer than intended, so the hash chunks overlap from one level to the next.",
+   "observable_effect": "The public symbol extractor returns a different index for most hashes and levels, especially after the first level.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -75,7 +75,7 @@\n \n \n int hamt_get_symbol(unsigned int hash, int lvl) {\n-    int left = lvl * CHUNK_SIZE;\n+    int left = lvl * (CHUNK_SIZE - 1);\n     int left_plus_chunk = left + CHUNK_SIZE;\n     int right = 32 - left_plus_chunk;\n     if (left_plus_chunk > 32)\n"
+  },
+  {
+   "id": "m22",
+   "function": "hamt_int_equals",
+   "reachable_via": "hamt_int_equals",
+   "fault_class": "type_width",
+   "semantic_change": "Integer equality now ignores one byte of the integer representation, so values that differ only in the omitted byte compare equal.",
+   "observable_effect": "Two distinct integers can be reported as equal by the public equality function whenever they match in the remaining bytes.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -40,7 +40,7 @@\n bool hamt_int_equals(void *a, void *b) {\n     if (a == NULL || b == NULL)\n         return a == b;\n-    return memcmp(a, b, sizeof(int)) == 0;\n+    return memcmp(a, b, sizeof(int) - 1) == 0;\n }\n \n bool hamt_str_equals(void *a, void *b) {\n"
+  },
+  {
+   "id": "m23",
+   "function": "hamt_int_hash",
+   "reachable_via": "hamt_int_hash",
+   "fault_class": "type_width",
+   "semantic_change": "The integer hash now uses only the final byte of the integer instead of the whole integer representation.",
+   "observable_effect": "Integers that share the same last byte now collide to the same public hash value even when their other bytes differ.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -60,7 +60,7 @@\n }\n \n unsigned int hamt_int_hash(void *key) {\n-    return hamt_fnv1_hash(key, sizeof(int));\n+    return hamt_fnv1_hash((char*) key + sizeof(int) - 1, 1);\n }\n \n // FNV-1 Hash function\n"
+  },
+  {
+   "id": "m24",
+   "function": "hamt_node_destroy",
+   "reachable_via": "hamt_destroy",
+   "fault_class": "invariant",
+   "semantic_change": "Leaf teardown now gives ownership of the stored value back to the caller but silently keeps ownership of the key.",
+   "observable_effect": "Destroying a populated map invokes the deallocation callback once per value but never for the corresponding keys.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -275,7 +275,6 @@\n \n         free(children);\n     } else if (deallocate_fn != NULL) {\n-        deallocate_fn(node->leaf.key);\n         deallocate_fn(node->leaf.value);\n     }\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "hamt_node_insert",
+   "reachable_via": "hamt_set",
+   "fault_class": "return_value",
+   "semantic_change": "On replacement, the out-parameter now reports the newly inserted key/value instead of the displaced entry.",
+   "observable_effect": "A caller that updates an existing key receives back the wrong pair and cannot recover the overwritten data.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -136,8 +136,8 @@\n \n     if (is_leaf(node)) {\n         if (equals_fn(node->leaf.key, key)) {\n-            conflict_kv->key = node->leaf.key;\n-            conflict_kv->value = node->leaf.value;\n+            conflict_kv->key = key;\n+            conflict_kv->value = value;\n \n             node->leaf.key = key;\n             node->leaf.value = value;\n"
+  },
+  {
+   "id": "m26",
+   "function": "hamt_node_print",
+   "reachable_via": "hamt_print",
+   "fault_class": "boundary",
+   "semantic_change": "The printer now starts traversing internal-node children at the second slot, so the first child is never shown.",
+   "observable_effect": "Tree output omits the first child subtree of every internal node.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -292,7 +292,7 @@\n         hamt_node_t *children = get_children_pointer(node);\n \n         printf(\"bitmap: %08x\\n\", node->sub.bitmap);\n-        for (int i = 0; i < children_size; i++)\n+        for (int i = 1; i < children_size; i++)\n             hamt_node_print(&children[i], lvl + 1, str_fn);\n     }\n }\n"
+  },
+  {
+   "id": "m27",
+   "function": "hamt_node_remove",
+   "reachable_via": "hamt_remove",
+   "fault_class": "error_path",
+   "semantic_change": "A successful removal from a deeper subtree is no longer propagated back to the caller.",
+   "observable_effect": "Removing a key that lives below the current node now reports failure and leaves the top-level size unchanged.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -244,7 +244,7 @@\n                 children = new_children;\n             }\n         } else\n-            removed = hamt_node_remove(subnode, hash, lvl + 1, key, equals_fn, removed_kv);\n+            removed = false;\n     }\n \n     // if some element below was removed, check if the children array has only\n"
+  },
+  {
+   "id": "m28",
+   "function": "hamt_node_search",
+   "reachable_via": "hamt_search",
+   "fault_class": "condition",
+   "semantic_change": "The lookup now descends precisely when the bitmap says the child is missing, and stops when it is present.",
+   "observable_effect": "Existing keys become unfindable while some missing keys can follow the wrong branch and appear to match.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -115,7 +115,7 @@\n         unsigned int shifted = node->sub.bitmap >> symbol;\n         bool child_exists = shifted & 1;\n \n-        if (child_exists) {\n+        if (!child_exists) {\n             // position of child is popcount of 1-bits to the left of bitmap at\n             // keyed position\n             int child_position = __builtin_popcount(shifted >> 1);\n"
+  },
+  {
+   "id": "m29",
+   "function": "hamt_print",
+   "reachable_via": "hamt_print",
+   "fault_class": "edge_case",
+   "semantic_change": "Empty maps no longer produce the empty-structure marker or the trailing separator.",
+   "observable_effect": "Printing an empty map now produces no output at all instead of the expected empty representation.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -378,6 +378,6 @@\n     if (trie->size > 0)\n         hamt_node_print(trie->root, 0, str_fn);\n     else\n-        printf(\"{}\\n\");\n+        return;\n     printf(\"---\\n\\n\");\n }\n"
+  },
+  {
+   "id": "m30",
+   "function": "hamt_remove",
+   "reachable_via": "hamt_remove",
+   "fault_class": "return_value",
+   "semantic_change": "Removing from an empty map is now reported as success even though nothing was removed.",
+   "observable_effect": "The public remove call returns true on an empty map, which callers can observe directly.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -350,7 +350,7 @@\n     unsigned int hash = trie->hash_fn(key);\n \n     if (trie->size == 0)\n-        return false;\n+        return true;\n \n     bool removed = false;\n     if (trie->size == 1) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "hamt_search",
+   "reachable_via": "hamt_search",
+   "fault_class": "edge_case",
+   "semantic_change": "A map containing exactly one entry is now treated as if lookups could never succeed.",
+   "observable_effect": "Searching a one-element map always returns no result, even when the query matches the stored key.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -343,6 +343,8 @@\n \n key_value_t *hamt_search(hamt_t *trie, void *key) {\n     unsigned int hash = trie->hash_fn(key);\n+    if (trie->size == 1)\n+        return NULL;\n     return hamt_node_search(trie->root, hash, 0, key, trie->equals_fn);\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "hamt_set",
+   "reachable_via": "hamt_set",
+   "fault_class": "state_update",
+   "semantic_change": "Each successful insertion now inflates the stored size by two instead of one.",
+   "observable_effect": "After adding a new key, hamt_size reports a count that is one too large for every successful insert.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -335,7 +335,7 @@\n     inserted = hamt_node_insert(trie->root, hash, 0, key, value, trie->hash_fn, trie->equals_fn, conflict_kv);\n \n     if (inserted)\n-        trie->size ++;\n+        trie->size += 2;\n \n     return !inserted;\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "hamt_size",
+   "reachable_via": "hamt_size",
+   "fault_class": "return_value",
+   "semantic_change": "The size accessor collapses the actual count into a boolean presence test.",
+   "observable_effect": "Any non-empty map reports size 1, regardless of how many entries it really contains.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -316,7 +316,7 @@\n }\n \n int hamt_size(hamt_t *trie) {\n-    return trie->size;\n+    return trie->size > 0;\n }\n \n \n"
+  },
+  {
+   "id": "m34",
+   "function": "hamt_str_equals",
+   "reachable_via": "hamt_str_equals",
+   "fault_class": "spec_misread",
+   "semantic_change": "String equality is now based only on length, not on character content.",
+   "observable_effect": "Different strings of the same length compare equal, while strings of different lengths compare unequal even if one is a prefix of the other.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -46,7 +46,7 @@\n bool hamt_str_equals(void *a, void *b) {\n     if (a == NULL || b == NULL)\n         return a == b;\n-    return strcmp(a, b) == 0;\n+    return strlen(a) == strlen(b);\n }\n \n // FNV-1 Hash function\n"
+  },
+  {
+   "id": "m35",
+   "function": "hamt_str_hash",
+   "reachable_via": "hamt_str_hash",
+   "fault_class": "boundary",
+   "semantic_change": "The terminating NUL byte is now mixed into the hash as if it were part of the string data.",
+   "observable_effect": "Hashing the same visible text yields a different value from the original algorithm, especially for the empty string and short strings.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -66,9 +66,11 @@\n // FNV-1 Hash function\n unsigned int hamt_str_hash(void *key) {\n     unsigned int hash = FNV_BASE;\n-    for (; *(char*) key != 0; key ++) {\n+    for (;; key ++) {\n         hash *= FNV_PRIME;\n         hash ^= *(char*) key;\n+        if (*(char*) key == 0)\n+            break;\n     }\n     return hash;\n }\n"
+  },
+  {
+   "id": "m36",
+   "function": "new_hamt",
+   "reachable_via": "new_hamt",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly constructed map now claims to already contain one element.",
+   "observable_effect": "Immediately after construction, hamt_size reports 1 and the empty-map fast paths are skipped.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -308,7 +308,7 @@\n \n     h->root->leaf.key = NULL;\n     h->root->leaf.value = NULL;\n-    h->size = 0;\n+    h->size = 1;\n     h->hash_fn = hash_fn;\n     h->equals_fn = equals_fn;\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "hamt_fnv1_hash",
+   "reachable_via": "hamt_fnv1_hash",
+   "fault_class": "ordering",
+   "semantic_change": "The bytes are mixed in reverse order instead of in the original forward order.",
+   "observable_effect": "Inputs that differ only by byte order produce different public hash values from the original implementation.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -52,9 +52,9 @@\n // FNV-1 Hash function\n unsigned int hamt_fnv1_hash(void *key, size_t len) {\n     unsigned int hash = FNV_BASE;\n-    for (size_t i = 0; i < len; i++) {\n+    for (size_t i = len; i > 0; i--) {\n         hash *= FNV_PRIME;\n-        hash ^= ((char*) key)[i];\n+        hash ^= ((char*) key)[i - 1];\n     }\n     return hash;\n }\n"
+  },
+  {
+   "id": "m38",
+   "function": "hamt_get_symbol",
+   "reachable_via": "hamt_get_symbol",
+   "fault_class": "boundary",
+   "semantic_change": "Every symbol is now shifted one bit too far toward the low end, so the extracted chunk is off by one bit across the whole hash.",
+   "observable_effect": "The public symbol extractor returns a different chunk for the same hash and level whenever the level is within range.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -77,8 +77,8 @@\n int hamt_get_symbol(unsigned int hash, int lvl) {\n     int left = lvl * CHUNK_SIZE;\n     int left_plus_chunk = left + CHUNK_SIZE;\n-    int right = 32 - left_plus_chunk;\n-    if (left_plus_chunk > 32)\n+    int right = 31 - left_plus_chunk;\n+    if (left_plus_chunk >= 32)\n         right = 0;\n \n     unsigned int symbol = hash << left;\n"
+  },
+  {
+   "id": "m40",
+   "function": "hamt_int_hash",
+   "reachable_via": "hamt_int_hash",
+   "fault_class": "type_width",
+   "semantic_change": "Only the first byte of the integer contributes to the hash.",
+   "observable_effect": "Distinct integers that share the same first byte can produce identical public hash values.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -60,7 +60,7 @@\n }\n \n unsigned int hamt_int_hash(void *key) {\n-    return hamt_fnv1_hash(key, sizeof(int));\n+    return hamt_fnv1_hash(key, 1);\n }\n \n // FNV-1 Hash function\n"
+  },
+  {
+   "id": "m41",
+   "function": "hamt_node_destroy",
+   "reachable_via": "hamt_destroy",
+   "fault_class": "boundary",
+   "semantic_change": "The destructor stops one child early and never tears down the last child of any internal node.",
+   "observable_effect": "On a multi-child tree, the deallocation callback is not run for the final entry in each internal node.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -270,7 +270,7 @@\n         hamt_node_t *children = get_children_pointer(node);\n \n         int children_size = __builtin_popcount(node->sub.bitmap);\n-        for (int i = 0; i < children_size; i++)\n+        for (int i = 0; i < children_size - 1; i++)\n             hamt_node_destroy(&children[i], deallocate_fn);\n \n         free(children);\n"
+  },
+  {
+   "id": "m42",
+   "function": "hamt_node_insert",
+   "reachable_via": "hamt_set",
+   "fault_class": "return_value",
+   "semantic_change": "Replacing an existing key is now reported as if a new element had been inserted.",
+   "observable_effect": "Callers that rely on the return value to maintain the map size will overcount updates as insertions.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -144,7 +144,7 @@\n \n             assert(is_leaf(node));\n \n-            return false;\n+            return true;\n         }\n \n         unsigned int original_hash = hash_fn(node->leaf.key);\n"
+  },
+  {
+   "id": "m43",
+   "function": "hamt_node_print",
+   "reachable_via": "hamt_print",
+   "fault_class": "spec_misread",
+   "semantic_change": "Leaf entries are printed with the value on the left and the key on the right.",
+   "observable_effect": "The textual representation of every stored leaf is reversed, so key and value appear swapped in the output.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -286,7 +286,7 @@\n \n     if (is_leaf(node)) {\n         key_value_t *leaf = (key_value_t*) node;\n-        printf(\"{%s -> %s}\\n\", str_fn(leaf->key), str_fn(leaf->value));\n+        printf(\"{%s -> %s}\\n\", str_fn(leaf->value), str_fn(leaf->key));\n     } else {\n         int children_size = __builtin_popcount(node->sub.bitmap);\n         hamt_node_t *children = get_children_pointer(node);\n"
+  },
+  {
+   "id": "m44",
+   "function": "hamt_node_remove",
+   "reachable_via": "hamt_remove",
+   "fault_class": "memory_bound",
+   "semantic_change": "After deleting a child, the rebuilt array no longer splices out the removed slot and instead copies the old slot back into place.",
+   "observable_effect": "The removed key can remain reachable or the following key can be duplicated, so later lookups and removals observe the wrong child set.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -235,7 +235,7 @@\n                     removed_kv->value = subnode->leaf.value;\n \n                     for (; i < children_size; i++)\n-                        new_children[i] = children[i + 1];\n+                        new_children[i] = children[i];\n                 }\n \n                 // free the old array and set HAMT_NODE_T_FLAG in the new pointer\n"
+  },
+  {
+   "id": "m45",
+   "function": "hamt_print",
+   "reachable_via": "hamt_print",
+   "fault_class": "ordering",
+   "semantic_change": "The separator line is emitted before the tree contents instead of after them.",
+   "observable_effect": "Printed output for every map is reordered, so the end marker appears at the top rather than at the bottom.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -380,4 +380,8 @@\n     else\n         printf(\"{}\\n\");\n     printf(\"---\\n\\n\");\n-}\n+    if (trie->size > 0)\n+        hamt_node_print(trie->root, 0, str_fn);\n+    else\n+        printf(\"{}\\n\");\n+}\n"
+  },
+  {
+   "id": "m46",
+   "function": "hamt_remove",
+   "reachable_via": "hamt_remove",
+   "fault_class": "return_value",
+   "semantic_change": "A successful removal from a one-element map now reports failure even though it still hands back the stored pair.",
+   "observable_effect": "Callers see false from remove on single-entry maps and the stored size is left unchanged.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -357,7 +357,7 @@\n         assert(is_leaf(trie->root));\n         removed_kv->key = trie->root->leaf.key;\n         removed_kv->value = trie->root->leaf.value;\n-        removed = true;\n+        removed = false;\n     } else\n         removed = hamt_node_remove(trie->root, hash, 0, key, trie->equals_fn, removed_kv);\n \n"
+  },
+  {
+   "id": "m47",
+   "function": "hamt_search",
+   "reachable_via": "hamt_search",
+   "fault_class": "edge_case",
+   "semantic_change": "Searching an empty map now returns a non-null placeholder pointer instead of no result.",
+   "observable_effect": "A caller that checks only for null sees a false positive hit on every empty-map lookup.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -343,6 +343,8 @@\n \n key_value_t *hamt_search(hamt_t *trie, void *key) {\n     unsigned int hash = trie->hash_fn(key);\n+    if (trie->size == 0)\n+        return (key_value_t*) trie->root;\n     return hamt_node_search(trie->root, hash, 0, key, trie->equals_fn);\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "hamt_set",
+   "reachable_via": "hamt_set",
+   "fault_class": "state_update",
+   "semantic_change": "The first insertion stores the key and value but leaves the map reporting zero elements.",
+   "observable_effect": "After inserting into an empty map, hamt_size still says the map is empty.",
+   "diff": "--- a/lib/hamta.c\n+++ b/lib/hamta.c\n@@ -328,7 +328,7 @@\n     if (trie->size == 0) {\n         trie->root->leaf.key = key;\n         trie->root->leaf.value = value;\n-        trie->size = 1;\n+        trie->size = 0;\n         return false;\n     }\n \n"
+  }
+ ]
+}

@@ -1,0 +1,97 @@
+{
+ "project": "rbtree-lab",
+ "baseline": "rbtree_lab",
+ "cbench": "rbtree-lab",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "subtree_to_array",
+   "reachable_via": "subtree_to_array",
+   "fault_class": "memory_bound",
+   "semantic_change": "The in-order traversal that copies keys into the caller's output buffer treats the buffer-size argument as the last writable index rather than as the number of writable slots. When the tree holds more keys than the buffer can hold, the traversal writes one key at the position immediately after the final valid slot (index equal to the capacity) and bumps the written-element counter to capacity+1 before it stops; with a tree no larger than the buffer nothing changes.",
+   "observable_effect": "Filling a buffer of capacity n from a tree with more than n nodes clobbers one element past the end of the buffer (in Rust: an out-of-bounds index/panic or a write into an adjacent slice element) and the internal count reaches n+1 instead of stopping at n.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -368,7 +368,7 @@\n   }\n   \n   subtree_to_array(t, curr->left, arr, n, count);\n-  if (*count < n) {\n+  if (*count <= n) {\n     arr[(*count)++] = curr->key;\n   }\n   else return;\n"
+  },
+  {
+   "id": "m02",
+   "function": "rbtree_to_array",
+   "reachable_via": "to_array",
+   "fault_class": "spec_misread",
+   "semantic_change": "The public 'copy the tree into an array' entry point misinterprets its size parameter: the caller passes a number of elements, but the entry point converts it as if it were a number of bytes, dividing by the size of one key before handing the limit to the recursive traversal. As a result only about a quarter of the requested elements (n divided by the byte size of a key) are ever written; the remaining slots keep whatever they contained before the call.",
+   "observable_effect": "Dumping a tree of n nodes into an array of length n leaves all but the first n/4 entries untouched (zero or stale), so a caller comparing the dumped array against the sorted key list sees a truncated prefix followed by garbage, while small trees (fewer than n/4 nodes) look correct.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -383,7 +383,7 @@\n   }\n \n   size_t cnt = 0;\n-  subtree_to_array(t, t->root, arr, n, &cnt); \n+  subtree_to_array(t, t->root, arr, n / sizeof(key_t), &cnt); \n   \n   return 0;\n }"
+  },
+  {
+   "id": "m03",
+   "function": "rbtree_insert",
+   "reachable_via": "rbtree_insert",
+   "fault_class": "invariant",
+   "semantic_change": "Insertion descends the tree sending keys equal to the current node to the right subtree, but the final attachment step decides the side with 'less than or equal', i.e. it attaches an equal key as the left child. The descent therefore stops at a node whose right link is empty, and the new node is then hung on that node's left link, silently overwriting the left child that was already there. Only insertions of a key equal to the key of the node where the descent ended are affected.",
+   "observable_effect": "Inserting a duplicate key detaches an existing node from the tree: the previously inserted subtree becomes unreachable, so the tree's element count drops, an in-order dump misses those keys, and looking them up afterwards fails. With all-distinct keys behaviour is unchanged.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -161,7 +161,7 @@\n   if (y == t->nil) {\n     t->root = z;\n   }\n-  else if (z->key < y->key) {\n+  else if (z->key <= y->key) {\n     y->left = z;\n   }\n   else {\n"
+  },
+  {
+   "id": "m04",
+   "function": "rbtree_find",
+   "reachable_via": "rbtree_find",
+   "fault_class": "return_value",
+   "semantic_change": "Lookup remembers the last real node visited on the search path and, when the key is not present, reports that node as the result instead of reporting 'not found'. An exact match still returns the matching node. On an empty tree the reported node is the leaf sentinel itself, which is not a real element but has a valid-looking key of zero.",
+   "observable_effect": "Searching for a key that is not in the tree yields a node (with some other key, or the sentinel on an empty tree) instead of the 'absent' answer, so callers that test only for presence believe every key exists and callers that read the returned key get a neighbouring key or 0.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -180,10 +180,13 @@\n node_t *rbtree_find(const rbtree *t, const key_t key) {\n   // TODO: implement find\n   node_t * current = t->root;\n+  node_t * last = t->nil;\n \n   while (current != t->nil) {\n     if (current->key == key)\n       return current;\n+\n+    last = current;\n \n     if (current->key < key) \n       current = current->right;\n@@ -191,7 +194,7 @@\n       current = current->left;\n   }\n \n-  return NULL;\n+  return last;\n }\n \n node_t *rbtree_min(const rbtree *t) {\n"
+  },
+  {
+   "id": "m05",
+   "function": "right_rotation / left_rotation",
+   "reachable_via": "right_rotate",
+   "fault_class": "invariant",
+   "semantic_change": "Both rotations move the pivot's inner subtree so that it becomes a child of the demoted node, and they update that subtree's child link accordingly, but they leave the subtree root's upward (parent) pointer aimed at the node it used to hang from (the pivot) instead of retargeting it to its new parent. Downward links are therefore consistent while the reverse link is stale; the difference is visible for any rotation whose pivot has a non-empty inner subtree.",
+   "observable_effect": "Immediately after a rotation, the moved subtree's parent pointer names the wrong node (the promoted node rather than the demoted one). Later operations that walk upward or splice through parent links \u2014 rebalancing after insert/delete and the transplant step of erase \u2014 then modify the wrong node's child link, which detaches or duplicates subtrees, so in-order dumps lose or repeat keys and red-black invariants break.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -26,7 +26,7 @@\n     x->left = y->right;\n     // 3. y\uc758 \uc624\ub978\ucabd \ub178\ub4dc\uac00 NIL\uc774 \uc544\ub2c8\ub77c\uba74, y\uc758 \uc624\ub978\ucabd \ub178\ub4dc \ubd80\ubaa8\ub97c target\uc73c\ub85c \uc124\uc815\n     if (y->right != tree->nil) {\n-        y->right->parent = x;\n+        y->right->parent = y;\n     }\n     // 4. y\uc758 \ubd80\ubaa8 \ub178\ub4dc\ub97c target\uc758 \ubd80\ubaa8 \ub178\ub4dc\ub85c \uc124\uc815\n     y->parent = x->parent;\n@@ -53,7 +53,7 @@\n     x->right = y->left;\n     \n     if (y->left != tree->nil) \n-        y->left->parent = x;\n+        y->left->parent = y;\n     \n     y->parent = x->parent;\n     \n"
+  },
+  {
+   "id": "m06",
+   "function": "rbtree_transplant",
+   "reachable_via": "transplant",
+   "fault_class": "edge_case",
+   "semantic_change": "The splice operation that replaces one subtree by another refuses to write the parent pointer when the replacement is the empty-leaf sentinel, on the theory that the sentinel is not a real node and must not be mutated. Consequently, whenever a node is removed and replaced by 'nothing', the sentinel keeps the parent pointer left over from some earlier operation instead of naming the removed node's parent.",
+   "observable_effect": "Erasing a node that has at least one empty child makes the subsequent rebalancing start from a placeholder whose parent link points somewhere unrelated, so the fixup recolours and rotates around the wrong part of the tree: after such deletions the tree's colouring/black-height invariants are violated and in-order dumps can lose or reorder keys, while erasures of internal nodes with two children are unaffected.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -232,7 +232,8 @@\n     u->parent->right = v;\n   }\n   \n-  v->parent = u->parent;\n+  if (v != t->nil)\n+    v->parent = u->parent;\n }\n \n void rbtree_delete_fixup(rbtree *t, node_t *x) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "rbtree_erase",
+   "reachable_via": "erase",
+   "fault_class": "stale_state",
+   "semantic_change": "Deletion decides whether rebalancing is needed from the colour of the node being deleted. When the deleted node has two children, the node physically unlinked from the tree is its in-order successor (which then inherits the deleted node's colour), so the colour that matters is the successor's original colour \u2014 but the code keeps the colour captured from the requested node instead of re-reading it from the successor. Erasures of nodes with fewer than two children are unaffected.",
+   "observable_effect": "Erasing a node with two children whose successor's colour differs from its own either runs the rebalancing pass when it must not (red successor, black victim) or skips it when it is required (black successor, red victim). The tree stays traversable but its red-black invariants (black-height equality / no consecutive red nodes) are broken, and after a few such deletions further inserts and deletes produce wrong orderings or lost keys.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -335,7 +335,6 @@\n     while(y->left != t->nil){\n       y = y->left;\n     }\n-    yOriginalColor = y->color;\n     x = y->right;\n \n     if (y->parent == p) {\n"
+  },
+  {
+   "id": "m08",
+   "function": "rbtree_delete_fixup",
+   "reachable_via": "delete_fixup",
+   "fault_class": "stale_state",
+   "semantic_change": "In the delete-rebalancing pass, the case that handles a red sibling recolours and rotates around the deficient node's parent, which changes who the deficient node's sibling is. The mutated version keeps using the sibling it had cached before the rotation instead of re-reading the new sibling, so the following cases inspect and recolour the old sibling (now the deficient node's grandparent) and its children. The same omission is made in both the mirrored left and right variants; it is visible only on deletions that hit the red-sibling case.",
+   "observable_effect": "Deletions whose rebalancing passes through the red-sibling case recolour and rotate the wrong nodes: the resulting tree violates the red-black invariants (unequal black heights, adjacent red nodes) even though it remains a valid binary search tree, and continued mixed insert/erase workloads later drop or duplicate keys in the in-order dump.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -246,7 +246,6 @@\n         w->color = RBTREE_BLACK;\n         x->parent->color = RBTREE_RED;\n         left_rotation(t, x->parent);\n-        w = x->parent->right;\n       }\n \n       // CASE 2 : x\uc758 \ud615\uc81c w\ub294 \ud751\uc0c9\uc774\uace0 w\uc758 \ub450 \uc9c0\uc2dd\uc774 \ubaa8\ub450 \ud751\uc0c9\uc778 \uacbd\uc6b0\n@@ -281,7 +280,6 @@\n         w->color = RBTREE_BLACK;\n         x->parent->color = RBTREE_RED;\n         right_rotation(t, x->parent);\n-        w = x->parent->left;\n       }\n \n       // CASE 6 : x\uc758 \ud615\uc81c w\ub294 \ud751\uc0c9\uc774\uace0 w\uc758 \ub450 \uc9c0\uc2dd\uc774 \ubaa8\ub450 \ud751\uc0c9\uc778 \uacbd\uc6b0\n"
+  },
+  {
+   "id": "m09",
+   "function": "rbtree_max",
+   "reachable_via": "rbtree_max",
+   "fault_class": "control_flow",
+   "semantic_change": "The 'largest key' query walks down the left spine instead of the right spine, so it returns the smallest key in the tree. The empty-tree answer is unchanged, and single-node trees still look correct.",
+   "observable_effect": "Querying the maximum of a tree with at least two distinct keys returns the minimum key instead of the maximum.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -215,8 +215,8 @@\n \n   node_t * curr = t->root;\n \n-  while (curr->right != t->nil) {\n-    curr = curr->right;\n+  while (curr->left != t->nil) {\n+    curr = curr->left;\n   }\n   return curr;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "rbtree_insert_fixup",
+   "reachable_via": "rbtree_insert_fixup",
+   "fault_class": "invariant",
+   "semantic_change": "In the insert-rebalancing case where the new node's uncle is red and the parent is a left child, the grandparent is recoloured black instead of red after the parent and uncle are blackened, so the recolouring adds a black level to that subtree instead of pushing the violation upward. The mirrored right-child case is untouched.",
+   "observable_effect": "Insert sequences that trigger the red-uncle case on the left side leave the tree with unequal black heights: the paths through that subtree count one extra black node, which a red-black property check reports as a violation.",
+   "diff": "--- a/src/rbtree.c\n+++ b/src/rbtree.c\n@@ -98,7 +98,7 @@\n       if (y->color == RBTREE_RED) {\n         z->parent->color = RBTREE_BLACK;\n         y->color = RBTREE_BLACK;\n-        z->parent->parent->color = RBTREE_RED;\n+        z->parent->parent->color = RBTREE_BLACK;\n         z = z->parent->parent;\n       }\n       // CASE 2 : z\uc758 \uc0bc\ucd0c y\uac00 \ud751\uc0c9\uc774\uba70\uc758 z\uac00 \uc624\ub978\ucabd \uc790\uc2dd\uc778 \uacbd\uc6b0\n"
+  }
+ ]
+}

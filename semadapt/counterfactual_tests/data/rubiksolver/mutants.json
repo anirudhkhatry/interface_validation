@@ -1,0 +1,1087 @@
+{
+ "project": "rubiksolver",
+ "baseline": "rubiksolver",
+ "cbench": "rubiksolver",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "hash_init",
+   "reachable_via": "insert",
+   "fault_class": "alloc_size",
+   "semantic_change": "The hash table's `max_key` construction parameter is reinterpreted as 'number of buckets' instead of 'largest bucket index that may be produced by the hash function'. The bucket array is therefore allocated with `max_key` slots instead of `max_key + 1`, and the teardown/iteration over buckets visits indices 0..max_key-1 instead of 0..max_key. Elements whose hash function result equals `max_key` \u2014 which the insert/lookup contract still accepts \u2014 address a slot one past the end of the bucket array.",
+   "observable_effect": "Constructing a table with maximum key K and then inserting or querying an element whose hash is exactly K accesses storage outside the bucket array: in a memory-safe port this aborts/panics with an out-of-range bucket index, and any element stored in the topmost bucket is never released or found. Tables whose hash function never returns K behave normally.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -8,8 +8,8 @@\n hash_t hash_init(unsigned int max_key, unsigned int (*hash_function)(const void *element))\n {\n   hash_t hash = (hash_t)malloc(sizeof(struct hash_struct));\n-  hash->buckets = (bucket_t *)malloc(sizeof(bucket_t) * (max_key + 1));\n-  memset(hash->buckets, 0, sizeof(bucket_t) * (max_key + 1));\n+  hash->buckets = (bucket_t *)malloc(sizeof(bucket_t) * max_key);\n+  memset(hash->buckets, 0, sizeof(bucket_t) * max_key);\n   hash->hash_function = hash_function;\n   hash->max_key = max_key;\n   return hash;\n@@ -17,7 +17,7 @@\n \n void hash_free(hash_t hash)\n {\n-  for(int i = 0; i <= hash->max_key; i++)\n+  for(int i = 0; i < hash->max_key; i++)\n   {\n     bucket_element_t curr, painted;\n     curr = hash->buckets[i];\n"
+  },
+  {
+   "id": "m02",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "condition",
+   "semantic_change": "The membership test now reports only whether the bucket selected by the hash function is non-empty, instead of scanning that bucket and comparing each stored element with the supplied equality predicate. The supplied comparison function is never called. Any element that merely collides (same hash) with something already stored is reported as present, and the test is correct only when the hash function happens to be injective over the stored set.",
+   "observable_effect": "After inserting element A, querying a different element B that hashes to the same bucket as A returns 'present' instead of 'absent'. Queries for genuinely stored elements and for elements landing in empty buckets still answer correctly.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -67,15 +67,7 @@\n   PDEBUG(\"Checking hash_element_exists at index %d\\n\", ix);\n   if((unsigned int)curr == 0x3)\n     printf(\"Target acquired\\n\");\n-  while(curr != NULL)\n-  {\n-    if(compare_equal(curr->element, element))\n-    {\n-      return true;\n-    }\n-    curr = curr->next;\n-  }\n-  return false;\n+  return curr != NULL;\n }\n bool hash_delete(hash_t hash, const void *element, bool(*compare_equal)(const void *e1, const void *e2))\n {\n"
+  },
+  {
+   "id": "m03",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion identifies the victim by object identity (the stored handle/reference is the very same one passed in) rather than by the caller-supplied equality predicate, at both the head-of-bucket check and the walk over the rest of the chain. The predicate is never invoked. Deleting a value that is equal to a stored element but is a distinct object no longer removes anything.",
+   "observable_effect": "Deleting using the exact object that was inserted still succeeds; deleting using an equal-but-separately-constructed value returns failure and leaves the element in the table, so a later existence query still reports it present.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -85,7 +85,7 @@\n   bucket_element_t curr = hash->buckets[ix];\n   if(curr != NULL)\n   {\n-    if(compare_equal(curr->element, element))\n+    if(curr->element == element)\n     {\n       // Remove first element in a bucket\n       if(curr->next == NULL)\n@@ -109,7 +109,7 @@\n   }\n   while(curr != NULL && curr->next != NULL)\n   {\n-    if(compare_equal(curr->next->element, element))\n+    if(curr->next->element == element)\n     {\n       bucket_element_t del = curr->next;\n       curr->next = del->next;\n"
+  },
+  {
+   "id": "m04",
+   "function": "heap_insert",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "The parent index used by the sift-up during insertion is computed with the formula for a heap whose root sits at index 1 (parent = child / 2) while the array is actually rooted at index 0 (parent = (child - 1) / 2). For even child indices the wrong node is treated as the parent, so the newly inserted element is compared and swapped against a sibling's parent rather than its own, and the sift-up can stop early or move the element along a wrong path.",
+   "observable_effect": "After a sequence of insertions the heap invariant is violated: querying the minimum, or repeatedly removing the minimum, can return an element that is not the smallest and can yield a non-sorted removal order. Sequences inserted in already-increasing order, or heaps of one or two elements, are unaffected.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -67,12 +67,12 @@\n \t\t}\n \t}\n \theap->head[son] = (void *)element;\n-\tparent = (son - 1) / 2;\n+\tparent = son / 2;\n \twhile(parent >= 0 && heap->is_smaller(heap->head[son], heap->head[parent]))\n \t{\n \t\tSWAP_ARRAY_ELEMENTS(heap->head, parent, son);\n \t\tson = parent;\n-\t\tparent = (son - 1) / 2;\n+\t\tparent = son / 2;\n \t}\n \theap->last += 1;\n \tPDEBUG(\"An element is inserted in heap at position %d. Heap size is %d\\n\", son, heap->last + 1);\n"
+  },
+  {
+   "id": "m05",
+   "function": "heap_grow",
+   "reachable_via": "insert",
+   "fault_class": "alloc_size",
+   "semantic_change": "When the heap grows, the new backing storage is sized as 'old capacity plus the growth factor' (an additive reservation of a few extra slots), while the capacity recorded in the heap is still 'old capacity times the growth factor'. Producer and consumer of the capacity field therefore disagree: the heap believes it owns more slots than were actually reserved, and insertion stops asking for growth long before the real end of the buffer is reached.",
+   "observable_effect": "Heaps that grow past a small size become inconsistent: once the recorded capacity exceeds the real reservation (for a growth factor of 2 this begins when the pre-growth capacity is above 2), further insertions write beyond the allocated region \u2014 in a memory-safe port this aborts/panics on an out-of-range slot index. Heaps that never grow, or grow only once from a very small initial size, behave normally.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -36,8 +36,8 @@\n bool heap_grow(heap_t heap)\n {\n \tassert(heap != NULL);\n-\tvoid **tmp = (void **)malloc(heap->capacity * GROW_FACTOR * sizeof(void *));\n-\tmemset(tmp, 0, heap->capacity * GROW_FACTOR * sizeof(void *));\n+\tvoid **tmp = (void **)malloc((heap->capacity + GROW_FACTOR) * sizeof(void *));\n+\tmemset(tmp, 0, (heap->capacity + GROW_FACTOR) * sizeof(void *));\n \tmemcpy(tmp, heap->head, heap->capacity * sizeof(void *));\n \tif (tmp != NULL)\n \t{\n"
+  },
+  {
+   "id": "m06",
+   "function": "heap_delete_min",
+   "reachable_via": "delete_min",
+   "fault_class": "boundary",
+   "semantic_change": "During the sift-down that follows removal of the minimum, the check that a first child exists now excludes the final occupied slot of the heap: a first child sitting exactly at the last used position is treated as non-existent and the sift-down stops there instead of descending into it.",
+   "observable_effect": "When the element moved to the root belongs below a node whose only child is the very last element of the array, that element is left above its child; a subsequent minimum query or removal can return an element that is not the smallest, and the removal sequence is not sorted.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -92,7 +92,7 @@\n \t{\n \t\tson1 = 2 * parent + 1;\n \t\tson2 = 2 * parent + 2;\n-\t\tif(son1 <= heap->last)\n+\t\tif(son1 < heap->last)\n \t\t\tif(son2 <= heap->last)\n \t\t\t\tson = (heap->is_smaller(heap->head[son1],heap->head[son2])?son1:son2);\n \t\t\telse\n"
+  },
+  {
+   "id": "m07",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "ordering",
+   "semantic_change": "The cube hash accumulates one bit per sticker pair. Previously each bit was added to the accumulator and then the accumulator was shifted left, so the final result was shifted one position beyond the last bit (the low bit is always zero). Now the accumulator is shifted first and the bit added afterwards, so the last bit occupies position zero and every hash value is half of what it used to be.",
+   "observable_effect": "Every hash value returned for a given cube differs from the specified one (it is the old value divided by two): a solved cube still hashes to zero, but any cube with a mismatched sticker pair reports a different number, and the maximum hash a cube can produce no longer matches the bound the hash table was sized for.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -88,11 +88,11 @@\n   {\n     for(int pos = 0; pos < 4; pos++)\n     {\n+      hash = hash << 1;\n       if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n       {\n         hash++;\n       }\n-      hash = hash << 1;\n     }\n   }\n   return hash;\n"
+  },
+  {
+   "id": "m08",
+   "function": "adjacent_left",
+   "reachable_via": "adjacent_left",
+   "fault_class": "edge_case",
+   "semantic_change": "When stepping around the ring of faces that surround a rotating face, the step-over rule now skips only the face opposite the rotating face, forgetting that the rotating face itself is also not part of that ring. Consequently, whenever the naive next colour in the cycle happens to be the rotating face, that face is returned as its own neighbour instead of continuing on to the next ring member.",
+   "observable_effect": "For the argument whose cyclic successor/predecessor is the rotating face, the neighbour query returns the rotating face itself rather than the correct adjacent face; the clockwise/counter-clockwise neighbour queries built on it inherit the error, and rotations of the affected faces permute stickers of the wrong faces (including copying stickers onto and off the rotating face itself).",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -7,7 +7,7 @@\n static color adjacent_left(color rotating_face, color around)\n {\n   color l_around = CYCLE_L(around);\n-  if(l_around == REAR(rotating_face) || l_around == rotating_face)\n+  if(l_around == REAR(rotating_face))\n   {\n     return CYCLE_L(l_around);\n   }\n@@ -17,7 +17,7 @@\n static color adjacent_right(color rotating_face, color around)\n {\n   color r_around = CYCLE_R(around);\n-  if(r_around == REAR(rotating_face) || r_around == rotating_face)\n+  if(r_around == REAR(rotating_face))\n   {\n     return CYCLE_R(r_around);\n   }\n"
+  },
+  {
+   "id": "m09",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "spec_misread",
+   "semantic_change": "The four side faces surrounding the rotating face are enumerated in counter-clockwise order starting from the top face instead of clockwise order. The subsequent sticker shuffling still treats the four collected faces as 'top, right, bottom, left' in clockwise order, so the ring of edge stickers is carried around in the opposite direction to the rotation of the rotating face's own stickers.",
+   "observable_effect": "A single clockwise (or counter-clockwise) rotation of any face produces a different cube than specified: the rotating face's own stickers turn in the requested direction while the three-sticker strips on the four neighbouring faces travel the opposite way, so comparing against the expected cube fails and the resulting configuration is not reachable by real cube moves. The number of misplaced stickers is unchanged, and a rotation followed by its inverse still restores the cube, so only a direct comparison or printout of the intermediate state reveals it.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -147,9 +147,9 @@\n             + - - - +\n   */\n   color g = top[face];\n-  color w = adjacent_cw(face, g);\n-  color y = adjacent_cw(face, w);\n-  color b = adjacent_cw(face, y);\n+  color w = adjacent_ccw(face, g);\n+  color y = adjacent_ccw(face, w);\n+  color b = adjacent_ccw(face, y);\n   color temp;\n   if(direction == CW)\n   {\n"
+  },
+  {
+   "id": "m10",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "condition",
+   "semantic_change": "The entropy measure now counts the stickers that already match their face colour instead of the stickers that do not, i.e. it reports 48 minus the intended value.",
+   "observable_effect": "A solved cube reports entropy 48 instead of 0, and every scrambled cube reports the complement of its true misplaced-sticker count, inverting any ordering based on this measure.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -260,7 +260,7 @@\n   {\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      if(cube[face][pos] != face)\n+      if(cube[face][pos] == face)\n         count++;\n     } \n   }\n"
+  },
+  {
+   "id": "m100",
+   "function": "heap_grow",
+   "reachable_via": "insert",
+   "fault_class": "alloc_size",
+   "semantic_change": "Growth adds the fixed expansion amount to the capacity instead of multiplying by it, so repeated growth produces a smaller heap than callers expect.",
+   "observable_effect": "After enough insertions to trigger multiple resizes, the heap reaches a much smaller capacity than the original implementation.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -36,14 +36,14 @@\n bool heap_grow(heap_t heap)\n {\n \tassert(heap != NULL);\n-\tvoid **tmp = (void **)malloc(heap->capacity * GROW_FACTOR * sizeof(void *));\n-\tmemset(tmp, 0, heap->capacity * GROW_FACTOR * sizeof(void *));\n+\tvoid **tmp = (void **)malloc((heap->capacity + GROW_FACTOR) * sizeof(void *));\n+\tmemset(tmp, 0, (heap->capacity + GROW_FACTOR) * sizeof(void *));\n \tmemcpy(tmp, heap->head, heap->capacity * sizeof(void *));\n \tif (tmp != NULL)\n \t{\n \t\tfree(heap->head);\n \t\theap->head = tmp;\n-\t\theap->capacity = heap->capacity * GROW_FACTOR;\n+\t\theap->capacity = heap->capacity + GROW_FACTOR;\n \t\tPDEBUG(\"Heap expanded to %d items..\\n\", heap->capacity);\n \t\treturn true;\n \t}\n"
+  },
+  {
+   "id": "m101",
+   "function": "heap_insert",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "The sift-up compares against a grandparent instead of the immediate parent, so some inserted values stop too low and the heap order can remain violated after insertion.",
+   "observable_effect": "After inserting values that should bubble up more than one level, the heap no longer produces the same minimum element as before.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -67,7 +67,7 @@\n \t\t}\n \t}\n \theap->head[son] = (void *)element;\n-\tparent = (son - 1) / 2;\n+\tparent = (son - 1) / 4;\n \twhile(parent >= 0 && heap->is_smaller(heap->head[son], heap->head[parent]))\n \t{\n \t\tSWAP_ARRAY_ELEMENTS(heap->head, parent, son);\n"
+  },
+  {
+   "id": "m102",
+   "function": "heap_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "After sifting, the heap records the element's final position as the last occupied slot instead of advancing the used length by one, so later operations treat the heap as shorter than it really is.",
+   "observable_effect": "Subsequent insertions and deletions start overwriting or skipping elements because the heap size no longer tracks the number of stored values.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -74,7 +74,7 @@\n \t\tson = parent;\n \t\tparent = (son - 1) / 2;\n \t}\n-\theap->last += 1;\n+\theap->last = son;\n \tPDEBUG(\"An element is inserted in heap at position %d. Heap size is %d\\n\", son, heap->last + 1);\n \treturn true;\n }\n"
+  },
+  {
+   "id": "m104",
+   "function": "adjacent_left",
+   "reachable_via": "adjacent_left",
+   "fault_class": "boundary",
+   "semantic_change": "Stepping left from the rotating face itself no longer follows the face-ring convention; it jumps to the opposite face instead of the neighbour that would be reached by a normal left turn.",
+   "observable_effect": "A direct call to adjacent_left with the same value for both arguments returns the rear face rather than the expected adjacent face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -7,6 +7,10 @@\n static color adjacent_left(color rotating_face, color around)\n {\n   color l_around = CYCLE_L(around);\n+  if(around == rotating_face)\n+  {\n+    return REAR(rotating_face);\n+  }\n   if(l_around == REAR(rotating_face) || l_around == rotating_face)\n   {\n     return CYCLE_L(l_around);\n"
+  },
+  {
+   "id": "m105",
+   "function": "adjacent_right",
+   "reachable_via": "adjacent_right",
+   "fault_class": "boundary",
+   "semantic_change": "Stepping right from the rotating face itself now treats the face as its own neighbour instead of moving to the surrounding ring.",
+   "observable_effect": "A direct call to adjacent_right with identical face arguments returns the same face value instead of the next face in the cycle.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -17,6 +17,10 @@\n static color adjacent_right(color rotating_face, color around)\n {\n   color r_around = CYCLE_R(around);\n+  if(around == rotating_face)\n+  {\n+    return rotating_face;\n+  }\n   if(r_around == REAR(rotating_face) || r_around == rotating_face)\n   {\n     return CYCLE_R(r_around);\n"
+  },
+  {
+   "id": "m106",
+   "function": "adjacent_cw",
+   "reachable_via": "adjacent_cw",
+   "fault_class": "condition",
+   "semantic_change": "When the surrounding face equals the rotating face, clockwise adjacency is taken from the left-hand helper instead of the right-hand helper.",
+   "observable_effect": "A direct call with identical face and surrounding-face values produces the wrong neighbouring face for clockwise adjacency.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -27,6 +27,10 @@\n static color adjacent_cw(color rotating_face, color around)\n {\n   assert(around != REAR(rotating_face));\n+  if(around == rotating_face)\n+  {\n+    return adjacent_left(rotating_face, around);\n+  }\n   if(IS_ODD(rotating_face))\n   {\n     return adjacent_right(rotating_face, around);\n"
+  },
+  {
+   "id": "m107",
+   "function": "adjacent_ccw",
+   "reachable_via": "adjacent_ccw",
+   "fault_class": "condition",
+   "semantic_change": "When the surrounding face equals the rotating face, counterclockwise adjacency is taken from the right-hand helper instead of the left-hand helper.",
+   "observable_effect": "A direct call with identical face and surrounding-face values produces the wrong neighbouring face for counterclockwise adjacency.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -37,6 +37,10 @@\n static color adjacent_ccw(color rotating_face, color around)\n {\n   assert(around != REAR(rotating_face));\n+  if(around == rotating_face)\n+  {\n+    return adjacent_right(rotating_face, around);\n+  }\n   if(IS_ODD(rotating_face))\n   {\n     return adjacent_left(rotating_face, around);\n"
+  },
+  {
+   "id": "m108",
+   "function": "hash_init",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The table remembers a maximum bucket index that is two smaller than the one requested, so the highest two hash values are treated as out of range.",
+   "observable_effect": "Lookups, inserts, and deletes that hash into the last one or two legal buckets are rejected even though the caller asked for a table large enough to hold them.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -11,7 +11,7 @@\n   hash->buckets = (bucket_t *)malloc(sizeof(bucket_t) * (max_key + 1));\n   memset(hash->buckets, 0, sizeof(bucket_t) * (max_key + 1));\n   hash->hash_function = hash_function;\n-  hash->max_key = max_key;\n+  hash->max_key = (max_key > 1 ? max_key - 2 : 0);\n   return hash;\n }\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "Elements whose hash is zero are stored in bucket 1 instead of bucket 0 when the table has more than one bucket.",
+   "observable_effect": "A caller inserting a zero-hash element later finds it in the wrong bucket class, so the zero bucket remains empty and the one bucket is polluted instead.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -36,6 +36,10 @@\n {\n   assert(hash != NULL);\n   unsigned int ix = hash->hash_function(element);\n+  if(ix == 0 && hash->max_key > 0)\n+  {\n+    ix = 1;\n+  }\n   assert(ix <= hash->max_key);\n   bucket_element_t new_elem, parent;\n   if(hash->buckets[ix] == NULL)\n"
+  },
+  {
+   "id": "m11",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "Insertion into the hash table no longer chains colliding elements. When the bucket selected by the hash function already holds an entry, the existing entry is reused and its stored element is overwritten with the newly inserted one, as if the bucket index were a unique key and a colliding insert were an update of that key. Each bucket therefore holds at most one element for the lifetime of the table: whenever two distinct elements hash to the same bucket, only the most recently inserted one remains stored. Elements that hash to different buckets are unaffected.",
+   "observable_effect": "Insert element A, then insert a different element B that hashes to the same bucket: a membership query for A now reports 'not present' (and a delete of A reports failure), while before both A and B were present. With a hash function that maps many distinct values to the same bucket (as the cube hash does), the table silently loses every element but the last one inserted per bucket.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -50,8 +50,7 @@\n     {\n       parent = parent->next;\n     }\n-    parent->next = (bucket_element_t)malloc(sizeof(struct bucket_element_struct));\n-    new_elem = parent->next;\n+    new_elem = parent;\n   }\n   new_elem->element = (void *)element;\n   new_elem->next = NULL;\n"
+  },
+  {
+   "id": "m110",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "control_flow",
+   "semantic_change": "Membership checks now advance through a collision chain two nodes at a time, so every other stored element is skipped.",
+   "observable_effect": "A value that sits in an skipped position within a bucket chain is reported absent even though it is present and hash-colliding elements before and after it are visible.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -73,7 +73,14 @@\n     {\n       return true;\n     }\n-    curr = curr->next;\n+    if(curr->next == NULL)\n+    {\n+      curr = NULL;\n+    }\n+    else\n+    {\n+      curr = curr->next->next;\n+    }\n   }\n   return false;\n }\n"
+  },
+  {
+   "id": "m111",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "control_flow",
+   "semantic_change": "Deletion now walks a collision chain two nodes at a time, so elements in the skipped positions cannot be removed.",
+   "observable_effect": "Deleting a colliding element that sits in an even-positioned link of the chain fails even though the same table can still delete the neighbouring entries.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -118,7 +118,7 @@\n       PDEBUG(\"Element deleted from hash(%x) at index %d\\n\", (unsigned int)hash, ix);\n       return true;\n     }\n-    curr = curr->next;\n+    curr = curr->next->next;\n   }\n   PDEBUG(\"Failed to delete element from hash(%x) at index %d. Reason: Element not found.\\n\", (unsigned int)hash, ix);\n   return false;\n"
+  },
+  {
+   "id": "m116",
+   "function": "heap_find_min",
+   "reachable_via": "find_min",
+   "fault_class": "boundary",
+   "semantic_change": "A heap with exactly one stored element is treated as if it had no minimum at all.",
+   "observable_effect": "Calling find_min on a singleton heap returns null instead of the only inserted value.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -118,5 +118,9 @@\n void *heap_find_min(const heap_t heap)\n {\n \tassert(heap->head != NULL);\n+\tif(heap->last == 0)\n+\t{\n+\t\treturn NULL;\n+\t}\n \treturn heap->head[0];\n }\n"
+  },
+  {
+   "id": "m117",
+   "function": "heap_is_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "Emptiness is now inferred from the storage capacity instead of from whether any elements are actually present.",
+   "observable_effect": "A freshly created heap with a positive initial size reports non-empty even before any insertions, while a zero-capacity heap reports empty regardless of content.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -112,7 +112,7 @@\n bool heap_is_empty(const heap_t heap)\n {\n \tassert(heap != NULL);\n-\treturn (heap->last == -1);\n+\treturn (heap->capacity == 0);\n }\n \n void *heap_find_min(const heap_t heap)\n"
+  },
+  {
+   "id": "m118",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "condition",
+   "semantic_change": "A sticker pair contributes to the hash only when both stickers are wrong, instead of when either sticker is wrong.",
+   "observable_effect": "A cube with exactly one wrong sticker in a pair now hashes the same as a solved pair, so partially scrambled cubes can collide with solved-looking positions.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -88,7 +88,7 @@\n   {\n     for(int pos = 0; pos < 4; pos++)\n     {\n-      if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n+      if(cube[face][2 * pos] != face && cube[face][2 * pos + 1] != face)\n       {\n         hash++;\n       }\n"
+  },
+  {
+   "id": "m119",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equality is decided from a single sticker per face instead of from the full 8-sticker face state.",
+   "observable_effect": "Two cubes with the same face centers but different edge stickers compare equal, while a difference away from the chosen sticker is ignored.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -242,12 +242,9 @@\n {\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 8; pos++)\n-    {\n-      if(cube1[face][pos] != cube2[face][pos])\n-      {\n-        return false;\n-      }\n+    if(cube1[face][4] != cube2[face][4])\n+    {\n+      return false;\n     }\n   }\n   return true;\n"
+  },
+  {
+   "id": "m12",
+   "function": "adjacent_cw",
+   "reachable_via": "adjacent_cw",
+   "fault_class": "condition",
+   "semantic_change": "When stepping clockwise (or counter-clockwise) around the ring of four faces that surround a rotating face, the handedness of the step is decided from the parity (odd/even ordinal) of the *surrounding* face rather than from the parity of the *rotating* face. Whenever the rotating face and the given surrounding face have the same parity the answer is unchanged, but whenever their parities differ the step goes the opposite way round the ring, returning the face on the other side of the given one. The same inversion of which face supplies the parity is applied in both the clockwise and the counter-clockwise helper, so for those inputs clockwise returns what counter-clockwise should return and vice versa.",
+   "observable_effect": "Queries for the clockwise / counter-clockwise neighbour of a face around a rotating face return the wrong neighbour for every (rotating face, surrounding face) pair whose two ordinals have different parity \u2014 e.g. the neighbour two steps round the ring comes back instead of the correct one. Face rotations built on these helpers then move the ring of edge stickers in the wrong direction for those faces, so rotating such a face and rotating it back no longer restores the cube in the expected way and the resulting sticker layout differs from the reference.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -27,7 +27,7 @@\n static color adjacent_cw(color rotating_face, color around)\n {\n   assert(around != REAR(rotating_face));\n-  if(IS_ODD(rotating_face))\n+  if(IS_ODD(around))\n   {\n     return adjacent_right(rotating_face, around);\n   }\n@@ -37,7 +37,7 @@\n static color adjacent_ccw(color rotating_face, color around)\n {\n   assert(around != REAR(rotating_face));\n-  if(IS_ODD(rotating_face))\n+  if(IS_ODD(around))\n   {\n     return adjacent_left(rotating_face, around);\n   }\n"
+  },
+  {
+   "id": "m120",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "boundary",
+   "semantic_change": "The entropy score ignores the two middle-row sticker positions on every face and only counts mistakes elsewhere.",
+   "observable_effect": "Scrambling only the middle-row edge stickers leaves the reported entropy unchanged even though the cube is no longer solved.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -260,6 +260,10 @@\n   {\n     for(int pos = 0; pos < 8; pos++)\n     {\n+      if(pos == 3 || pos == 7)\n+      {\n+        continue;\n+      }\n       if(cube[face][pos] != face)\n         count++;\n     } \n"
+  },
+  {
+   "id": "m121",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created cube is mostly solved, but the two middle-row edge stickers on every face are initialised to the next colour in the cycle instead of the face's own colour.",
+   "observable_effect": "The returned cube is no longer fully solved: its entropy is non-zero and its hash and equality results differ from those of a true initial cube.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -52,7 +52,14 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = face;\n+      if(pos == 3 || pos == 7)\n+      {\n+        cube[face][pos] = CYCLE_R(face);\n+      }\n+      else\n+      {\n+        cube[face][pos] = face;\n+      }\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m122",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "spec_misread",
+   "semantic_change": "The caller-supplied face data is copied for every sticker except the two middle-row edge positions, which are overwritten with the face colour.",
+   "observable_effect": "A cube built from specific data can no longer reproduce the caller's exact layout, because the two middle-row slots on every face are forced to the solved colour.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -66,7 +66,14 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = data[face][pos];\n+      if(pos == 3 || pos == 7)\n+      {\n+        cube[face][pos] = face;\n+      }\n+      else\n+      {\n+        cube[face][pos] = data[face][pos];\n+      }\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m123",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "Each face is rendered as a 90-degree clockwise rotation of the stored sticker layout instead of in the documented orientation.",
+   "observable_effect": "The textual cube net printed to stdout no longer matches the actual sticker positions, even though the underlying cube data is unchanged.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -224,15 +224,15 @@\n   for(color face = RED; face <= WHITE; face++)\n   {\n     printf(\"%c %c %c\\n%c %c %c\\n%c %c %c\\n\",\n+        color_code[cube[face][6]],\n+        color_code[cube[face][7]],\n         color_code[cube[face][0]],\n+        color_code[cube[face][5]],\n+        color_code[face],\n         color_code[cube[face][1]],\n-        color_code[cube[face][2]],\n-        color_code[cube[face][7]],\n-        color_code[face],\n+        color_code[cube[face][4]],\n         color_code[cube[face][3]],\n-        color_code[cube[face][6]],\n-        color_code[cube[face][5]],\n-        color_code[cube[face][4]]\n+        color_code[cube[face][2]]\n     );\n     printf(\"-----\\n\");\n   }\n"
+  },
+  {
+   "id": "m124",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "The face stickers on the rotated face are turned into a half-turn instead of a quarter-turn for the clockwise case, while the surrounding ring still moves as a quarter-turn.",
+   "observable_effect": "After a clockwise turn, the target face's own stickers end up opposite their correct positions, so the cube net and hash no longer match a proper quarter-turn.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -177,15 +177,17 @@\n     \n     // Rotating R's face CW\n     temp = cube[face][0];\n-    cube[face][0] = cube[face][6];\n-    cube[face][6] = cube[face][4];\n-    cube[face][4] = cube[face][2];\n-    cube[face][2] = temp;\n+    cube[face][0] = cube[face][4];\n+    cube[face][4] = temp;\n+    temp = cube[face][2];\n+    cube[face][2] = cube[face][6];\n+    cube[face][6] = temp;\n     temp = cube[face][1];\n-    cube[face][1] = cube[face][7];\n-    cube[face][7] = cube[face][5];\n-    cube[face][5] = cube[face][3];\n-    cube[face][3] = temp;\n+    cube[face][1] = cube[face][5];\n+    cube[face][5] = temp;\n+    temp = cube[face][3];\n+    cube[face][3] = cube[face][7];\n+    cube[face][7] = temp;\n   }\n   else// if(dir == CCW)\n   {\n"
+  },
+  {
+   "id": "m125",
+   "function": "new_cube_rotate_face",
+   "reachable_via": "new_cube_rotate_face",
+   "fault_class": "spec_misread",
+   "semantic_change": "The helper rotates the face opposite the one requested, leaving the requested face untouched and changing the wrong side of the cube.",
+   "observable_effect": "A caller asking for a quarter-turn of one face receives a cube that has been turned on the opposite face instead.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -124,7 +124,7 @@\n cube_t new_cube_rotate_face(const cube_t cube, color face, rotation direction)\n {\n   cube_t new_cube = cube_clone(cube);\n-  rotate_face(new_cube, face, direction);\n+  rotate_face(new_cube, REAR(face), direction);\n   return new_cube;\n }\n \n"
+  },
+  {
+   "id": "m126",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "boundary",
+   "semantic_change": "The fingerprint skips the final face entirely, so changes on that face do not affect the hash at all.",
+   "observable_effect": "Two cubes that differ only on the white face now produce the same hash value even though they are not equal.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -84,7 +84,7 @@\n unsigned int cube_hash(const cube_t cube)\n {\n   unsigned int hash = 0;\n-  for(color face = RED; face <= WHITE; face++)\n+  for(color face = RED; face < WHITE; face++)\n   {\n     for(int pos = 0; pos < 4; pos++)\n     {\n"
+  },
+  {
+   "id": "m128",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "memory_bound",
+   "semantic_change": "The cube constructor now treats each face as having only seven meaningful sticker slots. It clears the face storage first, then writes the face colour into slots 0 through 6, leaving the final slot at the default zero/RED value instead of the requested face colour.",
+   "observable_effect": "A freshly constructed cube is no longer fully solved: the last sticker on each non-RED face is wrong. Any caller that prints the cube, hashes it, or compares it against a solved cube can see the mismatch.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -50,7 +50,8 @@\n   for(color face = RED; face <= WHITE; face++)\n   {\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n-    for(int pos = 0; pos < 8; pos++)\n+    memset(cube[face], 0, sizeof(color) * 8);\n+    for(int pos = 0; pos < 7; pos++)\n     {\n       cube[face][pos] = face;\n     }\n"
+  },
+  {
+   "id": "m129",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "memory_bound",
+   "semantic_change": "The specific-cube constructor now copies only the first seven stickers from each input face. The final sticker slot on every face is discarded and left at the zero/RED default instead of preserving the caller's eighth sticker.",
+   "observable_effect": "Supplying a face whose last sticker differs from the first seven no longer round-trips through construction: reading the cube back through comparison, hashing, or printing shows the last position on each face changed to RED.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -64,7 +64,8 @@\n   for(color face = RED; face <= WHITE; face++)\n   {\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n-    for(int pos = 0; pos < 8; pos++)\n+    memset(cube[face], 0, sizeof(color) * 8);\n+    for(int pos = 0; pos < 7; pos++)\n     {\n       cube[face][pos] = data[face][pos];\n     }\n"
+  },
+  {
+   "id": "m13",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equality of two cubes is decided by comparing their hash summaries instead of comparing the two cubes sticker by sticker. The hash is a lossy fingerprint \u2014 it records only one bit per pair of sticker positions, namely whether that pair matches its face colour \u2014 so two cubes whose stickers are misplaced in the same positions but with different colours now compare as equal. Cubes that genuinely are identical still compare equal, so the fault only shows up as false 'equal' answers, never as false 'different' answers.",
+   "observable_effect": "Two clearly different cube states are reported as equal whenever their pattern of out-of-place sticker positions coincides. For example, take a solved cube, turn one face clockwise to get cube A and turn the same face counter-clockwise to get cube B: A and B have differently coloured stickers but the same set of displaced positions, so the equality check now answers 'equal' where it previously answered 'not equal'. Anything layered on this check (deduplicating visited states, recognising the goal state) will accept a wrong cube as the right one.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -240,17 +240,7 @@\n \n bool cube_compare_equal(const cube_t cube1, const cube_t cube2)\n {\n-  for(color face = RED; face <= WHITE; face++)\n-  {\n-    for(int pos = 0; pos < 8; pos++)\n-    {\n-      if(cube1[face][pos] != cube2[face][pos])\n-      {\n-        return false;\n-      }\n-    }\n-  }\n-  return true;\n+  return cube_hash(cube1) == cube_hash(cube2);\n }\n \n int find_entropy(const cube_t cube)\n"
+  },
+  {
+   "id": "m130",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fingerprint now records at most one bit per face: a face contributes a single increment if any sticker on that face is wrong, instead of contributing one bit per sticker pair. Multiple defects on the same face are collapsed into the same hash contribution.",
+   "observable_effect": "Two cubes that differ only in how many or which stickers are wrong on the same face can now produce the same hash, even though the original code distinguished those patterns much more finely.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -86,14 +86,11 @@\n   unsigned int hash = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 4; pos++)\n-    {\n-      if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n-      {\n-        hash++;\n-      }\n-      hash = hash << 1;\n-    }\n+    if(cube[face][0] != face || cube[face][1] != face || cube[face][2] != face || cube[face][3] != face || cube[face][4] != face || cube[face][5] != face || cube[face][6] != face || cube[face][7] != face)\n+    {\n+      hash++;\n+    }\n+    hash = hash << 1;\n   }\n   return hash;\n }\n"
+  },
+  {
+   "id": "m14",
+   "function": "hash_init",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor now records one less than the requested maximum bucket index. Values whose hash lands in the highest bucket are treated as out of range even though the backing array still has room for them.",
+   "observable_effect": "Creating a table and then inserting or looking up an element whose hash is exactly the original maximum now fails the range check instead of succeeding.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -11,7 +11,7 @@\n   hash->buckets = (bucket_t *)malloc(sizeof(bucket_t) * (max_key + 1));\n   memset(hash->buckets, 0, sizeof(bucket_t) * (max_key + 1));\n   hash->hash_function = hash_function;\n-  hash->max_key = max_key;\n+  hash->max_key = (max_key == 0 ? 0 : max_key - 1);\n   return hash;\n }\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "condition",
+   "semantic_change": "The collision path now refuses to store a second element in an occupied bucket. The existing chain is left unchanged, but the insert reports failure instead of appending the new element.",
+   "observable_effect": "Inserting two different values that hash to the same bucket now makes the second insert return false, and later lookup of that second value fails because it was never stored.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -50,8 +50,7 @@\n     {\n       parent = parent->next;\n     }\n-    parent->next = (bucket_element_t)malloc(sizeof(struct bucket_element_struct));\n-    new_elem = parent->next;\n+    return false;\n   }\n   new_elem->element = (void *)element;\n   new_elem->next = NULL;\n"
+  },
+  {
+   "id": "m16",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "condition",
+   "semantic_change": "Membership testing now examines only the first node in the selected bucket. Any matching element that sits later in a collision chain is ignored.",
+   "observable_effect": "After inserting colliding elements, searching for one that is not at the head of the bucket now returns false even though the element is present.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -67,13 +67,9 @@\n   PDEBUG(\"Checking hash_element_exists at index %d\\n\", ix);\n   if((unsigned int)curr == 0x3)\n     printf(\"Target acquired\\n\");\n-  while(curr != NULL)\n+  if(curr != NULL && compare_equal(curr->element, element))\n   {\n-    if(compare_equal(curr->element, element))\n-    {\n-      return true;\n-    }\n-    curr = curr->next;\n+    return true;\n   }\n   return false;\n }\n"
+  },
+  {
+   "id": "m18",
+   "function": "heap_init",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly constructed heap now starts with its last-used index at zero instead of the empty sentinel. The container therefore behaves as if it already contains one element.",
+   "observable_effect": "A new heap is reported as non-empty, and the first insertion or minimum lookup is offset from the expected empty state.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -23,7 +23,7 @@\n \theap->head = (void **)malloc(init_size * sizeof(void *));\n \tmemset(heap->head, 0, init_size * sizeof(void *));\n \theap->capacity = init_size;\n-\theap->last = -1;\n+\theap->last = 0;\n \theap->is_smaller = is_smaller;\n \treturn heap;\n }\n"
+  },
+  {
+   "id": "m19",
+   "function": "heap_insert",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "Insertion now uses the current last occupied slot as the destination instead of the next free slot. After the heap already contains data, a new value overwrites the tail element rather than extending the array.",
+   "observable_effect": "After inserting more than one item, the previous last element disappears from later delete-min or find-min results because the new value was written over it.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -58,7 +58,11 @@\n {\n \tassert(heap != NULL);\n \tint parent;\n-\tint son = heap->last + 1;\n+\tint son = heap->last;\n+\tif(son < 0)\n+\t{\n+\t\tson = 0;\n+\t}\n \tif(heap->capacity <= son)\n \t{\n \t\tif(!heap_grow(heap))\n"
+  },
+  {
+   "id": "m20",
+   "function": "heap_delete_min",
+   "reachable_via": "delete_min",
+   "fault_class": "spec_misread",
+   "semantic_change": "During sift-down, the larger child is chosen as the swap target when both children exist. The heap order is restored in the wrong direction after removing the minimum.",
+   "observable_effect": "Repeated delete-min calls no longer return elements in ascending order once the root has two children to choose from.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -94,7 +94,7 @@\n \t\tson2 = 2 * parent + 2;\n \t\tif(son1 <= heap->last)\n \t\t\tif(son2 <= heap->last)\n-\t\t\t\tson = (heap->is_smaller(heap->head[son1],heap->head[son2])?son1:son2);\n+\t\t\t\tson = (heap->is_smaller(heap->head[son1],heap->head[son2])?son2:son1);\n \t\t\telse\n \t\t\t\tson = son1;\n \t\telse\n"
+  },
+  {
+   "id": "m21",
+   "function": "heap_is_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The emptiness test now treats a heap with exactly one stored element as empty.",
+   "observable_effect": "After one successful insert, calling is_empty still reports true even though a minimum element is present.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -112,7 +112,7 @@\n bool heap_is_empty(const heap_t heap)\n {\n \tassert(heap != NULL);\n-\treturn (heap->last == -1);\n+\treturn (heap->last <= 0);\n }\n \n void *heap_find_min(const heap_t heap)\n"
+  },
+  {
+   "id": "m22",
+   "function": "heap_find_min",
+   "reachable_via": "find_min",
+   "fault_class": "return_value",
+   "semantic_change": "Finding the minimum now returns the most recently occupied slot instead of the root of the heap.",
+   "observable_effect": "In a heap with more than one element, find_min yields the newest inserted element rather than the smallest one.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -118,5 +118,5 @@\n void *heap_find_min(const heap_t heap)\n {\n \tassert(heap->head != NULL);\n-\treturn heap->head[0];\n+\treturn heap->head[heap->last];\n }\n"
+  },
+  {
+   "id": "m23",
+   "function": "adjacent_left",
+   "reachable_via": "adjacent_left",
+   "fault_class": "spec_misread",
+   "semantic_change": "The left-adjacent face is computed by walking the surrounding cycle in the opposite direction. Every left lookup now returns the right-side neighbour instead.",
+   "observable_effect": "Calling adjacent_left on any valid face/around pair returns the wrong neighbouring colour for the cube orientation.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -6,12 +6,12 @@\n \n static color adjacent_left(color rotating_face, color around)\n {\n-  color l_around = CYCLE_L(around);\n-  if(l_around == REAR(rotating_face) || l_around == rotating_face)\n-  {\n-    return CYCLE_L(l_around);\n-  }\n-  return l_around;\n+  color r_around = CYCLE_R(around);\n+  if(r_around == REAR(rotating_face) || r_around == rotating_face)\n+  {\n+    return CYCLE_R(r_around);\n+  }\n+  return r_around;\n }\n \n static color adjacent_right(color rotating_face, color around)\n"
+  },
+  {
+   "id": "m24",
+   "function": "adjacent_right",
+   "reachable_via": "adjacent_right",
+   "fault_class": "spec_misread",
+   "semantic_change": "The right-adjacent face is computed by walking the surrounding cycle in the opposite direction. Every right lookup now returns the left-side neighbour instead.",
+   "observable_effect": "Calling adjacent_right on a valid pair returns the mirror-image neighbour rather than the true right-hand face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -16,12 +16,12 @@\n \n static color adjacent_right(color rotating_face, color around)\n {\n-  color r_around = CYCLE_R(around);\n-  if(r_around == REAR(rotating_face) || r_around == rotating_face)\n-  {\n-    return CYCLE_R(r_around);\n-  }\n-  return r_around;\n+  color l_around = CYCLE_L(around);\n+  if(l_around == REAR(rotating_face) || l_around == rotating_face)\n+  {\n+    return CYCLE_L(l_around);\n+  }\n+  return l_around;\n }\n \n static color adjacent_cw(color rotating_face, color around)\n"
+  },
+  {
+   "id": "m25",
+   "function": "adjacent_cw",
+   "reachable_via": "adjacent_cw",
+   "fault_class": "condition",
+   "semantic_change": "Clockwise adjacency no longer depends on the rotating face's parity. It always uses the same handed walk, so half of the face/orientation combinations now return the wrong neighbour.",
+   "observable_effect": "For faces where the correct clockwise neighbour is the left-hand one, adjacent_cw now returns the opposite colour.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -27,11 +27,7 @@\n static color adjacent_cw(color rotating_face, color around)\n {\n   assert(around != REAR(rotating_face));\n-  if(IS_ODD(rotating_face))\n-  {\n-    return adjacent_right(rotating_face, around);\n-  }\n-  return adjacent_left(rotating_face, around);\n+  return adjacent_right(rotating_face, around);\n }\n \n static color adjacent_ccw(color rotating_face, color around)\n"
+  },
+  {
+   "id": "m26",
+   "function": "adjacent_ccw",
+   "reachable_via": "adjacent_ccw",
+   "fault_class": "condition",
+   "semantic_change": "Counterclockwise adjacency no longer depends on the rotating face's parity. It always uses the same handed walk, so half of the combinations now return the wrong neighbour.",
+   "observable_effect": "For faces where the correct counterclockwise neighbour is the right-hand one, adjacent_ccw now returns the opposite colour.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -37,11 +37,7 @@\n static color adjacent_ccw(color rotating_face, color around)\n {\n   assert(around != REAR(rotating_face));\n-  if(IS_ODD(rotating_face))\n-  {\n-    return adjacent_left(rotating_face, around);\n-  }\n-  return adjacent_right(rotating_face, around);\n+  return adjacent_left(rotating_face, around);\n }\n \n cube_t populate_initial()\n"
+  },
+  {
+   "id": "m27",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "state_update",
+   "semantic_change": "Initial cube population now assigns the first sticker on every face to the next colour in the cycle instead of the face's own colour.",
+   "observable_effect": "A freshly created cube is no longer solved: each face contains one sticker of the wrong colour, which changes hash, entropy, and equality results.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -52,7 +52,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = face;\n+      cube[face][pos] = (pos == 0 ? CYCLE_R(face) : face);\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m28",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor now reads each face from the next face's row in the input table. The face index is shifted even though the source data is otherwise valid.",
+   "observable_effect": "Supplying a fully specified cube no longer yields the same arrangement back; every face receives the stickers intended for a different face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -66,7 +66,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = data[face][pos];\n+      cube[face][pos] = data[CYCLE_R(face)][pos];\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m29",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The cube fingerprint now treats each sticker as its own bit input instead of grouping stickers into pairs. Changes in any sticker position influence the hash differently than before.",
+   "observable_effect": "Two cubes that previously collided under the pair-based hash can now produce different hashes, and vice versa for some single-sticker changes.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -86,9 +86,9 @@\n   unsigned int hash = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 4; pos++)\n-    {\n-      if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n+    for(int pos = 0; pos < 8; pos++)\n+    {\n+      if(cube[face][pos] != face)\n       {\n         hash++;\n       }\n"
+  },
+  {
+   "id": "m30",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "boundary",
+   "semantic_change": "Cube equality now checks only the first four sticker positions on each face. Differences in the remaining four positions are ignored.",
+   "observable_effect": "Two cubes that differ only in the later sticker positions are reported equal even though their visible state is not the same.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -242,7 +242,7 @@\n {\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 8; pos++)\n+    for(int pos = 0; pos < 4; pos++)\n     {\n       if(cube1[face][pos] != cube2[face][pos])\n       {\n"
+  },
+  {
+   "id": "m31",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "boundary",
+   "semantic_change": "Entropy now counts only the first half of each face's stickers. Miscoloured stickers in the remaining positions do not contribute to the score.",
+   "observable_effect": "A scrambled cube can report a lower entropy than before if its misplaced stickers are concentrated in the skipped positions.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -258,7 +258,7 @@\n   int count = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 8; pos++)\n+    for(int pos = 0; pos < 4; pos++)\n     {\n       if(cube[face][pos] != face)\n         count++;\n"
+  },
+  {
+   "id": "m32",
+   "function": "new_cube_rotate_face",
+   "reachable_via": "new_cube_rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "The helper now rotates the caller's original cube in place and returns the same object, rather than cloning first and leaving the input untouched.",
+   "observable_effect": "After calling new_cube_rotate_face, the original cube has changed as well as the returned one, so a caller that expects a fresh rotated copy sees its input mutated unexpectedly.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -123,9 +123,8 @@\n \n cube_t new_cube_rotate_face(const cube_t cube, color face, rotation direction)\n {\n-  cube_t new_cube = cube_clone(cube);\n-  rotate_face(new_cube, face, direction);\n-  return new_cube;\n+  rotate_face((cube_t)cube, face, direction);\n+  return (cube_t)cube;\n }\n \n void rotate_face(cube_t cube, color face, rotation direction)\n"
+  },
+  {
+   "id": "m33",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "A clockwise face turn now rotates the face stickers in the counterclockwise direction even though the surrounding ring still moves for a clockwise turn.",
+   "observable_effect": "After a clockwise rotation, the face center ring is oriented incorrectly and the cube state differs from a true quarter-turn.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -177,10 +177,10 @@\n     \n     // Rotating R's face CW\n     temp = cube[face][0];\n-    cube[face][0] = cube[face][6];\n-    cube[face][6] = cube[face][4];\n-    cube[face][4] = cube[face][2];\n-    cube[face][2] = temp;\n+    cube[face][0] = cube[face][2];\n+    cube[face][2] = cube[face][4];\n+    cube[face][4] = cube[face][6];\n+    cube[face][6] = temp;\n     temp = cube[face][1];\n     cube[face][1] = cube[face][7];\n     cube[face][7] = cube[face][5];\n"
+  },
+  {
+   "id": "m34",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "The textual renderer now prints the top and bottom rows swapped. The face layout shown to the caller no longer matches the internal sticker arrangement.",
+   "observable_effect": "Printing a scrambled cube produces a different face diagram even though the cube data itself was unchanged.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -224,15 +224,15 @@\n   for(color face = RED; face <= WHITE; face++)\n   {\n     printf(\"%c %c %c\\n%c %c %c\\n%c %c %c\\n\",\n-        color_code[cube[face][0]],\n-        color_code[cube[face][1]],\n-        color_code[cube[face][2]],\n+        color_code[cube[face][6]],\n+        color_code[cube[face][5]],\n+        color_code[cube[face][4]],\n         color_code[cube[face][7]],\n         color_code[face],\n         color_code[cube[face][3]],\n-        color_code[cube[face][6]],\n-        color_code[cube[face][5]],\n-        color_code[cube[face][4]]\n+        color_code[cube[face][0]],\n+        color_code[cube[face][1]],\n+        color_code[cube[face][2]]\n     );\n     printf(\"-----\\n\");\n   }\n"
+  },
+  {
+   "id": "m35",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "condition",
+   "semantic_change": "Membership testing now inspects only the final node in a collision chain. A matching element stored earlier in the bucket is missed.",
+   "observable_effect": "If the queried value is not the most recently inserted colliding element, element_exists returns false even though the value is present.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -67,13 +67,13 @@\n   PDEBUG(\"Checking hash_element_exists at index %d\\n\", ix);\n   if((unsigned int)curr == 0x3)\n     printf(\"Target acquired\\n\");\n-  while(curr != NULL)\n+  while(curr != NULL && curr->next != NULL)\n   {\n-    if(compare_equal(curr->element, element))\n-    {\n-      return true;\n-    }\n     curr = curr->next;\n+  }\n+  if(curr != NULL && compare_equal(curr->element, element))\n+  {\n+    return true;\n   }\n   return false;\n }\n"
+  },
+  {
+   "id": "m36",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting the head of a collision chain now discards the rest of the chain as well. The bucket link is not repaired to point at the remaining elements.",
+   "observable_effect": "After deleting the first of several colliding values, later values in the same bucket become unreachable to lookups and further deletions.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -95,7 +95,7 @@\n       }\n       else\n       {\n-        hash->buckets[ix] = curr->next;\n+        hash->buckets[ix] = NULL;\n       }\n       free(curr);\n       PDEBUG(\"Element deleted from hash(%x) at index %d (first element of bucket)\\n\", (unsigned int)hash, ix);\n"
+  },
+  {
+   "id": "m37",
+   "function": "heap_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "Insertion now performs at most one upward swap. Values that should bubble up multiple levels stop too early, leaving the heap partially ordered.",
+   "observable_effect": "In a deeper heap, inserting a very small value no longer makes it all the way to the root, so later delete-min calls return elements out of order.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -68,11 +68,9 @@\n \t}\n \theap->head[son] = (void *)element;\n \tparent = (son - 1) / 2;\n-\twhile(parent >= 0 && heap->is_smaller(heap->head[son], heap->head[parent]))\n+\tif(parent >= 0 && heap->is_smaller(heap->head[son], heap->head[parent]))\n \t{\n \t\tSWAP_ARRAY_ELEMENTS(heap->head, parent, son);\n-\t\tson = parent;\n-\t\tparent = (son - 1) / 2;\n \t}\n \theap->last += 1;\n \tPDEBUG(\"An element is inserted in heap at position %d. Heap size is %d\\n\", son, heap->last + 1);\n"
+  },
+  {
+   "id": "m38",
+   "function": "heap_delete_min",
+   "reachable_via": "delete_min",
+   "fault_class": "control_flow",
+   "semantic_change": "Heap deletion now performs only a single downward adjustment after removing the minimum. The sift-down stops after one level even if the moved element still violates the heap order deeper in the tree.",
+   "observable_effect": "After deleting the minimum from a taller heap, the next minimum can be larger than expected because the replacement element was not fully sifted down.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -104,6 +104,7 @@\n \t\t\tSWAP_ARRAY_ELEMENTS(heap->head, parent, son);\n \t\t}\n \t\tparent = son;\n+\t\tbreak;\n \t}while(1);\n \tPDEBUG(\"An element is removed from heap. Heap size is %d\\n\", heap->last + 1);\n \treturn min;\n"
+  },
+  {
+   "id": "m39",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "A counterclockwise face turn now rotates the face stickers in the clockwise direction. The direction argument is therefore misapplied for the face itself.",
+   "observable_effect": "Calling rotate_face with the counterclockwise direction produces the wrong orientation even if the side stickers are otherwise cycled correctly.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -206,10 +206,10 @@\n     \n     // Rotating R's face CCW\n     temp = cube[face][0];\n-    cube[face][0] = cube[face][2];\n-    cube[face][2] = cube[face][4];\n-    cube[face][4] = cube[face][6];\n-    cube[face][6] = temp;\n+    cube[face][0] = cube[face][6];\n+    cube[face][6] = cube[face][4];\n+    cube[face][4] = cube[face][2];\n+    cube[face][2] = temp;\n     \n     temp = cube[face][1];\n     cube[face][1] = cube[face][3];\n"
+  },
+  {
+   "id": "m40",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "condition",
+   "semantic_change": "Equality only fails on mismatches at even sticker positions. Differences in odd positions are ignored completely.",
+   "observable_effect": "Two cubes that differ only on odd-indexed stickers are reported equal.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -244,7 +244,7 @@\n   {\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      if(cube1[face][pos] != cube2[face][pos])\n+      if((pos % 2) == 0 && cube1[face][pos] != cube2[face][pos])\n       {\n         return false;\n       }\n"
+  },
+  {
+   "id": "m41",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hash now incorporates only the odd-position stickers from each face. Changes confined to even positions leave the hash unchanged.",
+   "observable_effect": "Two cubes that differ only at even sticker positions can now produce the same hash value.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -88,7 +88,7 @@\n   {\n     for(int pos = 0; pos < 4; pos++)\n     {\n-      if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n+      if(cube[face][2 * pos + 1] != face)\n       {\n         hash++;\n       }\n"
+  },
+  {
+   "id": "m42",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "edge_case",
+   "semantic_change": "Entropy now counts only miscoloured odd-position stickers. Wrong stickers at even positions are ignored.",
+   "observable_effect": "A scrambled cube can report a lower entropy whenever its incorrect stickers are concentrated at even indices.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -260,7 +260,7 @@\n   {\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      if(cube[face][pos] != face)\n+      if((pos % 2) == 1 && cube[face][pos] != face)\n         count++;\n     } \n   }\n"
+  },
+  {
+   "id": "m43",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "The textual renderer now mirrors each row horizontally. Within every printed row, the left and right sticker positions are swapped.",
+   "observable_effect": "Printing a non-symmetric cube produces a mirrored face diagram instead of the original layout.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -224,15 +224,15 @@\n   for(color face = RED; face <= WHITE; face++)\n   {\n     printf(\"%c %c %c\\n%c %c %c\\n%c %c %c\\n\",\n+        color_code[cube[face][2]],\n+        color_code[cube[face][1]],\n         color_code[cube[face][0]],\n-        color_code[cube[face][1]],\n-        color_code[cube[face][2]],\n+        color_code[cube[face][3]],\n+        color_code[face],\n         color_code[cube[face][7]],\n-        color_code[face],\n-        color_code[cube[face][3]],\n-        color_code[cube[face][6]],\n+        color_code[cube[face][4]],\n         color_code[cube[face][5]],\n-        color_code[cube[face][4]]\n+        color_code[cube[face][6]]\n     );\n     printf(\"-----\\n\");\n   }\n"
+  },
+  {
+   "id": "m44",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "state_update",
+   "semantic_change": "The constructor fills each face with the colour on the opposite side of the cube instead of that face's own colour, so a freshly created cube is no longer solved.",
+   "observable_effect": "A newly created cube prints, hashes, and compares as unsolved before any rotation has been applied.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -52,7 +52,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = face;\n+      cube[face][pos] = REAR(face);\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m45",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "spec_misread",
+   "semantic_change": "The input face layout is copied with each adjacent sticker pair swapped, instead of preserving the caller's order for each face.",
+   "observable_effect": "A cube populated from explicit face data comes back with every edge pair exchanged, so printing or comparing it reveals the wrong arrangement immediately.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -66,7 +66,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = data[face][pos];\n+      cube[face][pos] = data[face][pos ^ 1];\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m46",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "condition",
+   "semantic_change": "The fingerprint only looks at the second sticker in each pair, instead of treating the pair as mismatched whenever either sticker is wrong.",
+   "observable_effect": "Two cubes that differ only in the first sticker of a pair now produce the same hash even though they are not equal.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -88,7 +88,7 @@\n   {\n     for(int pos = 0; pos < 4; pos++)\n     {\n-      if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n+      if(cube[face][2 * pos + 1] != face)\n       {\n         hash++;\n       }\n"
+  },
+  {
+   "id": "m47",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first half of each face contributes to the hash, so miscoloured stickers in the later positions no longer affect the fingerprint.",
+   "observable_effect": "A cube with errors confined to the last two sticker pairs on a face hashes the same as a solved cube.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -86,7 +86,7 @@\n   unsigned int hash = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 4; pos++)\n+    for(int pos = 0; pos < 2; pos++)\n     {\n       if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n       {\n"
+  },
+  {
+   "id": "m48",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "boundary",
+   "semantic_change": "Equality ignores the first sticker on every face and only checks the remaining seven positions.",
+   "observable_effect": "Two cubes that differ only at position 0 on any face are reported equal.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -242,7 +242,7 @@\n {\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 8; pos++)\n+    for(int pos = 1; pos < 8; pos++)\n     {\n       if(cube1[face][pos] != cube2[face][pos])\n       {\n"
+  },
+  {
+   "id": "m49",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "boundary",
+   "semantic_change": "Entropy is computed only from the even-numbered sticker positions on each face, so half of the misplaced stickers are ignored.",
+   "observable_effect": "A cube with mistakes only in odd positions reports a lower entropy than intended, including zero for some unsolved states.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -258,7 +258,7 @@\n   int count = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 8; pos++)\n+    for(int pos = 0; pos < 8; pos += 2)\n     {\n       if(cube[face][pos] != face)\n         count++;\n"
+  },
+  {
+   "id": "m50",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "boundary",
+   "semantic_change": "The entropy count stops before the last two sticker positions on each face, so errors there are invisible to the score.",
+   "observable_effect": "Wrong stickers in positions 6 and 7 no longer contribute to entropy, making some unsolved cubes look closer to solved than they are.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -258,7 +258,7 @@\n   int count = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n-    for(int pos = 0; pos < 8; pos++)\n+    for(int pos = 0; pos < 6; pos++)\n     {\n       if(cube[face][pos] != face)\n         count++;\n"
+  },
+  {
+   "id": "m51",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "The center of each printed face shows the first stored sticker instead of the face's own colour label.",
+   "observable_effect": "A solved cube no longer prints with a matching center colour on each face, even though the internal state has not changed.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -228,7 +228,7 @@\n         color_code[cube[face][1]],\n         color_code[cube[face][2]],\n         color_code[cube[face][7]],\n-        color_code[face],\n+        color_code[cube[face][0]],\n         color_code[cube[face][3]],\n         color_code[cube[face][6]],\n         color_code[cube[face][5]],\n"
+  },
+  {
+   "id": "m52",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "The textual renderer emits faces in reverse colour order instead of the documented face sequence.",
+   "observable_effect": "The serialized cube layout changes even when the underlying stickers are unchanged, so a caller comparing text output sees a different face ordering.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -221,7 +221,7 @@\n \n void print_cube(const cube_t cube)\n {\n-  for(color face = RED; face <= WHITE; face++)\n+  for(color face = WHITE; face >= RED; face--)\n   {\n     printf(\"%c %c %c\\n%c %c %c\\n%c %c %c\\n\",\n         color_code[cube[face][0]],\n"
+  },
+  {
+   "id": "m53",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "A hash value of zero is remapped to the final bucket, so the first bucket is no longer a valid destination for inserted elements.",
+   "observable_effect": "Values whose hash is zero are stored in and retrieved from the wrong chain, making them collide with the last bucket instead of bucket zero.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -36,6 +36,10 @@\n {\n   assert(hash != NULL);\n   unsigned int ix = hash->hash_function(element);\n+  if(ix == 0)\n+  {\n+    ix = hash->max_key;\n+  }\n   assert(ix <= hash->max_key);\n   bucket_element_t new_elem, parent;\n   if(hash->buckets[ix] == NULL)\n"
+  },
+  {
+   "id": "m54",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "An element that hashes to the highest legal bucket is redirected to bucket zero instead of staying in the bucket the hash function chose.",
+   "observable_effect": "Lookups and deletions for values that should land in the final bucket now probe the wrong chain and fail or hit unrelated elements.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -36,6 +36,10 @@\n {\n   assert(hash != NULL);\n   unsigned int ix = hash->hash_function(element);\n+  if(ix == hash->max_key)\n+  {\n+    ix = 0;\n+  }\n   assert(ix <= hash->max_key);\n   bucket_element_t new_elem, parent;\n   if(hash->buckets[ix] == NULL)\n"
+  },
+  {
+   "id": "m55",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "condition",
+   "semantic_change": "Any bucket that contains a chain of length greater than one is treated as if it already contains the queried element.",
+   "observable_effect": "A lookup can report true for an absent element whenever the chosen bucket happens to have multiple colliding entries.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -67,6 +67,10 @@\n   PDEBUG(\"Checking hash_element_exists at index %d\\n\", ix);\n   if((unsigned int)curr == 0x3)\n     printf(\"Target acquired\\n\");\n+  if(curr != NULL && curr->next != NULL)\n+  {\n+    return true;\n+  }\n   while(curr != NULL)\n   {\n     if(compare_equal(curr->element, element))\n"
+  },
+  {
+   "id": "m56",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "boundary",
+   "semantic_change": "Membership testing starts from the second node in the bucket chain and silently skips the head element.",
+   "observable_effect": "An element stored as the first node in a bucket is missed by lookups even though later colliding elements in the same bucket can still be found.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -65,6 +65,10 @@\n   assert(ix <= hash->max_key);\n   bucket_element_t curr = hash->buckets[ix];\n   PDEBUG(\"Checking hash_element_exists at index %d\\n\", ix);\n+  if(curr != NULL)\n+  {\n+    curr = curr->next;\n+  }\n   if((unsigned int)curr == 0x3)\n     printf(\"Target acquired\\n\");\n   while(curr != NULL)\n"
+  },
+  {
+   "id": "m57",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting the head of a bucket with collisions removes the next node instead of the matching head node, leaving the requested element behind.",
+   "observable_effect": "After asking to delete the first element in a chain, the same element is still present while the following element disappears.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -95,7 +95,9 @@\n       }\n       else\n       {\n-        hash->buckets[ix] = curr->next;\n+        bucket_element_t del = curr->next;\n+        curr->next = del->next;\n+        free(del);\n       }\n       free(curr);\n       PDEBUG(\"Element deleted from hash(%x) at index %d (first element of bucket)\\n\", (unsigned int)hash, ix);\n"
+  },
+  {
+   "id": "m58",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "return_value",
+   "semantic_change": "A successful deletion from the middle of a bucket now reports failure to the caller even though the node was removed.",
+   "observable_effect": "The target disappears from the table, but the delete call itself returns false, so callers cannot trust the status result.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -116,7 +116,7 @@\n       PDEBUG(\"Freeing memory of del(0x%x)\\n\", (unsigned int)del);\n       free(del);\n       PDEBUG(\"Element deleted from hash(%x) at index %d\\n\", (unsigned int)hash, ix);\n-      return true;\n+      return false;\n     }\n     curr = curr->next;\n   }\n"
+  },
+  {
+   "id": "m59",
+   "function": "hash_init",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The stored maximum bucket index is set one past the caller's requested limit, so the table accepts one extra index as if it were valid.",
+   "observable_effect": "A hash value equal to the original maximum can now be treated as in-range even though the backing array was not sized for the extra bucket.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -11,7 +11,7 @@\n   hash->buckets = (bucket_t *)malloc(sizeof(bucket_t) * (max_key + 1));\n   memset(hash->buckets, 0, sizeof(bucket_t) * (max_key + 1));\n   hash->hash_function = hash_function;\n-  hash->max_key = max_key;\n+  hash->max_key = max_key + 1;\n   return hash;\n }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "heap_grow",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the heap expands, it copies one element too few from the old backing array, so the previous tail element is lost during growth.",
+   "observable_effect": "After an insertion that triggers growth, the element that had been at the end of the old heap disappears from later finds and deletions.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -38,7 +38,7 @@\n \tassert(heap != NULL);\n \tvoid **tmp = (void **)malloc(heap->capacity * GROW_FACTOR * sizeof(void *));\n \tmemset(tmp, 0, heap->capacity * GROW_FACTOR * sizeof(void *));\n-\tmemcpy(tmp, heap->head, heap->capacity * sizeof(void *));\n+\tmemcpy(tmp, heap->head, (heap->capacity - 1) * sizeof(void *));\n \tif (tmp != NULL)\n \t{\n \t\tfree(heap->head);\n"
+  },
+  {
+   "id": "m64",
+   "function": "heap_is_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The heap is treated as empty when it is actually full, instead of when it contains no elements.",
+   "observable_effect": "A fully populated heap suddenly reports empty, while an actually empty heap no longer does.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -112,7 +112,7 @@\n bool heap_is_empty(const heap_t heap)\n {\n \tassert(heap != NULL);\n-\treturn (heap->last == -1);\n+\treturn (heap->last == heap->capacity - 1);\n }\n \n void *heap_find_min(const heap_t heap)\n"
+  },
+  {
+   "id": "m65",
+   "function": "heap_find_min",
+   "reachable_via": "find_min",
+   "fault_class": "return_value",
+   "semantic_change": "Finding the minimum returns the first child whenever the heap has more than one element, instead of returning the root.",
+   "observable_effect": "A caller asking for the minimum sees a non-root element in any heap of size at least two.",
+   "diff": "--- a/heap/heap.c\n+++ b/heap/heap.c\n@@ -118,5 +118,5 @@\n void *heap_find_min(const heap_t heap)\n {\n \tassert(heap->head != NULL);\n-\treturn heap->head[0];\n+\treturn heap->head[(heap->last > 0) ? 1 : 0];\n }\n"
+  },
+  {
+   "id": "m66",
+   "function": "adjacent_left",
+   "reachable_via": "adjacent_left",
+   "fault_class": "boundary",
+   "semantic_change": "When the naive left step lands on a forbidden face, the function wraps the wrong way instead of continuing left around the ring.",
+   "observable_effect": "For the few face combinations that hit the wrap condition, the returned adjacent face is different from the intended left neighbour.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -9,7 +9,7 @@\n   color l_around = CYCLE_L(around);\n   if(l_around == REAR(rotating_face) || l_around == rotating_face)\n   {\n-    return CYCLE_L(l_around);\n+    return CYCLE_R(l_around);\n   }\n   return l_around;\n }\n"
+  },
+  {
+   "id": "m67",
+   "function": "adjacent_right",
+   "reachable_via": "adjacent_right",
+   "fault_class": "boundary",
+   "semantic_change": "When the naive right step hits a forbidden face, the helper wraps in the opposite direction instead of continuing right.",
+   "observable_effect": "Some right-adjacent lookups at the cycle boundary return the wrong face even though ordinary cases still work.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -19,7 +19,7 @@\n   color r_around = CYCLE_R(around);\n   if(r_around == REAR(rotating_face) || r_around == rotating_face)\n   {\n-    return CYCLE_R(r_around);\n+    return CYCLE_L(r_around);\n   }\n   return r_around;\n }\n"
+  },
+  {
+   "id": "m68",
+   "function": "adjacent_cw",
+   "reachable_via": "adjacent_cw",
+   "fault_class": "condition",
+   "semantic_change": "Clockwise adjacency uses the opposite handedness from the one intended for odd and even faces.",
+   "observable_effect": "Calls that ask for the clockwise neighbour of a face now get the counterclockwise neighbour instead, for every valid face/orientation combination.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -29,9 +29,9 @@\n   assert(around != REAR(rotating_face));\n   if(IS_ODD(rotating_face))\n   {\n-    return adjacent_right(rotating_face, around);\n-  }\n-  return adjacent_left(rotating_face, around);\n+    return adjacent_left(rotating_face, around);\n+  }\n+  return adjacent_right(rotating_face, around);\n }\n \n static color adjacent_ccw(color rotating_face, color around)\n"
+  },
+  {
+   "id": "m69",
+   "function": "adjacent_ccw",
+   "reachable_via": "adjacent_ccw",
+   "fault_class": "condition",
+   "semantic_change": "Counterclockwise adjacency is computed with the clockwise handedness instead of the counterclockwise one.",
+   "observable_effect": "Every valid counterclockwise neighbour lookup returns the face that should have been clockwise adjacent.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -39,9 +39,9 @@\n   assert(around != REAR(rotating_face));\n   if(IS_ODD(rotating_face))\n   {\n-    return adjacent_left(rotating_face, around);\n-  }\n-  return adjacent_right(rotating_face, around);\n+    return adjacent_right(rotating_face, around);\n+  }\n+  return adjacent_left(rotating_face, around);\n }\n \n cube_t populate_initial()\n"
+  },
+  {
+   "id": "m70",
+   "function": "new_cube_rotate_face",
+   "reachable_via": "new_cube_rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "The helper applies the requested rotation twice to the cloned cube, so it returns a half-turn instead of a quarter-turn.",
+   "observable_effect": "A caller asking for one face rotation gets a cube that has been rotated 180 degrees around that face instead of 90 degrees.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -124,6 +124,7 @@\n cube_t new_cube_rotate_face(const cube_t cube, color face, rotation direction)\n {\n   cube_t new_cube = cube_clone(cube);\n+  rotate_face(new_cube, face, direction);\n   rotate_face(new_cube, face, direction);\n   return new_cube;\n }\n"
+  },
+  {
+   "id": "m71",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "spec_misread",
+   "semantic_change": "The last strip transfer in the counterclockwise branch takes stickers from the wrong neighbouring face, so the surrounding ring is rewired incorrectly.",
+   "observable_effect": "After a counterclockwise face turn, the visible edge stickers on the cube do not match the intended rotation pattern.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -200,9 +200,9 @@\n     SWAP_COLOR(cube[w][2], cube[g][6]);\n     \n     // Swap Y's (6,5,4) with W's (4,3,2)\n-    SWAP_COLOR(cube[y][6], cube[w][4]);\n-    SWAP_COLOR(cube[y][5], cube[w][3]);\n-    SWAP_COLOR(cube[y][4], cube[w][2]);\n+    SWAP_COLOR(cube[y][6], cube[b][2]);\n+    SWAP_COLOR(cube[y][5], cube[b][1]);\n+    SWAP_COLOR(cube[y][4], cube[b][0]);\n     \n     // Rotating R's face CCW\n     temp = cube[face][0];\n"
+  },
+  {
+   "id": "m72",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "state_update",
+   "semantic_change": "Every sticker on a newly created face is initialised to the next colour in the cycle instead of the face's own colour.",
+   "observable_effect": "The default cube starts in a uniformly wrong state where each face is painted like its clockwise neighbour.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -52,7 +52,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = face;\n+      cube[face][pos] = CYCLE_R(face);\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m73",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "spec_misread",
+   "semantic_change": "The caller-supplied face data is copied with neighbouring sticker pairs swapped, instead of being taken verbatim.",
+   "observable_effect": "A cube reconstructed from explicit data comes back with each edge pair inverted on every face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -66,7 +66,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = data[face][pos];\n+      cube[face][pos] = data[face][pos ^ 1];\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m74",
+   "function": "adjacent_left",
+   "reachable_via": "adjacent_left",
+   "fault_class": "boundary",
+   "semantic_change": "The left-neighbour step now skips the rotating face's clockwise neighbour instead of the rotating face itself when the naive step lands on a forbidden face, so some inputs return the wrong surrounding face.",
+   "observable_effect": "Calling the left-adjacency helper on a face/around combination that lands on the special case now returns a different face than before.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -7,7 +7,7 @@\n static color adjacent_left(color rotating_face, color around)\n {\n   color l_around = CYCLE_L(around);\n-  if(l_around == REAR(rotating_face) || l_around == rotating_face)\n+  if(l_around == REAR(rotating_face) || l_around == CYCLE_R(rotating_face))\n   {\n     return CYCLE_L(l_around);\n   }\n"
+  },
+  {
+   "id": "m75",
+   "function": "adjacent_right",
+   "reachable_via": "adjacent_right",
+   "fault_class": "boundary",
+   "semantic_change": "The right-neighbour step now skips the rotating face's counterclockwise neighbour instead of the rotating face itself in the wrap-around case, so some right-adjacency results move to the wrong face.",
+   "observable_effect": "A direct right-adjacency query can now return the face two steps away in the special boundary configuration.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -17,7 +17,7 @@\n static color adjacent_right(color rotating_face, color around)\n {\n   color r_around = CYCLE_R(around);\n-  if(r_around == REAR(rotating_face) || r_around == rotating_face)\n+  if(r_around == REAR(rotating_face) || r_around == CYCLE_L(rotating_face))\n   {\n     return CYCLE_R(r_around);\n   }\n"
+  },
+  {
+   "id": "m76",
+   "function": "adjacent_cw",
+   "reachable_via": "adjacent_cw",
+   "fault_class": "condition",
+   "semantic_change": "A clockwise adjacency lookup now advances two steps around the ring instead of one, so every result is the face two positions away from the intended neighbour.",
+   "observable_effect": "Any caller asking for the clockwise neighbour gets a different surrounding face than before, even when no wrap-around is involved.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -29,9 +29,9 @@\n   assert(around != REAR(rotating_face));\n   if(IS_ODD(rotating_face))\n   {\n-    return adjacent_right(rotating_face, around);\n-  }\n-  return adjacent_left(rotating_face, around);\n+    return adjacent_right(rotating_face, adjacent_right(rotating_face, around));\n+  }\n+  return adjacent_left(rotating_face, adjacent_left(rotating_face, around));\n }\n \n static color adjacent_ccw(color rotating_face, color around)\n"
+  },
+  {
+   "id": "m77",
+   "function": "adjacent_ccw",
+   "reachable_via": "adjacent_ccw",
+   "fault_class": "condition",
+   "semantic_change": "A counterclockwise adjacency lookup now advances two steps around the ring instead of one, so every result is shifted too far in the counterclockwise direction.",
+   "observable_effect": "Any direct counterclockwise adjacency query returns the wrong face compared with the original library.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -39,9 +39,9 @@\n   assert(around != REAR(rotating_face));\n   if(IS_ODD(rotating_face))\n   {\n-    return adjacent_left(rotating_face, around);\n-  }\n-  return adjacent_right(rotating_face, around);\n+    return adjacent_left(rotating_face, adjacent_left(rotating_face, around));\n+  }\n+  return adjacent_right(rotating_face, adjacent_right(rotating_face, around));\n }\n \n cube_t populate_initial()\n"
+  },
+  {
+   "id": "m78",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "condition",
+   "semantic_change": "Equality now compares each sticker against the next slot on the other cube rather than the same slot, so a cube can compare equal only if its face stickers are shifted around the face.",
+   "observable_effect": "Two identical cubes can now compare unequal, while some shifted layouts can compare equal when they should not.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -244,7 +244,7 @@\n   {\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      if(cube1[face][pos] != cube2[face][pos])\n+      if(cube1[face][pos] != cube2[face][(pos + 1) % 8])\n       {\n         return false;\n       }\n"
+  },
+  {
+   "id": "m79",
+   "function": "cube_compare_equal",
+   "reachable_via": "cube_compare_equal",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equality now matches each sticker against the mirrored slot on the other cube, so horizontally mirrored faces compare equal and identical faces can fail.",
+   "observable_effect": "A cube and its left-right mirror can be reported equal, while a truly identical cube can be reported unequal.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -244,7 +244,7 @@\n   {\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      if(cube1[face][pos] != cube2[face][pos])\n+      if(cube1[face][pos] != cube2[face][7 - pos])\n       {\n         return false;\n       }\n"
+  },
+  {
+   "id": "m80",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "condition",
+   "semantic_change": "The fingerprint now increments for solved sticker pairs instead of unsolved ones, so the hash effectively describes how many pairs are already correct rather than how many are wrong.",
+   "observable_effect": "Solved and scrambled cubes now produce a different hash pattern than before, and the value changes in the opposite direction as stickers become correct.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -88,7 +88,7 @@\n   {\n     for(int pos = 0; pos < 4; pos++)\n     {\n-      if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n+      if(cube[face][2 * pos] == face && cube[face][2 * pos + 1] == face)\n       {\n         hash++;\n       }\n"
+  },
+  {
+   "id": "m81",
+   "function": "cube_hash",
+   "reachable_via": "cube_hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each mismatched sticker pair now contributes two units to the fingerprint instead of one, so the same cube hashes differently whenever any pair is wrong.",
+   "observable_effect": "A cube with at least one misplaced sticker pair now receives a larger hash value than before.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -90,7 +90,7 @@\n     {\n       if(cube[face][2 * pos] != face || cube[face][2 * pos + 1] != face)\n       {\n-        hash++;\n+        hash += 2;\n       }\n       hash = hash << 1;\n     }\n"
+  },
+  {
+   "id": "m82",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "condition",
+   "semantic_change": "Entropy now counts whether a face has any wrong stickers, not how many wrong stickers it has, so a face with one defect and a face with eight defects contribute the same amount.",
+   "observable_effect": "Scrambling multiple stickers on the same face no longer increases the returned entropy beyond one per face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -258,11 +258,13 @@\n   int count = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n+    bool face_dirty = false;\n     for(int pos = 0; pos < 8; pos++)\n     {\n       if(cube[face][pos] != face)\n-        count++;\n-    } \n+        face_dirty = true;\n+    }\n+    count += face_dirty ? 1 : 0;\n   }\n   return count;\n }\n"
+  },
+  {
+   "id": "m83",
+   "function": "find_entropy",
+   "reachable_via": "find_entropy",
+   "fault_class": "boundary",
+   "semantic_change": "A face now contributes at most two to the entropy, no matter how many stickers on that face are wrong, so heavily scrambled faces are undercounted.",
+   "observable_effect": "Once two stickers on a face are wrong, additional wrong stickers on the same face no longer change the returned entropy as they used to.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -258,11 +258,17 @@\n   int count = 0;\n   for(color face = RED; face <= WHITE; face++)\n   {\n+    int face_mismatches = 0;\n     for(int pos = 0; pos < 8; pos++)\n     {\n       if(cube[face][pos] != face)\n-        count++;\n-    } \n+      {\n+        face_mismatches++;\n+        if(face_mismatches == 2)\n+          break;\n+      }\n+    }\n+    count += face_mismatches;\n   }\n   return count;\n }\n"
+  },
+  {
+   "id": "m84",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "state_update",
+   "semantic_change": "A fresh cube now leaves every even-position sticker in the next color of the cycle while the odd positions stay correct, so the cube starts almost solved but not actually solved.",
+   "observable_effect": "Calling the constructor and then inspecting or hashing the cube now reveals misplaced stickers on every face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -52,7 +52,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = face;\n+      cube[face][pos] = (pos % 2 == 0 ? CYCLE_R(face) : face);\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m85",
+   "function": "populate_initial",
+   "reachable_via": "populate_initial",
+   "fault_class": "state_update",
+   "semantic_change": "Only the first sticker on each face is initialized to the next colour in the cycle while the other stickers are correct, so the cube begins with a single misplaced sticker per face.",
+   "observable_effect": "A freshly created cube now differs from the solved cube at exactly one sticker per face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -52,7 +52,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = face;\n+      cube[face][pos] = (pos == 0 ? CYCLE_R(face) : face);\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m86",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "spec_misread",
+   "semantic_change": "The caller-supplied face layout is copied with every sticker shifted one position around the face, so the populated cube is a rotated version of the requested data.",
+   "observable_effect": "Supplying a specific layout now produces a cube whose stickers are all displaced by one slot on each face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -66,7 +66,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = data[face][pos];\n+      cube[face][pos] = data[face][(pos + 1) % 8];\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m87",
+   "function": "populate_specific",
+   "reachable_via": "populate_specific",
+   "fault_class": "spec_misread",
+   "semantic_change": "The caller-supplied face layout is copied in reverse sticker order, so the populated cube is mirrored within each face.",
+   "observable_effect": "A face layout that should be preserved verbatim now appears horizontally reversed when read back.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -66,7 +66,7 @@\n     cube[face] = (color *)(malloc(sizeof(color) * 8));\n     for(int pos = 0; pos < 8; pos++)\n     {\n-      cube[face][pos] = data[face][pos];\n+      cube[face][pos] = data[face][7 - pos];\n     }\n   }\n   return cube;\n"
+  },
+  {
+   "id": "m88",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "The face-center glyph in the rendered net now comes from the first stored sticker rather than the face label, so the visual output no longer uses the intended center colour.",
+   "observable_effect": "Printing a solved cube shows the wrong center character on every face.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -228,7 +228,7 @@\n         color_code[cube[face][1]],\n         color_code[cube[face][2]],\n         color_code[cube[face][7]],\n-        color_code[face],\n+        color_code[cube[face][0]],\n         color_code[cube[face][3]],\n         color_code[cube[face][6]],\n         color_code[cube[face][5]],\n"
+  },
+  {
+   "id": "m89",
+   "function": "print_cube",
+   "reachable_via": "print_cube",
+   "fault_class": "ordering",
+   "semantic_change": "The rendered rows for each face are emitted in a different vertical order, so the printed net is rearranged even though the stored cube is unchanged.",
+   "observable_effect": "The text representation of any cube changes shape even when the underlying sticker data is the same.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -224,15 +224,15 @@\n   for(color face = RED; face <= WHITE; face++)\n   {\n     printf(\"%c %c %c\\n%c %c %c\\n%c %c %c\\n\",\n-        color_code[cube[face][0]],\n-        color_code[cube[face][1]],\n-        color_code[cube[face][2]],\n+        color_code[cube[face][6]],\n+        color_code[cube[face][5]],\n+        color_code[cube[face][4]],\n         color_code[cube[face][7]],\n         color_code[face],\n         color_code[cube[face][3]],\n-        color_code[cube[face][6]],\n-        color_code[cube[face][5]],\n-        color_code[cube[face][4]]\n+        color_code[cube[face][0]],\n+        color_code[cube[face][1]],\n+        color_code[cube[face][2]]\n     );\n     printf(\"-----\\n\");\n   }\n"
+  },
+  {
+   "id": "m90",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "spec_misread",
+   "semantic_change": "A face turn now moves the side stickers to the wrong offsets on one neighbouring face, so the same surrounding faces are touched but the edge pieces land in the wrong slots.",
+   "observable_effect": "After rotating a face, the cube's adjacent stickers no longer match the original library's quarter-turn mapping.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -154,8 +154,8 @@\n   if(direction == CW)\n   {\n     // Swap G's (0,7,6) with W's (4,3,2)\n-    SWAP_COLOR(cube[g][0], cube[w][4]);\n-    SWAP_COLOR(cube[g][7], cube[w][3]);\n+    SWAP_COLOR(cube[g][0], cube[w][0]);\n+    SWAP_COLOR(cube[g][7], cube[w][1]);\n     SWAP_COLOR(cube[g][6], cube[w][2]);\n     /*\n     do\n"
+  },
+  {
+   "id": "m91",
+   "function": "rotate_face",
+   "reachable_via": "rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "Counterclockwise turns now reuse the clockwise side-strip cycle, so the face itself still turns counterclockwise but the surrounding ring is rewired as if the turn were clockwise.",
+   "observable_effect": "A counterclockwise face turn no longer produces the same cube state as before, even though the face's own rotation direction is unchanged.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -189,20 +189,20 @@\n   }\n   else// if(dir == CCW)\n   {\n-    // Swap G's (0,7,6) with B's (2,1,0)\n-    SWAP_COLOR(cube[g][0], cube[b][2]);\n-    SWAP_COLOR(cube[g][7], cube[b][1]);\n-    SWAP_COLOR(cube[g][6], cube[b][0]);\n-    \n-    // Swap W's (4,3,2) with G's (0,7,6)\n-    SWAP_COLOR(cube[w][4], cube[g][0]);\n-    SWAP_COLOR(cube[w][3], cube[g][7]);\n-    SWAP_COLOR(cube[w][2], cube[g][6]);\n-    \n-    // Swap Y's (6,5,4) with W's (4,3,2)\n-    SWAP_COLOR(cube[y][6], cube[w][4]);\n-    SWAP_COLOR(cube[y][5], cube[w][3]);\n-    SWAP_COLOR(cube[y][4], cube[w][2]);\n+    // Swap G's (0,7,6) with W's (4,3,2)\n+    SWAP_COLOR(cube[g][0], cube[w][4]);\n+    SWAP_COLOR(cube[g][7], cube[w][3]);\n+    SWAP_COLOR(cube[g][6], cube[w][2]);\n+    \n+    // Swap B's (2,1,0) with G's (0,7,6)\n+    SWAP_COLOR(cube[b][2], cube[g][0]);\n+    SWAP_COLOR(cube[b][1], cube[g][7]);\n+    SWAP_COLOR(cube[b][0], cube[g][6]);\n+    \n+    // Swap Y's (6,5,4) with B's (2,1,0)\n+    SWAP_COLOR(cube[y][6], cube[b][2]);\n+    SWAP_COLOR(cube[y][5], cube[b][1]);\n+    SWAP_COLOR(cube[y][4], cube[b][0]);\n     \n     // Rotating R's face CCW\n     temp = cube[face][0];\n"
+  },
+  {
+   "id": "m92",
+   "function": "new_cube_rotate_face",
+   "reachable_via": "new_cube_rotate_face",
+   "fault_class": "ordering",
+   "semantic_change": "The helper still clones the input cube, but it applies the opposite turn to the clone instead of the requested one, so clockwise and counterclockwise requests are swapped.",
+   "observable_effect": "Requesting a clockwise rotation now returns the cube state for a counterclockwise rotation, and vice versa.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -124,7 +124,7 @@\n cube_t new_cube_rotate_face(const cube_t cube, color face, rotation direction)\n {\n   cube_t new_cube = cube_clone(cube);\n-  rotate_face(new_cube, face, direction);\n+  rotate_face(new_cube, face, direction == CW ? CCW : CW);\n   return new_cube;\n }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "new_cube_rotate_face",
+   "reachable_via": "new_cube_rotate_face",
+   "fault_class": "condition",
+   "semantic_change": "Clockwise requests now return an untouched clone while counterclockwise requests are still applied, so only one direction actually mutates the returned cube.",
+   "observable_effect": "Calling the helper with a clockwise rotation no longer changes the cube at all.",
+   "diff": "--- a/rubik_model.c\n+++ b/rubik_model.c\n@@ -124,7 +124,10 @@\n cube_t new_cube_rotate_face(const cube_t cube, color face, rotation direction)\n {\n   cube_t new_cube = cube_clone(cube);\n-  rotate_face(new_cube, face, direction);\n+  if(direction == CCW)\n+  {\n+    rotate_face(new_cube, face, direction);\n+  }\n   return new_cube;\n }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "spec_misread",
+   "semantic_change": "Membership is decided by hash value rather than by the supplied equality predicate, so any colliding value is reported present even when the stored element is different.",
+   "observable_effect": "Two different elements that hash to the same bucket can now be reported as equal for membership purposes.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -69,7 +69,7 @@\n     printf(\"Target acquired\\n\");\n   while(curr != NULL)\n   {\n-    if(compare_equal(curr->element, element))\n+    if(hash->hash_function(curr->element) == hash->hash_function(element))\n     {\n       return true;\n     }\n"
+  },
+  {
+   "id": "m95",
+   "function": "hash_element_exists",
+   "reachable_via": "element_exists",
+   "fault_class": "boundary",
+   "semantic_change": "Lookup now starts in the bucket after the one chosen by the hash function, so the queried bucket is skipped entirely and membership is judged against the wrong collision class.",
+   "observable_effect": "An element that is actually stored in its hashed bucket can now be reported absent, while unrelated elements in the next bucket may be reported present.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -63,7 +63,7 @@\n   assert(hash != NULL);\n   int ix = hash->hash_function(element);\n   assert(ix <= hash->max_key);\n-  bucket_element_t curr = hash->buckets[ix];\n+  bucket_element_t curr = hash->buckets[(ix + 1) % (hash->max_key + 1)];\n   PDEBUG(\"Checking hash_element_exists at index %d\\n\", ix);\n   if((unsigned int)curr == 0x3)\n     printf(\"Target acquired\\n\");\n"
+  },
+  {
+   "id": "m96",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "When the target bucket already has entries, the new element is chained into the next bucket instead of the selected one, so colliding inserts become visible under the wrong key.",
+   "observable_effect": "A lookup or delete using the original hash bucket no longer sees the inserted colliding value.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -45,13 +45,22 @@\n   }\n   else\n   {\n-    parent = hash->buckets[ix];\n-    while(parent->next != NULL)\n+    unsigned int jx = (ix + 1) % (hash->max_key + 1);\n+    if(hash->buckets[jx] == NULL)\n     {\n-      parent = parent->next;\n+      hash->buckets[jx] = (bucket_t)malloc(sizeof(struct bucket_element_struct));\n+      new_elem = hash->buckets[jx];\n     }\n-    parent->next = (bucket_element_t)malloc(sizeof(struct bucket_element_struct));\n-    new_elem = parent->next;\n+    else\n+    {\n+      parent = hash->buckets[jx];\n+      while(parent->next != NULL)\n+      {\n+        parent = parent->next;\n+      }\n+      parent->next = (bucket_element_t)malloc(sizeof(struct bucket_element_struct));\n+      new_elem = parent->next;\n+    }\n   }\n   new_elem->element = (void *)element;\n   new_elem->next = NULL;\n"
+  },
+  {
+   "id": "m97",
+   "function": "hash_insert",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "Appending to a non-empty bucket stops before the real tail, so inserting into a chain of length two overwrites the last stored element instead of extending the chain.",
+   "observable_effect": "After building a collision chain, a later insert can silently make the previous tail unreachable from the bucket.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -46,7 +46,7 @@\n   else\n   {\n     parent = hash->buckets[ix];\n-    while(parent->next != NULL)\n+    while(parent->next != NULL && parent->next->next != NULL)\n     {\n       parent = parent->next;\n     }\n"
+  },
+  {
+   "id": "m98",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting the head of a bucket now discards the node after the one that matched as well, so removing one element from a collision chain can also drop an unrelated stored value.",
+   "observable_effect": "A successful delete from the head of a multi-element bucket can make the next element disappear too.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -95,7 +95,7 @@\n       }\n       else\n       {\n-        hash->buckets[ix] = curr->next;\n+        hash->buckets[ix] = curr->next->next;\n       }\n       free(curr);\n       PDEBUG(\"Element deleted from hash(%x) at index %d (first element of bucket)\\n\", (unsigned int)hash, ix);\n"
+  },
+  {
+   "id": "m99",
+   "function": "hash_delete",
+   "reachable_via": "delete",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting a middle node now skips over an extra successor as well, so a successful delete can remove two consecutive nodes from the chain.",
+   "observable_effect": "Removing one colliding element can make the next element in the bucket disappear too.",
+   "diff": "--- a/hash/hash.c\n+++ b/hash/hash.c\n@@ -112,7 +112,7 @@\n     if(compare_equal(curr->next->element, element))\n     {\n       bucket_element_t del = curr->next;\n-      curr->next = del->next;\n+      curr->next = del->next == NULL ? NULL : del->next->next;\n       PDEBUG(\"Freeing memory of del(0x%x)\\n\", (unsigned int)del);\n       free(del);\n       PDEBUG(\"Element deleted from hash(%x) at index %d\\n\", (unsigned int)hash, ix);\n"
+  }
+ ]
+}

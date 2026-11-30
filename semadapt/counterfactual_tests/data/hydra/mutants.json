@@ -1,0 +1,916 @@
+{
+ "project": "hydra",
+ "baseline": "hydra",
+ "cbench": "hydra",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "CommandAddChild",
+   "reachable_via": "command_add_child",
+   "fault_class": "ordering",
+   "semantic_change": "Children are kept in a list sorted by key. Previously a newly added child was placed *after* any existing children that carry the same key (stable, insertion order preserved among equal keys). Now the comparison treats an equal key as 'goes first', so a new child is inserted *before* all existing children with the same key \u2014 both at the head of the list and in the middle of it. The ordering of children with distinct keys is unchanged; the difference is only visible when two or more children share the same key.",
+   "observable_effect": "After adding two children with the same key but different names, a lookup by that key returns the most recently added child instead of the first one added, and listing/printing the children shows the duplicates in reverse insertion order.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -29,14 +29,14 @@\n     return;\n   }\n \n-  if(c->children->key > child->key) {\n+  if(c->children->key >= child->key) {\n     child->next = c->children;\n     c->children = child;\n     return;\n   }\n \n   Command *lastChild = c->children;\n-  while (lastChild->next != NULL && lastChild->next->key <= child->key){\n+  while (lastChild->next != NULL && lastChild->next->key < child->key){\n     lastChild = lastChild->next;\n   }\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "TreeAddCommand",
+   "reachable_via": "tree_add_command, load_file, read_line",
+   "fault_class": "stale_state",
+   "semantic_change": "When a command is inserted at a key path where a node already exists, the existing node is refreshed. Previously both the display name and the command string were overwritten with the new values; now only the command string is overwritten and the node keeps whatever name it already had. This matters in two cases: re-defining an existing command with a new label, and defining a command at a path where an intermediate placeholder node was auto-created earlier (that placeholder carries the default placeholder name), because the placeholder's default name is never replaced by the real one.",
+   "observable_effect": "Adding 'ab -> \"Sub\"' before 'a -> \"Top\"' leaves the node for key 'a' displaying the default placeholder name instead of \"Top\", although running it executes the new command. Likewise re-adding an existing key with a new name keeps the old name.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -57,8 +57,7 @@\n   if (*(keys + 1) == 0) {\n     if( c == NULL ) {\n       CommandAddChild(tree, NewCommand(*keys, name, command));\n-    } else { // if command already exists update name and command fields\n-      c->name = name;\n+    } else { // if command already exists update the command it runs\n       c->command = command;\n     }\n     return;\n"
+  },
+  {
+   "id": "m03",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "arithmetic",
+   "semantic_change": "The number of menu entries placed on one terminal row is computed by dividing the terminal width by the space one entry occupies. One entry occupies the padded name column plus a fixed decoration prefix (key, arrow, spacing \u2014 5 extra characters). The mutant divides by the padded name column alone, ignoring the decoration, so it believes more entries fit per row than actually do.",
+   "observable_effect": "For a menu whose entries are wide relative to the terminal, entries per row is larger, so fewer explicit row breaks are emitted: the number of lines reported by the print operation is smaller than before (and the rendered rows overflow the terminal width).",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -104,7 +104,7 @@\n \n   int itemsPerRow =\n       width /\n-      (maxLineWidth + 5); // 5 is extra character printed before each item\n+      maxLineWidth; // the column width already covers the whole item\n \n   child = c->children;\n   int currentItem = 0;\n"
+  },
+  {
+   "id": "m04",
+   "function": "ClearLines",
+   "reachable_via": "clear_lines, start",
+   "fault_class": "boundary",
+   "semantic_change": "The routine that erases previously printed lines now erases one line fewer than requested: asked to clear N lines it emits N-1 cursor-up/erase sequences (and emits nothing at all when asked for 1 or 0). The count is treated as if the last line had already been consumed by the trailing newline.",
+   "observable_effect": "The byte stream produced when clearing N lines contains N-1 repetitions of the erase sequence instead of N, so one line of the previous menu is left on screen after navigation.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -217,7 +217,7 @@\n   // without it executing `system` will output lines then our output will go after\n   setbuf(stdout, NULL);\n \n-  for (int i = 0; i < count; i++)\n+  for (int i = 0; i < count - 1; i++)\n     fprintf(stderr, \"\\033[A\\r\\33[2K\");\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "ReadFile",
+   "reachable_via": "read_file, load_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whole-file reader allocates a buffer of file-length plus one slot for the string terminator, then fills it. The mutant treats the terminator slot as being part of the file length and therefore copies only length-1 bytes of the file, leaving the final byte of the file unread.",
+   "observable_effect": "The string returned for a file is the file's contents with its last character missing \u2014 e.g. a file ending without a trailing newline loses the last character of its last line, and a file ending with a newline loses that newline.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -169,7 +169,7 @@\n   rewind(f);\n \n   char* content = (char*) calloc(fileSize+1, sizeof(char));\n-  fread(content, fileSize, 1, f);\n+  fread(content, fileSize - 1, 1, f);\n   fclose(f);\n \n   return content;\n"
+  },
+  {
+   "id": "m06",
+   "function": "ReadField",
+   "reachable_via": "read_field, read_line, load_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "A comma-delimited field is returned as the text spanning from the cursor up to (but not including) the separator. The mutant computes the end of the field as one position *before* the separator, so the returned field is missing its final character; the cursor still advances past the separator as before, so the rest of the parse stays in step.",
+   "observable_effect": "Parsing 'abc,def' yields the field 'ab' (not 'abc') with the cursor left at 'def'. Loading a config file therefore registers truncated key paths and truncated names \u2014 a two-character key path becomes one character, and every name loses its last letter. For an empty field the end position lands before the start of the buffer.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -184,7 +184,7 @@\n     exit(EXIT_FAILURE);\n   }\n \n-  **file = 0;\n+  *(*file - 1) = 0;\n   (*file)++;\n \n   return key;\n"
+  },
+  {
+   "id": "m07",
+   "function": "ReadUntilEOL",
+   "reachable_via": "read_until_eol, read_line, load_file",
+   "fault_class": "state_update",
+   "semantic_change": "The read-to-end-of-line operation terminates the current line at the newline but no longer moves the cursor past it: the cursor is left sitting on the position that was just turned into an end marker, instead of on the first character of the next line. The contract that the cursor points at the start of the next unread line is broken.",
+   "observable_effect": "After reading one line the cursor reports end-of-input, so a multi-line file loads only its first line and every subsequent line is silently dropped; a direct call leaves the cursor one position earlier than expected.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -197,7 +197,6 @@\n \n   if(**file == '\\n') {\n     **file = 0;\n-    (*file)++;\n   }\n \n   return s;\n"
+  },
+  {
+   "id": "m08",
+   "function": "ReadLine",
+   "reachable_via": "read_line, load_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "A configuration record has the column order key-path, display-name, command. The mutant reads the columns in the opposite order for the first two fields: the first column of the line is taken as the display name and the second column as the key path. The command column is unchanged.",
+   "observable_effect": "Loading the line 'ab,Sub menu,echo hi' builds a tree keyed by the characters of 'Sub menu' with the label 'ab', instead of a node reachable by pressing 'a' then 'b' labelled 'Sub menu'. Key lookups for the real key path fail and printed labels are wrong.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -204,8 +204,8 @@\n }\n \n void ReadLine(Command* c, char** file) {\n+  char* name = ReadField(file, \"name\");\n   char* key = ReadField(file, \"key\");\n-  char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n   TreeAddCommand(c, key, name, command);\n"
+  },
+  {
+   "id": "m09",
+   "function": "FindCommand",
+   "reachable_via": "find_command, start, tree_add_command",
+   "fault_class": "condition",
+   "semantic_change": "The child lookup by key now stops at the first child whose key is greater than or equal to the requested key and returns that child, instead of stopping only on an exact key match. A missing key therefore yields the next child in key order rather than 'not found'.",
+   "observable_effect": "Looking up a key that is absent but smaller than some existing key returns a wrong sibling instead of nothing \u2014 e.g. with children 'a' and 'c', looking up 'b' returns the 'c' child. Exact matches still return the right node.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -46,7 +46,7 @@\n \n Command *FindCommand(Command *c, char key) {\n   Command *child = c->children;\n-  while (child != NULL && child->key != key)\n+  while (child != NULL && child->key < key)\n     child = child->next;\n   return child;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "Start",
+   "reachable_via": "start",
+   "fault_class": "return_value",
+   "semantic_change": "The interactive loop decides whether to stop by asking whether the selected node actually executed a command (a positive amount of output means it did). The condition now also accepts the zero result that means 'nothing was executed', so the loop terminates after the very first keypress regardless of whether a runnable command was selected.",
+   "observable_effect": "Selecting a submenu key exits the interactive session immediately instead of displaying the submenu and waiting for the next key; only one menu is ever shown and only one key is consumed from input.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -233,7 +233,7 @@\n \n     c = FindCommand(c, getch());\n     ClearLines(lastPrintedLines);\n-    if( CommandRun(c) > 0 ){\n+    if( CommandRun(c) >= 0 ){\n       return;\n     };\n   }\n"
+  },
+  {
+   "id": "m100",
+   "function": "Start",
+   "reachable_via": "start",
+   "fault_class": "control_flow",
+   "semantic_change": "Every keypress advances into the first child instead of selecting by the key that was read.",
+   "observable_effect": "The interactive menu ignores the user's choice and always descends through the leftmost branch.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -231,7 +231,8 @@\n   while (c != NULL && c->children != NULL) {\n     int lastPrintedLines = PrintCommand(c);\n \n-    c = FindCommand(c, getch());\n+    getch();\n+    c = c->children;\n     ClearLines(lastPrintedLines);\n     if( CommandRun(c) > 0 ){\n       return;\n"
+  },
+  {
+   "id": "m101",
+   "function": "FindCommand",
+   "reachable_via": "find_command",
+   "fault_class": "edge_case",
+   "semantic_change": "A NUL key is treated as a request for the first child instead of as an ordinary non-matching key.",
+   "observable_effect": "Passing zero no longer behaves like a missing lookup; it returns the leftmost child when one exists.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -46,6 +46,8 @@\n \n Command *FindCommand(Command *c, char key) {\n   Command *child = c->children;\n+  if (key == 0)\n+    return child;\n   while (child != NULL && child->key != key)\n     child = child->next;\n   return child;\n"
+  },
+  {
+   "id": "m102",
+   "function": "ReadLine",
+   "reachable_via": "read_line",
+   "fault_class": "spec_misread",
+   "semantic_change": "The display name is copied into the execution slot instead of the command text from the file.",
+   "observable_effect": "Loaded entries run their label text rather than the command string stored in the third column.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, key, name, name);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m103",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whole-file reader still allocates and fills the full buffer, but it now hands the caller a view that starts at the second byte instead of the first. Any nonempty file is therefore exposed without its leading byte when read through the API.",
+   "observable_effect": "Reading a file like \"abc\" returns \"bc\" rather than \"abc\". Any caller that parses the returned text sees every file shifted left by one byte, and a one-byte file appears empty.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -172,7 +172,7 @@\n   fread(content, fileSize, 1, f);\n   fclose(f);\n \n-  return content;\n+  return content + 1;\n }\n \n char* ReadField(char** file, char *field) {\n"
+  },
+  {
+   "id": "m104",
+   "function": "ReadLine",
+   "reachable_via": "read_line",
+   "fault_class": "memory_bound",
+   "semantic_change": "The parsed command text is stored starting one byte later than the text that was read, so every loaded command loses its first character before it is saved into the tree.",
+   "observable_effect": "After loading a configuration line such as \"x,Name,echo hi\", running that command prints \"cho hi\" instead of \"echo hi\". The tree structure is otherwise built normally, but every executable string is truncated at the front.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, key, name, command + 1);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "LoadFile",
+   "reachable_via": "load_file",
+   "fault_class": "edge_case",
+   "semantic_change": "Loading a configuration file walks the file contents record by record, where each record is one line of the form key-path, name, command. Previously a record was consumed whenever any text remained, so the final record was parsed whether or not the file ended with a line terminator. Now the loader only consumes a record if a line terminator still exists somewhere in the remaining text, i.e. it treats a line terminator as a mandatory record delimiter rather than a separator. Consequently, if the file's last line is not followed by a newline, that whole last record is silently dropped and never added to the command tree; files that do end with a newline behave exactly as before.",
+   "observable_effect": "After loading a file whose text does not end in a newline, the command described by the final line is absent from the tree: looking up its key yields nothing, the parent menu lists one fewer entry, and running it produces no output. With a trailing-newline-terminated file the result is unchanged.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -223,7 +223,7 @@\n \n void LoadFile(Command *c, char *file) {\n   char *content = ReadFile(file);\n-  while (*content != 0)\n+  while (*content != 0 && strchr(content, '\\n') != NULL)\n     ReadLine(c, &content);\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "CommandRun",
+   "reachable_via": "command_run",
+   "fault_class": "spec_misread",
+   "semantic_change": "A command node carries two distinct strings: a display name used to label it in the menu, and a command string that is emitted on standard output to be executed. Running a node previously emitted the command string (returning the number of characters written) and emitted nothing, returning zero, when the node had no command string. The mutant emits the display name instead and guards on the display name being present rather than on the command string being present. Two differences are visible: (a) for a leaf node, the text produced is the label rather than the shell command, and the returned count is the label's length; (b) for an intermediate/group node, which has a name but no command string, running it now produces the group's name and a positive count instead of producing nothing and returning zero.",
+   "observable_effect": "Running any node writes its menu label instead of its command text, and the returned character count is the label's length. In the interactive loop, selecting a group node (one with children and no command of its own) now writes that group's label and, because a positive count means 'a command was executed', terminates the loop immediately instead of descending into the submenu.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -17,8 +17,8 @@\n }\n \n int CommandRun(Command *c) {\n-  if (c != NULL && c->command != NULL)\n-    return fprintf(stdout, \"%s\", c->command);\n+  if (c != NULL && c->name != NULL)\n+    return fprintf(stdout, \"%s\", c->name);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m13",
+   "function": "new",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "Fresh command nodes are no longer zero-filled, so omitted child and sibling links can contain whatever happened to be in memory. Tree operations that assume a brand-new node starts detached may follow stray links or print phantom entries.",
+   "observable_effect": "Creating a node and then inserting or printing it can produce extra children or corrupted traversal instead of a clean empty node.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -8,7 +8,7 @@\n #include <string.h>\n \n Command* NewCommand(char key, char* name, char* command) {\n-  Command* cmd = (Command*) calloc(1, sizeof(Command));\n+  Command* cmd = (Command*) malloc(sizeof(Command));\n   cmd->key = key;\n   cmd->name = name;\n   cmd->command = command;\n"
+  },
+  {
+   "id": "m14",
+   "function": "new",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor now stores the command text in the display-name slot and the display name in the command slot. Later consumers of the node therefore see the wrong string in each role.",
+   "observable_effect": "A newly created node will be labeled with its command text, and running it will emit the former label instead of the intended command.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -10,8 +10,8 @@\n Command* NewCommand(char key, char* name, char* command) {\n   Command* cmd = (Command*) calloc(1, sizeof(Command));\n   cmd->key = key;\n-  cmd->name = name;\n-  cmd->command = command;\n+  cmd->name = command;\n+  cmd->command = name;\n \n   return cmd;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "command_run",
+   "reachable_via": "command_run",
+   "fault_class": "condition",
+   "semantic_change": "Running a command now requires both the command text and the display name to be present. Nodes that have a valid command but no label are treated as non-executable.",
+   "observable_effect": "A command node with a missing name no longer prints its command text even though the command string is available.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -17,7 +17,7 @@\n }\n \n int CommandRun(Command *c) {\n-  if (c != NULL && c->command != NULL)\n+  if (c != NULL && c->name != NULL && c->command != NULL)\n     return fprintf(stdout, \"%s\", c->command);\n \n   return 0;\n"
+  },
+  {
+   "id": "m16",
+   "function": "command_run",
+   "reachable_via": "command_run",
+   "fault_class": "spec_misread",
+   "semantic_change": "Executing a command now appends a line terminator to the emitted text instead of writing the stored bytes verbatim. The output is no longer an exact copy of the command string.",
+   "observable_effect": "Each command run produces an extra newline, so callers that compare or chain the output see a different byte sequence.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -18,7 +18,7 @@\n \n int CommandRun(Command *c) {\n   if (c != NULL && c->command != NULL)\n-    return fprintf(stdout, \"%s\", c->command);\n+    return fprintf(stdout, \"%s\\n\", c->command);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m17",
+   "function": "command_add_child",
+   "reachable_via": "command_add_child",
+   "fault_class": "ordering",
+   "semantic_change": "Every inserted child becomes the new head of the sibling list instead of being placed by key order. The list is now effectively stack-ordered rather than sorted.",
+   "observable_effect": "Menus and sibling iteration appear in reverse insertion order, and any caller that relied on sorted display or traversal sees a different sequence.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -29,19 +29,8 @@\n     return;\n   }\n \n-  if(c->children->key > child->key) {\n-    child->next = c->children;\n-    c->children = child;\n-    return;\n-  }\n-\n-  Command *lastChild = c->children;\n-  while (lastChild->next != NULL && lastChild->next->key <= child->key){\n-    lastChild = lastChild->next;\n-  }\n-\n-  child->next = lastChild->next;\n-  lastChild->next = child;\n+  child->next = c->children;\n+  c->children = child;\n }\n \n Command *FindCommand(Command *c, char key) {\n"
+  },
+  {
+   "id": "m18",
+   "function": "command_add_child",
+   "reachable_via": "command_add_child",
+   "fault_class": "ordering",
+   "semantic_change": "Child nodes are appended in insertion order instead of being kept sorted by key. The sibling list no longer supports the key-ordered layout the rest of the tree expects.",
+   "observable_effect": "The same set of children is shown in a different order, and duplicate-key insertions no longer land in their sorted position.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -29,18 +29,12 @@\n     return;\n   }\n \n-  if(c->children->key > child->key) {\n-    child->next = c->children;\n-    c->children = child;\n-    return;\n-  }\n-\n   Command *lastChild = c->children;\n-  while (lastChild->next != NULL && lastChild->next->key <= child->key){\n+  while (lastChild->next != NULL) {\n     lastChild = lastChild->next;\n   }\n \n-  child->next = lastChild->next;\n+  child->next = NULL;\n   lastChild->next = child;\n }\n \n"
+  },
+  {
+   "id": "m19",
+   "function": "find_command",
+   "reachable_via": "find_command",
+   "fault_class": "boundary",
+   "semantic_change": "Lookup starts from the second sibling instead of the first. The leftmost child is never considered during a search.",
+   "observable_effect": "A key stored in the first child cannot be found even though it is present in the tree.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -45,7 +45,7 @@\n }\n \n Command *FindCommand(Command *c, char key) {\n-  Command *child = c->children;\n+  Command *child = c->children == NULL ? NULL : c->children->next;\n   while (child != NULL && child->key != key)\n     child = child->next;\n   return child;\n"
+  },
+  {
+   "id": "m20",
+   "function": "find_command",
+   "reachable_via": "find_command",
+   "fault_class": "condition",
+   "semantic_change": "Lookup now skips over the exact key and returns the first sibling with a strictly greater key. It has turned into a successor search instead of an exact match.",
+   "observable_effect": "Searching for an existing key can return the next node or nothing at all, rather than the node whose key was requested.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -46,7 +46,7 @@\n \n Command *FindCommand(Command *c, char key) {\n   Command *child = c->children;\n-  while (child != NULL && child->key != key)\n+  while (child != NULL && child->key <= key)\n     child = child->next;\n   return child;\n }\n"
+  },
+  {
+   "id": "m21",
+   "function": "tree_add_command",
+   "reachable_via": "tree_add_command",
+   "fault_class": "spec_misread",
+   "semantic_change": "Intermediate path nodes are no longer placeholders; they inherit the final command's name and command text. Prefix nodes now look executable even when they are only scaffolding for deeper keys.",
+   "observable_effect": "Navigating to a partial path exposes a real-looking command instead of the default placeholder entry.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -65,7 +65,7 @@\n   }\n \n   if (c == NULL) {\n-    c = NewCommand(*keys, DefaultName, 0);\n+    c = NewCommand(*keys, name, command);\n     CommandAddChild(tree, c);\n   }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "tree_add_command",
+   "reachable_via": "tree_add_command",
+   "fault_class": "control_flow",
+   "semantic_change": "When an intermediate node is missing, insertion now stops after creating that one node instead of continuing down the remaining key path. Multi-character paths are truncated at the first missing segment.",
+   "observable_effect": "Loading or adding a deep key only creates the prefix node; the deeper command never appears in the tree.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -67,6 +67,7 @@\n   if (c == NULL) {\n     c = NewCommand(*keys, DefaultName, 0);\n     CommandAddChild(tree, c);\n+    return;\n   }\n \n   TreeAddCommand(c, keys + 1, name, command);\n"
+  },
+  {
+   "id": "m23",
+   "function": "print_command",
+   "reachable_via": "print_command",
+   "fault_class": "condition",
+   "semantic_change": "The branch/leaf marker is reversed: nodes with children use the leaf formatting, and leaf nodes get the expandable formatting. The visual cue now lies about whether a node has descendants.",
+   "observable_effect": "Menus show plus signs on the wrong entries, so expandable items look terminal and terminal items look expandable.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -111,7 +111,7 @@\n   while (child) {\n     currentItem++;\n \n-    if (child->children != 0) {\n+    if (child->children == 0) {\n       fprintf(stderr, \"%s%c%s %s\u2794%s %s+%-*s%s\", Yellow, child->key, ColorOff, Purple,\n              ColorOff, Blue, maxLineWidth, child->name, ColorOff);\n     } else {\n"
+  },
+  {
+   "id": "m24",
+   "function": "print_command",
+   "reachable_via": "print_command",
+   "fault_class": "boundary",
+   "semantic_change": "Row wrapping now happens one entry too early, so each row gives up its last available slot. The layout becomes more vertically stretched than intended.",
+   "observable_effect": "Menu output uses extra lines and leaves a blank space at the end of each row where one more item should have fit.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -119,7 +119,7 @@\n              ColorOff, maxLineWidth, child->name);\n     }\n \n-    if (currentItem % itemsPerRow == 0) {\n+    if ((currentItem + 1) % itemsPerRow == 0) {\n       fprintf(stderr, \"\\n\");\n       lines ++;\n     }\n"
+  },
+  {
+   "id": "m25",
+   "function": "getch",
+   "reachable_via": "getch",
+   "fault_class": "spec_misread",
+   "semantic_change": "The key reader now pulls its byte from the wrong standard stream. Input on standard input is ignored, because the function waits on the output stream instead.",
+   "observable_effect": "Typing a key on stdin no longer advances the menu, and the function may block or return the wrong character unless stdout happens to be readable.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -149,7 +149,7 @@\n   if (tcsetattr(0, TCSANOW, &old) < 0) perror(\"tcsetattr ICANON\");\n \n   char buf = 0;\n-  if (read(0, &buf, 1) < 0) perror(\"read()\");\n+  if (read(1, &buf, 1) < 0) perror(\"read()\");\n \n   old.c_lflag = oldflags;\n \n"
+  },
+  {
+   "id": "m26",
+   "function": "getch",
+   "reachable_via": "getch",
+   "fault_class": "error_path",
+   "semantic_change": "If terminal setup fails, the function now gives up immediately instead of trying to read a byte anyway. The error path has become a silent end-of-input path.",
+   "observable_effect": "On a non-terminal input source, the function returns zero instead of delivering the available character.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -137,7 +137,7 @@\n char getch(void) {\n   struct termios old = {0};\n \n-  if (tcgetattr(0, &old) < 0) perror(\"tcsetattr()\");\n+  if (tcgetattr(0, &old) < 0) return 0;\n \n   tcflag_t oldflags = old.c_lflag;\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "read_file",
+   "reachable_via": "read_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "The returned buffer no longer reserves room for a trailing terminator byte. Callers that treat the result as a string now get a raw byte block instead of a proper C string.",
+   "observable_effect": "Reading a file and then using the returned text as a string can run past the end of the buffer after the last file byte.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -168,7 +168,7 @@\n   long fileSize = ftell(f);\n   rewind(f);\n \n-  char* content = (char*) calloc(fileSize+1, sizeof(char));\n+  char* content = (char*) calloc(fileSize, sizeof(char));\n   fread(content, fileSize, 1, f);\n   fclose(f);\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "read_file",
+   "reachable_via": "read_file",
+   "fault_class": "stale_state",
+   "semantic_change": "The file length is measured after rewinding to the beginning, so every file is treated as if its size were zero. The reader now allocates for an empty file regardless of the actual contents.",
+   "observable_effect": "Reading a non-empty file returns an empty buffer, and higher-level loading sees no records at all.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -164,9 +164,8 @@\n     exit(EXIT_FAILURE);\n   }\n \n-  fseek(f, 0, SEEK_END);\n+  rewind(f);\n   long fileSize = ftell(f);\n-  rewind(f);\n \n   char* content = (char*) calloc(fileSize+1, sizeof(char));\n   fread(content, fileSize, 1, f);\n"
+  },
+  {
+   "id": "m29",
+   "function": "read_field",
+   "reachable_via": "read_field",
+   "fault_class": "edge_case",
+   "semantic_change": "A field can now end at a line break or end-of-file without being rejected as malformed. Missing separators in the middle of a record are silently accepted instead of causing a parse error.",
+   "observable_effect": "Lines that omit a comma after a field are parsed as if they were valid, so bad input no longer fails fast.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -179,9 +179,8 @@\n   char* key = *file;\n   while(**file != ',' && **file != '\\n' && **file != 0) (*file)++;\n \n-  if( **file != ',') {\n-    fprintf(stderr, \"Found incorrect end after %s, found: %c\", field, * *file);\n-    exit(EXIT_FAILURE);\n+  if( **file == 0 || **file == '\\n') {\n+    return key;\n   }\n \n   **file = 0;\n"
+  },
+  {
+   "id": "m30",
+   "function": "read_field",
+   "reachable_via": "read_field",
+   "fault_class": "boundary",
+   "semantic_change": "The delimiter is no longer replaced by a terminator before the cursor advances. The returned slice now still contains the comma and everything after it remains attached to the field text.",
+   "observable_effect": "Loaded keys and names retain their commas, so later matching and display see raw CSV fragments instead of the intended token.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -184,7 +184,6 @@\n     exit(EXIT_FAILURE);\n   }\n \n-  **file = 0;\n   (*file)++;\n \n   return key;\n"
+  },
+  {
+   "id": "m31",
+   "function": "read_until_eol",
+   "reachable_via": "read_until_eol",
+   "fault_class": "edge_case",
+   "semantic_change": "Carriage returns are treated as line endings too, so CRLF input is normalised instead of leaving a stray carriage-return byte in the field. The parser now accepts a broader class of line breaks.",
+   "observable_effect": "Files written with Windows line endings no longer leave a trailing '\\r' in the final field.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -193,9 +193,9 @@\n // Read until end of line character\n char* ReadUntilEOL(char** file) {\n   char* s = *file;\n-  while(**file != '\\n' && **file != 0) (*file)++;\n-\n-  if(**file == '\\n') {\n+  while(**file != '\\n' && **file != '\\r' && **file != 0) (*file)++;\n+\n+  if(**file == '\\n' || **file == '\\r') {\n     **file = 0;\n     (*file)++;\n   }\n"
+  },
+  {
+   "id": "m32",
+   "function": "read_until_eol",
+   "reachable_via": "read_until_eol",
+   "fault_class": "state_update",
+   "semantic_change": "The newline is left in the returned text instead of being replaced by a terminator. The helper still advances, but the line content itself remains newline-terminated.",
+   "observable_effect": "Commands loaded from a line now carry a trailing line break and can print with an extra blank line.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -196,7 +196,6 @@\n   while(**file != '\\n' && **file != 0) (*file)++;\n \n   if(**file == '\\n') {\n-    **file = 0;\n     (*file)++;\n   }\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "read_line",
+   "reachable_via": "read_line",
+   "fault_class": "spec_misread",
+   "semantic_change": "The parser now stores the command text in the name slot and the display name in the command slot. The last two columns are interpreted in the wrong roles.",
+   "observable_effect": "Loading a configuration line shows the wrong label in the menu and executes the label text instead of the command.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, key, command, name);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m34",
+   "function": "read_line",
+   "reachable_via": "read_line",
+   "fault_class": "state_update",
+   "semantic_change": "The parsed command text is discarded when the node is added to the tree. Records still create menu entries, but they no longer have anything to run.",
+   "observable_effect": "Commands loaded from a file become non-executable entries even though the file supplied a command column.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, key, name, 0);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m35",
+   "function": "load_file",
+   "reachable_via": "load_file",
+   "fault_class": "edge_case",
+   "semantic_change": "Loading stops as soon as an empty line is encountered instead of continuing with later records. A blank separator becomes a premature end-of-file.",
+   "observable_effect": "A file with a spacer line only loads the entries before that blank line.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -223,7 +223,7 @@\n \n void LoadFile(Command *c, char *file) {\n   char *content = ReadFile(file);\n-  while (*content != 0)\n+  while (*content != 0 && *content != '\\n')\n     ReadLine(c, &content);\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "load_file",
+   "reachable_via": "load_file",
+   "fault_class": "stale_state",
+   "semantic_change": "After each parsed record, the loader advances the cursor a second time on its own, so the next record starts one byte too late. The helper and the loop now disagree about who owns cursor advancement.",
+   "observable_effect": "The first character of each following key or name disappears when a file is loaded.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -223,8 +223,11 @@\n \n void LoadFile(Command *c, char *file) {\n   char *content = ReadFile(file);\n-  while (*content != 0)\n+  while (*content != 0) {\n     ReadLine(c, &content);\n+    if (*content != 0)\n+      content++;\n+  }\n }\n \n void Start(Command *c) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "clear_lines",
+   "reachable_via": "clear_lines",
+   "fault_class": "boundary",
+   "semantic_change": "The eraser emits one more cursor-up-and-clear sequence than requested. A count of N now clears N+1 lines.",
+   "observable_effect": "Refreshing the menu wipes one extra line above the printed block, so nearby terminal content disappears.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -217,7 +217,7 @@\n   // without it executing `system` will output lines then our output will go after\n   setbuf(stdout, NULL);\n \n-  for (int i = 0; i < count; i++)\n+  for (int i = 0; i <= count; i++)\n     fprintf(stderr, \"\\033[A\\r\\33[2K\");\n }\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "clear_lines",
+   "reachable_via": "clear_lines",
+   "fault_class": "spec_misread",
+   "semantic_change": "The erase sequence is written to the wrong standard stream. Instead of targeting the terminal/error stream used by the menu, it is mixed into standard output.",
+   "observable_effect": "The cursor-control codes no longer erase the intended lines and may show up alongside command output.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -218,7 +218,7 @@\n   setbuf(stdout, NULL);\n \n   for (int i = 0; i < count; i++)\n-    fprintf(stderr, \"\\033[A\\r\\33[2K\");\n+    fprintf(stdout, \"\\033[A\\r\\33[2K\");\n }\n \n void LoadFile(Command *c, char *file) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "start",
+   "reachable_via": "start",
+   "fault_class": "ordering",
+   "semantic_change": "The menu is no longer cleared before a command finishes. Successful commands return first, leaving the previously printed menu visible instead of erasing it in advance.",
+   "observable_effect": "After a command runs, the old menu remains on screen rather than being cleared away first.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -232,9 +232,9 @@\n     int lastPrintedLines = PrintCommand(c);\n \n     c = FindCommand(c, getch());\n-    ClearLines(lastPrintedLines);\n     if( CommandRun(c) > 0 ){\n       return;\n     };\n-  }\n-}\n+    ClearLines(lastPrintedLines);\n+  }\n+}\n"
+  },
+  {
+   "id": "m40",
+   "function": "start",
+   "reachable_via": "start",
+   "fault_class": "control_flow",
+   "semantic_change": "A successful command no longer ends the interaction; the loop continues and prompts again instead of exiting after execution.",
+   "observable_effect": "After one command runs, the selector reappears instead of returning to the caller.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -234,7 +234,7 @@\n     c = FindCommand(c, getch());\n     ClearLines(lastPrintedLines);\n     if( CommandRun(c) > 0 ){\n-      return;\n+      continue;\n     };\n   }\n }\n"
+  },
+  {
+   "id": "m41",
+   "function": "tree_add_command",
+   "reachable_via": "tree_add_command",
+   "fault_class": "invariant",
+   "semantic_change": "Reinserting an existing leaf no longer refreshes it in place; it creates another sibling with the same key instead. The uniqueness invariant for command keys is no longer preserved.",
+   "observable_effect": "Repeated updates produce duplicate menu entries, and lookup can return the older copy instead of the latest data.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -58,8 +58,7 @@\n     if( c == NULL ) {\n       CommandAddChild(tree, NewCommand(*keys, name, command));\n     } else { // if command already exists update name and command fields\n-      c->name = name;\n-      c->command = command;\n+      CommandAddChild(tree, NewCommand(*keys, name, command));\n     }\n     return;\n   }\n"
+  },
+  {
+   "id": "m42",
+   "function": "print_command",
+   "reachable_via": "print_command",
+   "fault_class": "spec_misread",
+   "semantic_change": "Column width is measured from the command text when present, not the visible label. The layout is now sized for hidden execution text rather than the menu text the user actually sees.",
+   "observable_effect": "Entries with short names but long commands get excessive spacing, while long labels with short commands can wrap or overlap differently.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -91,7 +91,7 @@\n   int maxLineWidth = 0;\n   Command *child = c->children;\n   while (child) {\n-    int lineWidth = strlen(child->name);\n+    int lineWidth = child->command ? strlen(child->command) : strlen(child->name);\n     if (lineWidth > maxLineWidth)\n       maxLineWidth = lineWidth;\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "NewCommand",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor now derives the node key from the display name when a name is present, instead of using the key supplied by the caller. Any caller that expects the stored key to match the requested key gets a different tree shape when the two differ.",
+   "observable_effect": "Commands are inserted and later looked up under the wrong key, so tree operations that depend on the original key stop finding the same node.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -9,7 +9,7 @@\n \n Command* NewCommand(char key, char* name, char* command) {\n   Command* cmd = (Command*) calloc(1, sizeof(Command));\n-  cmd->key = key;\n+  cmd->key = name ? *name : key;\n   cmd->name = name;\n   cmd->command = command;\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "CommandRun",
+   "reachable_via": "command_run",
+   "fault_class": "spec_misread",
+   "semantic_change": "Executing a command now writes its bytes to the error stream instead of the standard output stream. The return value still reports success, but callers watching normal output no longer see the command text there.",
+   "observable_effect": "A caller that captures stdout gets no command text even though the command ran, while stderr unexpectedly contains it.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -18,7 +18,7 @@\n \n int CommandRun(Command *c) {\n   if (c != NULL && c->command != NULL)\n-    return fprintf(stdout, \"%s\", c->command);\n+    return fprintf(stderr, \"%s\", c->command);\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m45",
+   "function": "CommandAddChild",
+   "reachable_via": "command_add_child",
+   "fault_class": "ordering",
+   "semantic_change": "Sibling insertion now maintains descending key order instead of ascending order. New children that should appear after smaller keys are placed before them, reversing the list's intended sort direction.",
+   "observable_effect": "Menu items appear in the opposite order from the one expected by key sorting, and any code that assumes ascending sibling order sees a reversed traversal.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -29,14 +29,14 @@\n     return;\n   }\n \n-  if(c->children->key > child->key) {\n+  if(c->children->key < child->key) {\n     child->next = c->children;\n     c->children = child;\n     return;\n   }\n \n   Command *lastChild = c->children;\n-  while (lastChild->next != NULL && lastChild->next->key <= child->key){\n+  while (lastChild->next != NULL && lastChild->next->key >= child->key){\n     lastChild = lastChild->next;\n   }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "FindCommand",
+   "reachable_via": "find_command",
+   "fault_class": "condition",
+   "semantic_change": "Lookup now returns the last child whose key is less than or equal to the requested key instead of the exact match. Missing keys resolve to their predecessor, and an exact match can be skipped if later siblings have larger keys.",
+   "observable_effect": "Searching for a key can return the wrong sibling rather than the node with that exact key, so navigation may jump to a neighbor instead of the requested command.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -46,9 +46,12 @@\n \n Command *FindCommand(Command *c, char key) {\n   Command *child = c->children;\n-  while (child != NULL && child->key != key)\n+  Command *prev = NULL;\n+  while (child != NULL && child->key <= key) {\n+    prev = child;\n     child = child->next;\n-  return child;\n+  }\n+  return prev;\n }\n \n void TreeAddCommand(Command *tree, char *keys, char *name, char *command) {\n"
+  },
+  {
+   "id": "m48",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "spec_misread",
+   "semantic_change": "Column width is now sized from the current node's label instead of the widest child label. The layout no longer reflects the actual content being printed under the node.",
+   "observable_effect": "Rows may wrap too early or too late whenever child labels are longer than the parent label, producing a visibly misaligned menu.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -91,7 +91,7 @@\n   int maxLineWidth = 0;\n   Command *child = c->children;\n   while (child) {\n-    int lineWidth = strlen(child->name);\n+    int lineWidth = strlen(c->name);\n     if (lineWidth > maxLineWidth)\n       maxLineWidth = lineWidth;\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "getch",
+   "reachable_via": "getch",
+   "fault_class": "state_update",
+   "semantic_change": "The function no longer restores the terminal settings after reading one byte. Once a key has been read, the terminal remains in the modified mode instead of being put back the way it was.",
+   "observable_effect": "After calling the key reader, later terminal input behaves differently because the canonical/echo settings never get restored.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -151,9 +151,6 @@\n   char buf = 0;\n   if (read(0, &buf, 1) < 0) perror(\"read()\");\n \n-  old.c_lflag = oldflags;\n-\n-  if (tcsetattr(0, TCSADRAIN, &old) < 0) perror(\"tcsetattr ~ICANON\");\n   return (buf);\n }\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "error_path",
+   "semantic_change": "Opening a file that does not exist now returns a null pointer instead of terminating the process. Callers that relied on the failure being fatal continue running with a null result.",
+   "observable_effect": "A missing file no longer aborts the operation immediately; instead, the caller receives a null pointer and may fail later or handle the error differently.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -161,7 +161,7 @@\n   FILE* f = fopen(file, \"r\");\n   if( f == NULL ) {\n     perror(\"Failed to open file\");\n-    exit(EXIT_FAILURE);\n+    return NULL;\n   }\n \n   fseek(f, 0, SEEK_END);\n"
+  },
+  {
+   "id": "m51",
+   "function": "ReadField",
+   "reachable_via": "read_field",
+   "fault_class": "memory_bound",
+   "semantic_change": "A field now starts one byte after the cursor instead of at the cursor itself. Every parsed field loses its first character while the scanner still consumes the separator normally.",
+   "observable_effect": "Keys, names, and commands read from a configuration line are all truncated at the front, so the parsed values no longer match the file contents.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -176,7 +176,7 @@\n }\n \n char* ReadField(char** file, char *field) {\n-  char* key = *file;\n+  char* key = *file + 1;\n   while(**file != ',' && **file != '\\n' && **file != 0) (*file)++;\n \n   if( **file != ',') {\n"
+  },
+  {
+   "id": "m52",
+   "function": "ReadUntilEOL",
+   "reachable_via": "read_until_eol",
+   "fault_class": "edge_case",
+   "semantic_change": "Line termination is now recognized on carriage return instead of newline. Plain newline-separated input is no longer split into lines at the expected boundary.",
+   "observable_effect": "Files that use normal Unix line endings stop parsing correctly because the end-of-line helper no longer detects '\\n' as the terminator.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -193,9 +193,9 @@\n // Read until end of line character\n char* ReadUntilEOL(char** file) {\n   char* s = *file;\n-  while(**file != '\\n' && **file != 0) (*file)++;\n-\n-  if(**file == '\\n') {\n+  while(**file != '\\r' && **file != 0) (*file)++;\n+\n+  if(**file == '\\r') {\n     **file = 0;\n     (*file)++;\n   }\n"
+  },
+  {
+   "id": "m53",
+   "function": "ReadLine",
+   "reachable_via": "read_line",
+   "fault_class": "spec_misread",
+   "semantic_change": "The parsed command text is now treated as the key path, and the original key path is stored as the command text. Records are inserted under the wrong hierarchy and the execution text becomes the path.",
+   "observable_effect": "Loading a configuration line creates menu entries under the wrong key sequence, and the command that runs no longer matches the text from the file.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, command, name, key);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m54",
+   "function": "ClearLines",
+   "reachable_via": "clear_lines",
+   "fault_class": "boundary",
+   "semantic_change": "The eraser now moves the cursor up but no longer clears the line contents. The requested number of lines is still traversed, but their text remains on screen.",
+   "observable_effect": "Previously printed menu text is left visible after a clear request, so the screen accumulates old lines instead of being erased.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -218,7 +218,7 @@\n   setbuf(stdout, NULL);\n \n   for (int i = 0; i < count; i++)\n-    fprintf(stderr, \"\\033[A\\r\\33[2K\");\n+    fprintf(stderr, \"\\033[A\\r\");\n }\n \n void LoadFile(Command *c, char *file) {\n"
+  },
+  {
+   "id": "m55",
+   "function": "LoadFile",
+   "reachable_via": "load_file",
+   "fault_class": "edge_case",
+   "semantic_change": "Loading now stops at the first newline rather than processing the whole file. Multi-line configuration files are treated as if only the first record mattered.",
+   "observable_effect": "Only the first command definition from a file is loaded; later lines are ignored even though the file still contains data.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -223,7 +223,7 @@\n \n void LoadFile(Command *c, char *file) {\n   char *content = ReadFile(file);\n-  while (*content != 0)\n+  while (*content != 0 && *content != '\\n')\n     ReadLine(c, &content);\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "Start",
+   "reachable_via": "start",
+   "fault_class": "control_flow",
+   "semantic_change": "Selecting a branch now ends the interaction immediately instead of descending or running the chosen command. The menu exits on non-leaf nodes, which are the ones that should have kept the interaction going.",
+   "observable_effect": "Pressing a key for a submenu node causes the interface to stop rather than show the next level of choices.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -233,7 +233,7 @@\n \n     c = FindCommand(c, getch());\n     ClearLines(lastPrintedLines);\n-    if( CommandRun(c) > 0 ){\n+    if( c != NULL && c->children != NULL ){\n       return;\n     };\n   }\n"
+  },
+  {
+   "id": "m57",
+   "function": "NewCommand",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor now stores the display name in the command slot instead of the execution text. Nodes created through the constructor carry the wrong string in the field that later gets executed.",
+   "observable_effect": "Running a newly created command prints the label rather than the intended command string.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -11,7 +11,7 @@\n   Command* cmd = (Command*) calloc(1, sizeof(Command));\n   cmd->key = key;\n   cmd->name = name;\n-  cmd->command = command;\n+  cmd->command = name;\n \n   return cmd;\n }\n"
+  },
+  {
+   "id": "m58",
+   "function": "CommandRun",
+   "reachable_via": "command_run",
+   "fault_class": "return_value",
+   "semantic_change": "Successful execution now reports a boolean-like success code instead of the number of characters written. The printed output is unchanged, but the return value no longer encodes the command length.",
+   "observable_effect": "Callers that use the return value to detect how much was printed see 1 on every successful run rather than the byte count.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -17,8 +17,10 @@\n }\n \n int CommandRun(Command *c) {\n-  if (c != NULL && c->command != NULL)\n-    return fprintf(stdout, \"%s\", c->command);\n+  if (c != NULL && c->command != NULL) {\n+    fprintf(stdout, \"%s\", c->command);\n+    return 1;\n+  }\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m59",
+   "function": "CommandAddChild",
+   "reachable_via": "command_add_child",
+   "fault_class": "state_update",
+   "semantic_change": "The first child inserted into an empty sibling list is no longer attached to the list head. The parent stays empty even though the new node exists.",
+   "observable_effect": "Adding the first child to a node silently loses that child, so later traversals and prints show no children at all.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -25,7 +25,7 @@\n \n void CommandAddChild(Command *c, Command *child) {\n   if (c->children == NULL) {\n-    c->children = child;\n+    c->children = child->next;\n     return;\n   }\n \n"
+  },
+  {
+   "id": "m60",
+   "function": "FindCommand",
+   "reachable_via": "find_command",
+   "fault_class": "condition",
+   "semantic_change": "An exact lookup now returns the sibling after the matching node instead of the matching node itself. Missing keys still produce null, but successful searches point one step too far.",
+   "observable_effect": "Looking up an existing key can land on the next sibling rather than the requested command, so the wrong node is selected.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -48,7 +48,7 @@\n   Command *child = c->children;\n   while (child != NULL && child->key != key)\n     child = child->next;\n-  return child;\n+  return child == NULL ? NULL : child->next;\n }\n \n void TreeAddCommand(Command *tree, char *keys, char *name, char *command) {\n"
+  },
+  {
+   "id": "m61",
+   "function": "TreeAddCommand",
+   "reachable_via": "tree_add_command",
+   "fault_class": "spec_misread",
+   "semantic_change": "Intermediate nodes created while descending a missing key path now inherit the final display name instead of using the placeholder label. Scaffolding nodes are mislabeled as if they were the terminal command.",
+   "observable_effect": "Menus built from deeper paths show intermediate entries with the leaf's name, making the hierarchy look like executable commands at each prefix.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -65,7 +65,7 @@\n   }\n \n   if (c == NULL) {\n-    c = NewCommand(*keys, DefaultName, 0);\n+    c = NewCommand(*keys, name, 0);\n     CommandAddChild(tree, c);\n   }\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "arithmetic",
+   "semantic_change": "The row-capacity calculation now forgets one character of per-item overhead. The formatter believes each entry consumes less horizontal space than it really does, so it wraps later than intended.",
+   "observable_effect": "On narrow terminals, items are packed too tightly and lines overflow before the code inserts a break.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -104,7 +104,7 @@\n \n   int itemsPerRow =\n       width /\n-      (maxLineWidth + 5); // 5 is extra character printed before each item\n+      (maxLineWidth + 4); // 5 is extra character printed before each item\n \n   child = c->children;\n   int currentItem = 0;\n"
+  },
+  {
+   "id": "m63",
+   "function": "getch",
+   "reachable_via": "getch",
+   "fault_class": "state_update",
+   "semantic_change": "The terminal is put into fully cooked, echoed mode instead of raw no-echo mode before the byte is read. A single keypress is no longer consumed immediately as input in the intended way.",
+   "observable_effect": "The key reader no longer behaves like a single-character input routine; it waits for line-buffered input and echoes typed characters.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -141,8 +141,8 @@\n \n   tcflag_t oldflags = old.c_lflag;\n \n-  old.c_lflag &= ~ICANON;\n-  old.c_lflag &= ~ECHO;\n+  old.c_lflag |= ICANON;\n+  old.c_lflag |= ECHO;\n   old.c_cc[VMIN] = 1;\n   old.c_cc[VTIME] = 0;\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "The file buffer is no longer zero-filled before the bytes are read into it. Any unread bytes beyond what the file supplies can contain garbage instead of a guaranteed terminator.",
+   "observable_effect": "Consumers that expect a C string may encounter non-terminated or garbage-suffixed content after reading a file.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -168,7 +168,7 @@\n   long fileSize = ftell(f);\n   rewind(f);\n \n-  char* content = (char*) calloc(fileSize+1, sizeof(char));\n+  char* content = (char*) malloc(fileSize+1);\n   fread(content, fileSize, 1, f);\n   fclose(f);\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "ReadField",
+   "reachable_via": "read_field",
+   "fault_class": "state_update",
+   "semantic_change": "The delimiter is still turned into a terminator, but the cursor is no longer advanced past it. The caller is left pointing at the separator instead of the next field.",
+   "observable_effect": "Subsequent field reads start at the old comma position and fail or repeat the same location rather than consuming the record correctly.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -185,7 +185,6 @@\n   }\n \n   **file = 0;\n-  (*file)++;\n \n   return key;\n }\n"
+  },
+  {
+   "id": "m66",
+   "function": "ReadUntilEOL",
+   "reachable_via": "read_until_eol",
+   "fault_class": "memory_bound",
+   "semantic_change": "After finishing a line, the scanner now skips one byte too far before returning. The first character of the next line is silently discarded.",
+   "observable_effect": "Multi-line input loses the leading character of every line after the first, which corrupts subsequent parsing.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -198,6 +198,7 @@\n   if(**file == '\\n') {\n     **file = 0;\n     (*file)++;\n+    (*file)++;\n   }\n \n   return s;\n"
+  },
+  {
+   "id": "m67",
+   "function": "ReadLine",
+   "reachable_via": "read_line",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final column is parsed as though it were comma-delimited instead of line-delimited. A command line now requires an extra comma and cannot contain the normal free-form trailing text.",
+   "observable_effect": "Ordinary configuration lines fail to parse their command field correctly because the parser keeps looking for another separator that is not there.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -206,7 +206,7 @@\n void ReadLine(Command* c, char** file) {\n   char* key = ReadField(file, \"key\");\n   char* name = ReadField(file, \"name\");\n-  char* command = ReadUntilEOL(file);\n+  char* command = ReadField(file, \"command\");\n \n   TreeAddCommand(c, key, name, command);\n }\n"
+  },
+  {
+   "id": "m68",
+   "function": "ClearLines",
+   "reachable_via": "clear_lines",
+   "fault_class": "boundary",
+   "semantic_change": "The code now disables buffering on the error stream instead of the stream it actually wants to flush for menu interaction. The intended output stream can still buffer, so the timing of line erasure no longer matches the rest of the interface.",
+   "observable_effect": "Menu redraws can appear out of order because the wrong stream was made unbuffered.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -215,7 +215,7 @@\n   // make sure we print directly to stdout without bufferring\n   // This allow us to clear lines without waiting for new line\n   // without it executing `system` will output lines then our output will go after\n-  setbuf(stdout, NULL);\n+  setbuf(stderr, NULL);\n \n   for (int i = 0; i < count; i++)\n     fprintf(stderr, \"\\033[A\\r\\33[2K\");\n"
+  },
+  {
+   "id": "m69",
+   "function": "LoadFile",
+   "reachable_via": "load_file",
+   "fault_class": "stale_state",
+   "semantic_change": "The loader advances the cursor once before handing it to the line parser. Every record is parsed starting one byte late, so the first character of each line is lost.",
+   "observable_effect": "Keys loaded from a file are missing their first character, and later lookups or menu entries no longer match the source text.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -223,8 +223,10 @@\n \n void LoadFile(Command *c, char *file) {\n   char *content = ReadFile(file);\n-  while (*content != 0)\n+  while (*content != 0) {\n+    content++;\n     ReadLine(c, &content);\n+  }\n }\n \n void Start(Command *c) {\n"
+  },
+  {
+   "id": "m70",
+   "function": "Start",
+   "reachable_via": "start",
+   "fault_class": "control_flow",
+   "semantic_change": "The interactive loop now only runs when the current node has no children. The normal menu traversal path never starts from a branching node, so the interface exits immediately in the common case.",
+   "observable_effect": "Starting the menu at a node with children no longer presents any choices.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -228,7 +228,7 @@\n }\n \n void Start(Command *c) {\n-  while (c != NULL && c->children != NULL) {\n+  while (c != NULL && c->children == NULL) {\n     int lastPrintedLines = PrintCommand(c);\n \n     c = FindCommand(c, getch());\n"
+  },
+  {
+   "id": "m71",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "edge_case",
+   "semantic_change": "The file reader now stops at the first line terminator instead of returning the whole file contents. Multi-line files are truncated to a single line.",
+   "observable_effect": "Only the first line of a configuration file is loaded, so all later records are ignored.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -169,7 +169,7 @@\n   rewind(f);\n \n   char* content = (char*) calloc(fileSize+1, sizeof(char));\n-  fread(content, fileSize, 1, f);\n+  fgets(content, fileSize + 1, f);\n   fclose(f);\n \n   return content;\n"
+  },
+  {
+   "id": "m72",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "boundary",
+   "semantic_change": "The width clamp now treats the terminal width as a minimum instead of a maximum. When the computed item width is smaller than the terminal, it is expanded to the full screen width and the row calculation changes drastically.",
+   "observable_effect": "The layout can collapse to one item per row or even fail to wrap correctly because the column width is inflated to the terminal width.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -99,7 +99,7 @@\n   }\n \n   maxLineWidth += RightMargin;\n-  if (maxLineWidth > width)\n+  if (maxLineWidth < width)\n     maxLineWidth = width;\n \n   int itemsPerRow =\n"
+  },
+  {
+   "id": "m73",
+   "function": "NewCommand",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "Lowercase key values are normalized to uppercase before the node is stored, so the node no longer preserves the exact key supplied by the caller.",
+   "observable_effect": "A node created with a lowercase key cannot later be found or ordered the same way as one created with that same lowercase byte in the unmutated library.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -9,6 +9,8 @@\n \n Command* NewCommand(char key, char* name, char* command) {\n   Command* cmd = (Command*) calloc(1, sizeof(Command));\n+  if (key >= 'a' && key <= 'z')\n+    key -= 'a' - 'A';\n   cmd->key = key;\n   cmd->name = name;\n   cmd->command = command;\n"
+  },
+  {
+   "id": "m74",
+   "function": "NewCommand",
+   "reachable_via": "new",
+   "fault_class": "edge_case",
+   "semantic_change": "Missing name or command pointers are converted into empty strings instead of being preserved as null fields.",
+   "observable_effect": "Nodes created with absent text now print as empty labels or execute as empty commands rather than remaining explicitly absent.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -10,6 +10,10 @@\n Command* NewCommand(char key, char* name, char* command) {\n   Command* cmd = (Command*) calloc(1, sizeof(Command));\n   cmd->key = key;\n+  if (name == NULL)\n+    name = \"\";\n+  if (command == NULL)\n+    command = \"\";\n   cmd->name = name;\n   cmd->command = command;\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "CommandRun",
+   "reachable_via": "command_run",
+   "fault_class": "return_value",
+   "semantic_change": "Successful execution reports one more than the number of bytes actually written.",
+   "observable_effect": "Callers that use the return value to decide whether output happened will see a different count for every non-null command string.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -18,7 +18,7 @@\n \n int CommandRun(Command *c) {\n   if (c != NULL && c->command != NULL)\n-    return fprintf(stdout, \"%s\", c->command);\n+    return fprintf(stdout, \"%s\", c->command) + 1;\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "CommandRun",
+   "reachable_via": "command_run",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty command string is treated as a visible blank-line action instead of a no-op.",
+   "observable_effect": "Running a command whose text is present but empty emits a newline where the original code emitted nothing.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -17,8 +17,11 @@\n }\n \n int CommandRun(Command *c) {\n-  if (c != NULL && c->command != NULL)\n+  if (c != NULL && c->command != NULL) {\n+    if (c->command[0] == 0)\n+      return fprintf(stdout, \"\\n\");\n     return fprintf(stdout, \"%s\", c->command);\n+  }\n \n   return 0;\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "CommandAddChild",
+   "reachable_via": "command_add_child",
+   "fault_class": "ordering",
+   "semantic_change": "Sibling order is now determined by label length instead of the stored key value.",
+   "observable_effect": "Children appear in a different order whenever names of different lengths are inserted, even if their keys would sort differently.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -29,14 +29,14 @@\n     return;\n   }\n \n-  if(c->children->key > child->key) {\n+  if (strlen(c->children->name) > strlen(child->name)) {\n     child->next = c->children;\n     c->children = child;\n     return;\n   }\n \n   Command *lastChild = c->children;\n-  while (lastChild->next != NULL && lastChild->next->key <= child->key){\n+  while (lastChild->next != NULL && strlen(lastChild->next->name) <= strlen(child->name)) {\n     lastChild = lastChild->next;\n   }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "CommandAddChild",
+   "reachable_via": "command_add_child",
+   "fault_class": "ordering",
+   "semantic_change": "Executable children are forced ahead of placeholder children even when their keys would normally place them later.",
+   "observable_effect": "A mixed list of real commands and placeholder nodes is displayed in a different sibling order than before.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -29,7 +29,7 @@\n     return;\n   }\n \n-  if(c->children->key > child->key) {\n+  if (c->children->command == NULL && child->command != NULL) {\n     child->next = c->children;\n     c->children = child;\n     return;\n"
+  },
+  {
+   "id": "m80",
+   "function": "FindCommand",
+   "reachable_via": "find_command",
+   "fault_class": "edge_case",
+   "semantic_change": "A missing key falls back to the first child instead of reporting no match.",
+   "observable_effect": "Searching for a nonexistent child returns some other child rather than null, so callers can no longer detect an absent key reliably.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -48,6 +48,8 @@\n   Command *child = c->children;\n   while (child != NULL && child->key != key)\n     child = child->next;\n+  if (child == NULL)\n+    return c->children;\n   return child;\n }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "TreeAddCommand",
+   "reachable_via": "tree_add_command",
+   "fault_class": "invariant",
+   "semantic_change": "Inserting a path that already exists no longer refreshes the existing node; it always adds another sibling with the same key.",
+   "observable_effect": "Reinserting the same command path produces duplicate entries instead of updating the existing one.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -55,12 +55,7 @@\n   Command *c = FindCommand(tree, *keys);\n \n   if (*(keys + 1) == 0) {\n-    if( c == NULL ) {\n-      CommandAddChild(tree, NewCommand(*keys, name, command));\n-    } else { // if command already exists update name and command fields\n-      c->name = name;\n-      c->command = command;\n-    }\n+    CommandAddChild(tree, NewCommand(*keys, name, command));\n     return;\n   }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "TreeAddCommand",
+   "reachable_via": "tree_add_command",
+   "fault_class": "stale_state",
+   "semantic_change": "Refreshing an existing node now discards any children already attached to it.",
+   "observable_effect": "Updating a command path that has descendants erases the subtree beneath that node.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -60,6 +60,7 @@\n     } else { // if command already exists update name and command fields\n       c->name = name;\n       c->command = command;\n+      c->children = NULL;\n     }\n     return;\n   }\n"
+  },
+  {
+   "id": "m83",
+   "function": "TreeAddCommand",
+   "reachable_via": "tree_add_command",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created terminal node uses the generic placeholder label instead of the caller-provided display name.",
+   "observable_effect": "Freshly inserted commands at new paths show the default label in the menu instead of their real name.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -56,7 +56,7 @@\n \n   if (*(keys + 1) == 0) {\n     if( c == NULL ) {\n-      CommandAddChild(tree, NewCommand(*keys, name, command));\n+      CommandAddChild(tree, NewCommand(*keys, DefaultName, command));\n     } else { // if command already exists update name and command fields\n       c->name = name;\n       c->command = command;\n"
+  },
+  {
+   "id": "m84",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each item line now places the display name before the key instead of key before display name.",
+   "observable_effect": "The menu output changes shape, so callers comparing rendered text or cursor movement will see a different layout.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -112,11 +112,11 @@\n     currentItem++;\n \n     if (child->children != 0) {\n-      fprintf(stderr, \"%s%c%s %s\u2794%s %s+%-*s%s\", Yellow, child->key, ColorOff, Purple,\n-             ColorOff, Blue, maxLineWidth, child->name, ColorOff);\n+      fprintf(stderr, \"%s+%-*s%s %s\u2794%s %s%c%s\", Blue, maxLineWidth, child->name,\n+             ColorOff, Purple, ColorOff, Yellow, child->key, ColorOff);\n     } else {\n-      fprintf(stderr, \"%s%c%s %s\u2794%s  %-*s\", Yellow, child->key, ColorOff, Purple,\n-             ColorOff, maxLineWidth, child->name);\n+      fprintf(stderr, \"%s+%-*s%s %s\u2794%s  %-*s\", Blue, maxLineWidth, child->name,\n+             ColorOff, Purple, ColorOff, maxLineWidth, child->key);\n     }\n \n     if (currentItem % itemsPerRow == 0) {\n"
+  },
+  {
+   "id": "m85",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "arithmetic",
+   "semantic_change": "The formatter now assumes exactly one item belongs on each row.",
+   "observable_effect": "Menus that previously fit multiple entries per line wrap after every single child.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -102,9 +102,7 @@\n   if (maxLineWidth > width)\n     maxLineWidth = width;\n \n-  int itemsPerRow =\n-      width /\n-      (maxLineWidth + 5); // 5 is extra character printed before each item\n+  int itemsPerRow = 1;\n \n   child = c->children;\n   int currentItem = 0;\n"
+  },
+  {
+   "id": "m86",
+   "function": "PrintCommand",
+   "reachable_via": "print_command",
+   "fault_class": "edge_case",
+   "semantic_change": "Nodes whose label is the default placeholder no longer print a heading line.",
+   "observable_effect": "Intermediate scaffold nodes disappear from the rendered tree even though they still exist internally.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -82,7 +82,7 @@\n   // Keep track of how many characters printed\n   int lines = 0;\n \n-  if (c->name) {\n+  if (c->name && strcmp(c->name, DefaultName) != 0) {\n     fprintf(stderr, \"%s%s:%s\\n\", Blue, c->name, ColorOff);\n     lines++;\n   }\n"
+  },
+  {
+   "id": "m87",
+   "function": "getch",
+   "reachable_via": "getch",
+   "fault_class": "return_value",
+   "semantic_change": "The returned byte is offset by one from the character that was actually read.",
+   "observable_effect": "Any caller using the key value sees a different menu choice than the user typed.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -154,7 +154,7 @@\n   old.c_lflag = oldflags;\n \n   if (tcsetattr(0, TCSADRAIN, &old) < 0) perror(\"tcsetattr ~ICANON\");\n-  return (buf);\n+  return (buf + 1);\n }\n \n char* ReadFile(char* file) {\n"
+  },
+  {
+   "id": "m88",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "If the file does not already end in a newline, one is appended to the returned buffer.",
+   "observable_effect": "Reading a file that lacks a trailing line break produces a different byte sequence than the file actually contains.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -168,8 +168,10 @@\n   long fileSize = ftell(f);\n   rewind(f);\n \n-  char* content = (char*) calloc(fileSize+1, sizeof(char));\n+  char* content = (char*) calloc(fileSize+2, sizeof(char));\n   fread(content, fileSize, 1, f);\n+  if (fileSize > 0 && content[fileSize - 1] != '\\n')\n+    content[fileSize] = '\\n';\n   fclose(f);\n \n   return content;\n"
+  },
+  {
+   "id": "m89",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "Trailing whitespace at the end of the file is stripped from the returned buffer.",
+   "observable_effect": "A file whose last bytes are spaces, tabs, or newlines is no longer returned byte-for-byte intact.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -170,6 +170,11 @@\n \n   char* content = (char*) calloc(fileSize+1, sizeof(char));\n   fread(content, fileSize, 1, f);\n+  while (fileSize > 0 && (content[fileSize - 1] == '\\n' || content[fileSize - 1] == '\\r' ||\n+         content[fileSize - 1] == ' ' || content[fileSize - 1] == '\\t')) {\n+    content[fileSize - 1] = 0;\n+    fileSize--;\n+  }\n   fclose(f);\n \n   return content;\n"
+  },
+  {
+   "id": "m90",
+   "function": "ReadFile",
+   "reachable_via": "read_file",
+   "fault_class": "edge_case",
+   "semantic_change": "Carriage returns in the file are normalized to line feeds before the buffer is returned.",
+   "observable_effect": "A CRLF file is not preserved exactly; callers receive line-feed bytes in place of carriage returns.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -170,6 +170,9 @@\n \n   char* content = (char*) calloc(fileSize+1, sizeof(char));\n   fread(content, fileSize, 1, f);\n+  for (long i = 0; i < fileSize; i++)\n+    if (content[i] == '\\r')\n+      content[i] = '\\n';\n   fclose(f);\n \n   return content;\n"
+  },
+  {
+   "id": "m91",
+   "function": "ReadField",
+   "reachable_via": "read_field",
+   "fault_class": "boundary",
+   "semantic_change": "Leading spaces are skipped before the field is returned.",
+   "observable_effect": "Parsed keys, names, or commands lose any leading spaces that were meant to be part of the field.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -177,6 +177,8 @@\n \n char* ReadField(char** file, char *field) {\n   char* key = *file;\n+  while (*key == ' ')\n+    key++;\n   while(**file != ',' && **file != '\\n' && **file != 0) (*file)++;\n \n   if( **file != ',') {\n"
+  },
+  {
+   "id": "m92",
+   "function": "ReadField",
+   "reachable_via": "read_field",
+   "fault_class": "boundary",
+   "semantic_change": "Trailing spaces are trimmed off the returned field before the separator is consumed.",
+   "observable_effect": "A field that intentionally ends with spaces comes back shorter than the source text.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -179,6 +179,9 @@\n   char* key = *file;\n   while(**file != ',' && **file != '\\n' && **file != 0) (*file)++;\n \n+  while (*file > key && *(*file - 1) == ' ')\n+    (*file)--;\n+\n   if( **file != ',') {\n     fprintf(stderr, \"Found incorrect end after %s, found: %c\", field, * *file);\n     exit(EXIT_FAILURE);\n"
+  },
+  {
+   "id": "m93",
+   "function": "ReadField",
+   "reachable_via": "read_field",
+   "fault_class": "memory_bound",
+   "semantic_change": "After consuming the separator, the cursor advances one byte too far into the next field.",
+   "observable_effect": "The first character of the following field disappears from subsequent parsing.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -186,6 +186,8 @@\n \n   **file = 0;\n   (*file)++;\n+  if (**file != 0)\n+    (*file)++;\n \n   return key;\n }\n"
+  },
+  {
+   "id": "m95",
+   "function": "ReadUntilEOL",
+   "reachable_via": "read_until_eol",
+   "fault_class": "spec_misread",
+   "semantic_change": "Hash introduces a comment-like line terminator for the reader.",
+   "observable_effect": "A command or file line containing # is truncated at that point instead of being read literally.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -193,9 +193,9 @@\n // Read until end of line character\n char* ReadUntilEOL(char** file) {\n   char* s = *file;\n-  while(**file != '\\n' && **file != 0) (*file)++;\n-\n-  if(**file == '\\n') {\n+  while(**file != '\\n' && **file != '#' && **file != 0) (*file)++;\n+\n+  if(**file == '\\n' || **file == '#') {\n     **file = 0;\n     (*file)++;\n   }\n"
+  },
+  {
+   "id": "m96",
+   "function": "ReadLine",
+   "reachable_via": "read_line",
+   "fault_class": "spec_misread",
+   "semantic_change": "The parsed display name is ignored and every loaded record uses the default placeholder label.",
+   "observable_effect": "Records loaded from a file appear under a generic name instead of the name written in the file.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, key, DefaultName, command);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m97",
+   "function": "ReadLine",
+   "reachable_via": "read_line",
+   "fault_class": "spec_misread",
+   "semantic_change": "The command text from the file is discarded and replaced with the default placeholder string.",
+   "observable_effect": "Loaded commands no longer run the text stored in the file; they run the placeholder text instead.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -208,7 +208,7 @@\n   char* name = ReadField(file, \"name\");\n   char* command = ReadUntilEOL(file);\n \n-  TreeAddCommand(c, key, name, command);\n+  TreeAddCommand(c, key, name, DefaultName);\n }\n \n void ClearLines(int count) {\n"
+  },
+  {
+   "id": "m98",
+   "function": "ClearLines",
+   "reachable_via": "clear_lines",
+   "fault_class": "boundary",
+   "semantic_change": "The erase sequence no longer returns the cursor to column zero before clearing.",
+   "observable_effect": "Menu cleanup leaves the cursor in the wrong horizontal position when lines are erased.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -218,7 +218,7 @@\n   setbuf(stdout, NULL);\n \n   for (int i = 0; i < count; i++)\n-    fprintf(stderr, \"\\033[A\\r\\33[2K\");\n+    fprintf(stderr, \"\\033[A\\33[2K\");\n }\n \n void LoadFile(Command *c, char *file) {\n"
+  },
+  {
+   "id": "m99",
+   "function": "LoadFile",
+   "reachable_via": "load_file",
+   "fault_class": "edge_case",
+   "semantic_change": "The first record is skipped as if it were a header line.",
+   "observable_effect": "A file whose first line is a real command loses that command during loading.",
+   "diff": "--- a/src/hydra.c\n+++ b/src/hydra.c\n@@ -223,6 +223,10 @@\n \n void LoadFile(Command *c, char *file) {\n   char *content = ReadFile(file);\n+  while (*content != '\\n' && *content != 0)\n+    content++;\n+  if (*content == '\\n')\n+    content++;\n   while (*content != 0)\n     ReadLine(c, &content);\n }\n"
+  }
+ ]
+}

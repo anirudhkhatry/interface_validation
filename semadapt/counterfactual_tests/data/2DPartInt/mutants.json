@@ -1,0 +1,916 @@
+{
+ "project": "2DPartInt",
+ "baseline": "proj_2DPartInt",
+ "cbench": "2DPartInt",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "spec_misread",
+   "semantic_change": "The horizontal extent of the grid is assumed to start at x = 0 and run rightwards (the same convention the vertical axis uses), instead of being centred on the origin so that it spans from -(columns * side / 2) to +(columns * side / 2). Consequently, any point with a negative x is reported as lying outside the left boundary, and a point with positive x is assigned the column counted from the origin rather than from the true left edge \u2014 so every point in the right half of the grid gets a column index that is too small by half the column count, and points near the right edge that used to be outside are now reported as inside.",
+   "observable_effect": "Column lookups for negative x return the 'outside left' marker instead of a valid column; column lookups for positive x return an index shifted left by columns/2, and x values beyond the true right edge are wrongly accepted. This propagates to square lookup and to grid filling, so particles land in the wrong squares or are dropped as out of bounds.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -9,7 +9,7 @@\n  * then return a negative number: -2 for the left boundary and -1 for the right boundary.\n  */\n int find_col(const double x, const int x_squares, const double square_length){\n-    double x_left_limit = -(x_squares*square_length/2); // The far leftest (if that word exists) of the grid\n+    double x_left_limit = 0; // The grid starts at the origin\n     double diff = x_left_limit -x;\n     if(diff>0) return -2; // outside the left boundary\n     int col_ind = floor(fabs(diff)/square_length);\n"
+  },
+  {
+   "id": "m02",
+   "function": "find_row",
+   "reachable_via": "find_row",
+   "fault_class": "arithmetic",
+   "semantic_change": "The row index is obtained by truncating the quotient toward zero instead of rounding it downward. For non-negative y nothing changes, but for y strictly between minus one square side and zero the quotient truncates to 0 instead of -1, so a point just below the bottom edge of the grid is reported as belonging to the bottom row instead of being reported as outside the lower boundary.",
+   "observable_effect": "For any y in the open interval (-side_length, 0), the row lookup returns 0 rather than the 'below the grid' marker; through square lookup and grid filling, a particle that has sunk slightly below the floor is stored in the bottom row of the grid instead of being discarded.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -22,7 +22,7 @@\n  * then return a negative number: -2 for the left boundary and -1 for the right boundary.\n  */\n int find_row(const double y, const int y_squares, const double square_length){\n-    int row_ind = floor(((double)y)/square_length);\n+    int row_ind = (int)(((double)y)/square_length);\n     if(row_ind >= y_squares) return -1;\n     if(row_ind < 0) return -2;\n     return row_ind;\n"
+  },
+  {
+   "id": "m03",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "memory_bound",
+   "semantic_change": "The flat index of a grid cell is computed with the number of rows as the row stride instead of the number of columns. The grid is stored row-major, so advancing one row must skip exactly one full row of columns; using the row count instead means the returned index is wrong whenever the grid is not square, and can exceed the total number of cells (rows*columns) for high rows when there are more rows than columns.",
+   "observable_effect": "On a non-square grid, square lookup returns a different cell index than the row/column decomposition implies; when the grid has more rows than columns the index can run past the end of the cell array, so grid filling writes a particle outside the grid storage (an out-of-bounds index) instead of into a valid cell.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -38,7 +38,7 @@\n     if(col_ind < 0 || row_ind < 0){\n         return -1;\n     }\n-    return row_ind * x_squares + col_ind;\n+    return row_ind * y_squares + col_ind;\n }\n \n /**\n"
+  },
+  {
+   "id": "m04",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "spec_misread",
+   "semantic_change": "Contact detection now emits each colliding pair only once instead of twice. Previously, for two overlapping particles A and B the routine recorded both the ordered contact (A,B) and the ordered contact (B,A); now a contact is only recorded when the partner's particle index is strictly greater than the current particle's index, so only the ordered pair (lower index, higher index) survives. This applies both to partners found in the same cell and to partners found in neighbouring cells.",
+   "observable_effect": "The number of contacts returned is halved (every overlapping pair yields one entry instead of two), and the entries only ever have the first index smaller than the second. Downstream force computation then only applies the collision force to one of the two particles of each pair, leaving the other unaffected.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -71,7 +71,7 @@\n             while(p){\n                 Particle* other = first;\n                 while(other){ // First compare with particles within the same square\n-                    if(other != p){\n+                    if(other->idx > p->idx){\n                         const double overlap = compute_overlap(p, other);\n                         if(overlap > 0){\n                             contacts[k].p1_idx = p->idx;\n@@ -101,7 +101,7 @@\n                         if(neighbor_square_idx==square_idx) continue; // If this is p's square, then this has already been traversed\n                         while(other){\n                             const double overlap = compute_overlap(p, other);\n-                            if(overlap > 0){\n+                            if(overlap > 0 && other->idx > p->idx){\n                                 contacts[k].p1_idx = p->idx;\n                                 contacts[k].p2_idx = other->idx;\n                                 contacts[k].overlap = overlap;\n"
+  },
+  {
+   "id": "m05",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "invariant",
+   "semantic_change": "When appending a particle to a cell that already contains particles, the new particle is linked after the recorded tail but the recorded tail is not advanced to the new particle. The tail pointer therefore keeps referring to the first particle of the cell forever, so the third and every later particle assigned to that cell overwrites the successor link of the first particle, silently discarding the particle that was there before.",
+   "observable_effect": "Any grid cell that receives three or more particles ends up containing only two: the first one inserted and the most recent one, with every intermediate particle dropped from the cell's list. Contact detection then misses all collisions involving the lost particles.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -136,7 +136,6 @@\n             grid_lasts[square_ind] = p;\n         }else{\n             grid_lasts[square_ind]->next=p;\n-            grid_lasts[square_ind] = p;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "memory_bound",
+   "semantic_change": "The slot used to remember the normal and tangential contact force history of an ordered particle pair is addressed with a row length of (number of particles - 1) instead of the number of particles, on the theory that a particle never pairs with itself. The history arrays are laid out as a full particle-count by particle-count table, so this shifts every row after the first: the history for pair (i, j) is read from and written to the slot that belongs to a different pair, and distinct pairs alias onto the same slot.",
+   "observable_effect": "After a call, the persistent normal/tangential force tables have their entries written at the wrong offsets (visible directly in the caller's arrays), and on subsequent simulation steps the accumulated contact history of one pair is applied to another pair, giving wrong resultant forces.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -112,7 +112,7 @@\n   for (size_t i = 0; i < contacts_size; ++i) {\n     const size_t p1_idx = contacts[i].p1_idx;\n     const size_t p2_idx = contacts[i].p2_idx;\n-    const size_t p2_p1_idx = (p1_idx * particles_size) + p2_idx;\n+    const size_t p2_p1_idx = (p1_idx * (particles_size - 1)) + p2_idx;\n     const Particle *p1 = &particles[p1_idx];\n     const Particle *p2 = &particles[p2_idx];\n     const double distance = compute_distance(p1, p2);\n"
+  },
+  {
+   "id": "m07",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "stale_state",
+   "semantic_change": "The stored contact history is captured before the friction cap is applied rather than after. The tangential force is still capped (by the Coulomb-style limit derived from the normal force) for the purpose of the force actually added to the particle, but the value handed back for the next simulation step is the uncapped accumulated tangential force. The normal value stored is unchanged.",
+   "observable_effect": "Whenever the accumulated tangential force exceeds the friction limit, the tangential-history output parameter comes back with the raw, over-limit magnitude instead of the clamped one; the force applied in this call is unchanged. On the following step the history starts from an inflated value, so the friction force saturates differently and the trajectory diverges.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -86,6 +86,10 @@\n     Fs_1_2 = 0;\n   }\n \n+  // Record the state for the next step before capping the friction force.\n+  *previous_normal = Fn_1_2;\n+  *previous_tangent = Fs_1_2;\n+\n   const double Fs_1_2_max = Fn_1_2 * TAN_30_PI_180;\n   if (fabs(Fs_1_2) > Fs_1_2_max) {\n     Fs_1_2 = (fabs(Fs_1_2_max) * fabs(Fs_1_2)) / Fs_1_2;\n@@ -95,9 +99,7 @@\n   force_p2->x_component += (-normal.x_component * Fn_1_2) - (normal.y_component * Fs_1_2);\n   force_p2->y_component += (-normal.y_component * Fn_1_2) + (normal.x_component * Fs_1_2);\n \n-  // Update the normal and tangent forces between p1 and p2 for the next simulation step.\n-  *previous_normal = Fn_1_2;\n-  *previous_tangent = Fs_1_2;\n+  // The normal and tangent forces were already recorded above.\n }\n \n /**\n"
+  },
+  {
+   "id": "m08",
+   "function": "fix_displacement",
+   "reachable_via": "fix_displacement",
+   "fault_class": "boundary",
+   "semantic_change": "The floor constraint is applied to the particle's centre rather than to its lowest surface point. Previously a particle was considered to have hit the floor when its centre was closer to the floor than its radius, and it was pushed back up so that it rested tangent to the floor (centre at exactly one radius above zero) with its vertical velocity zeroed. Now the correction triggers only when the centre itself goes below zero, and it places the centre exactly on the floor.",
+   "observable_effect": "A particle whose centre is between 0 and its radius (i.e. already partly through the floor) is left untouched, keeping its downward velocity instead of being lifted to rest height and stopped; a particle whose centre dips below zero is placed with its centre at the floor, half-buried, rather than resting on top of it.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -172,9 +172,9 @@\n   */\n inline void fix_displacement(const size_t particle_index, Vector *velocities, Particle *particles) {\n \n-  double diff = particles[particle_index].y_coordinate - particles[particle_index].radius;\n+  double diff = particles[particle_index].y_coordinate;\n   if (diff < 0) {\n-    particles[particle_index].y_coordinate = particles[particle_index].radius;\n+    particles[particle_index].y_coordinate = 0;\n     velocities[particle_index].y_component = 0;\n   }\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "arithmetic",
+   "semantic_change": "The gravitational contribution is added to the vertical force component instead of subtracted from it, so gravity acts upward with the same magnitude.",
+   "observable_effect": "For every particle the resulting vertical force is increased by mass times 9.81 instead of decreased by it; particles accelerate upward under gravity.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -48,7 +48,7 @@\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n   for (size_t i = 0; i < size; ++i) {\n-    forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n+    forces[i].y_component += (particles_properties[i].mass * 9.81d);\n   }\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "compute_distance",
+   "reachable_via": "compute_distance",
+   "fault_class": "arithmetic",
+   "semantic_change": "The Euclidean distance combines the squared coordinate differences by multiplication instead of addition, so the returned value is the absolute product of the two coordinate differences rather than the square root of their sum of squares.",
+   "observable_effect": "Distance between two particles is wrong for essentially all inputs, and is zero whenever the two particles share an x or a y coordinate; overlap and contact force computations built on it are wrong accordingly.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -14,7 +14,7 @@\n   const double x_diff = p1->x_coordinate - p2->x_coordinate;\n   const double y_diff = p1->y_coordinate - p2->y_coordinate;\n \n-  return sqrt((x_diff * x_diff) + (y_diff * y_diff));\n+  return sqrt((x_diff * x_diff) * (y_diff * y_diff));\n }\n \n /**\n"
+  },
+  {
+   "id": "m100",
+   "function": "fix_displacement",
+   "reachable_via": "fix_displacement",
+   "fault_class": "boundary",
+   "semantic_change": "The floor check uses the particle diameter instead of its radius, so the correction triggers much earlier than intended.",
+   "observable_effect": "Particles are snapped upward while they are still well above the floor, leaving them hovering instead of settling at the correct resting height.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -172,7 +172,7 @@\n   */\n inline void fix_displacement(const size_t particle_index, Vector *velocities, Particle *particles) {\n \n-  double diff = particles[particle_index].y_coordinate - particles[particle_index].radius;\n+  double diff = particles[particle_index].y_coordinate - (particles[particle_index].radius * 2);\n   if (diff < 0) {\n     particles[particle_index].y_coordinate = particles[particle_index].radius;\n     velocities[particle_index].y_component = 0;\n"
+  },
+  {
+   "id": "m101",
+   "function": "fix_displacement",
+   "reachable_via": "fix_displacement",
+   "fault_class": "boundary",
+   "semantic_change": "The floor test uses the particle's top edge instead of its bottom edge, so the correction is delayed until the particle has already sunk too far below the floor.",
+   "observable_effect": "A particle can penetrate below the floor by roughly one radius before being corrected, which callers can observe in the updated position and velocity.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -172,7 +172,7 @@\n   */\n inline void fix_displacement(const size_t particle_index, Vector *velocities, Particle *particles) {\n \n-  double diff = particles[particle_index].y_coordinate - particles[particle_index].radius;\n+  double diff = particles[particle_index].y_coordinate + particles[particle_index].radius;\n   if (diff < 0) {\n     particles[particle_index].y_coordinate = particles[particle_index].radius;\n     velocities[particle_index].y_component = 0;\n"
+  },
+  {
+   "id": "m102",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "memory_bound",
+   "semantic_change": "The column offset is compressed by a factor of two before flattening the grid position, so pairs of neighboring columns map to the same linear slot.",
+   "observable_effect": "Distinct cells in the same row can return the same square index, causing grid-based lookups and insertions to alias each other.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -38,7 +38,7 @@\n     if(col_ind < 0 || row_ind < 0){\n         return -1;\n     }\n-    return row_ind * x_squares + col_ind;\n+    return row_ind * x_squares + (col_ind / 2);\n }\n \n /**\n"
+  },
+  {
+   "id": "m11",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the neighbourhood box around a particle spills off the right edge or the top edge of the grid, the scan range is clamped to the *number* of columns/rows rather than to the largest valid column/row index. The neighbour sweep is written as an inclusive range over both endpoints, so clamping to the count makes it visit one column past the last column and one row past the last row. Visiting the phantom column means the cell examined is actually the first cell of the following row (since cells are stored row-major with the column count as the stride), so a particle near the right edge is compared against particles at the far left of the row above and can record contacts with them; visiting the phantom row addresses a cell index equal to or beyond the total number of cells, i.e. past the end of the grid storage. The difference shows up for any particle whose centre is within twice its radius of the right or top boundary of the grid \u2014 the common case for particles in the outermost cells.",
+   "observable_effect": "Contact detection for particles near the top of the grid reads a grid cell that does not exist (out-of-range cell index / panic in a bounds-checked port), and for particles near the right edge it can return spurious contacts with particles located at the opposite (left) side of the next row up, inflating the reported contact count.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -87,11 +87,11 @@\n                 int left_col = find_col(p->x_coordinate - p->radius*2, x_squares, square_length);\n                 if(left_col == -2) left_col = 0;\n                 int right_col = find_col(p->x_coordinate + p->radius*2, x_squares, square_length);\n-                if(right_col == -1) right_col = x_squares-1;\n+                if(right_col == -1) right_col = x_squares;\n                 int bottom_row = find_row(p->y_coordinate - p->radius*2, y_squares, square_length);\n                 if(bottom_row==-2) bottom_row = 0;\n                 int top_row = find_row(p->y_coordinate + p->radius*2, y_squares, square_length);\n-                if(top_row==-1) top_row=y_squares-1;\n+                if(top_row==-1) top_row=y_squares;\n                 // Iterate over the squares\n                 for(int neighbor_row=bottom_row; neighbor_row<=top_row; neighbor_row++){\n                     for(int neighbor_col=left_col; neighbor_col<=right_col;neighbor_col++){\n"
+  },
+  {
+   "id": "m12",
+   "function": "compute_displacement",
+   "reachable_via": "compute_displacement",
+   "fault_class": "state_update",
+   "semantic_change": "The displacement entry for a particle is treated as 'the displacement produced during this time step' instead of 'the running total displacement'. The stored displacement vector is therefore overwritten with velocity * dt rather than having velocity * dt added to whatever it already held. Any previously accumulated displacement for that particle is discarded. The difference is visible the second and every later time the routine is called for the same particle (or on the first call if the displacement slot was pre-seeded with a non-zero value), and it propagates to the particle-moving step, which consumes that slot: particles move by only the latest step's contribution rather than by the accumulated amount.",
+   "observable_effect": "Calling the displacement update twice for the same particle leaves the displacement equal to the last step's velocity*dt instead of the sum of both steps; downstream, particles end up at different positions than the accumulating version produces.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -153,9 +153,9 @@\n inline void compute_displacement(const double dt, const size_t particle_index,\n                                  const Vector *velocities, Vector *displacements) {\n   displacements[particle_index].x_component =\n-    displacements[particle_index].x_component + velocities[particle_index].x_component * dt;\n+    velocities[particle_index].x_component * dt;\n   displacements[particle_index].y_component =\n-    displacements[particle_index].y_component + velocities[particle_index].y_component * dt;\n+    velocities[particle_index].y_component * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m13",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "boundary",
+   "semantic_change": "The left edge of the grid becomes open instead of closed: a point exactly on the left boundary is now reported as outside the grid rather than belonging to the first column.",
+   "observable_effect": "Calling the column lookup on the leftmost in-bounds x coordinate now returns the left-boundary error code instead of column 0.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -11,7 +11,7 @@\n int find_col(const double x, const int x_squares, const double square_length){\n     double x_left_limit = -(x_squares*square_length/2); // The far leftest (if that word exists) of the grid\n     double diff = x_left_limit -x;\n-    if(diff>0) return -2; // outside the left boundary\n+    if(diff>=0) return -2; // outside the left boundary\n     int col_ind = floor(fabs(diff)/square_length);\n     if(col_ind>=x_squares) return -1; // outisde the right boundary\n     return col_ind;\n"
+  },
+  {
+   "id": "m14",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "boundary",
+   "semantic_change": "The rightmost valid column is treated as out of bounds, so the grid loses its last column even though the coordinate still lies inside the covered area.",
+   "observable_effect": "A point on the right edge now produces the right-boundary error code instead of the last column index.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -13,7 +13,7 @@\n     double diff = x_left_limit -x;\n     if(diff>0) return -2; // outside the left boundary\n     int col_ind = floor(fabs(diff)/square_length);\n-    if(col_ind>=x_squares) return -1; // outisde the right boundary\n+    if(col_ind>=x_squares - 1) return -1; // outisde the right boundary\n     return col_ind;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "find_row",
+   "reachable_via": "find_row",
+   "fault_class": "boundary",
+   "semantic_change": "The top boundary becomes inclusive of one extra row, so a point just beyond the covered height is treated as if it were still inside the grid.",
+   "observable_effect": "A y coordinate at exactly one square beyond the top of the grid returns a row index instead of the top-boundary error code.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -23,7 +23,7 @@\n  */\n int find_row(const double y, const int y_squares, const double square_length){\n     int row_ind = floor(((double)y)/square_length);\n-    if(row_ind >= y_squares) return -1;\n+    if(row_ind > y_squares) return -1;\n     if(row_ind < 0) return -2;\n     return row_ind;\n }\n"
+  },
+  {
+   "id": "m17",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 2D grid is flattened in column-major order instead of row-major order, so rows and columns are swapped when computing the linear cell index.",
+   "observable_effect": "For non-square grids, the same point maps to a different cell index than before, and later grid lookups and contact scans use the wrong slot.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -38,7 +38,7 @@\n     if(col_ind < 0 || row_ind < 0){\n         return -1;\n     }\n-    return row_ind * x_squares + col_ind;\n+    return col_ind * y_squares + row_ind;\n }\n \n /**\n"
+  },
+  {
+   "id": "m18",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "condition",
+   "semantic_change": "A point is rejected only when both coordinates are out of range, instead of when either coordinate is out of range.",
+   "observable_effect": "Inputs that lie outside the grid on just one axis now produce a seemingly valid square index instead of the out-of-bounds error.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -35,7 +35,7 @@\n int find_square(const double x, const double y, const int x_squares, const int y_squares, const double square_length){\n     int row_ind = find_row(y,y_squares,square_length);\n     int col_ind = find_col(x,x_squares,square_length);\n-    if(col_ind < 0 || row_ind < 0){\n+    if(col_ind < 0 && row_ind < 0){\n         return -1;\n     }\n     return row_ind * x_squares + col_ind;\n"
+  },
+  {
+   "id": "m19",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "boundary",
+   "semantic_change": "The search window around a particle is shrunk to one radius instead of two radii, so only a smaller set of nearby squares is considered for collisions.",
+   "observable_effect": "Particles that overlap across a cell boundary but whose centers are more than one radius away from the particle's center are no longer reported as colliding.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -84,9 +84,9 @@\n                 }\n                 // Then, compare with p's surrounding squares\n                 // Find all the squares which could contain particles colliding with p\n-                int left_col = find_col(p->x_coordinate - p->radius*2, x_squares, square_length);\n+                int left_col = find_col(p->x_coordinate - p->radius, x_squares, square_length);\n                 if(left_col == -2) left_col = 0;\n-                int right_col = find_col(p->x_coordinate + p->radius*2, x_squares, square_length);\n+                int right_col = find_col(p->x_coordinate + p->radius, x_squares, square_length);\n                 if(right_col == -1) right_col = x_squares-1;\n                 int bottom_row = find_row(p->y_coordinate - p->radius*2, y_squares, square_length);\n                 if(bottom_row==-2) bottom_row = 0;\n"
+  },
+  {
+   "id": "m20",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "control_flow",
+   "semantic_change": "The neighbourhood search degenerates to the particle's own cell instead of scanning the surrounding box of potentially colliding cells.",
+   "observable_effect": "Cross-cell collisions disappear, while collisions among particles that happen to share a cell are still detected.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -84,14 +84,12 @@\n                 }\n                 // Then, compare with p's surrounding squares\n                 // Find all the squares which could contain particles colliding with p\n-                int left_col = find_col(p->x_coordinate - p->radius*2, x_squares, square_length);\n+                int left_col = find_col(p->x_coordinate, x_squares, square_length);\n                 if(left_col == -2) left_col = 0;\n-                int right_col = find_col(p->x_coordinate + p->radius*2, x_squares, square_length);\n-                if(right_col == -1) right_col = x_squares-1;\n-                int bottom_row = find_row(p->y_coordinate - p->radius*2, y_squares, square_length);\n+                int right_col = left_col;\n+                int bottom_row = find_row(p->y_coordinate, y_squares, square_length);\n                 if(bottom_row==-2) bottom_row = 0;\n-                int top_row = find_row(p->y_coordinate + p->radius*2, y_squares, square_length);\n-                if(top_row==-1) top_row=y_squares-1;\n+                int top_row = bottom_row;\n                 // Iterate over the squares\n                 for(int neighbor_row=bottom_row; neighbor_row<=top_row; neighbor_row++){\n                     for(int neighbor_col=left_col; neighbor_col<=right_col;neighbor_col++){\n"
+  },
+  {
+   "id": "m21",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "edge_case",
+   "semantic_change": "The same-cell comparison excludes every real neighbour and instead keeps only self-comparisons, so particles are tested against themselves rather than against other particles in the square.",
+   "observable_effect": "The contact list starts reporting self-collisions and misses genuine collisions between distinct particles in the same cell.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -71,7 +71,7 @@\n             while(p){\n                 Particle* other = first;\n                 while(other){ // First compare with particles within the same square\n-                    if(other != p){\n+                    if(other == p){\n                         const double overlap = compute_overlap(p, other);\n                         if(overlap > 0){\n                             contacts[k].p1_idx = p->idx;\n"
+  },
+  {
+   "id": "m22",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "invariant",
+   "semantic_change": "When a square already contains particles, the new particle replaces the cell head instead of being appended to the existing linked list.",
+   "observable_effect": "After filling the grid, earlier particles in a multi-particle cell become unreachable from the grid traversal and disappear from later collision checks.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -135,7 +135,7 @@\n             grid[square_ind] = p;\n             grid_lasts[square_ind] = p;\n         }else{\n-            grid_lasts[square_ind]->next=p;\n+            grid[square_ind] = p;\n             grid_lasts[square_ind] = p;\n         }\n     }\n"
+  },
+  {
+   "id": "m23",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "invariant",
+   "semantic_change": "The first particle placed into an empty cell updates the tail pointer but never installs a head pointer for that cell.",
+   "observable_effect": "A square containing exactly one particle still appears empty to later traversals, so that particle cannot be discovered through the grid.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -132,7 +132,6 @@\n         int square_ind = find_square(p->x_coordinate, p->y_coordinate, x_squares, y_squares, square_length);\n         if(square_ind< 0) continue; // The particle is outside the boundaries of our grid\n         if(!grid_lasts[square_ind]){ // if is the first element in the square\n-            grid[square_ind] = p;\n             grid_lasts[square_ind] = p;\n         }else{\n             grid_lasts[square_ind]->next=p;\n"
+  },
+  {
+   "id": "m24",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "boundary",
+   "semantic_change": "Particles outside the covered area are no longer dropped; they are forced into the first cell of the grid instead.",
+   "observable_effect": "Coordinates that should be ignored now show up in cell 0 and can affect later contact detection or grid output.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -130,7 +130,7 @@\n         Particle* p = (Particle*) &particles[i]; // Cast so the compiler does not yell because of referencing a const pointer\n         p->next=NULL; // Make sure we do not do anything funny\n         int square_ind = find_square(p->x_coordinate, p->y_coordinate, x_squares, y_squares, square_length);\n-        if(square_ind< 0) continue; // The particle is outside the boundaries of our grid\n+        if(square_ind< 0) square_ind = 0; // The particle is outside the boundaries of our grid\n         if(!grid_lasts[square_ind]){ // if is the first element in the square\n             grid[square_ind] = p;\n             grid_lasts[square_ind] = p;\n"
+  },
+  {
+   "id": "m25",
+   "function": "compute_distance",
+   "reachable_via": "compute_distance",
+   "fault_class": "arithmetic",
+   "semantic_change": "The Euclidean norm is replaced by a Manhattan-style distance that adds axis offsets instead of combining them quadratically.",
+   "observable_effect": "For diagonal separations, the returned distance is larger than before, which also changes any overlap and collision computations that depend on it.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -14,7 +14,7 @@\n   const double x_diff = p1->x_coordinate - p2->x_coordinate;\n   const double y_diff = p1->y_coordinate - p2->y_coordinate;\n \n-  return sqrt((x_diff * x_diff) + (y_diff * y_diff));\n+  return fabs(x_diff) + fabs(y_diff);\n }\n \n /**\n"
+  },
+  {
+   "id": "m26",
+   "function": "compute_overlap",
+   "reachable_via": "compute_overlap",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function now returns the gap between the particles instead of the amount of overlap.",
+   "observable_effect": "Touching or overlapping particles produce zero or negative values where a positive overlap used to be returned, and separated particles can produce positive values.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -25,7 +25,7 @@\n   const double d = p1->radius + p2->radius;\n   const double distance = compute_distance(p1, p2);\n \n-  return d - distance;\n+  return distance - d;\n }\n \n /**\n"
+  },
+  {
+   "id": "m27",
+   "function": "compute_acceleration",
+   "reachable_via": "compute_acceleration",
+   "fault_class": "arithmetic",
+   "semantic_change": "Acceleration is scaled with mass instead of divided by mass, so heavier particles accelerate more rather than less.",
+   "observable_effect": "The same force produces much larger accelerations for larger masses, which changes all downstream velocity and displacement updates.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -36,9 +36,9 @@\n                                  const ParticleProperties *particles_properties,\n                                  const Vector *forces, Vector *accelerations) {\n   accelerations[particle_index].x_component =\n-    forces[particle_index].x_component / particles_properties[particle_index].mass;\n+    forces[particle_index].x_component * particles_properties[particle_index].mass;\n   accelerations[particle_index].y_component =\n-    forces[particle_index].y_component / particles_properties[particle_index].mass;\n+    forces[particle_index].y_component * particles_properties[particle_index].mass;\n }\n \n /**\n"
+  },
+  {
+   "id": "m28",
+   "function": "compute_acceleration",
+   "reachable_via": "compute_acceleration",
+   "fault_class": "condition",
+   "semantic_change": "The vertical acceleration is derived from the horizontal force component, so the force vector is effectively read on the wrong axis.",
+   "observable_effect": "A purely horizontal force now changes vertical motion, while a purely vertical force no longer does so through this component.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -38,7 +38,7 @@\n   accelerations[particle_index].x_component =\n     forces[particle_index].x_component / particles_properties[particle_index].mass;\n   accelerations[particle_index].y_component =\n-    forces[particle_index].y_component / particles_properties[particle_index].mass;\n+    forces[particle_index].x_component / particles_properties[particle_index].mass;\n }\n \n /**\n"
+  },
+  {
+   "id": "m29",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "arithmetic",
+   "semantic_change": "Gravity is applied along the horizontal axis instead of the vertical axis.",
+   "observable_effect": "Particles gain an unexpected sideways acceleration while their vertical force remains unchanged.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -48,7 +48,7 @@\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n   for (size_t i = 0; i < size; ++i) {\n-    forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n+    forces[i].x_component -= (particles_properties[i].mass * 9.81d);\n   }\n }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "edge_case",
+   "semantic_change": "The first particle in the force array is skipped when gravity is applied, as if index 0 were a sentinel rather than a real particle.",
+   "observable_effect": "When at least one particle exists, the particle at index 0 falls differently from all the others because it never receives the gravity force.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -47,7 +47,7 @@\n inline void apply_gravity(const size_t size,\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n-  for (size_t i = 0; i < size; ++i) {\n+  for (size_t i = 1; i < size; ++i) {\n     forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n   }\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "ordering",
+   "semantic_change": "The contact normal points in the opposite direction, so the force decomposition is performed in a reversed frame.",
+   "observable_effect": "The same pair of particles now receives contact forces with the opposite directional interpretation, which changes whether the collision pushes or pulls in a given axis.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -63,8 +63,8 @@\n                            double *previous_normal, double *previous_tangent,\n                            Vector *force_p2) {\n   const Vector normal = {\n-    .x_component = (p1->x_coordinate - p2->x_coordinate) / distance,\n-    .y_component = (p1->y_coordinate - p2->y_coordinate) / distance\n+    .x_component = (p2->x_coordinate - p1->x_coordinate) / distance,\n+    .y_component = (p2->y_coordinate - p1->y_coordinate) / distance\n   };\n \n   const double velocity_x_diff = velocity_p2->x_component - velocity_p1->x_component;\n"
+  },
+  {
+   "id": "m32",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "ordering",
+   "semantic_change": "The relative velocity is computed in the opposite direction, so compression and separation are interpreted with the wrong sign.",
+   "observable_effect": "The same collision can produce a force response of the opposite sign, changing whether the contact stiffens or relaxes.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -67,8 +67,8 @@\n     .y_component = (p1->y_coordinate - p2->y_coordinate) / distance\n   };\n \n-  const double velocity_x_diff = velocity_p2->x_component - velocity_p1->x_component;\n-  const double velocity_y_diff = velocity_p2->y_component - velocity_p1->y_component;\n+  const double velocity_x_diff = velocity_p1->x_component - velocity_p2->x_component;\n+  const double velocity_y_diff = velocity_p1->y_component - velocity_p2->y_component;\n   const double normal_velocity = (normal.x_component * velocity_x_diff)\n     + (normal.y_component * velocity_y_diff);\n   const double tangent_velocity = (normal.y_component * velocity_x_diff)\n"
+  },
+  {
+   "id": "m33",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "spec_misread",
+   "semantic_change": "The normal and tangential stiffness constants are applied to the wrong parts of the contact response.",
+   "observable_effect": "Normal compression and frictional slip now react as if the material parameters were swapped, changing both the size and direction of the computed force.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -74,8 +74,8 @@\n   const double tangent_velocity = (normal.y_component * velocity_x_diff)\n     - (normal.x_component * velocity_y_diff);\n \n-  const double dfn = normal_velocity * properties_p2->kn * dt;\n-  const double dfs = tangent_velocity * properties_p2->ks * dt;\n+  const double dfn = normal_velocity * properties_p2->ks * dt;\n+  const double dfs = tangent_velocity * properties_p2->kn * dt;\n \n   // Forces for P2 with respect to P1.\n   double Fn_1_2 = *previous_normal + dfn;\n"
+  },
+  {
+   "id": "m34",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "stale_state",
+   "semantic_change": "When contact closes, only the normal force history is cleared; the tangential history is left behind and continues to act after separation.",
+   "observable_effect": "A particle pair that stops overlapping can still retain a leftover tangential force from the previous contact step.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -83,7 +83,6 @@\n \n   if (Fn_1_2 < 0) {\n     Fn_1_2 = 0;\n-    Fs_1_2 = 0;\n   }\n \n   const double Fs_1_2_max = Fn_1_2 * TAN_30_PI_180;\n"
+  },
+  {
+   "id": "m35",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "memory_bound",
+   "semantic_change": "The contact-history table is keyed by the reversed ordered pair, so the remembered force state is stored under the wrong pair identity.",
+   "observable_effect": "Repeated contacts between the same two particles no longer reuse the intended history slot, which changes the force response from one step to the next.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -112,7 +112,7 @@\n   for (size_t i = 0; i < contacts_size; ++i) {\n     const size_t p1_idx = contacts[i].p1_idx;\n     const size_t p2_idx = contacts[i].p2_idx;\n-    const size_t p2_p1_idx = (p1_idx * particles_size) + p2_idx;\n+    const size_t p2_p1_idx = (p2_idx * particles_size) + p1_idx;\n     const Particle *p1 = &particles[p1_idx];\n     const Particle *p2 = &particles[p2_idx];\n     const double distance = compute_distance(p1, p2);\n"
+  },
+  {
+   "id": "m36",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "state_update",
+   "semantic_change": "The collision response for the struck particle is computed using the other particle's material properties instead of its own.",
+   "observable_effect": "When the two particles have different masses or stiffness values, the resulting force magnitude no longer matches the intended material model.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -125,7 +125,7 @@\n       p2,\n       &velocities[p1_idx],\n       &velocities[p2_idx],\n-      &properties[p2_idx],\n+      &properties[p1_idx],\n       &normal_forces[p2_p1_idx],\n       &tangent_forces[p2_p1_idx],\n       &forces[p2_idx]\n"
+  },
+  {
+   "id": "m37",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "state_update",
+   "semantic_change": "The collision force is accumulated on the wrong particle, so the contact response is written back to the caller's first particle instead of the second.",
+   "observable_effect": "A contact that should slow or redirect one particle instead alters the other particle's force balance.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -128,7 +128,7 @@\n       &properties[p2_idx],\n       &normal_forces[p2_p1_idx],\n       &tangent_forces[p2_p1_idx],\n-      &forces[p2_idx]\n+      &forces[p1_idx]\n     );\n   }\n   apply_gravity(particles_size, properties, forces);\n"
+  },
+  {
+   "id": "m38",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "ordering",
+   "semantic_change": "Gravity is applied once for every contact instead of once after all contacts are processed.",
+   "observable_effect": "Particles involved in many contacts receive a much larger downward force than isolated particles in the same time step.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -130,8 +130,8 @@\n       &tangent_forces[p2_p1_idx],\n       &forces[p2_idx]\n     );\n+    apply_gravity(particles_size, properties, forces);\n   }\n-  apply_gravity(particles_size, properties, forces);\n }\n \n /**\n"
+  },
+  {
+   "id": "m39",
+   "function": "compute_velocity",
+   "reachable_via": "compute_velocity",
+   "fault_class": "arithmetic",
+   "semantic_change": "Acceleration is added directly to velocity instead of being scaled by the time step.",
+   "observable_effect": "Velocity changes no longer depend on the simulation delta time, so a short step and a long step produce the same update.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -141,9 +141,9 @@\n inline void compute_velocity(const double dt, const size_t particle_index,\n                              const Vector *accelerations, Vector *velocities) {\n   velocities[particle_index].x_component =\n-    velocities[particle_index].x_component + accelerations[particle_index].x_component * dt;\n+    velocities[particle_index].x_component + accelerations[particle_index].x_component;\n   velocities[particle_index].y_component =\n-    velocities[particle_index].y_component + accelerations[particle_index].y_component * dt;\n+    velocities[particle_index].y_component + accelerations[particle_index].y_component;\n }\n \n /**\n"
+  },
+  {
+   "id": "m40",
+   "function": "compute_displacement",
+   "reachable_via": "compute_displacement",
+   "fault_class": "arithmetic",
+   "semantic_change": "Displacement is integrated with a squared time step, so motion grows quadratically with the step size instead of linearly.",
+   "observable_effect": "Doubling the time step now quadruples the displacement increment, producing much larger positions than expected.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -153,9 +153,9 @@\n inline void compute_displacement(const double dt, const size_t particle_index,\n                                  const Vector *velocities, Vector *displacements) {\n   displacements[particle_index].x_component =\n-    displacements[particle_index].x_component + velocities[particle_index].x_component * dt;\n+    displacements[particle_index].x_component + velocities[particle_index].x_component * dt * dt;\n   displacements[particle_index].y_component =\n-    displacements[particle_index].y_component + velocities[particle_index].y_component * dt;\n+    displacements[particle_index].y_component + velocities[particle_index].y_component * dt * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m41",
+   "function": "displace_particle",
+   "reachable_via": "displace_particle",
+   "fault_class": "spec_misread",
+   "semantic_change": "The unit conversion from simulation displacement to rendered position is omitted, so the particle is moved by the raw simulation units instead of the scaled amount.",
+   "observable_effect": "Positions change by a thousandth of the intended amount, making the particles appear almost stationary compared with the original behaviour.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -163,8 +163,8 @@\n  */\n inline void displace_particle(const size_t particle_index, const Vector *displacements,\n                               Particle *particles) {\n-  particles[particle_index].x_coordinate += (displacements[particle_index].x_component * 1000);\n-  particles[particle_index].y_coordinate += (displacements[particle_index].y_component * 1000);\n+  particles[particle_index].x_coordinate += displacements[particle_index].x_component;\n+  particles[particle_index].y_coordinate += displacements[particle_index].y_component;\n }\n \n /**\n"
+  },
+  {
+   "id": "m42",
+   "function": "fix_displacement",
+   "reachable_via": "fix_displacement",
+   "fault_class": "boundary",
+   "semantic_change": "The floor constraint is checked against the horizontal position instead of the vertical position, so the correction triggers on the wrong axis.",
+   "observable_effect": "Particles are pushed horizontally when their x coordinate falls below the radius, while genuine floor penetrations in y are no longer corrected.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -172,9 +172,9 @@\n   */\n inline void fix_displacement(const size_t particle_index, Vector *velocities, Particle *particles) {\n \n-  double diff = particles[particle_index].y_coordinate - particles[particle_index].radius;\n+  double diff = particles[particle_index].x_coordinate - particles[particle_index].radius;\n   if (diff < 0) {\n-    particles[particle_index].y_coordinate = particles[particle_index].radius;\n-    velocities[particle_index].y_component = 0;\n+    particles[particle_index].x_coordinate = particles[particle_index].radius;\n+    velocities[particle_index].x_component = 0;\n   }\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "boundary",
+   "semantic_change": "Column numbers are treated as 1-based instead of 0-based, so every valid x position is reported one cell to the right of where it belongs.",
+   "observable_effect": "A caller that asks for the leftmost valid x coordinate gets 1 instead of 0, and any code that turns the result into a flat grid index will read or write the wrong square.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -14,7 +14,7 @@\n     if(diff>0) return -2; // outside the left boundary\n     int col_ind = floor(fabs(diff)/square_length);\n     if(col_ind>=x_squares) return -1; // outisde the right boundary\n-    return col_ind;\n+    return col_ind + 1;\n }\n \n /**\n"
+  },
+  {
+   "id": "m44",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "arithmetic",
+   "semantic_change": "The horizontal position is rounded to the nearest column instead of always rounding down within the current cell.",
+   "observable_effect": "Points near the middle of a square are assigned to the next column too early, so column lookups and square lookups disagree with the grid geometry.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -12,7 +12,7 @@\n     double x_left_limit = -(x_squares*square_length/2); // The far leftest (if that word exists) of the grid\n     double diff = x_left_limit -x;\n     if(diff>0) return -2; // outside the left boundary\n-    int col_ind = floor(fabs(diff)/square_length);\n+    int col_ind = round(fabs(diff)/square_length);\n     if(col_ind>=x_squares) return -1; // outisde the right boundary\n     return col_ind;\n }\n"
+  },
+  {
+   "id": "m45",
+   "function": "find_row",
+   "reachable_via": "find_row",
+   "fault_class": "boundary",
+   "semantic_change": "Rows below the grid are clamped to the first row instead of being reported as outside the grid.",
+   "observable_effect": "A negative y coordinate that should fail lookup is silently treated as row 0, so callers can no longer distinguish below-floor points from valid ones on the bottom edge.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -24,7 +24,7 @@\n int find_row(const double y, const int y_squares, const double square_length){\n     int row_ind = floor(((double)y)/square_length);\n     if(row_ind >= y_squares) return -1;\n-    if(row_ind < 0) return -2;\n+    if(row_ind < 0) return 0;\n     return row_ind;\n }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "find_row",
+   "reachable_via": "find_row",
+   "fault_class": "boundary",
+   "semantic_change": "Vertical coordinates are rounded up to the next row instead of being assigned to the row they actually lie in.",
+   "observable_effect": "Any point that is not exactly on a row boundary is reported as one row too high, and small positive y values jump from the bottom row into the next one.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -22,7 +22,7 @@\n  * then return a negative number: -2 for the left boundary and -1 for the right boundary.\n  */\n int find_row(const double y, const int y_squares, const double square_length){\n-    int row_ind = floor(((double)y)/square_length);\n+    int row_ind = ceil(((double)y)/square_length);\n     if(row_ind >= y_squares) return -1;\n     if(row_ind < 0) return -2;\n     return row_ind;\n"
+  },
+  {
+   "id": "m47",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "return_value",
+   "semantic_change": "The flat square index is returned as a 1-based number instead of a 0-based one.",
+   "observable_effect": "The first square is reported as 1 and the last valid square becomes one past the end of the grid, so callers that use the result as an array index address the wrong cell.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -38,7 +38,7 @@\n     if(col_ind < 0 || row_ind < 0){\n         return -1;\n     }\n-    return row_ind * x_squares + col_ind;\n+    return row_ind * x_squares + col_ind + 1;\n }\n \n /**\n"
+  },
+  {
+   "id": "m48",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "spec_misread",
+   "semantic_change": "Squares are numbered from right to left within each row instead of left to right.",
+   "observable_effect": "Two points with the same row but different x positions are mapped to mirrored square numbers, so any grid-based lookup or serialization reads the wrong cell for every row.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -38,7 +38,7 @@\n     if(col_ind < 0 || row_ind < 0){\n         return -1;\n     }\n-    return row_ind * x_squares + col_ind;\n+    return row_ind * x_squares + (x_squares - col_ind - 1);\n }\n \n /**\n"
+  },
+  {
+   "id": "m49",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "boundary",
+   "semantic_change": "The neighbour search box is clipped one cell inside the left and right edges instead of extending all the way to the grid boundary.",
+   "observable_effect": "Collisions involving particles near the outermost columns are missed because the border squares are never scanned.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -85,9 +85,9 @@\n                 // Then, compare with p's surrounding squares\n                 // Find all the squares which could contain particles colliding with p\n                 int left_col = find_col(p->x_coordinate - p->radius*2, x_squares, square_length);\n-                if(left_col == -2) left_col = 0;\n+                if(left_col == -2) left_col = 1;\n                 int right_col = find_col(p->x_coordinate + p->radius*2, x_squares, square_length);\n-                if(right_col == -1) right_col = x_squares-1;\n+                if(right_col == -1) right_col = x_squares-2;\n                 int bottom_row = find_row(p->y_coordinate - p->radius*2, y_squares, square_length);\n                 if(bottom_row==-2) bottom_row = 0;\n                 int top_row = find_row(p->y_coordinate + p->radius*2, y_squares, square_length);\n"
+  },
+  {
+   "id": "m50",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "memory_bound",
+   "semantic_change": "The neighbour sweep is extended one row and one column past the computed search window instead of stopping at the window boundary.",
+   "observable_effect": "When a particle is near the top or right edge, the loop can read squares outside the grid and either crash or report contacts from invalid memory.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -93,8 +93,8 @@\n                 int top_row = find_row(p->y_coordinate + p->radius*2, y_squares, square_length);\n                 if(top_row==-1) top_row=y_squares-1;\n                 // Iterate over the squares\n-                for(int neighbor_row=bottom_row; neighbor_row<=top_row; neighbor_row++){\n-                    for(int neighbor_col=left_col; neighbor_col<=right_col;neighbor_col++){\n+                for(int neighbor_row=bottom_row; neighbor_row<=top_row+1; neighbor_row++){\n+                    for(int neighbor_col=left_col; neighbor_col<=right_col+1;neighbor_col++){\n                         size_t neighbor_square_idx = neighbor_row*x_squares+neighbor_col;\n                         other = (Particle *)grid[neighbor_square_idx]; // Cast so the compiler does not yell because of referencing a const pointer\n                         if(other==NULL) continue; // If there are no particles inside this square\n"
+  },
+  {
+   "id": "m51",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "invariant",
+   "semantic_change": "Particles keep whatever next pointer they already had instead of being detached before insertion into the grid.",
+   "observable_effect": "If the same particle objects are reused, stale links from a previous grid fill leak into the new grid and extra particles appear in traversal output.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -128,7 +128,6 @@\n     // grid_lasts is an array of pointers to the last element in the squares.\n     for(size_t i=0; i<num_particles; i++){\n         Particle* p = (Particle*) &particles[i]; // Cast so the compiler does not yell because of referencing a const pointer\n-        p->next=NULL; // Make sure we do not do anything funny\n         int square_ind = find_square(p->x_coordinate, p->y_coordinate, x_squares, y_squares, square_length);\n         if(square_ind< 0) continue; // The particle is outside the boundaries of our grid\n         if(!grid_lasts[square_ind]){ // if is the first element in the square\n"
+  },
+  {
+   "id": "m52",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "boundary",
+   "semantic_change": "Particles outside the grid are clipped into the last square instead of being ignored.",
+   "observable_effect": "Out-of-bounds particles show up in the serialized grid or contact search as if they were sitting in the top-right cell.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -130,7 +130,7 @@\n         Particle* p = (Particle*) &particles[i]; // Cast so the compiler does not yell because of referencing a const pointer\n         p->next=NULL; // Make sure we do not do anything funny\n         int square_ind = find_square(p->x_coordinate, p->y_coordinate, x_squares, y_squares, square_length);\n-        if(square_ind< 0) continue; // The particle is outside the boundaries of our grid\n+        if(square_ind< 0) square_ind = x_squares*y_squares - 1; // particles outside the boundaries get clipped to the last square\n         if(!grid_lasts[square_ind]){ // if is the first element in the square\n             grid[square_ind] = p;\n             grid_lasts[square_ind] = p;\n"
+  },
+  {
+   "id": "m53",
+   "function": "compute_distance",
+   "reachable_via": "compute_distance",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only the horizontal separation is reported, so the vertical component of distance is ignored completely.",
+   "observable_effect": "Two particles that are far apart vertically can be reported as distance zero if their x coordinates match.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -14,7 +14,7 @@\n   const double x_diff = p1->x_coordinate - p2->x_coordinate;\n   const double y_diff = p1->y_coordinate - p2->y_coordinate;\n \n-  return sqrt((x_diff * x_diff) + (y_diff * y_diff));\n+  return fabs(x_diff);\n }\n \n /**\n"
+  },
+  {
+   "id": "m54",
+   "function": "compute_distance",
+   "reachable_via": "compute_distance",
+   "fault_class": "arithmetic",
+   "semantic_change": "The function returns squared distance instead of true Euclidean distance.",
+   "observable_effect": "The numeric result is too large for every non-zero separation, so any caller comparing it to a physical length threshold makes the wrong decision.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -14,7 +14,7 @@\n   const double x_diff = p1->x_coordinate - p2->x_coordinate;\n   const double y_diff = p1->y_coordinate - p2->y_coordinate;\n \n-  return sqrt((x_diff * x_diff) + (y_diff * y_diff));\n+  return (x_diff * x_diff) + (y_diff * y_diff);\n }\n \n /**\n"
+  },
+  {
+   "id": "m55",
+   "function": "compute_overlap",
+   "reachable_via": "compute_overlap",
+   "fault_class": "spec_misread",
+   "semantic_change": "The overlap is computed against only the first particle's radius instead of the sum of both radii.",
+   "observable_effect": "Two equal-sized particles that are just touching still produce the wrong overlap value whenever the function is called directly, and the collision threshold becomes too strict.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -22,7 +22,7 @@\n  * Note: If the overlap is negative, there is no overlap.\n  */\n inline double compute_overlap(const Particle *p1, const Particle *p2) {\n-  const double d = p1->radius + p2->radius;\n+  const double d = p1->radius;\n   const double distance = compute_distance(p1, p2);\n \n   return d - distance;\n"
+  },
+  {
+   "id": "m56",
+   "function": "compute_overlap",
+   "reachable_via": "compute_overlap",
+   "fault_class": "return_value",
+   "semantic_change": "Negative overlaps are clamped to zero instead of being reported as a negative gap.",
+   "observable_effect": "Separated particles now look exactly tangent to callers, so any logic that depends on the sign of the overlap can no longer distinguish contact from non-contact.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -25,7 +25,7 @@\n   const double d = p1->radius + p2->radius;\n   const double distance = compute_distance(p1, p2);\n \n-  return d - distance;\n+  return fmax(d - distance, 0);\n }\n \n /**\n"
+  },
+  {
+   "id": "m57",
+   "function": "compute_acceleration",
+   "reachable_via": "compute_acceleration",
+   "fault_class": "condition",
+   "semantic_change": "The force components are assigned to the opposite acceleration axes.",
+   "observable_effect": "A horizontal force produces vertical acceleration and vice versa, so the particle moves in the wrong direction even though the magnitude may look plausible.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -36,9 +36,9 @@\n                                  const ParticleProperties *particles_properties,\n                                  const Vector *forces, Vector *accelerations) {\n   accelerations[particle_index].x_component =\n+    forces[particle_index].y_component / particles_properties[particle_index].mass;\n+  accelerations[particle_index].y_component =\n     forces[particle_index].x_component / particles_properties[particle_index].mass;\n-  accelerations[particle_index].y_component =\n-    forces[particle_index].y_component / particles_properties[particle_index].mass;\n }\n \n /**\n"
+  },
+  {
+   "id": "m58",
+   "function": "compute_acceleration",
+   "reachable_via": "compute_acceleration",
+   "fault_class": "arithmetic",
+   "semantic_change": "Both acceleration components are derived from the horizontal force component, so the vertical force is ignored.",
+   "observable_effect": "A purely vertical force no longer changes the vertical acceleration at all, and the particle accelerates sideways instead of up or down.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -38,7 +38,7 @@\n   accelerations[particle_index].x_component =\n     forces[particle_index].x_component / particles_properties[particle_index].mass;\n   accelerations[particle_index].y_component =\n-    forces[particle_index].y_component / particles_properties[particle_index].mass;\n+    forces[particle_index].x_component / particles_properties[particle_index].mass;\n }\n \n /**\n"
+  },
+  {
+   "id": "m59",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "arithmetic",
+   "semantic_change": "Gravity no longer scales with mass; every particle receives the same downward force contribution.",
+   "observable_effect": "Heavy and light particles fall as if they had the same weight when the force vector is inspected or fed into the later acceleration step.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -48,7 +48,7 @@\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n   for (size_t i = 0; i < size; ++i) {\n-    forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n+    forces[i].y_component -= 9.81d;\n   }\n }\n \n"
+  },
+  {
+   "id": "m60",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "spec_misread",
+   "semantic_change": "The particle count is used as the gravity multiplier instead of each particle's mass.",
+   "observable_effect": "The downward force changes when the simulation contains more or fewer particles, even if the particle itself is unchanged.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -48,7 +48,7 @@\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n   for (size_t i = 0; i < size; ++i) {\n-    forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n+    forces[i].y_component -= (size * 9.81d);\n   }\n }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "edge_case",
+   "semantic_change": "Closing and separating motion are both treated as positive compression.",
+   "observable_effect": "Particles that are already moving apart still build up normal contact force, so a contact can keep pushing them after it should have relaxed.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -69,8 +69,8 @@\n \n   const double velocity_x_diff = velocity_p2->x_component - velocity_p1->x_component;\n   const double velocity_y_diff = velocity_p2->y_component - velocity_p1->y_component;\n-  const double normal_velocity = (normal.x_component * velocity_x_diff)\n-    + (normal.y_component * velocity_y_diff);\n+  const double normal_velocity = fabs((normal.x_component * velocity_x_diff)\n+    + (normal.y_component * velocity_y_diff));\n   const double tangent_velocity = (normal.y_component * velocity_x_diff)\n     - (normal.x_component * velocity_y_diff);\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "ordering",
+   "semantic_change": "The tangential friction force is applied in the same direction as sliding instead of opposing it.",
+   "observable_effect": "When two particles scrape past each other, the contact now speeds up the slip rather than resisting it, which changes the resulting force and later motion.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -92,8 +92,8 @@\n   }\n \n   // Update the forces of p2.\n-  force_p2->x_component += (-normal.x_component * Fn_1_2) - (normal.y_component * Fs_1_2);\n-  force_p2->y_component += (-normal.y_component * Fn_1_2) + (normal.x_component * Fs_1_2);\n+  force_p2->x_component += (-normal.x_component * Fn_1_2) + (normal.y_component * Fs_1_2);\n+  force_p2->y_component += (-normal.y_component * Fn_1_2) - (normal.x_component * Fs_1_2);\n \n   // Update the normal and tangent forces between p1 and p2 for the next simulation step.\n   *previous_normal = Fn_1_2;\n"
+  },
+  {
+   "id": "m63",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "state_update",
+   "semantic_change": "The accumulated force on the struck particle is cleared before each contact is processed, so only the last collision survives.",
+   "observable_effect": "If a particle has multiple simultaneous contacts, earlier contributions disappear and the final force depends on contact order instead of the full set of collisions.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -116,6 +116,8 @@\n     const Particle *p1 = &particles[p1_idx];\n     const Particle *p2 = &particles[p2_idx];\n     const double distance = compute_distance(p1, p2);\n+    forces[p2_idx].x_component = 0;\n+    forces[p2_idx].y_component = 0;\n \n     // P1 collides P2.\n     collide_two_particles(\n"
+  },
+  {
+   "id": "m64",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "stale_state",
+   "semantic_change": "The remembered normal and tangential contact history is wiped at the start of every force computation.",
+   "observable_effect": "Friction and contact memory no longer carry across simulation steps, so repeated calls lose the gradual build-up and relaxation that the model is supposed to remember.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -109,6 +109,11 @@\n                            const Vector *velocities, double *normal_forces,\n                            double *tangent_forces, Vector *forces) {\n \n+  for (size_t i = 0; i < particles_size * particles_size; ++i) {\n+    normal_forces[i] = 0;\n+    tangent_forces[i] = 0;\n+  }\n+\n   for (size_t i = 0; i < contacts_size; ++i) {\n     const size_t p1_idx = contacts[i].p1_idx;\n     const size_t p2_idx = contacts[i].p2_idx;\n"
+  },
+  {
+   "id": "m65",
+   "function": "compute_velocity",
+   "reachable_via": "compute_velocity",
+   "fault_class": "state_update",
+   "semantic_change": "The old velocity is discarded and replaced by the instantaneous acceleration contribution for this step.",
+   "observable_effect": "Any pre-existing motion is lost as soon as velocity is recomputed, so a moving particle can stop or reverse incorrectly even when acceleration is small.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -141,9 +141,9 @@\n inline void compute_velocity(const double dt, const size_t particle_index,\n                              const Vector *accelerations, Vector *velocities) {\n   velocities[particle_index].x_component =\n-    velocities[particle_index].x_component + accelerations[particle_index].x_component * dt;\n+    accelerations[particle_index].x_component * dt;\n   velocities[particle_index].y_component =\n-    velocities[particle_index].y_component + accelerations[particle_index].y_component * dt;\n+    accelerations[particle_index].y_component * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m66",
+   "function": "compute_velocity",
+   "reachable_via": "compute_velocity",
+   "fault_class": "arithmetic",
+   "semantic_change": "The whole velocity is rescaled by the time step after adding the acceleration, instead of adding only the acceleration term scaled by the time step.",
+   "observable_effect": "With dt less than 1 the particle slows down too much, and with dt greater than 1 the speed is exaggerated, so the same input produces different motion than the real integrator.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -141,9 +141,9 @@\n inline void compute_velocity(const double dt, const size_t particle_index,\n                              const Vector *accelerations, Vector *velocities) {\n   velocities[particle_index].x_component =\n-    velocities[particle_index].x_component + accelerations[particle_index].x_component * dt;\n+    (velocities[particle_index].x_component + accelerations[particle_index].x_component) * dt;\n   velocities[particle_index].y_component =\n-    velocities[particle_index].y_component + accelerations[particle_index].y_component * dt;\n+    (velocities[particle_index].y_component + accelerations[particle_index].y_component) * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m67",
+   "function": "compute_displacement",
+   "reachable_via": "compute_displacement",
+   "fault_class": "state_update",
+   "semantic_change": "The displacement vector is overwritten with this step's contribution instead of being accumulated over time.",
+   "observable_effect": "Previous displacement is forgotten, so calling the function repeatedly produces only the last step's movement rather than a running total.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -153,9 +153,9 @@\n inline void compute_displacement(const double dt, const size_t particle_index,\n                                  const Vector *velocities, Vector *displacements) {\n   displacements[particle_index].x_component =\n-    displacements[particle_index].x_component + velocities[particle_index].x_component * dt;\n+    velocities[particle_index].x_component * dt;\n   displacements[particle_index].y_component =\n-    displacements[particle_index].y_component + velocities[particle_index].y_component * dt;\n+    velocities[particle_index].y_component * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m68",
+   "function": "compute_displacement",
+   "reachable_via": "compute_displacement",
+   "fault_class": "ordering",
+   "semantic_change": "The horizontal and vertical velocity components are applied to the opposite displacement axes.",
+   "observable_effect": "Motion in x shows up in y and motion in y shows up in x, so a particle travelling straight up will drift sideways instead.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -153,9 +153,9 @@\n inline void compute_displacement(const double dt, const size_t particle_index,\n                                  const Vector *velocities, Vector *displacements) {\n   displacements[particle_index].x_component =\n-    displacements[particle_index].x_component + velocities[particle_index].x_component * dt;\n+    displacements[particle_index].x_component + velocities[particle_index].y_component * dt;\n   displacements[particle_index].y_component =\n-    displacements[particle_index].y_component + velocities[particle_index].y_component * dt;\n+    displacements[particle_index].y_component + velocities[particle_index].x_component * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m69",
+   "function": "displace_particle",
+   "reachable_via": "displace_particle",
+   "fault_class": "arithmetic",
+   "semantic_change": "The simulation displacement is converted to screen-space units with a factor of 100 instead of 1000.",
+   "observable_effect": "Particles move only one tenth as far as they should for the same displacement input, so the rendered trajectory and any downstream position checks are off by a factor of ten.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -163,8 +163,8 @@\n  */\n inline void displace_particle(const size_t particle_index, const Vector *displacements,\n                               Particle *particles) {\n-  particles[particle_index].x_coordinate += (displacements[particle_index].x_component * 1000);\n-  particles[particle_index].y_coordinate += (displacements[particle_index].y_component * 1000);\n+  particles[particle_index].x_coordinate += (displacements[particle_index].x_component * 100);\n+  particles[particle_index].y_coordinate += (displacements[particle_index].y_component * 100);\n }\n \n /**\n"
+  },
+  {
+   "id": "m70",
+   "function": "displace_particle",
+   "reachable_via": "displace_particle",
+   "fault_class": "condition",
+   "semantic_change": "The vertical position is updated from the horizontal displacement instead of the vertical displacement.",
+   "observable_effect": "A particle that should move straight sideways also changes height, and a purely vertical displacement may leave the y coordinate unchanged.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -164,7 +164,7 @@\n inline void displace_particle(const size_t particle_index, const Vector *displacements,\n                               Particle *particles) {\n   particles[particle_index].x_coordinate += (displacements[particle_index].x_component * 1000);\n-  particles[particle_index].y_coordinate += (displacements[particle_index].y_component * 1000);\n+  particles[particle_index].y_coordinate += (displacements[particle_index].x_component * 1000);\n }\n \n /**\n"
+  },
+  {
+   "id": "m71",
+   "function": "fix_displacement",
+   "reachable_via": "fix_displacement",
+   "fault_class": "boundary",
+   "semantic_change": "Particles are snapped to the floor line itself instead of being lifted so that their bottom touches the floor.",
+   "observable_effect": "A particle that should rest on the floor ends up with its centre at y=0, which places half of it below the boundary and is immediately visible in the updated position.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -174,7 +174,7 @@\n \n   double diff = particles[particle_index].y_coordinate - particles[particle_index].radius;\n   if (diff < 0) {\n-    particles[particle_index].y_coordinate = particles[particle_index].radius;\n+    particles[particle_index].y_coordinate = 0;\n     velocities[particle_index].y_component = 0;\n   }\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "fix_displacement",
+   "reachable_via": "fix_displacement",
+   "fault_class": "boundary",
+   "semantic_change": "A particle that crosses the floor is pushed up too far, to twice its radius above the origin instead of to a tangent resting position.",
+   "observable_effect": "After floor correction the particle visibly jumps above the floor instead of settling on it, so the updated position is wrong even without looking at velocity.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -174,7 +174,7 @@\n \n   double diff = particles[particle_index].y_coordinate - particles[particle_index].radius;\n   if (diff < 0) {\n-    particles[particle_index].y_coordinate = particles[particle_index].radius;\n+    particles[particle_index].y_coordinate = particles[particle_index].radius * 2;\n     velocities[particle_index].y_component = 0;\n   }\n }\n"
+  },
+  {
+   "id": "m73",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "boundary",
+   "semantic_change": "The horizontal span is treated as twice as wide to the left as the real grid, so the left boundary moves away from the origin and many valid x positions are classified against the wrong column or as outside the grid.",
+   "observable_effect": "Calling the column lookup near the true left edge returns a different column number, and points that should still be inside the centered grid can be reported as out of bounds.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -9,7 +9,7 @@\n  * then return a negative number: -2 for the left boundary and -1 for the right boundary.\n  */\n int find_col(const double x, const int x_squares, const double square_length){\n-    double x_left_limit = -(x_squares*square_length/2); // The far leftest (if that word exists) of the grid\n+    double x_left_limit = -(x_squares*square_length); // The far leftest (if that word exists) of the grid\n     double diff = x_left_limit -x;\n     if(diff>0) return -2; // outside the left boundary\n     int col_ind = floor(fabs(diff)/square_length);\n"
+  },
+  {
+   "id": "m74",
+   "function": "find_col",
+   "reachable_via": "find_col",
+   "fault_class": "arithmetic",
+   "semantic_change": "Column selection is shifted by half a cell, so positions in the left half of a square are rounded into the next column instead of staying in the square that contains them.",
+   "observable_effect": "A point that lies well inside a cell can be reported as belonging to the cell to its right, which changes both direct column lookup and any grid placement built on it.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -12,7 +12,7 @@\n     double x_left_limit = -(x_squares*square_length/2); // The far leftest (if that word exists) of the grid\n     double diff = x_left_limit -x;\n     if(diff>0) return -2; // outside the left boundary\n-    int col_ind = floor(fabs(diff)/square_length);\n+    int col_ind = floor((fabs(diff) + (square_length / 2)) / square_length);\n     if(col_ind>=x_squares) return -1; // outisde the right boundary\n     return col_ind;\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "find_row",
+   "reachable_via": "find_row",
+   "fault_class": "boundary",
+   "semantic_change": "Row numbering is flipped to count from the top of the grid instead of from the bottom, so the vertical origin is reversed.",
+   "observable_effect": "A y coordinate that should map to row 0 is reported near the last row instead, and coordinates near the top are treated as low row numbers.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -22,7 +22,7 @@\n  * then return a negative number: -2 for the left boundary and -1 for the right boundary.\n  */\n int find_row(const double y, const int y_squares, const double square_length){\n-    int row_ind = floor(((double)y)/square_length);\n+    int row_ind = floor(((double)(y_squares * square_length - y))/square_length);\n     if(row_ind >= y_squares) return -1;\n     if(row_ind < 0) return -2;\n     return row_ind;\n"
+  },
+  {
+   "id": "m76",
+   "function": "find_row",
+   "reachable_via": "find_row",
+   "fault_class": "boundary",
+   "semantic_change": "Row assignment is shifted to the nearest row center instead of using the row's lower edge, so the grid boundary between rows moves upward by half a cell.",
+   "observable_effect": "Points in the lower half of each row are reported in that row, but points in the upper half are reported in the next row, changing lookup results even when the point is clearly inside the grid.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -22,7 +22,7 @@\n  * then return a negative number: -2 for the left boundary and -1 for the right boundary.\n  */\n int find_row(const double y, const int y_squares, const double square_length){\n-    int row_ind = floor(((double)y)/square_length);\n+    int row_ind = floor((((double)y) + (square_length / 2))/square_length);\n     if(row_ind >= y_squares) return -1;\n     if(row_ind < 0) return -2;\n     return row_ind;\n"
+  },
+  {
+   "id": "m77",
+   "function": "find_square",
+   "reachable_via": "find_square",
+   "fault_class": "memory_bound",
+   "semantic_change": "The two-dimensional grid position is flattened by adding row and column numbers directly, so many different squares collapse onto the same linear slot.",
+   "observable_effect": "Different coordinates can return the same square index, causing grid placement and collision lookup to merge unrelated cells and lose information about where a particle actually is.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -38,7 +38,7 @@\n     if(col_ind < 0 || row_ind < 0){\n         return -1;\n     }\n-    return row_ind * x_squares + col_ind;\n+    return row_ind + col_ind;\n }\n \n /**\n"
+  },
+  {
+   "id": "m78",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "condition",
+   "semantic_change": "The neighborhood search keeps only squares that share a row or a column with the current square, so diagonal neighbor squares are never inspected for collisions.",
+   "observable_effect": "Particles that collide across a corner are missed, while particles aligned horizontally or vertically are still tested.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -95,6 +95,7 @@\n                 // Iterate over the squares\n                 for(int neighbor_row=bottom_row; neighbor_row<=top_row; neighbor_row++){\n                     for(int neighbor_col=left_col; neighbor_col<=right_col;neighbor_col++){\n+                        if(neighbor_row != row && neighbor_col != col) continue;\n                         size_t neighbor_square_idx = neighbor_row*x_squares+neighbor_col;\n                         other = (Particle *)grid[neighbor_square_idx]; // Cast so the compiler does not yell because of referencing a const pointer\n                         if(other==NULL) continue; // If there are no particles inside this square\n"
+  },
+  {
+   "id": "m79",
+   "function": "compute_contacts",
+   "reachable_via": "compute_contacts",
+   "fault_class": "condition",
+   "semantic_change": "The neighborhood search is reduced to diagonal squares only, so squares that share an edge with the current square are skipped entirely.",
+   "observable_effect": "Edge-adjacent collisions disappear from the returned contact list, while diagonal contacts are still found.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -96,6 +96,7 @@\n                 for(int neighbor_row=bottom_row; neighbor_row<=top_row; neighbor_row++){\n                     for(int neighbor_col=left_col; neighbor_col<=right_col;neighbor_col++){\n                         size_t neighbor_square_idx = neighbor_row*x_squares+neighbor_col;\n+                        if(neighbor_row == row || neighbor_col == col) continue;\n                         other = (Particle *)grid[neighbor_square_idx]; // Cast so the compiler does not yell because of referencing a const pointer\n                         if(other==NULL) continue; // If there are no particles inside this square\n                         if(neighbor_square_idx==square_idx) continue; // If this is p's square, then this has already been traversed\n"
+  },
+  {
+   "id": "m80",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "invariant",
+   "semantic_change": "New particles are inserted at the front of each cell's linked list instead of appended at the end, so cell traversal order is reversed as particles are added.",
+   "observable_effect": "A caller that enumerates particles from the grid sees them in last-in-first-out order rather than insertion order, which can change the order of reported contacts or serialized grid output.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -135,8 +135,8 @@\n             grid[square_ind] = p;\n             grid_lasts[square_ind] = p;\n         }else{\n-            grid_lasts[square_ind]->next=p;\n-            grid_lasts[square_ind] = p;\n+            p->next = grid[square_ind];\n+            grid[square_ind] = p;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "fill_grid",
+   "reachable_via": "fill_grid",
+   "fault_class": "boundary",
+   "semantic_change": "Particles are placed according to their lower-left extent instead of their center, so the chosen cell shifts whenever the particle is near a grid boundary.",
+   "observable_effect": "Particles close to the left or bottom edge can be assigned to a neighboring cell or dropped entirely even though their centers are still inside the grid.",
+   "diff": "--- a/src/collisions.c\n+++ b/src/collisions.c\n@@ -129,7 +129,7 @@\n     for(size_t i=0; i<num_particles; i++){\n         Particle* p = (Particle*) &particles[i]; // Cast so the compiler does not yell because of referencing a const pointer\n         p->next=NULL; // Make sure we do not do anything funny\n-        int square_ind = find_square(p->x_coordinate, p->y_coordinate, x_squares, y_squares, square_length);\n+        int square_ind = find_square(p->x_coordinate - p->radius, p->y_coordinate - p->radius, x_squares, y_squares, square_length);\n         if(square_ind< 0) continue; // The particle is outside the boundaries of our grid\n         if(!grid_lasts[square_ind]){ // if is the first element in the square\n             grid[square_ind] = p;\n"
+  },
+  {
+   "id": "m82",
+   "function": "compute_distance",
+   "reachable_via": "compute_distance",
+   "fault_class": "arithmetic",
+   "semantic_change": "The distance metric becomes the square root of the sum of absolute axis differences instead of the Euclidean norm.",
+   "observable_effect": "The reported distance is too small for diagonal separation and too large for axis-aligned separation compared with the true straight-line distance.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -14,7 +14,7 @@\n   const double x_diff = p1->x_coordinate - p2->x_coordinate;\n   const double y_diff = p1->y_coordinate - p2->y_coordinate;\n \n-  return sqrt((x_diff * x_diff) + (y_diff * y_diff));\n+  return sqrt(fabs(x_diff) + fabs(y_diff));\n }\n \n /**\n"
+  },
+  {
+   "id": "m83",
+   "function": "compute_distance",
+   "reachable_via": "compute_distance",
+   "fault_class": "arithmetic",
+   "semantic_change": "The function now reports the larger axis separation rather than the true straight-line distance.",
+   "observable_effect": "Two particles that are far apart diagonally can appear closer than they really are, which changes overlap tests and any downstream force computation using the distance.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -14,7 +14,7 @@\n   const double x_diff = p1->x_coordinate - p2->x_coordinate;\n   const double y_diff = p1->y_coordinate - p2->y_coordinate;\n \n-  return sqrt((x_diff * x_diff) + (y_diff * y_diff));\n+  return fmax(fabs(x_diff), fabs(y_diff));\n }\n \n /**\n"
+  },
+  {
+   "id": "m84",
+   "function": "compute_overlap",
+   "reachable_via": "compute_overlap",
+   "fault_class": "spec_misread",
+   "semantic_change": "The effective interaction size is taken as the product of the radii instead of their sum, so the overlap threshold depends on area-like scaling rather than combined diameter.",
+   "observable_effect": "Pairs that should overlap can be reported as separated, and pairs with small radii can appear to overlap at the wrong distances.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -22,7 +22,7 @@\n  * Note: If the overlap is negative, there is no overlap.\n  */\n inline double compute_overlap(const Particle *p1, const Particle *p2) {\n-  const double d = p1->radius + p2->radius;\n+  const double d = p1->radius * p2->radius;\n   const double distance = compute_distance(p1, p2);\n \n   return d - distance;\n"
+  },
+  {
+   "id": "m85",
+   "function": "compute_overlap",
+   "reachable_via": "compute_overlap",
+   "fault_class": "return_value",
+   "semantic_change": "Overlap is reported as a squared gap instead of a signed penetration depth, so separation and penetration both become nonnegative values.",
+   "observable_effect": "Even particles that are not touching can produce a positive returned value, which makes collision detection accept almost every pair as overlapping.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -25,7 +25,7 @@\n   const double d = p1->radius + p2->radius;\n   const double distance = compute_distance(p1, p2);\n \n-  return d - distance;\n+  return (d - distance) * (d - distance);\n }\n \n /**\n"
+  },
+  {
+   "id": "m86",
+   "function": "compute_acceleration",
+   "reachable_via": "compute_acceleration",
+   "fault_class": "arithmetic",
+   "semantic_change": "Acceleration is scaled by mass twice instead of once, so heavier particles accelerate far less than intended.",
+   "observable_effect": "For the same applied force, the computed acceleration becomes much smaller than correct physics would give, especially for larger masses.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -36,9 +36,9 @@\n                                  const ParticleProperties *particles_properties,\n                                  const Vector *forces, Vector *accelerations) {\n   accelerations[particle_index].x_component =\n-    forces[particle_index].x_component / particles_properties[particle_index].mass;\n+    forces[particle_index].x_component / (particles_properties[particle_index].mass * particles_properties[particle_index].mass);\n   accelerations[particle_index].y_component =\n-    forces[particle_index].y_component / particles_properties[particle_index].mass;\n+    forces[particle_index].y_component / (particles_properties[particle_index].mass * particles_properties[particle_index].mass);\n }\n \n /**\n"
+  },
+  {
+   "id": "m87",
+   "function": "compute_acceleration",
+   "reachable_via": "compute_acceleration",
+   "fault_class": "condition",
+   "semantic_change": "The sign of each acceleration component is discarded, so all forces become positive accelerations regardless of direction.",
+   "observable_effect": "A force that should accelerate a particle left or downward instead accelerates it right or upward by the same magnitude.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -36,9 +36,9 @@\n                                  const ParticleProperties *particles_properties,\n                                  const Vector *forces, Vector *accelerations) {\n   accelerations[particle_index].x_component =\n-    forces[particle_index].x_component / particles_properties[particle_index].mass;\n+    fabs(forces[particle_index].x_component / particles_properties[particle_index].mass);\n   accelerations[particle_index].y_component =\n-    forces[particle_index].y_component / particles_properties[particle_index].mass;\n+    fabs(forces[particle_index].y_component / particles_properties[particle_index].mass);\n }\n \n /**\n"
+  },
+  {
+   "id": "m88",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "arithmetic",
+   "semantic_change": "Gravity is divided by mass instead of multiplied by it, so lighter particles fall much faster than heavier ones for the opposite reason from the intended formula.",
+   "observable_effect": "The downward force contribution becomes tiny for heavy particles and larger for light ones, changing the forces reported after gravity is applied.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -48,7 +48,7 @@\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n   for (size_t i = 0; i < size; ++i) {\n-    forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n+    forces[i].y_component -= (9.81d / particles_properties[i].mass);\n   }\n }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "apply_gravity",
+   "reachable_via": "apply_gravity",
+   "fault_class": "spec_misread",
+   "semantic_change": "Gravity is treated as a simple sum of mass and gravitational constant instead of a product, so the force no longer scales with mass correctly.",
+   "observable_effect": "The same particle mass now produces a different downward force curve than the physical model, and the discrepancy is visible immediately in the force array.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -48,7 +48,7 @@\n                           const ParticleProperties *particles_properties,\n                           Vector *forces) {\n   for (size_t i = 0; i < size; ++i) {\n-    forces[i].y_component -= (particles_properties[i].mass * 9.81d);\n+    forces[i].y_component -= (particles_properties[i].mass + 9.81d);\n   }\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "ordering",
+   "semantic_change": "The contact normal is no longer normalized, so the collision response is scaled by the separation vector's length instead of being direction-only.",
+   "observable_effect": "Two particles at different separations but with the same direction of contact no longer produce the same force response; the force grows or shrinks with distance unexpectedly.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -63,8 +63,8 @@\n                            double *previous_normal, double *previous_tangent,\n                            Vector *force_p2) {\n   const Vector normal = {\n-    .x_component = (p1->x_coordinate - p2->x_coordinate) / distance,\n-    .y_component = (p1->y_coordinate - p2->y_coordinate) / distance\n+    .x_component = (p1->x_coordinate - p2->x_coordinate),\n+    .y_component = (p1->y_coordinate - p2->y_coordinate)\n   };\n \n   const double velocity_x_diff = velocity_p2->x_component - velocity_p1->x_component;\n"
+  },
+  {
+   "id": "m91",
+   "function": "collide_two_particles",
+   "reachable_via": "collide_two_particles",
+   "fault_class": "ordering",
+   "semantic_change": "Relative velocity is replaced by the sum of the two particles' velocities, so two co-moving particles are treated as if they were approaching one another.",
+   "observable_effect": "Collision forces depend on absolute motion instead of relative motion, and particles moving together can still generate a contact response.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -67,8 +67,8 @@\n     .y_component = (p1->y_coordinate - p2->y_coordinate) / distance\n   };\n \n-  const double velocity_x_diff = velocity_p2->x_component - velocity_p1->x_component;\n-  const double velocity_y_diff = velocity_p2->y_component - velocity_p1->y_component;\n+  const double velocity_x_diff = velocity_p2->x_component + velocity_p1->x_component;\n+  const double velocity_y_diff = velocity_p2->y_component + velocity_p1->y_component;\n   const double normal_velocity = (normal.x_component * velocity_x_diff)\n     + (normal.y_component * velocity_y_diff);\n   const double tangent_velocity = (normal.y_component * velocity_x_diff)\n"
+  },
+  {
+   "id": "m92",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "edge_case",
+   "semantic_change": "Exactly coincident particles are skipped instead of being resolved, so the collision step silently drops the hardest overlap case.",
+   "observable_effect": "When two particles start at the same position, no contact force is produced at all, even though the correct code would still compute a response.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -116,6 +116,9 @@\n     const Particle *p1 = &particles[p1_idx];\n     const Particle *p2 = &particles[p2_idx];\n     const double distance = compute_distance(p1, p2);\n+    if (distance == 0) {\n+      continue;\n+    }\n \n     // P1 collides P2.\n     collide_two_particles(\n"
+  },
+  {
+   "id": "m93",
+   "function": "compute_forces",
+   "reachable_via": "compute_forces",
+   "fault_class": "state_update",
+   "semantic_change": "The collision response is computed as though both bodies had the struck particle's velocity, so the other particle's motion is ignored in the force calculation.",
+   "observable_effect": "Two particles with the same material properties but different incoming speeds produce the wrong contact force, because only one velocity vector is consulted.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -123,7 +123,7 @@\n       distance,\n       p1,\n       p2,\n-      &velocities[p1_idx],\n+      &velocities[p2_idx],\n       &velocities[p2_idx],\n       &properties[p2_idx],\n       &normal_forces[p2_p1_idx],\n"
+  },
+  {
+   "id": "m94",
+   "function": "compute_velocity",
+   "reachable_via": "compute_velocity",
+   "fault_class": "arithmetic",
+   "semantic_change": "The acceleration contribution is scaled a thousand times too much, as if the time delta had already been converted to milliseconds and then converted again.",
+   "observable_effect": "For any nonzero time step, the velocity update becomes vastly larger than intended, producing visibly exaggerated motion.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -141,9 +141,9 @@\n inline void compute_velocity(const double dt, const size_t particle_index,\n                              const Vector *accelerations, Vector *velocities) {\n   velocities[particle_index].x_component =\n-    velocities[particle_index].x_component + accelerations[particle_index].x_component * dt;\n+    velocities[particle_index].x_component + accelerations[particle_index].x_component * dt * 1000;\n   velocities[particle_index].y_component =\n-    velocities[particle_index].y_component + accelerations[particle_index].y_component * dt;\n+    velocities[particle_index].y_component + accelerations[particle_index].y_component * dt * 1000;\n }\n \n /**\n"
+  },
+  {
+   "id": "m95",
+   "function": "compute_velocity",
+   "reachable_via": "compute_velocity",
+   "fault_class": "condition",
+   "semantic_change": "The sign of the acceleration is discarded before it is integrated, so velocity always changes in the positive direction along each axis.",
+   "observable_effect": "A negative acceleration no longer slows a particle down or reverses it; instead it still increases the corresponding velocity component.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -141,9 +141,9 @@\n inline void compute_velocity(const double dt, const size_t particle_index,\n                              const Vector *accelerations, Vector *velocities) {\n   velocities[particle_index].x_component =\n-    velocities[particle_index].x_component + accelerations[particle_index].x_component * dt;\n+    velocities[particle_index].x_component + fabs(accelerations[particle_index].x_component) * dt;\n   velocities[particle_index].y_component =\n-    velocities[particle_index].y_component + accelerations[particle_index].y_component * dt;\n+    velocities[particle_index].y_component + fabs(accelerations[particle_index].y_component) * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m96",
+   "function": "compute_displacement",
+   "reachable_via": "compute_displacement",
+   "fault_class": "arithmetic",
+   "semantic_change": "The time step is divided by a thousand before being applied, so the displacement accumulates a thousand times too slowly.",
+   "observable_effect": "The same velocity and time step produce a much smaller position change than intended, making motion appear almost frozen.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -153,9 +153,9 @@\n inline void compute_displacement(const double dt, const size_t particle_index,\n                                  const Vector *velocities, Vector *displacements) {\n   displacements[particle_index].x_component =\n-    displacements[particle_index].x_component + velocities[particle_index].x_component * dt;\n+    displacements[particle_index].x_component + velocities[particle_index].x_component * (dt / 1000);\n   displacements[particle_index].y_component =\n-    displacements[particle_index].y_component + velocities[particle_index].y_component * dt;\n+    displacements[particle_index].y_component + velocities[particle_index].y_component * (dt / 1000);\n }\n \n /**\n"
+  },
+  {
+   "id": "m97",
+   "function": "compute_displacement",
+   "reachable_via": "compute_displacement",
+   "fault_class": "condition",
+   "semantic_change": "The displacement update keeps only velocity magnitudes, so movement always accumulates in the positive direction along each axis.",
+   "observable_effect": "A particle that should move left or down instead drifts right or up by the same amount, because the sign of the velocity is lost.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -153,9 +153,9 @@\n inline void compute_displacement(const double dt, const size_t particle_index,\n                                  const Vector *velocities, Vector *displacements) {\n   displacements[particle_index].x_component =\n-    displacements[particle_index].x_component + velocities[particle_index].x_component * dt;\n+    displacements[particle_index].x_component + fabs(velocities[particle_index].x_component) * dt;\n   displacements[particle_index].y_component =\n-    displacements[particle_index].y_component + velocities[particle_index].y_component * dt;\n+    displacements[particle_index].y_component + fabs(velocities[particle_index].y_component) * dt;\n }\n \n /**\n"
+  },
+  {
+   "id": "m98",
+   "function": "displace_particle",
+   "reachable_via": "displace_particle",
+   "fault_class": "spec_misread",
+   "semantic_change": "The simulation-to-screen conversion divides by a thousand instead of multiplying, so the rendered movement is scaled down instead of expanded.",
+   "observable_effect": "Positions change far too little after a displacement step, and a visible move in the simulation becomes almost imperceptible.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -163,8 +163,8 @@\n  */\n inline void displace_particle(const size_t particle_index, const Vector *displacements,\n                               Particle *particles) {\n-  particles[particle_index].x_coordinate += (displacements[particle_index].x_component * 1000);\n-  particles[particle_index].y_coordinate += (displacements[particle_index].y_component * 1000);\n+  particles[particle_index].x_coordinate += (displacements[particle_index].x_component / 1000);\n+  particles[particle_index].y_coordinate += (displacements[particle_index].y_component / 1000);\n }\n \n /**\n"
+  },
+  {
+   "id": "m99",
+   "function": "displace_particle",
+   "reachable_via": "displace_particle",
+   "fault_class": "ordering",
+   "semantic_change": "The vertical screen-space axis is inverted, so positive vertical displacement moves the particle downward instead of upward.",
+   "observable_effect": "A particle that should rise on screen moves in the opposite vertical direction, while horizontal motion remains unchanged.",
+   "diff": "--- a/src/functions.c\n+++ b/src/functions.c\n@@ -164,7 +164,7 @@\n inline void displace_particle(const size_t particle_index, const Vector *displacements,\n                               Particle *particles) {\n   particles[particle_index].x_coordinate += (displacements[particle_index].x_component * 1000);\n-  particles[particle_index].y_coordinate += (displacements[particle_index].y_component * 1000);\n+  particles[particle_index].y_coordinate -= (displacements[particle_index].y_component * 1000);\n }\n \n /**\n"
+  }
+ ]
+}

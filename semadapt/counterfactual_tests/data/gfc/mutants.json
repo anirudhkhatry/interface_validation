@@ -1,0 +1,142 @@
+{
+ "project": "gfc",
+ "baseline": "gfc",
+ "cbench": "gfc",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "gfc_init",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two side lengths of the Feistel grid are derived from the requested range by rounding the square root DOWN instead of UP. The construction requires the product of the two side lengths to be at least as large as the range (the grid must cover the whole domain, with cycle-walking rejecting the surplus); with rounding down the product is strictly smaller than the range whenever the range is not a perfect square. Every message is then split and recombined over a grid that cannot represent the top part of the domain, so the transformation stops being a permutation of the requested range: messages at or above (side*side) are folded into the lower part, no output ever reaches the top of the range, and cycle-walking never triggers because outputs are always below the (too small) grid size.",
+   "observable_effect": "For any range that is not a perfect square (e.g. 10, 1000), encrypting the largest messages and decrypting the result no longer returns the original message, and encrypt never produces values in the upper part of the range (for range 10 all outputs lie in 0..9 -> 0..8 collapsed into 0..8). For perfect-square ranges behaviour is unchanged.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -114,7 +114,7 @@\n   gfc->r = rounds;\n   // Compute the constants a and b such that ab >= range,\n   // according to the method of Section 6.\n-  const double tmp = ceil(sqrt((double)range));\n+  const double tmp = floor(sqrt((double)range));\n   gfc->a = (uint64_t)tmp;\n   gfc->b = (uint64_t)tmp;\n   // Precompute the speck round keys\n"
+  },
+  {
+   "id": "m02",
+   "function": "gfc_init",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The storage for the precomputed block-cipher key schedule is sized as (number of Feistel rounds) x (key length in words) instead of (number of Feistel rounds) x (number of cipher rounds in the expanded schedule). Each Feistel round needs one full expanded schedule of 27 words, but only 4 words per round are reserved, so the key expansion for the first Feistel round already writes 27 words into a region with room for 4 and each subsequent round writes further past the end of the buffer.",
+   "observable_effect": "Constructing the object overruns the round-key table: in a bounds-checked implementation the constructor aborts with an out-of-bounds index while filling the key schedule; in an unchecked one the table is corrupted, later rounds read keys written by other rounds and encrypt/decrypt return garbage that does not round-trip.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -118,7 +118,7 @@\n   gfc->a = (uint64_t)tmp;\n   gfc->b = (uint64_t)tmp;\n   // Precompute the speck round keys\n-  gfc->speck_exp = calloc(gfc->r * SPECK_ROUNDS, sizeof(uint32_t));\n+  gfc->speck_exp = calloc(gfc->r * SPECK_KEY_LEN, sizeof(uint32_t));\n   for (uint64_t i = 0; i < gfc->r; i++) {\n     const uint64_t key[2] = {seed, i};\n     speck_expand((const uint32_t *)key, gfc->speck_exp + i * SPECK_ROUNDS);\n"
+  },
+  {
+   "id": "m03",
+   "function": "F",
+   "reachable_via": "encrypt",
+   "fault_class": "memory_bound",
+   "semantic_change": "The round-function looks up its key schedule using the Feistel round number directly as a 0-based block index, but rounds are numbered 1..r while the precomputed schedule blocks are numbered 0..r-1. Every round therefore uses the schedule belonging to the next round, and the final round (j == r) addresses block r, which lies one whole schedule block past the end of the allocated table.",
+   "observable_effect": "Every call to encrypt or decrypt touches memory beyond the key table on its last round: a bounds-checked implementation panics with an index-out-of-range while encrypting or decrypting any message; an unchecked one silently uses whatever follows the table as a key, so results depend on unrelated heap contents.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -46,7 +46,7 @@\n // This is the random function F_j(R) in the paper.\n uint64_t F(const GFC *gfc, const uint64_t j, const uint64_t R) {\n   uint64_t enc;\n-  const uint32_t *key = gfc->speck_exp + (j - 1) * SPECK_ROUNDS;\n+  const uint32_t *key = gfc->speck_exp + j * SPECK_ROUNDS;\n   speck_encrypt((const uint32_t *)&R, (uint32_t *)&enc, key);\n   return enc;\n }\n"
+  },
+  {
+   "id": "m04",
+   "function": "fe",
+   "reachable_via": "encrypt",
+   "fault_class": "spec_misread",
+   "semantic_change": "After the last Feistel round, the two halves are recombined into a single integer with the opposite parity convention: for an odd number of rounds the pair is packed as (first half as the high digit) and for an even number of rounds as (second half as the high digit), which is exactly the reverse of what the inverse function assumes when it splits the ciphertext back into halves. Encryption on its own is still a bijection, but it is no longer the bijection that the decryption routine inverts.",
+   "observable_effect": "Decrypting an encrypted message returns a different value from the original for essentially every message and every round count (it only coincides when the two halves happen to be equal). Encrypt alone still returns values inside the range.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -70,9 +70,9 @@\n   }\n \n   if (gfc->r & 1) {\n+    return gfc->a * R + L;\n+  } else {\n     return gfc->a * L + R;\n-  } else {\n-    return gfc->a * R + L;\n   }\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "fe_inv",
+   "reachable_via": "decrypt",
+   "fault_class": "arithmetic",
+   "semantic_change": "In the inverse round, the raw output of the pseudorandom round function is subtracted without first being reduced modulo the side length. The 'add the modulus before subtracting' trick that keeps the intermediate non-negative only works when the subtrahend is already smaller than the modulus; with an unreduced 64-bit round-function output the intermediate underflows below zero (wrapping around the unsigned word size) and the subsequent reduction produces a value unrelated to the correct modular difference.",
+   "observable_effect": "Decrypt fails for essentially every message: in a checked-arithmetic implementation it aborts with a subtraction overflow, in a wrapping one it returns a value that is not the message that encrypt maps to that ciphertext. Encrypt is unaffected.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -92,10 +92,10 @@\n     if (j & 1) {\n       // We apply the same trick as the following impl. to prevent underflows:\n       // https://github.com/urbit/urbit-ob/blob/master/src/internal/ob.js#L152-L157\n-      tmp = (R + gfc->a - (F(gfc, j, L) % gfc->a)) % gfc->a;\n+      tmp = (R + gfc->a - F(gfc, j, L)) % gfc->a;\n       // tmp = (R - tmp) % gfc->a;\n     } else {\n-      tmp = (R + gfc->b - (F(gfc, j, L) % gfc->b)) % gfc->b;\n+      tmp = (R + gfc->b - F(gfc, j, L)) % gfc->b;\n       // tmp = (R - tmp) % gfc->b;\n     }\n     R = L;\n"
+  },
+  {
+   "id": "m06",
+   "function": "fe_inv",
+   "reachable_via": "decrypt",
+   "fault_class": "ordering",
+   "semantic_change": "The two halves are rotated back in the wrong order at the end of each inverse round: the left half is overwritten with the newly computed value before its old value has been copied into the right half, so the right half receives the new value too. From the first inverse round onwards both halves hold the same number and the previous left half is lost, destroying the information the remaining rounds need.",
+   "observable_effect": "Decrypt returns a value whose two halves are always equal (a number of the form side*x + x, after cycle-walking), so decrypting an encrypted message almost never returns the original message; the same wrong outputs appear for many different ciphertexts. Encrypt is unaffected.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -98,8 +98,8 @@\n       tmp = (R + gfc->b - (F(gfc, j, L) % gfc->b)) % gfc->b;\n       // tmp = (R - tmp) % gfc->b;\n     }\n+    L = tmp;\n     R = L;\n-    L = tmp;\n   }\n \n   return gfc->a * R + L;\n"
+  },
+  {
+   "id": "m07",
+   "function": "gfc_encrypt",
+   "reachable_via": "encrypt",
+   "fault_class": "boundary",
+   "semantic_change": "The cycle-walking loop that maps a value produced on the oversized grid back into the requested domain treats the domain as the closed interval 0..=range instead of the half-open interval 0..range: a result exactly equal to the range is accepted and returned instead of being re-encrypted. The same misreading is applied in both directions. The transformation therefore permutes range+1 values while only range values are legal inputs.",
+   "observable_effect": "Whenever the grid is strictly larger than the range (any range that is not a perfect square), some message encrypts to the value equal to `range` itself, which is outside the documented output domain 0..range-1; correspondingly one legal value is never produced as a ciphertext, so encrypt is no longer a permutation of the domain. A range check on the output, or a test that encrypt is onto the domain, fails.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -134,7 +134,7 @@\n // This is the function Fe^-1[r,a,b]_K(m) in the paper.\n uint64_t gfc_decrypt(const GFC *gfc, const uint64_t m) {\n   uint64_t c = fe_inv(gfc, m);\n-  while (c >= gfc->M) {\n+  while (c > gfc->M) {\n     c = fe_inv(gfc, c);\n   }\n   return c;\n@@ -143,7 +143,7 @@\n // This is the function Fe[r,a,b]_K(m) in the paper.\n uint64_t gfc_encrypt(const GFC *gfc, const uint64_t m) {\n   uint64_t c = fe(gfc, m);\n-  while (c >= gfc->M) {\n+  while (c > gfc->M) {\n     c = fe(gfc, c);\n   }\n   return c;\n"
+  },
+  {
+   "id": "m08",
+   "function": "speck_expand",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "The key-expansion state consists of the key words minus the one held separately in the accumulator, i.e. (key length - 1) words. The round loop indexes that state cyclically; the mutant cycles it modulo the full key length instead, so every fourth expansion round addresses one element past the end of the state array (and would read and write it).",
+   "observable_effect": "Constructing the object with any seed indexes past the end of the key-expansion state: a bounds-checked implementation panics during construction, an unchecked one produces a key schedule derived from adjacent stack memory so the round keys (and hence all ciphertexts) are unstable/incorrect.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -22,7 +22,7 @@\n   }\n   S[0] = b;\n   for (i = 0; i < SPECK_ROUNDS - 1; i++) {\n-    R(a[i % (SPECK_KEY_LEN - 1)], b, i);\n+    R(a[i % SPECK_KEY_LEN], b, i);\n     S[i + 1] = b;\n   }\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "fe",
+   "reachable_via": "encrypt",
+   "fault_class": "boundary",
+   "semantic_change": "The forward Feistel network runs one round fewer than requested: rounds are numbered from 1 up to the round count inclusive, and the loop now stops before the last round. The inverse still performs the full number of rounds, so the two are no longer inverses; the final recombination of the halves is also still chosen according to the full round count.",
+   "observable_effect": "Decrypting an encrypted message returns a different value from the original for essentially all messages and all round counts, and encrypt's outputs differ from the reference implementation's.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -58,7 +58,7 @@\n   L = m % gfc->a;\n   R = m / gfc->a;\n \n-  for (uint64_t j = 1; j <= gfc->r; j++) {\n+  for (uint64_t j = 1; j < gfc->r; j++) {\n     // j & 1 is true if j is odd\n     if (j & 1) {\n       tmp = (L + F(gfc, j, R)) % gfc->a;\n"
+  },
+  {
+   "id": "m10",
+   "function": "speck_encrypt",
+   "reachable_via": "encrypt",
+   "fault_class": "boundary",
+   "semantic_change": "The block cipher used as the Feistel round function applies one round fewer than its schedule provides: the last precomputed round key is never mixed in. The round function remains deterministic, so encryption and decryption stay mutually inverse, but the actual pseudorandom values it produces differ from the reference implementation.",
+   "observable_effect": "For a fixed seed, range and round count, encrypt returns different ciphertexts than the reference implementation for the same message (and decrypt maps them back consistently), so any known-answer/fixed-vector expectation fails while round-trip and range properties still hold.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -33,7 +33,7 @@\n   ct[0] = pt[0];\n   ct[1] = pt[1];\n \n-  for (i = 0; i < SPECK_ROUNDS; i++) {\n+  for (i = 0; i < SPECK_ROUNDS - 1; i++) {\n     R(ct[1], ct[0], K[i]);\n   }\n }\n"
+  },
+  {
+   "id": "m11",
+   "function": "gfc_init",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor stores, as the domain bound that later governs acceptance of a result, the area of the Feistel grid (the product of the two side lengths) instead of the caller's requested range. The two quantities coincide only when the requested range is a perfect square; otherwise the grid is strictly larger. Every later use of that bound \u2014 the check in encryption and in decryption that decides whether a value lies inside the domain and must be returned, or lies outside and must be re-encrypted/re-inverted \u2014 now compares against the grid area, so no value is ever rejected and the cycle-walking step never happens.",
+   "observable_effect": "For a range that is not a perfect square, encrypting values from the domain sometimes yields results greater than or equal to the requested range (up to ceil(sqrt(range))^2 - 1), and decrypting can likewise return out-of-domain values; the mapping is a permutation of the larger grid rather than of the requested range.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -110,13 +110,13 @@\n   if (gfc == NULL) {\n     return NULL;\n   }\n-  gfc->M = range;\n   gfc->r = rounds;\n   // Compute the constants a and b such that ab >= range,\n   // according to the method of Section 6.\n   const double tmp = ceil(sqrt((double)range));\n   gfc->a = (uint64_t)tmp;\n   gfc->b = (uint64_t)tmp;\n+  gfc->M = gfc->a * gfc->b;\n   // Precompute the speck round keys\n   gfc->speck_exp = calloc(gfc->r * SPECK_ROUNDS, sizeof(uint32_t));\n   for (uint64_t i = 0; i < gfc->r; i++) {\n"
+  },
+  {
+   "id": "m12",
+   "function": "fe",
+   "reachable_via": "encrypt",
+   "fault_class": "arithmetic",
+   "semantic_change": "In the forward Feistel round the half being updated is combined with the pseudorandom round value by modular SUBTRACTION instead of modular addition \u2014 the same formula the inverse round uses (including the 'add the modulus first' guard against underflow). The forward map remains a bijection on the grid, so encryption still returns in-range values, but it is no longer the map that the inverse routine undoes: both directions now subtract, so applying the inverse after the forward transform shifts each half by twice the round value instead of cancelling it.",
+   "observable_effect": "Encryption still produces a permutation of the domain, but decrypting an encrypted value almost never returns the original: decrypt(encrypt(m)) != m for essentially every m (it agrees only in the degenerate case where every round value happens to be 0 modulo the side length).",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -61,9 +61,9 @@\n   for (uint64_t j = 1; j <= gfc->r; j++) {\n     // j & 1 is true if j is odd\n     if (j & 1) {\n-      tmp = (L + F(gfc, j, R)) % gfc->a;\n+      tmp = (L + gfc->a - (F(gfc, j, R) % gfc->a)) % gfc->a;\n     } else {\n-      tmp = (L + F(gfc, j, R)) % gfc->b;\n+      tmp = (L + gfc->b - (F(gfc, j, R) % gfc->b)) % gfc->b;\n     }\n     L = R;\n     R = tmp;\n"
+  },
+  {
+   "id": "m13",
+   "function": "fe_inv",
+   "reachable_via": "decrypt",
+   "fault_class": "ordering",
+   "semantic_change": "The inverse Feistel network visits the rounds in the same order as the forward network (round 1 first, up to round r) instead of unwinding them from the last round back to the first. Each individual inverse round is still correct, but they are composed in the wrong sequence, so the round keys are consumed in the wrong order and the composition is the inverse of a differently ordered network. Note also that the odd/even round parity, which selects which side length is used as the modulus, is now attached to the opposite position in the sequence.",
+   "observable_effect": "For any configuration with two or more rounds, decrypting a value produced by encryption returns some other element of the domain rather than the original plaintext; round-trips only survive when there is exactly one round.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -88,7 +88,7 @@\n     R = m / gfc->a;\n   }\n \n-  for (uint64_t j = gfc->r; j >= 1; j--) {\n+  for (uint64_t j = 1; j <= gfc->r; j++) {\n     if (j & 1) {\n       // We apply the same trick as the following impl. to prevent underflows:\n       // https://github.com/urbit/urbit-ob/blob/master/src/internal/ob.js#L152-L157\n"
+  },
+  {
+   "id": "m14",
+   "function": "gfc_encrypt",
+   "reachable_via": "encrypt",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the grid permutation produces a value outside the requested range, encryption folds it back into range by taking the remainder modulo the range, instead of repeatedly re-applying the permutation until the value lands inside the range (cycle walking). The result is still inside the range, but two different plaintexts can now be mapped to the same ciphertext: one whose image is already in range and one whose image is above the range and gets folded onto it. Decryption is unchanged and still walks with the inverse permutation, so it cannot recover the folded plaintexts.",
+   "observable_effect": "Encryption is no longer injective over the domain \u2014 for a range that is not a perfect square, the number of distinct ciphertexts over all plaintexts is smaller than the range, and for every plaintext whose first image fell outside the range, decrypt(encrypt(m)) returns a different value than m.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -143,8 +143,8 @@\n // This is the function Fe[r,a,b]_K(m) in the paper.\n uint64_t gfc_encrypt(const GFC *gfc, const uint64_t m) {\n   uint64_t c = fe(gfc, m);\n-  while (c >= gfc->M) {\n-    c = fe(gfc, c);\n+  if (c >= gfc->M) {\n+    c = c % gfc->M;\n   }\n   return c;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "gfc_decrypt",
+   "reachable_via": "decrypt",
+   "fault_class": "ordering",
+   "semantic_change": "Decryption performs its cycle-walking loop on the incoming ciphertext *before* the inverse permutation is applied, and then applies the inverse permutation once at the end, instead of applying the inverse first and then walking while the running value is outside the requested range. Because the incoming ciphertext is always inside the range, the loop never executes, so a result of the inverse permutation that falls outside the range is returned as-is rather than being inverted again until it lands back inside.",
+   "observable_effect": "Whenever the inverse permutation of a valid ciphertext lands in the region between the requested range and the (larger) grid area \u2014 roughly a few percent of ciphertexts for a range that is not a perfect square \u2014 decryption returns a value greater than or equal to the range, and that value is not the original plaintext, so the round-trip fails for exactly the plaintexts whose encryption required a walking step.",
+   "diff": "--- a/src/gfc.c\n+++ b/src/gfc.c\n@@ -133,11 +133,11 @@\n \n // This is the function Fe^-1[r,a,b]_K(m) in the paper.\n uint64_t gfc_decrypt(const GFC *gfc, const uint64_t m) {\n-  uint64_t c = fe_inv(gfc, m);\n+  uint64_t c = m;\n   while (c >= gfc->M) {\n     c = fe_inv(gfc, c);\n   }\n-  return c;\n+  return fe_inv(gfc, c);\n }\n \n // This is the function Fe[r,a,b]_K(m) in the paper.\n"
+  }
+ ]
+}

@@ -1,0 +1,970 @@
+{
+ "project": "tisp",
+ "baseline": "tisp",
+ "cbench": "tisp",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "entry_get",
+   "reachable_via": "entry_get",
+   "fault_class": "memory_bound",
+   "semantic_change": "In the open-addressed hash table's probe loop, the wrap-around test treats the table capacity as the index of the last valid slot rather than as the count of slots. After probing the final slot, the scan advances to the slot one past the end of the storage array and inspects it before wrapping back to zero. Every lookup or insert whose probe sequence reaches the end of the table therefore reads (and, on insert, may write) one element beyond the allocated entry array.",
+   "observable_effect": "Symbol/variable lookups and definitions whose hash lands near the top of the table read out-of-bounds memory: the lookup may spuriously report a key as absent or present, and in a bounds-checked runtime the operation aborts with an index-out-of-range error instead of returning a value.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -199,7 +199,7 @@\n \twhile ((s = rec->items[i].key)) {\n \t\tif (!strcmp(s, key))\n \t\t\tbreak;\n-\t\tif (++i == rec->cap) /* loop back around if end is reached */\n+\t\tif (++i > rec->cap) /* loop back around if end is reached */\n \t\t\ti = 0;\n \t}\n \treturn &rec->items[i]; /* returns entry if found or empty one to be filled */\n"
+  },
+  {
+   "id": "m02",
+   "function": "rec_add",
+   "reachable_via": "rec_add",
+   "fault_class": "state_update",
+   "semantic_change": "Inserting a key/value pair into a record now increments the record's stored element count on every insertion, including insertions that merely overwrite the value of an already-present key. The count therefore stops being 'number of occupied slots' and becomes 'number of insert calls'. Consequences: the occupancy-based growth check fires earlier than it should, and any consumer that iterates the table 'until it has seen `size` occupied slots' will keep scanning past the last real entry.",
+   "observable_effect": "Redefining an existing variable or supplying the same key twice in a record literal inflates the record's element count. Printing such a record walks off the end of its slot array (garbage entries, or an index-out-of-range abort in a bounds-checked runtime), and records grow/rehash sooner than needed.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -239,12 +239,11 @@\n {\n \tEntry e = entry_get(rec, key);\n \te->val = val;\n-\tif (!e->key) {\n+\tif (!e->key)\n \t\te->key = key;\n-\t\t/* grow record if it is more than half full */\n-\t\tif (++rec->size > rec->cap / TSP_REC_FACTOR)\n-\t\t\trec_grow(rec);\n-\t}\n+\t/* grow record if it is more than half full */\n+\tif (++rec->size > rec->cap / TSP_REC_FACTOR)\n+\t\trec_grow(rec);\n }\n \n /* add each vals[i] to rec with key args[i] */\n"
+  },
+  {
+   "id": "m03",
+   "function": "frac_reduce",
+   "reachable_via": "frac_reduce",
+   "fault_class": "spec_misread",
+   "semantic_change": "The Euclidean-algorithm loop that computes the greatest common divisor of numerator and denominator now stops as soon as the remainder becomes 1, instead of continuing until the remainder becomes 0. The value left in the 'divisor' variable at that point is not the gcd but the previous remainder, and both numerator and denominator are then divided (with truncation) by that wrong value.",
+   "observable_effect": "Fractions whose Euclidean sequence passes through a remainder of 1 are reduced incorrectly: e.g. 3/4 collapses to 1/1 (printed as the integer 1) and 5/7 collapses to 2/3 rather than staying 5/7. Fractions already in lowest terms with even remainder chains (like 4/6 -> 2/3) still come out right, so the fault only shows for some inputs.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -152,7 +152,7 @@\n frac_reduce(int *num, int *den)\n {\n \tint a = abs(*num), b = abs(*den), c = a % b;\n-\twhile (c > 0) {\n+\twhile (c > 1) {\n \t\ta = b;\n \t\tb = c;\n \t\tc = a % b;\n"
+  },
+  {
+   "id": "m04",
+   "function": "read_num",
+   "reachable_via": "read_num",
+   "fault_class": "arithmetic",
+   "semantic_change": "When parsing a decimal literal, the leading sign is applied only to the integer part and not to the fractional part, which is then added on with a positive sign. A negative decimal is thus parsed as (negated integer part) plus (positive fraction) instead of the negation of the whole magnitude.",
+   "observable_effect": "Reading \"-1.5\" yields -0.5 instead of -1.5; \"-0.25\" yields +0.25 instead of -0.25. Positive decimals are unaffected, so only negatively-signed decimal literals (including those inside larger expressions and scientific notation like -1.5e2) come out wrong.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -473,7 +473,7 @@\n \t\tint size = st->filec - oldc;\n \t\twhile (size--)\n \t\t\td /= 10.0;\n-\t\treturn read_sci(st, sign * (num+d), 0);\n+\t\treturn read_sci(st, sign * num + d, 0);\n \tdefault:\n \t\treturn read_sci(st, sign * num, 1);\n \t}\n"
+  },
+  {
+   "id": "m05",
+   "function": "esc_str",
+   "reachable_via": "esc_str",
+   "fault_class": "memory_bound",
+   "semantic_change": "The escape-processing copy loop treats the supplied length as the index of the last character to copy rather than as the number of characters to copy. It therefore copies one character too many from the source, and writes the string terminator one slot beyond the buffer that was sized for exactly the requested length plus terminator.",
+   "observable_effect": "Every string and symbol produced by the reader gains one trailing character taken from the input immediately after it: reading \"hi\" produces the three-character string 'hi\"' and the symbol foo in (foo 1) becomes 'foo '. In a bounds-checked runtime the extra terminator write past the end of the allocation aborts instead.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -501,7 +501,7 @@\n \tchar *pos, *ret;\n \tif (!(ret = malloc((len+1) * sizeof(char))))\n \t\tperror(\"; malloc\"), exit(1);\n-\tfor (pos = ret; pos-ret < len; pos++, s++)\n+\tfor (pos = ret; pos-ret <= len; pos++, s++)\n \t\t*pos = (*s == '\\\\' && do_esc) ? esc_char(*(++s)) : *s;\n \t*pos = '\\0';\n \treturn ret;\n"
+  },
+  {
+   "id": "m06",
+   "function": "tisp_read_line",
+   "reachable_via": "tisp_read_line",
+   "fault_class": "boundary",
+   "semantic_change": "The indentation-sensitive line reader decides that a following line belongs to the current expression as a nested sub-expression whenever its indentation is greater than *or equal to* the current level, instead of strictly greater. Sibling lines written at exactly the same indentation are therefore swallowed as children of the preceding line rather than being returned as separate top-level expressions.",
+   "observable_effect": "A source block of two or more equally-indented lines parses into a single nested expression: the second line becomes an argument of the first instead of an independent form, so evaluating such a file produces the wrong arity/structure or an error rather than executing the lines in sequence.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -680,7 +680,7 @@\n \tfor (pos = ret; cdr(pos)->t == TSP_PAIR; pos = cdr(pos)) ; /* get last pair */\n \tfor (; tsp_fget(st); pos = cdr(pos)) { /* read indented lines as sub expressions */\n \t\tint newlevel = strspn(st->file+st->filec, \"\\t \");\n-\t\tif (newlevel <= level)\n+\t\tif (newlevel < level)\n \t\t\tbreak;\n \t\tst->filec += newlevel;\n \t\tcdr(pos) = mk_pair(tisp_read_line(st, newlevel), cdr(pos));\n"
+  },
+  {
+   "id": "m07",
+   "function": "eval_proc",
+   "reachable_via": "eval_proc",
+   "fault_class": "ordering",
+   "semantic_change": "When a record is applied to a symbol to look a member up, the fallback default entry (the one named \"else\") is consulted first and the requested key only if no default exists. The intended order is the reverse: the specific key wins, and the default is used only when the key is absent.",
+   "observable_effect": "For any record that defines an \"else\" member, every member access returns the default value, even for keys that are explicitly present. Records without a default behave normally, so the fault only shows once a fallback is defined.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -779,8 +779,8 @@\n \t\t\treturn NULL;\n \t\ttsp_arg_num(args, \"record\", 1);\n \t\ttsp_arg_type(car(args), \"record\", TSP_SYM);\n-\t\tif (!(ret = rec_get(f->v.r, car(args)->v.s)) &&\n-\t\t    !(ret = rec_get(f->v.r, \"else\")))\n+\t\tif (!(ret = rec_get(f->v.r, \"else\")) &&\n+\t\t    !(ret = rec_get(f->v.r, car(args)->v.s)))\n \t\t\ttsp_warnf(\"could not find element '%s' in record\", car(args)->v.s);\n \t\treturn ret;\n \tdefault:\n"
+  },
+  {
+   "id": "m08",
+   "function": "isnum",
+   "reachable_via": "isnum",
+   "fault_class": "edge_case",
+   "semantic_change": "The predicate that decides whether the upcoming input begins a numeric literal now accepts a leading '.' unconditionally, without requiring that a digit follow it. A lone dot is therefore classified as the start of a number instead of being left to the symbol reader.",
+   "observable_effect": "The dot used as the improper-list/pair separator is consumed by the number parser and yields the decimal value 0.0, so a dotted pair such as (a . b) reads as the three-element list (a 0.0 b) instead of a pair, and any bare '.' symbol becomes the number zero.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -98,7 +98,7 @@\n static int\n isnum(char *str)\n {\n-\treturn isdigit(*str) || (*str == '.' &&  isdigit(str[1])) ||\n+\treturn isdigit(*str) || *str == '.' ||\n \t       ((*str == '-' || *str == '+') && (isdigit(str[1]) || str[1] == '.'));\n }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "hash",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The string hash function uses a multiplier of 31 per character instead of 33, so the numeric hash produced for any string of two or more characters differs from the specified value.",
+   "observable_effect": "The hash value reported for a given key changes (e.g. any multi-character key hashes to a different number), and keys land in different table slots.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -170,7 +170,7 @@\n \tuint32_t h = 0;\n \tchar c;\n \twhile (h < UINT32_MAX && (c = *key++))\n-\t\th = h * 33 + c;\n+\t\th = h * 31 + c;\n \treturn h;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "is_sym",
+   "reachable_via": "is_sym",
+   "fault_class": "boundary",
+   "semantic_change": "The set of characters allowed inside a symbol excludes the uppercase letter 'Z': the upper-case range is treated as ending at 'Y'.",
+   "observable_effect": "The character-class predicate reports 'Z' as not being a symbol character, and reading a symbol that contains 'Z' stops at that letter, so an identifier like FIZZ parses as the symbol FI followed by further input.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -81,7 +81,7 @@\n is_sym(char c)\n {\n \t/* TODO expand for all UTF: if c > 255 */\n-\treturn BETWEEN(c, 'a', 'z') || BETWEEN(c, 'A', 'Z') ||\n+\treturn BETWEEN(c, 'a', 'z') || BETWEEN(c, 'A', 'Y') ||\n \t       BETWEEN(c, '0', '9') || strchr(TSP_SYM_CHARS, c);\n }\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "esc_char",
+   "reachable_via": "esc_char",
+   "fault_class": "return_value",
+   "semantic_change": "The tab escape decodes to a space character instead of a tab character.",
+   "observable_effect": "Strings containing \\t print and compare as if they held a space, not a tab.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -486,7 +486,7 @@\n \tswitch (c) {\n \tcase 'n': return '\\n';\n \tcase 'r': return '\\r';\n-\tcase 't': return '\\t';\n+\tcase 't': return ' ';\n \tcase '\\n': return ' ';\n \tcase '\\\\':\n \tcase '\"':\n"
+  },
+  {
+   "id": "m102",
+   "function": "esc_str",
+   "reachable_via": "esc_str",
+   "fault_class": "memory_bound",
+   "semantic_change": "The decoder stops one character early, so every decoded string loses its final source character before the terminator is written.",
+   "observable_effect": "Any string or symbol built through this helper comes back truncated by one character at the end.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -501,7 +501,7 @@\n \tchar *pos, *ret;\n \tif (!(ret = malloc((len+1) * sizeof(char))))\n \t\tperror(\"; malloc\"), exit(1);\n-\tfor (pos = ret; pos-ret < len; pos++, s++)\n+\tfor (pos = ret; pos-ret + 1 < len; pos++, s++)\n \t\t*pos = (*s == '\\\\' && do_esc) ? esc_char(*(++s)) : *s;\n \t*pos = '\\0';\n \treturn ret;\n"
+  },
+  {
+   "id": "m103",
+   "function": "read_str",
+   "reachable_via": "read_str",
+   "fault_class": "return_value",
+   "semantic_change": "Explicit-symbol syntax is parsed as an ordinary string instead of as a symbol.",
+   "observable_effect": "An input wrapped in the explicit-symbol delimiter now comes back as a string value and prints without the symbol-specific identity.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -520,7 +520,7 @@\n \t\telse if (tsp_fget(st) == '\\\\' && tsp_fgetat(st, -1) != '\\\\')\n \t\t\ttsp_finc(st); /* skip over break condition since it is escaped */\n \ttsp_finc(st); /* skip last closing quote */\n-\treturn mk_fn(st, esc_str(s, len, mk_fn == &mk_str)); /* only escape strings */\n+\treturn mk_str(st, esc_str(s, len, mk_fn == &mk_str)); /* only escape strings */\n }\n \n /* return read symbol */\n"
+  },
+  {
+   "id": "m104",
+   "function": "read_sym",
+   "reachable_via": "read_sym",
+   "fault_class": "memory_bound",
+   "semantic_change": "The symbol reader copies one byte past the end of the token, so the symbol picks up the following delimiter or trailing character if one is present.",
+   "observable_effect": "Symbols are interned with an extra character at the end, which makes distinct tokens collide with or contaminate one another.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -531,7 +531,7 @@\n \tchar *s = st->file + st->filec;\n \tfor (; tsp_fget(st) && is_char(tsp_fget(st)); tsp_finc(st))\n \t\tlen++; /* get length of new symbol */\n-\treturn mk_sym(st, esc_str(s, len, 0));\n+\treturn mk_sym(st, esc_str(s, len + 1, 0));\n }\n \n /* return read list, pair, or improper list */\n"
+  },
+  {
+   "id": "m105",
+   "function": "mk_rec",
+   "reachable_via": "mk_rec",
+   "fault_class": "state_update",
+   "semantic_change": "Record literals store the unevaluated field expressions themselves instead of evaluating field values before insertion.",
+   "observable_effect": "A record literal that was supposed to compute a field value now preserves the original syntax tree, so later reads return code-like data instead of the evaluated result.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -380,12 +380,10 @@\n \trec_add(r, \"this\", ret);\n \tfor (Val cur = assoc; cur->t == TSP_PAIR; cur = cdr(cur))\n \t\tif (car(cur)->t == TSP_PAIR && caar(cur)->t & (TSP_SYM|TSP_STR)) {\n-\t\t\tif (!(v = tisp_eval(st, r, cdar(cur)->v.p.car)))\n-\t\t\t\treturn NULL;\n+\t\t\tv = cdar(cur)->v.p.car;\n \t\t\trec_add(ret->v.r, caar(cur)->v.s, v);\n \t\t} else if (car(cur)->t == TSP_SYM) {\n-\t\t\tif (!(v = tisp_eval(st, r, car(cur))))\n-\t\t\t\treturn NULL;\n+\t\t\tv = car(cur);\n \t\t\trec_add(ret->v.r, car(cur)->v.s, v);\n \t\t} else tsp_warn(\"Rec: missing key symbol or string\");\n \treturn ret;\n"
+  },
+  {
+   "id": "m106",
+   "function": "tisp_read_sexpr",
+   "reachable_via": "tisp_read_sexpr",
+   "fault_class": "spec_misread",
+   "semantic_change": "Backquote syntax expands to ordinary quote instead of to quasiquote.",
+   "observable_effect": "A quasiquoted form loses its special quasiquote behavior and is read back as a plain quoted form.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -570,7 +570,7 @@\n \t/* TODO mk const global */\n \tstatic char *prefix[] = {\n \t\t\"'\",  \"quote\",\n-\t\t\"`\",  \"quasiquote\",\n+\t\t\"`\",  \"quote\",\n \t\t\",@\", \"unquote-splice\", /* always check before , */\n \t\t\",\",  \"unquote\",\n \t\t\"@\",  \"Func\",\n"
+  },
+  {
+   "id": "m107",
+   "function": "tisp_read_sugar",
+   "reachable_via": "tisp_read_sugar",
+   "fault_class": "ordering",
+   "semantic_change": "The function-call sugar for proc:(args) rewrites to a call that puts the callee before the mapping operator, instead of putting the mapping operator first.",
+   "observable_effect": "Inputs using this sugar produce a different abstract syntax tree, so code that depends on the sugar expands to a different call shape.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -649,7 +649,7 @@\n \t\tcase '(': /* proc:(lst) => (map proc lst) */\n \t\t\ttsp_finc(st);\n \t\t\tif (!(w = read_pair(st, ')'))) return NULL;\n-\t\t\treturn mk_pair(mk_sym(st, \"map\"), mk_pair(v, w));\n+\t\t\treturn mk_pair(v, mk_pair(mk_sym(st, \"map\"), w));\n \t\tcase ':': /* var::prop => (var 'prop) */\n \t\t\ttsp_finc(st);\n \t\t\tif (!(w = read_sym(st, &is_sym))) return NULL;\n"
+  },
+  {
+   "id": "m108",
+   "function": "tisp_eval",
+   "reachable_via": "tisp_eval",
+   "fault_class": "error_path",
+   "semantic_change": "Unknown symbols evaluate to themselves instead of raising a lookup error.",
+   "observable_effect": "Evaluating an unbound name now succeeds and returns that name unchanged, so missing bindings no longer surface as errors.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -796,7 +796,7 @@\n \tswitch (v->t) {\n \tcase TSP_SYM:\n \t\tif (!(f = rec_get(env, v->v.s)))\n-\t\t\ttsp_warnf(\"could not find symbol '%s'\", v->v.s);\n+\t\t\treturn v;\n \t\treturn f;\n \tcase TSP_PAIR:\n \t\tif (!(f = tisp_eval(st, env, car(v))))\n"
+  },
+  {
+   "id": "m109",
+   "function": "eval_proc",
+   "reachable_via": "eval_proc",
+   "fault_class": "condition",
+   "semantic_change": "Record application accepts quoted strings as lookup keys in addition to symbols, instead of rejecting them as the wrong type.",
+   "observable_effect": "A record can now be queried with a string key directly, which returns a field value where the original behavior would have raised a type error.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -778,7 +778,8 @@\n \t\tif (!(args = tisp_eval_list(st, env, args)))\n \t\t\treturn NULL;\n \t\ttsp_arg_num(args, \"record\", 1);\n-\t\ttsp_arg_type(car(args), \"record\", TSP_SYM);\n+\t\tif (car(args)->t != TSP_SYM && car(args)->t != TSP_STR)\n+\t\t\ttsp_arg_type(car(args), \"record\", TSP_SYM);\n \t\tif (!(ret = rec_get(f->v.r, car(args)->v.s)) &&\n \t\t    !(ret = rec_get(f->v.r, \"else\")))\n \t\t\ttsp_warnf(\"could not find element '%s' in record\", car(args)->v.s);\n"
+  },
+  {
+   "id": "m11",
+   "function": "tsp_lstlen",
+   "reachable_via": "tsp_lstlen",
+   "fault_class": "boundary",
+   "semantic_change": "The list-length operation walks a chain of pairs and returns the number of pairs; when the chain does not terminate in the empty list (an improper/dotted list) it is supposed to report the negation of (pairs + 1), where the extra 1 accounts for the trailing non-list tail. The mutant negates the raw pair count instead, dropping that +1. So a dotted pair `(a . b)` reports -1 instead of -2, `(a b . c)` reports -2 instead of -3, and \u2014 most importantly \u2014 a value that is not a pair at all (a symbol, a number) reports 0, exactly the same value the empty list reports, so 'not a list' becomes indistinguishable from 'empty list'. Everything that consumes this encoding shifts with it: the minimum-arity check derived from a function's parameter list treats a variadic parameter list `(a . rest)` as requiring zero fixed arguments instead of one, and capacity/size estimates derived from improper lists come out one smaller.",
+   "observable_effect": "Calling the length operation on a dotted pair returns a negative magnitude one smaller than specified (-1 for `(a . b)`), and on a non-list value returns 0 rather than -1. Through the interpreter, a variadic function declared with one fixed parameter plus a rest parameter no longer rejects a call with zero arguments; instead of the usual 'wrong number of arguments' error the call proceeds with a bogus or missing binding for the fixed parameter.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -122,7 +122,7 @@\n \tint len = 0;\n \tfor (; v->t == TSP_PAIR; v = cdr(v))\n \t\tlen++;\n-\treturn nilp(v) ? len : -(len + 1);\n+\treturn nilp(v) ? len : -len;\n }\n \n /* check if two values are equal */\n"
+  },
+  {
+   "id": "m110",
+   "function": "tisp_print",
+   "reachable_via": "tisp_print",
+   "fault_class": "return_value",
+   "semantic_change": "Symbols are printed with surrounding quote marks, while strings keep their raw text representation.",
+   "observable_effect": "Printing a symbol now produces a quoted form that no longer matches the old round-trip representation, even though strings still print as plain text.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -834,8 +834,10 @@\n \t\tfprintf(f, \"%d/%d\", (int)num(v), (int)den(v));\n \t\tbreak;\n \tcase TSP_STR:\n+\t\tfputs(v->v.s, f); /* TODO fflush? */\n+\t\tbreak;\n \tcase TSP_SYM:\n-\t\tfputs(v->v.s, f); /* TODO fflush? */\n+\t\tfprintf(f, \"'%s'\", v->v.s);\n \t\tbreak;\n \tcase TSP_FUNC:\n \tcase TSP_MACRO:\n"
+  },
+  {
+   "id": "m12",
+   "function": "skip_ws",
+   "reachable_via": "skip_ws",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whitespace/comment skipper can be asked to treat newlines as significant (line-oriented reading) or insignificant. When it skips a `;` comment it advances the cursor to the end of the line; the comment-skipping loop then unconditionally advances one further character. In the original, the advance to end-of-line is deliberately stopped one character short whenever newlines are significant, so that the extra step lands the cursor exactly *on* the terminating newline and the line terminator survives. The mutant advances all the way to the newline before that extra step, so the extra step consumes the newline. Consequence: in line-significant mode, a comment at the end of a line swallows the line break, and the next line is glued onto the current expression instead of starting a new one. In newline-insignificant mode nothing changes.",
+   "observable_effect": "Reading input line by line, a line ending in a trailing comment is merged with the following line. For example the two lines `(def x 1) ; set x` and `(def y 2)` are read as a single expression `((def x 1) (def y 2))`, which then fails at evaluation with an 'attempt to evaluate non-procedural type' style error instead of defining both variables. Without the trailing comment the same two lines read correctly, and whole-comment lines are still harmless.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -111,7 +111,7 @@\n \twhile (tsp_fget(st) && (strchr(s, tsp_fget(st)) || tsp_fget(st) == ';')) {\n \t\tst->filec += strspn(st->file+st->filec, s); /* skip white space */\n \t\tfor (; tsp_fget(st) == ';'; tsp_finc(st)) /* skip comments until newline */\n-\t\t\tst->filec += strcspn(st->file+st->filec, \"\\n\") - !skipnl;\n+\t\t\tst->filec += strcspn(st->file+st->filec, \"\\n\");\n \t}\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "vals_eq",
+   "reachable_via": "vals_eq",
+   "fault_class": "condition",
+   "semantic_change": "Structural equality is specified to compare any two numeric values by their numeric content (numerator and denominator) regardless of which numeric representation they use, and to require identical kinds only for non-numeric values. The mutant applies the 'same kind' requirement first, to numbers as well, so two numbers stored in different numeric representations are reported unequal without their values ever being compared. Integers still compare with integers and decimals with decimals; it is only the cross-representation comparison that changes.",
+   "observable_effect": "The equality predicate reports false for `(= 1 1.0)` (an integer and a decimal holding the same value) where it previously reported true; likewise for any exact/inexact pair such as `(= 2 2.0)` or a rational compared against a decimal of equal value. Equality within one representation, and equality of lists/symbols/strings, is unaffected \u2014 but a list `(1 2)` compared with `(1.0 2.0)` now also reports false.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -129,13 +129,13 @@\n static int\n vals_eq(Val a, Val b)\n {\n-\tif (a->t & TSP_NUM && b->t & TSP_NUM) { /* NUMBERs */\n+\tif (a->t != b->t)\n+\t\treturn 0;\n+\tif (a->t & TSP_NUM) { /* NUMBERs */\n \t\tif (num(a) != num(b) || den(a) != den(b))\n \t\t\treturn 0;\n \t\treturn 1;\n \t}\n-\tif (a->t != b->t)\n-\t\treturn 0;\n \tif (a->t == TSP_PAIR) /* PAIR */\n \t\treturn vals_eq(car(a), car(b)) && vals_eq(cdr(a), cdr(b));\n \t/* TODO function var names should not matter in comparison */\n"
+  },
+  {
+   "id": "m14",
+   "function": "rec_new",
+   "reachable_via": "rec_new",
+   "fault_class": "alloc_size",
+   "semantic_change": "Creating a record allocates backing storage using the size of the entry pointer or handle rather than the size of a full key-value entry. The table still indexes it as though full entries were allocated, so sufficiently large hash indexes or enough insertions address storage beyond the reserved region.",
+   "observable_effect": "Adding or looking up entries in a record can corrupt adjacent memory, crash, or return incorrect values once probing reaches slots that lie beyond the undersized allocation.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -183,7 +183,7 @@\n \t\tperror(\"; malloc\"), exit(1);\n \trec->size = 0;\n \trec->cap = cap;\n-\tif (!(rec->items = calloc(cap, sizeof(struct Entry))))\n+\tif (!(rec->items = calloc(cap, sizeof rec->items)))\n \t\tperror(\"; calloc\"), exit(1);\n \trec->next = next;\n \treturn rec;\n"
+  },
+  {
+   "id": "m15",
+   "function": "esc_str",
+   "reachable_via": "esc_str",
+   "fault_class": "memory_bound",
+   "semantic_change": "Decoded strings are allocated with space for exactly the decoded characters but not for the terminating sentinel byte. The decoder still writes the terminator after the last decoded character.",
+   "observable_effect": "Reading or unescaping any string can write one byte past the allocated buffer, leading to corrupted adjacent data, crashes, or incorrectly terminated strings.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -499,7 +499,7 @@\n esc_str(char *s, int len, int do_esc)\n {\n \tchar *pos, *ret;\n-\tif (!(ret = malloc((len+1) * sizeof(char))))\n+\tif (!(ret = malloc(len * sizeof(char))))\n \t\tperror(\"; malloc\"), exit(1);\n \tfor (pos = ret; pos-ret < len; pos++, s++)\n \t\t*pos = (*s == '\\\\' && do_esc) ? esc_char(*(++s)) : *s;\n"
+  },
+  {
+   "id": "m16",
+   "function": "rec_extend",
+   "reachable_via": "rec_extend",
+   "fault_class": "spec_misread",
+   "semantic_change": "A rest parameter in a function or macro receives only the first remaining argument instead of receiving the list of all remaining arguments. Calls with no remaining arguments still bind the rest parameter to the empty list.",
+   "observable_effect": "A variadic function or macro called with two or more extra arguments sees only the first extra value, so operations that inspect, forward, or count the rest argument produce results for a single value instead of the full tail list.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -261,7 +261,7 @@\n \t\t\tval = car(vals);\n \t\t} else {\n \t\t\targ = args;\n-\t\t\tval = vals;\n+\t\t\tval = nilp(vals) ? vals : car(vals);\n \t\t}\n \t\tif (arg->t != TSP_SYM)\n \t\t\ttsp_warnf(\"expected symbol for argument of function definition, recieved '%s'\",\n"
+  },
+  {
+   "id": "m17",
+   "function": "eval_proc",
+   "reachable_via": "eval_proc",
+   "fault_class": "spec_misread",
+   "semantic_change": "Macro calls evaluate their arguments before binding them, the same way ordinary function calls do. The macro expansion result is still evaluated afterward.",
+   "observable_effect": "Macros can no longer receive unevaluated syntax. A macro argument that is an undefined symbol or an expression with side effects is evaluated before the macro body runs, causing errors or premature effects that should not occur.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -762,10 +762,9 @@\n \tcase TSP_FORM:\n \t\treturn (*f->v.pr.pr)(st, env, args);\n \tcase TSP_FUNC:\n+\tcase TSP_MACRO:\n \t\tif (!(args = tisp_eval_list(st, env, args)))\n \t\t\treturn NULL;\n-\t\t/* FALLTHROUGH */\n-\tcase TSP_MACRO:\n \t\ttsp_arg_num(args, f->v.f.name ? f->v.f.name : \"anon\", tsp_lstlen(f->v.f.args));\n \t\tif (!(fenv = rec_extend(f->v.f.env, f->v.f.args, args)))\n \t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m18",
+   "function": "read_pair",
+   "reachable_via": "read_pair",
+   "fault_class": "edge_case",
+   "semantic_change": "Inside list reading, the improper-list marker is recognized by checking whether a symbol starts with a dot instead of whether the symbol is exactly the single dot marker.",
+   "observable_effect": "A list element whose symbol name begins with a dot is treated as the start of an improper-list tail. The reader consumes the next expression as the tail and stops the list instead of preserving the dotted symbol as an ordinary element.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -545,7 +545,7 @@\n \t\tif (!(v = tisp_read(st)))\n \t\t\treturn NULL;\n \t\t/* pair cdr, end with non-nil (improper list) */\n-\t\tif (v->t == TSP_SYM && !strncmp(v->v.s, \".\", 2)) {\n+\t\tif (v->t == TSP_SYM && !strncmp(v->v.s, \".\", 1)) {\n \t\t\tskip_ws(st, skipnl);\n \t\t\tif (!(v = tisp_read(st)))\n \t\t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m19",
+   "function": "skip_ws",
+   "reachable_via": "skip_ws",
+   "fault_class": "boundary",
+   "semantic_change": "When whitespace skipping is configured not to skip newlines, comments nevertheless consume the newline at the end of the comment. Previously the scanner stopped with the newline still pending in that mode.",
+   "observable_effect": "Line-oriented reading treats a comment at the end of a line as if it also removed the line break, so the next line may be read as part of the same expression or the line boundary may be missed.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -111,7 +111,7 @@\n \twhile (tsp_fget(st) && (strchr(s, tsp_fget(st)) || tsp_fget(st) == ';')) {\n \t\tst->filec += strspn(st->file+st->filec, s); /* skip white space */\n \t\tfor (; tsp_fget(st) == ';'; tsp_finc(st)) /* skip comments until newline */\n-\t\t\tst->filec += strcspn(st->file+st->filec, \"\\n\") - !skipnl;\n+\t\t\tst->filec += strcspn(st->file+st->filec, \"\\n\");\n \t}\n }\n \n"
+  },
+  {
+   "id": "m20",
+   "function": "mk_rat",
+   "reachable_via": "create_rat",
+   "fault_class": "arithmetic",
+   "semantic_change": "Normalizing a rational number with a negative denominator makes the denominator positive but does not transfer the sign to the numerator.",
+   "observable_effect": "A rational such as 1 divided by -2 is created and printed as positive 1/2 instead of negative -1/2, and arithmetic using that rational proceeds with the wrong sign.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -312,7 +312,6 @@\n \tfrac_reduce(&num, &den);\n \tif (den < 0) { /* simplify so only numerator is negative */\n \t\tden = abs(den);\n-\t\tnum = -num;\n \t}\n \tif (den == 1) /* simplify into integer if denominator is 1 */\n \t\treturn mk_int(num);\n"
+  },
+  {
+   "id": "m21",
+   "function": "tisp_read_sexpr",
+   "reachable_via": "tisp_read_sexpr",
+   "fault_class": "spec_misread",
+   "semantic_change": "Prefix reading checks the shorter comma prefix before the longer comma-at prefix. Inputs beginning with comma-at are therefore parsed as a comma prefix followed by an at-prefixed expression rather than as the dedicated unquote-splice prefix.",
+   "observable_effect": "Reading a quasiquote splice form such as comma-at followed by a value produces an ordinary unquote form around an at/function form instead of an unquote-splice form.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -571,8 +571,8 @@\n \tstatic char *prefix[] = {\n \t\t\"'\",  \"quote\",\n \t\t\"`\",  \"quasiquote\",\n+\t\t\",\",  \"unquote\",\n \t\t\",@\", \"unquote-splice\", /* always check before , */\n-\t\t\",\",  \"unquote\",\n \t\t\"@\",  \"Func\",\n \t\t\"f\\\"\",  \"strformat\",\n \t\t/* \"?\",  \"try?\", */\n"
+  },
+  {
+   "id": "m22",
+   "function": "esc_char",
+   "reachable_via": "esc_char",
+   "fault_class": "return_value",
+   "semantic_change": "The escape sequence for newline returns a carriage return character instead of a newline character.",
+   "observable_effect": "Reading or unescaping a string containing a backslash-n escape yields a carriage return in the resulting string rather than a line feed.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -484,7 +484,7 @@\n esc_char(char c)\n {\n \tswitch (c) {\n-\tcase 'n': return '\\n';\n+\tcase 'n': return '\\r';\n \tcase 'r': return '\\r';\n \tcase 't': return '\\t';\n \tcase '\\n': return ' ';\n"
+  },
+  {
+   "id": "m23",
+   "function": "tisp_print",
+   "reachable_via": "tisp_print",
+   "fault_class": "condition",
+   "semantic_change": "Decimal printing appends the .0 suffix to non-whole decimal values instead of to whole decimal values.",
+   "observable_effect": "A decimal value such as 1.0 prints as 1, while a value such as 1.5 prints as 1.5.0.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -827,7 +827,7 @@\n \tcase TSP_DEC:\n \t\t/* TODO fix 1.e-5 print as int 1e-05 */\n \t\tfprintf(f, \"%.15g\", num(v));\n-\t\tif (num(v) == (int)num(v))\n+\t\tif (num(v) != (int)num(v))\n \t\t\tfprintf(f, \".0\");\n \t\tbreak;\n \tcase TSP_RATIO:\n"
+  },
+  {
+   "id": "m24",
+   "function": "tsp_type_str",
+   "reachable_via": "tsp_type_str",
+   "fault_class": "return_value",
+   "semantic_change": "The textual names for function values and macro values are swapped. A caller asking for the type name of a function now gets \"Macro\", and a caller asking for a macro gets \"Func\".",
+   "observable_effect": "Any API that reports or serializes a value's type will misidentify functions as macros and macros as functions.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -61,8 +61,8 @@\n \tcase TSP_SYM:   return \"Sym\";\n \tcase TSP_PRIM:  return \"Prim\";\n \tcase TSP_FORM:  return \"Form\";\n-\tcase TSP_FUNC:  return \"Func\";\n-\tcase TSP_MACRO: return \"Macro\";\n+\tcase TSP_FUNC:  return \"Macro\";\n+\tcase TSP_MACRO: return \"Func\";\n \tcase TSP_PAIR:  return \"Pair\";\n \tcase TSP_REC:   return \"Rec\";\n \tdefault:\n"
+  },
+  {
+   "id": "m25",
+   "function": "is_op",
+   "reachable_via": "is_op",
+   "fault_class": "condition",
+   "semantic_change": "The operator predicate is inverted: characters that are not in the operator set are now classified as operators, and characters that are in the set are rejected.",
+   "observable_effect": "Parsing input through the reader will route ordinary letters, digits, and punctuation through the operator path, while actual operator characters stop being recognized as operators.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -89,7 +89,7 @@\n static int\n is_op(char c)\n {\n-\treturn strchr(TSP_OP_CHARS, c) != NULL;\n+\treturn strchr(TSP_OP_CHARS, c) == NULL;\n }\n \n /* check if character is start of a number */\n"
+  },
+  {
+   "id": "m26",
+   "function": "mk_int",
+   "reachable_via": "create_int",
+   "fault_class": "arithmetic",
+   "semantic_change": "Integers are created with a zero denominator instead of the conventional unit denominator used by the numeric system.",
+   "observable_effect": "Operations that inspect or print the denominator of an integer will now see 0, and any code that assumes integers are normalized with denominator 1 will behave differently.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -290,7 +290,7 @@\n {\n \tVal ret = mk_val(TSP_INT);\n \tnum(ret) = i;\n-\tden(ret) = 1;\n+\tden(ret) = 0;\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "read_int",
+   "reachable_via": "read_int",
+   "fault_class": "memory_bound",
+   "semantic_change": "The integer scanner now requires there to be another digit after the current one before it will consume the current digit, so the final digit of every run is skipped.",
+   "observable_effect": "Single-digit inputs parse as 0, and multi-digit inputs lose their last digit when converted to an integer.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -432,7 +432,7 @@\n {\n \tint ret = 0;\n \t/* TODO skip commas */\n-\tfor (; tsp_fget(st) && isdigit(tsp_fget(st)); tsp_finc(st))\n+\tfor (; tsp_fget(st) && isdigit(tsp_fget(st)) && isdigit(tsp_fgetat(st, 1)); tsp_finc(st))\n \t\tret = ret * 10 + tsp_fget(st) - '0';\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "read_sci",
+   "reachable_via": "read_sci",
+   "fault_class": "arithmetic",
+   "semantic_change": "Scientific notation now applies the scaling factor in the opposite direction: positive exponents shrink the magnitude and negative exponents enlarge it.",
+   "observable_effect": "Values such as 1e2 and 1e-2 are parsed into the wrong magnitude by powers of ten in the wrong direction.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -445,7 +445,7 @@\n \t\tgoto finish;\n \n \ttsp_finc(st);\n-\tdouble sign = read_sign(st) == 1 ? 10.0 : 0.1;\n+\tdouble sign = read_sign(st) == 1 ? 0.1 : 10.0;\n \tfor (int expo = read_int(st); expo--; val *= sign) ;\n \n finish:\n"
+  },
+  {
+   "id": "m29",
+   "function": "read_sym",
+   "reachable_via": "read_sym",
+   "fault_class": "memory_bound",
+   "semantic_change": "The symbol reader copies one character fewer than it scanned, so every symbol is truncated by its last character.",
+   "observable_effect": "Parsed symbols lose their final letter or operator character, which changes lookup keys and printed output.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -531,7 +531,7 @@\n \tchar *s = st->file + st->filec;\n \tfor (; tsp_fget(st) && is_char(tsp_fget(st)); tsp_finc(st))\n \t\tlen++; /* get length of new symbol */\n-\treturn mk_sym(st, esc_str(s, len, 0));\n+\treturn mk_sym(st, esc_str(s, len - 1, 0));\n }\n \n /* return read list, pair, or improper list */\n"
+  },
+  {
+   "id": "m30",
+   "function": "tisp_read",
+   "reachable_via": "prim_read",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty input buffer is now read as the empty list instead of the language's void value.",
+   "observable_effect": "Calling the reader on an empty source produces Nil where it previously produced Void.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -582,7 +582,7 @@\n \t};\n \tskip_ws(st, 1);\n \tif (strlen(st->file+st->filec) == 0) /* empty list */\n-\t\treturn st->none;\n+\t\treturn st->nil;\n \tif (isnum(st->file+st->filec)) /* number */\n \t\treturn read_num(st);\n \tif (tsp_fget(st) == '\"') /* string */\n"
+  },
+  {
+   "id": "m31",
+   "function": "tisp_read_sugar",
+   "reachable_via": "prim_parse",
+   "fault_class": "ordering",
+   "semantic_change": "The key-value sugar now reverses the pair order, so a colon expression reads as value then key instead of key then value.",
+   "observable_effect": "Parsing expressions of the form a:b yields a two-element list with the operands swapped.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -657,7 +657,7 @@\n \t\tdefault: /* key: val => (key val) */\n \t\t\tskip_ws(st, 1);\n \t\t\tif (!(w = tisp_read(st))) return NULL;\n-\t\t\treturn mk_list(st, 2, v, w);\n+\t\t\treturn mk_list(st, 2, w, v);\n \t\t}\n \t} else if (tsp_fget(st) == '>' && tsp_fgetat(st, 1) == '>') {\n \t\ttsp_finc(st), tsp_finc(st);\n"
+  },
+  {
+   "id": "m32",
+   "function": "tisp_eval_list",
+   "reachable_via": "eval_proc",
+   "fault_class": "boundary",
+   "semantic_change": "List evaluation stops one element too early for proper lists, so the last argument is never evaluated or copied into the result.",
+   "observable_effect": "Function and primitive calls lose their final argument, and one-argument calls can turn into empty argument lists.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -696,7 +696,7 @@\n tisp_eval_list(Tsp st, Rec env, Val v)\n {\n \tVal ret = mk_pair(NULL, st->nil), ev;\n-\tfor (Val cur = ret; !nilp(v); v = cdr(v), cur = cdr(cur)) {\n+\tfor (Val cur = ret; v->t == TSP_PAIR && !nilp(cdr(v)); v = cdr(v), cur = cdr(cur)) {\n \t\tif (v->t != TSP_PAIR) { /* last element in improper list */\n \t\t\tif (!(ev = tisp_eval(st, env, v)))\n \t\t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m33",
+   "function": "tisp_eval_body",
+   "reachable_via": "prim_eval",
+   "fault_class": "control_flow",
+   "semantic_change": "Any call form inside a body is treated as if it were in tail position, so the evaluator performs a tail call immediately instead of continuing through the remaining body forms.",
+   "observable_effect": "Bodies with multiple forms stop after the first call expression, even when later forms should still run.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -716,7 +716,7 @@\n {\n \tVal ret = st->none;\n \tfor (; v->t == TSP_PAIR; v = cdr(v))\n-\t\tif (nilp(cdr(v)) && car(v)->t == TSP_PAIR) { /* func call is last, do tail call */\n+\t\tif (car(v)->t == TSP_PAIR) { /* func call is last, do tail call */\n \t\t\tVal f, args;\n \t\t\tif (!(f = tisp_eval(st, env, caar(v))))\n \t\t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m34",
+   "function": "eval_proc",
+   "reachable_via": "eval_proc",
+   "fault_class": "condition",
+   "semantic_change": "Forms are now forced to evaluate all of their arguments before they run, just like primitives.",
+   "observable_effect": "Special forms such as quote-like or control-flow forms no longer receive their raw syntax and instead see already-evaluated arguments.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -756,10 +756,9 @@\n \t/* evaluate function and primitive arguments before being passed */\n \tswitch (f->t) {\n \tcase TSP_PRIM:\n+\tcase TSP_FORM:\n \t\tif (!(args = tisp_eval_list(st, env, args)))\n \t\t\treturn NULL;\n-\t\t/* FALLTHROUGH */\n-\tcase TSP_FORM:\n \t\treturn (*f->v.pr.pr)(st, env, args);\n \tcase TSP_FUNC:\n \t\tif (!(args = tisp_eval_list(st, env, args)))\n"
+  },
+  {
+   "id": "m35",
+   "function": "tisp_print",
+   "reachable_via": "prim_write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Rational values are serialized as decimal approximations instead of exact numerator/denominator form.",
+   "observable_effect": "Printing a ratio no longer round-trips as the same exact rational text and may lose precision.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -831,7 +831,7 @@\n \t\t\tfprintf(f, \".0\");\n \t\tbreak;\n \tcase TSP_RATIO:\n-\t\tfprintf(f, \"%d/%d\", (int)num(v), (int)den(v));\n+\t\tfprintf(f, \"%.15g\", (double)num(v) / den(v));\n \t\tbreak;\n \tcase TSP_STR:\n \tcase TSP_SYM:\n"
+  },
+  {
+   "id": "m37",
+   "function": "tisp_env_init",
+   "reachable_via": "tisp_env_init",
+   "fault_class": "state_update",
+   "semantic_change": "The predefined truth values are bound to the wrong constants: True points at Nil and Nil points at True.",
+   "observable_effect": "Global identifiers for truth and emptiness evaluate to the opposite values from the intended initialization.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -917,8 +917,8 @@\n \tst->t->v.s = \"True\";\n \n \tst->env = rec_new(cap, NULL);\n-\ttisp_env_add(st, \"True\", st->t);\n-\ttisp_env_add(st, \"Nil\", st->nil);\n+\ttisp_env_add(st, \"True\", st->nil);\n+\ttisp_env_add(st, \"Nil\", st->t);\n \ttisp_env_add(st, \"Void\", st->none);\n \ttisp_env_add(st, \"bt\", st->nil);\n \ttisp_env_add(st, \"version\", mk_str(st, \"0.1\"));\n"
+  },
+  {
+   "id": "m38",
+   "function": "tisp_env_lib",
+   "reachable_via": "tisp_env_lib",
+   "fault_class": "stale_state",
+   "semantic_change": "Loading a library restores the previous file pointer but leaves the cursor position from the library text behind.",
+   "observable_effect": "After a library load, later reads resume from the wrong offset in the caller's input stream instead of continuing where they left off.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -941,7 +941,6 @@\n \tif ((v = tisp_read(st)))\n \t\ttisp_eval_body(st, st->env, v);\n \tst->file = file;\n-\tst->filec = filec;\n }\n \n \n"
+  },
+  {
+   "id": "m39",
+   "function": "rec_get",
+   "reachable_via": "rec_get",
+   "fault_class": "boundary",
+   "semantic_change": "Lookup now checks only the first record in the chain and ignores any parent or outer records.",
+   "observable_effect": "Shadowed bindings in enclosing records are no longer found once the current record lacks the key.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -210,12 +210,10 @@\n rec_get(Rec rec, char *key)\n {\n \tEntry e;\n-\tfor (; rec; rec = rec->next) {\n-\t\te = entry_get(rec, key);\n-\t\tif (e->key)\n-\t\t\treturn e->val;\n-\t}\n-\treturn NULL;\n+\tif (!rec)\n+\t\treturn NULL;\n+\te = entry_get(rec, key);\n+\treturn e->key ? e->val : NULL;\n }\n \n /* enlarge the record to ensure algorithm's efficiency */\n"
+  },
+  {
+   "id": "m40",
+   "function": "mk_rec",
+   "reachable_via": "prim_recmerge",
+   "fault_class": "invariant",
+   "semantic_change": "An empty record literal no longer inherits the surrounding environment; it is created with no parent record at all.",
+   "observable_effect": "Lookups through an empty record stop at that record instead of falling back to the enclosing environment.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -373,7 +373,7 @@\n \tint cap;\n \tVal v, ret = mk_val(TSP_REC);\n \tif (!assoc)\n-\t\treturn ret->v.r = env, ret;\n+\t\treturn ret->v.r = NULL, ret;\n \tcap = TSP_REC_FACTOR * tsp_lstlen(assoc);\n \tret->v.r = rec_new(cap > 0 ? cap : -cap + 1, NULL);\n \tRec r = rec_new(4, env);\n"
+  },
+  {
+   "id": "m41",
+   "function": "mk_pair",
+   "reachable_via": "mk_list",
+   "fault_class": "ordering",
+   "semantic_change": "Pair construction stores the tail in the car slot and the head in the cdr slot.",
+   "observable_effect": "Every list or pair built through this constructor prints and traverses in reversed structure.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -395,8 +395,8 @@\n mk_pair(Val a, Val b)\n {\n \tVal ret = mk_val(TSP_PAIR);\n-\tcar(ret) = a;\n-\tcdr(ret) = b;\n+\tcar(ret) = b;\n+\tcdr(ret) = a;\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "mk_list",
+   "reachable_via": "form_quote",
+   "fault_class": "memory_bound",
+   "semantic_change": "The varargs list builder stops one element too soon, so the final requested element is never linked into the list.",
+   "observable_effect": "Any list constructed through this helper loses its last item, which changes quoted lists and synthesized argument lists.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -407,7 +407,7 @@\n \tva_list argp;\n \tva_start(argp, n);\n \tlst = mk_pair(va_arg(argp, Val), st->nil);\n-\tfor (Val cur = lst; n > 1; n--, cur = cdr(cur))\n+\tfor (Val cur = lst; n > 2; n--, cur = cdr(cur))\n \t\tcdr(cur) = mk_pair(va_arg(argp, Val), st->nil);\n \tva_end(argp);\n \treturn lst;\n"
+  },
+  {
+   "id": "m43",
+   "function": "mk_dec",
+   "reachable_via": "create_dec",
+   "fault_class": "arithmetic",
+   "semantic_change": "Decimal construction truncates the supplied floating-point value to an integer before storing it.",
+   "observable_effect": "Fractional decimal inputs lose everything after the decimal point when created.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -298,7 +298,7 @@\n mk_dec(double d)\n {\n \tVal ret = mk_val(TSP_DEC);\n-\tnum(ret) = d;\n+\tnum(ret) = (int)d;\n \tden(ret) = 1;\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m44",
+   "function": "mk_sym",
+   "reachable_via": "prim_Sym",
+   "fault_class": "state_update",
+   "semantic_change": "Symbols are interned in the string pool instead of the symbol pool, so symbol creation now collides with preexisting strings rather than with preexisting symbols.",
+   "observable_effect": "A string and a symbol with the same text can alias each other unexpectedly, and symbol lookup can return the wrong kind of value.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -339,11 +339,11 @@\n mk_sym(Tsp st, char *s)\n {\n \tVal ret;\n-\tif ((ret = rec_get(st->syms, s)))\n+\tif ((ret = rec_get(st->strs, s)))\n \t\treturn ret;\n \tret = mk_val(TSP_SYM);\n \tret->v.s = s;\n-\trec_add(st->syms, s, ret);\n+\trec_add(st->strs, s, ret);\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "mk_str",
+   "reachable_via": "prim_Str",
+   "fault_class": "stale_state",
+   "semantic_change": "String construction stops consulting the existing string intern table and creates a fresh string object every time.",
+   "observable_effect": "Two strings with the same bytes no longer share identity, so equality and interning-based reuse change for repeated string creation.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -326,10 +326,7 @@\n Val\n mk_str(Tsp st, char *s)\n {\n-\tVal ret;\n-\tif ((ret = rec_get(st->strs, s)))\n-\t\treturn ret;\n-\tret = mk_val(TSP_STR);\n+\tVal ret = mk_val(TSP_STR);\n \tret->v.s = s;\n \trec_add(st->strs, s, ret);\n \treturn ret;\n"
+  },
+  {
+   "id": "m46",
+   "function": "mk_prim",
+   "reachable_via": "mk_prim",
+   "fault_class": "return_value",
+   "semantic_change": "Primitive values keep the function pointer but lose their printable/name metadata.",
+   "observable_effect": "Primitives can still be called, but introspection and printing no longer show the primitive's declared name.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -351,7 +351,7 @@\n mk_prim(TspType t, Prim pr, char *name)\n {\n \tVal ret = mk_val(t);\n-\tret->v.pr.name = name;\n+\tret->v.pr.name = NULL;\n \tret->v.pr.pr = pr;\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "mk_func",
+   "reachable_via": "mk_func",
+   "fault_class": "stale_state",
+   "semantic_change": "Functions no longer capture the environment they were created in, so closures lose access to their lexical bindings.",
+   "observable_effect": "A nested function that relies on variables from its defining scope will fail or resolve them from the wrong environment.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -363,7 +363,7 @@\n \tret->v.f.name = name;\n \tret->v.f.args = args;\n \tret->v.f.body = body;\n-\tret->v.f.env  = env;\n+\tret->v.f.env  = NULL;\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "tisp_eval",
+   "reachable_via": "prim_eval",
+   "fault_class": "ordering",
+   "semantic_change": "Function application is interpreted backwards: the evaluator treats the tail of a pair as the callable position and the head as the argument list.",
+   "observable_effect": "Ordinary calls like (f x) stop working as intended because the evaluator tries to call the arguments instead of the function.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -799,9 +799,9 @@\n \t\t\ttsp_warnf(\"could not find symbol '%s'\", v->v.s);\n \t\treturn f;\n \tcase TSP_PAIR:\n-\t\tif (!(f = tisp_eval(st, env, car(v))))\n+\t\tif (!(f = tisp_eval(st, env, cdr(v))))\n \t\t\treturn NULL;\n-\t\treturn eval_proc(st, env, f, cdr(v));\n+\t\treturn eval_proc(st, env, f, car(v));\n \tdefault:\n \t\treturn v;\n \t}\n"
+  },
+  {
+   "id": "m49",
+   "function": "prepend_bt",
+   "reachable_via": "prim_error",
+   "fault_class": "control_flow",
+   "semantic_change": "The recursion-suppression check is removed, so every recursive error records another copy of the same function in the backtrace.",
+   "observable_effect": "Backtraces from recursive failures grow with duplicate frames instead of collapsing repeated self-calls.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -741,9 +741,6 @@\n \t\treturn;\n \tfor (; env->next; env = env->next) ; /* bt var located at base env */\n \tEntry e = entry_get(env, \"bt\");\n-\tif (e->val->t == TSP_PAIR && car(e->val)->t == TSP_SYM &&\n-\t    !strncmp(f->v.f.name, car(e->val)->v.s, strlen(car(e->val)->v.s)))\n-\t\treturn; /* don't record same function on recursion */\n \te->val = mk_pair(mk_sym(st, f->v.f.name), e->val);\n }\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "tisp_read_sexpr",
+   "reachable_via": "prim_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Prefix handling now consumes the entire prefix token even for the special f\" form, so the opening quote is swallowed before the following expression is read.",
+   "observable_effect": "Formatted-string syntax is parsed incorrectly because the reader starts the payload one character too late.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -592,7 +592,7 @@\n \tfor (int i = 0; i < LEN(prefix); i += 2) { /* character prefix */\n \t\tif (!strncmp(st->file+st->filec, prefix[i], strlen(prefix[i]))) {\n \t\t\tVal v;\n-\t\t\ttsp_fincn(st, strlen(prefix[i]) - (prefix[i][1] == '\"'));\n+\t\t\ttsp_fincn(st, strlen(prefix[i]));\n \t\t\tif (!(v = tisp_read(st))) return NULL;\n \t\t\treturn mk_list(st, 2, mk_sym(st, prefix[i+1]), v);\n \t\t}\n"
+  },
+  {
+   "id": "m51",
+   "function": "mk_val",
+   "reachable_via": "mk_val",
+   "fault_class": "type_width",
+   "semantic_change": "All numeric subtypes are collapsed to the broad numeric tag when a value is created, instead of preserving the specific integer, decimal, or rational tag.",
+   "observable_effect": "Numbers lose their exact type identity: type queries report a generic numeric kind, and code that switches on Int/Dec/Ratio no longer matches them.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -281,7 +281,7 @@\n \tVal ret;\n \tif (!(ret = malloc(sizeof(struct Val))))\n \t\tperror(\"; malloc\"), exit(1);\n-\tret->t = t;\n+\tret->t = (t & TSP_NUM) ? TSP_NUM : t;\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "rec_grow",
+   "reachable_via": "rec_add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a record is rehashed to a larger table, the last bucket of the old table is skipped and any entry stored there is dropped.",
+   "observable_effect": "A key that happened to land in the final slot disappears after a growth step and can no longer be looked up.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -227,7 +227,7 @@\n \trec->cap *= TSP_REC_FACTOR;\n \tif (!(rec->items = calloc(rec->cap, sizeof(struct Entry))))\n \t\tperror(\"; calloc\"), exit(1);\n-\tfor (i = 0; i < ocap; i++) /* repopulate new record with old values */\n+\tfor (i = 0; i < ocap - 1; i++) /* repopulate new record with old values */\n \t\tif (oitems[i].key)\n \t\t\trec_add(rec, oitems[i].key, oitems[i].val);\n \tfree(oitems);\n"
+  },
+  {
+   "id": "m53",
+   "function": "tisp_print",
+   "reachable_via": "prim_write",
+   "fault_class": "return_value",
+   "semantic_change": "Strings are printed with surrounding quotation marks instead of as raw text, while symbols keep their old representation.",
+   "observable_effect": "Serialized string values gain extra quotes in their output, changing the bytes a caller sees and breaking round-tripping expectations.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -834,6 +834,8 @@\n \t\tfprintf(f, \"%d/%d\", (int)num(v), (int)den(v));\n \t\tbreak;\n \tcase TSP_STR:\n+\t\tfprintf(f, \"\\\"%s\\\"\", v->v.s);\n+\t\tbreak;\n \tcase TSP_SYM:\n \t\tfputs(v->v.s, f); /* TODO fflush? */\n \t\tbreak;\n"
+  },
+  {
+   "id": "m54",
+   "function": "read_sign",
+   "reachable_via": "tisp_read",
+   "fault_class": "boundary",
+   "semantic_change": "A leading plus sign is interpreted as a negative sign instead of a positive one, so signed literals that are explicitly marked with \"+\" now flip polarity during parsing.",
+   "observable_effect": "Parsing inputs such as +3 or +2.5 now produces negative values instead of positive ones.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -421,7 +421,7 @@\n {\n \tswitch (tsp_fget(st)) {\n \tcase '-': tsp_finc(st); return -1;\n-\tcase '+': tsp_finc(st); return 1;\n+\tcase '+': tsp_finc(st); return -1;\n \tdefault: return 1;\n \t}\n }\n"
+  },
+  {
+   "id": "m55",
+   "function": "read_int",
+   "reachable_via": "tisp_read",
+   "fault_class": "boundary",
+   "semantic_change": "The integer scanner now treats commas as ignorable digit separators instead of stopping at the first non-digit.",
+   "observable_effect": "An input like 1,234 is parsed as the integer 1234 instead of ending the scan at the comma.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -432,8 +432,9 @@\n {\n \tint ret = 0;\n \t/* TODO skip commas */\n-\tfor (; tsp_fget(st) && isdigit(tsp_fget(st)); tsp_finc(st))\n-\t\tret = ret * 10 + tsp_fget(st) - '0';\n+\tfor (; tsp_fget(st) && (isdigit(tsp_fget(st)) || tsp_fget(st) == ','); tsp_finc(st))\n+\t\tif (tsp_fget(st) != ',')\n+\t\t\tret = ret * 10 + tsp_fget(st) - '0';\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "read_sci",
+   "reachable_via": "tisp_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "Scientific notation no longer distinguishes positive and negative exponents; every exponent is treated as a positive power of ten.",
+   "observable_effect": "Inputs such as 1e-2 now grow to 100 instead of shrinking to 0.01.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -445,7 +445,7 @@\n \t\tgoto finish;\n \n \ttsp_finc(st);\n-\tdouble sign = read_sign(st) == 1 ? 10.0 : 0.1;\n+\tdouble sign = 10.0;\n \tfor (int expo = read_int(st); expo--; val *= sign) ;\n \n finish:\n"
+  },
+  {
+   "id": "m57",
+   "function": "read_num",
+   "reachable_via": "tisp_read",
+   "fault_class": "error_path",
+   "semantic_change": "A fraction with no denominator is no longer treated as an input error; it falls back to the numerator as an integer value.",
+   "observable_effect": "An input like 3/ is accepted and read back as 3 instead of reporting a malformed ratio.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -464,7 +464,7 @@\n \tswitch (tsp_fget(st)) {\n \tcase '/':\n \t\tif (!isnum(st->file + ++st->filec))\n-\t\t\ttsp_warn(\"incorrect ratio format, no denominator found\");\n+\t\t\treturn mk_int(sign * num);\n \t\treturn mk_rat(sign * num, read_sign(st) * read_int(st));\n \tcase '.':\n \t\ttsp_finc(st);\n"
+  },
+  {
+   "id": "m58",
+   "function": "esc_char",
+   "reachable_via": "tisp_read",
+   "fault_class": "return_value",
+   "semantic_change": "The carriage-return escape now produces a space character instead of an actual carriage return.",
+   "observable_effect": "Strings containing \\r decode with spaces where carriage returns should have been preserved.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -485,7 +485,7 @@\n {\n \tswitch (c) {\n \tcase 'n': return '\\n';\n-\tcase 'r': return '\\r';\n+\tcase 'r': return ' ';\n \tcase 't': return '\\t';\n \tcase '\\n': return ' ';\n \tcase '\\\\':\n"
+  },
+  {
+   "id": "m59",
+   "function": "read_str",
+   "reachable_via": "tisp_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "Explicit-symbol reads no longer stop at their own delimiter; they reuse the ordinary string delimiter instead.",
+   "observable_effect": "An explicit symbol written with tildes, such as ~name~, no longer parses correctly because the reader searches for a quote instead of the closing tilde.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -513,7 +513,7 @@\n {\n \tint len = 0;\n \tchar *s = st->file + ++st->filec; /* skip starting open quote */\n-\tchar endchar = mk_fn == &mk_str ? '\"' : '~';\n+\tchar endchar = '\"';\n \tfor (; tsp_fget(st) != endchar; tsp_finc(st), len++) /* get length of new escaped string */\n \t\tif (!tsp_fget(st))\n \t\t\ttsp_warnf(\"reached end before closing %c\", endchar);\n"
+  },
+  {
+   "id": "m60",
+   "function": "read_sym",
+   "reachable_via": "tisp_read",
+   "fault_class": "boundary",
+   "semantic_change": "Symbol scanning starts one character too late, so the first character of every symbol is dropped before interning.",
+   "observable_effect": "Reading abc produces bc, and any lookup that depends on the original symbol name fails.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -528,7 +528,7 @@\n read_sym(Tsp st, int (*is_char)(char))\n {\n \tint len = 0;\n-\tchar *s = st->file + st->filec;\n+\tchar *s = st->file + ++st->filec;\n \tfor (; tsp_fget(st) && is_char(tsp_fget(st)); tsp_finc(st))\n \t\tlen++; /* get length of new symbol */\n \treturn mk_sym(st, esc_str(s, len, 0));\n"
+  },
+  {
+   "id": "m61",
+   "function": "read_pair",
+   "reachable_via": "tisp_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "A dotted tail is wrapped back into a one-element proper list instead of becoming the actual tail of the surrounding pair chain.",
+   "observable_effect": "An input like (a . b) is read back as a proper two-element list rather than an improper list with tail b.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -549,7 +549,7 @@\n \t\t\tskip_ws(st, skipnl);\n \t\t\tif (!(v = tisp_read(st)))\n \t\t\t\treturn NULL;\n-\t\t\tcdr(pos) = v;\n+\t\t\tcdr(pos) = mk_pair(v, st->nil);\n \t\t\tbreak;\n \t\t}\n \t\tcdr(pos) = mk_pair(v, st->nil);\n"
+  },
+  {
+   "id": "m62",
+   "function": "tisp_read_sexpr",
+   "reachable_via": "tisp_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "Bracket syntax is interpreted as a record constructor instead of as list syntax.",
+   "observable_effect": "An input like [1 2] no longer expands to a list form and instead becomes a record-related form.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -604,7 +604,7 @@\n \tif (tsp_fget(st) == '(') /* list */\n \t\treturn tsp_finc(st), read_pair(st, ')');\n \tif (tsp_fget(st) == '[') /* list */\n-\t\treturn tsp_finc(st), mk_pair(mk_sym(st, \"list\"), read_pair(st, ']'));\n+\t\treturn tsp_finc(st), mk_pair(mk_sym(st, \"Rec\"), read_pair(st, ']'));\n \tif (tsp_fget(st) == '{') { /* record */\n \t\tVal v; tsp_finc(st);\n \t\tif (!(v = read_pair(st, '}'))) return NULL;\n"
+  },
+  {
+   "id": "m63",
+   "function": "tisp_read",
+   "reachable_via": "tisp_read",
+   "fault_class": "control_flow",
+   "semantic_change": "Only the first layer of postfix syntax sugar is processed; any additional sugar suffixes are left unread.",
+   "observable_effect": "Inputs that chain multiple suffix forms, such as a call followed by a record or property suffix, stop after the first transformation.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -622,8 +622,8 @@\n \tif (!(v = tisp_read_sexpr(st)))\n \t\treturn NULL;\n \t/* HACK find more general way to do this */\n-\twhile (tsp_fget(st) == '(' || tsp_fget(st) == ':' || tsp_fget(st) == '>' ||\n-\t       tsp_fget(st) == '{')\n+\tif (tsp_fget(st) == '(' || tsp_fget(st) == ':' || tsp_fget(st) == '>' ||\n+\t    tsp_fget(st) == '{')\n \t\tv = tisp_read_sugar(st, v);\n \treturn v;\n }\n"
+  },
+  {
+   "id": "m64",
+   "function": "tisp_read_sugar",
+   "reachable_via": "tisp_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "Double-colon property access no longer quotes the property name; it passes the property as a live expression instead.",
+   "observable_effect": "An expression such as obj::field now depends on a variable named field instead of looking up the literal field name.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -653,7 +653,7 @@\n \t\tcase ':': /* var::prop => (var 'prop) */\n \t\t\ttsp_finc(st);\n \t\t\tif (!(w = read_sym(st, &is_sym))) return NULL;\n-\t\t\treturn mk_list(st, 2, v, mk_list(st, 2, mk_sym(st, \"quote\"), w));\n+\t\t\treturn mk_list(st, 2, v, w);\n \t\tdefault: /* key: val => (key val) */\n \t\t\tskip_ws(st, 1);\n \t\t\tif (!(w = tisp_read(st))) return NULL;\n"
+  },
+  {
+   "id": "m65",
+   "function": "tisp_read_line",
+   "reachable_via": "tisp_read_line",
+   "fault_class": "return_value",
+   "semantic_change": "A line with exactly one form is no longer unwrapped to that form; it always comes back as a one-element list.",
+   "observable_effect": "Callers that expect a lone expression from a single-line input now receive a list wrapper instead.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -685,7 +685,7 @@\n \t\tst->filec += newlevel;\n \t\tcdr(pos) = mk_pair(tisp_read_line(st, newlevel), cdr(pos));\n \t}\n-\treturn nilp(cdr(ret)) ? car(ret) : ret; /* if only 1 element in list, return just it */\n+\treturn ret; /* if only 1 element in list, return just it */\n }\n \n /* eval */\n"
+  },
+  {
+   "id": "m66",
+   "function": "tisp_eval_list",
+   "reachable_via": "prim_eval",
+   "fault_class": "error_path",
+   "semantic_change": "The final element of an improper list is still evaluated, but it is dropped from the returned list instead of being preserved as the tail.",
+   "observable_effect": "Dotted argument lists lose their last argument when evaluated, even though that argument was successfully computed.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -700,7 +700,7 @@\n \t\tif (v->t != TSP_PAIR) { /* last element in improper list */\n \t\t\tif (!(ev = tisp_eval(st, env, v)))\n \t\t\t\treturn NULL;\n-\t\t\tcdr(cur) = ev;\n+\t\t\tcdr(cur) = st->nil;\n \t\t\treturn cdr(ret);\n \t\t}\n \t\tif (!(ev = tisp_eval(st, env, car(v))))\n"
+  },
+  {
+   "id": "m67",
+   "function": "eval_proc",
+   "reachable_via": "prim_eval",
+   "fault_class": "condition",
+   "semantic_change": "Primitive procedures are called with their raw argument syntax instead of with evaluated argument values.",
+   "observable_effect": "Builtins such as arithmetic, string length, or record lookup receive unevaluated expressions and produce the wrong result or fail.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -756,9 +756,7 @@\n \t/* evaluate function and primitive arguments before being passed */\n \tswitch (f->t) {\n \tcase TSP_PRIM:\n-\t\tif (!(args = tisp_eval_list(st, env, args)))\n-\t\t\treturn NULL;\n-\t\t/* FALLTHROUGH */\n+\t\treturn (*f->v.pr.pr)(st, env, args);\n \tcase TSP_FORM:\n \t\treturn (*f->v.pr.pr)(st, env, args);\n \tcase TSP_FUNC:\n"
+  },
+  {
+   "id": "m68",
+   "function": "prepend_bt",
+   "reachable_via": "prim_error",
+   "fault_class": "stale_state",
+   "semantic_change": "Recording a new backtrace frame overwrites the previous trace instead of extending it, so the history is not preserved across nested calls.",
+   "observable_effect": "When an error propagates through multiple calls, the backtrace reports only the newest function name rather than the full call chain.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -744,7 +744,7 @@\n \tif (e->val->t == TSP_PAIR && car(e->val)->t == TSP_SYM &&\n \t    !strncmp(f->v.f.name, car(e->val)->v.s, strlen(car(e->val)->v.s)))\n \t\treturn; /* don't record same function on recursion */\n-\te->val = mk_pair(mk_sym(st, f->v.f.name), e->val);\n+\te->val = mk_pair(mk_sym(st, f->v.f.name), st->nil);\n }\n \n /* evaluate procedure f with arguments */\n"
+  },
+  {
+   "id": "m69",
+   "function": "tsp_lstlen",
+   "reachable_via": "mk_rec",
+   "fault_class": "boundary",
+   "semantic_change": "Improper lists are no longer reported with a negative length; they are reported as a positive count plus the tail marker.",
+   "observable_effect": "Dotted lists that used to signal their improper shape through a negative length now look like longer proper lists.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -122,7 +122,7 @@\n \tint len = 0;\n \tfor (; v->t == TSP_PAIR; v = cdr(v))\n \t\tlen++;\n-\treturn nilp(v) ? len : -(len + 1);\n+\treturn nilp(v) ? len : len + 1;\n }\n \n /* check if two values are equal */\n"
+  },
+  {
+   "id": "m70",
+   "function": "frac_reduce",
+   "reachable_via": "mk_rat",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fraction is reduced by the last numerator-sized intermediate value instead of by the greatest common divisor that was just computed.",
+   "observable_effect": "Many rational values normalize to the wrong numerator and denominator, especially when the inputs share a nontrivial common divisor.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -157,8 +157,8 @@\n \t\tb = c;\n \t\tc = a % b;\n \t}\n-\t*num = *num / b;\n-\t*den = *den / b;\n+\t*num = *num / a;\n+\t*den = *den / a;\n }\n \n /* records */\n"
+  },
+  {
+   "id": "m71",
+   "function": "mk_rat",
+   "reachable_via": "create_rat",
+   "fault_class": "return_value",
+   "semantic_change": "A rational value with denominator 1 is kept as a ratio instead of being collapsed to an integer.",
+   "observable_effect": "Values such as 2/2 no longer round-trip as plain integers; they remain explicit ratio objects when created.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -315,7 +315,8 @@\n \t\tnum = -num;\n \t}\n \tif (den == 1) /* simplify into integer if denominator is 1 */\n-\t\treturn mk_int(num);\n+\t\t;\n+\tret = mk_val(TSP_RATIO);\n \tret = mk_val(TSP_RATIO);\n \tnum(ret) = num;\n \tden(ret) = den;\n"
+  },
+  {
+   "id": "m72",
+   "function": "mk_int",
+   "reachable_via": "create_int",
+   "fault_class": "arithmetic",
+   "semantic_change": "Negative integers are converted to their absolute value when constructed.",
+   "observable_effect": "Creating or parsing a negative integer yields a positive one instead.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -289,7 +289,7 @@\n mk_int(int i)\n {\n \tVal ret = mk_val(TSP_INT);\n-\tnum(ret) = i;\n+\tnum(ret) = abs(i);\n \tden(ret) = 1;\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m73",
+   "function": "mk_dec",
+   "reachable_via": "create_dec",
+   "fault_class": "arithmetic",
+   "semantic_change": "Negative decimal construction now strips the sign and stores the magnitude as a positive decimal.",
+   "observable_effect": "A decimal value created from a negative input comes back as positive when printed or passed to arithmetic.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -298,7 +298,7 @@\n mk_dec(double d)\n {\n \tVal ret = mk_val(TSP_DEC);\n-\tnum(ret) = d;\n+\tnum(ret) = d < 0 ? -d : d;\n \tden(ret) = 1;\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m74",
+   "function": "mk_str",
+   "reachable_via": "mk_str",
+   "fault_class": "state_update",
+   "semantic_change": "String interning consults and updates the symbol table instead of the string table.",
+   "observable_effect": "Creating a string can collide with an existing symbol of the same text, causing the wrong interned value to be reused.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -327,11 +327,11 @@\n mk_str(Tsp st, char *s)\n {\n \tVal ret;\n-\tif ((ret = rec_get(st->strs, s)))\n+\tif ((ret = rec_get(st->syms, s)))\n \t\treturn ret;\n \tret = mk_val(TSP_STR);\n \tret->v.s = s;\n-\trec_add(st->strs, s, ret);\n+\trec_add(st->syms, s, ret);\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "mk_sym",
+   "reachable_via": "mk_sym",
+   "fault_class": "state_update",
+   "semantic_change": "Symbols are no longer interned by spelling; every call creates a fresh symbol object.",
+   "observable_effect": "Two symbols with the same name are no longer identical, so equality and lookup behavior that depends on interning changes.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -339,11 +339,9 @@\n mk_sym(Tsp st, char *s)\n {\n \tVal ret;\n-\tif ((ret = rec_get(st->syms, s)))\n-\t\treturn ret;\n \tret = mk_val(TSP_SYM);\n \tret->v.s = s;\n-\trec_add(st->syms, s, ret);\n+\treturn ret;\n \treturn ret;\n }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "mk_func",
+   "reachable_via": "form_Func",
+   "fault_class": "ordering",
+   "semantic_change": "The function constructor stores the argument list and body in the wrong fields.",
+   "observable_effect": "Calling a constructed function interprets its body as the formal parameters and its parameter list as executable code.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -361,8 +361,8 @@\n {\n \tVal ret = mk_val(t);\n \tret->v.f.name = name;\n-\tret->v.f.args = args;\n-\tret->v.f.body = body;\n+\tret->v.f.args = body;\n+\tret->v.f.body = args;\n \tret->v.f.env  = env;\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "mk_rec",
+   "reachable_via": "mk_rec",
+   "fault_class": "condition",
+   "semantic_change": "Record literals accept only symbol keys; string keys are no longer recognized as valid field names.",
+   "observable_effect": "A record written with string labels, such as { \"a\": 1 }, no longer creates that field.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -379,7 +379,7 @@\n \tRec r = rec_new(4, env);\n \trec_add(r, \"this\", ret);\n \tfor (Val cur = assoc; cur->t == TSP_PAIR; cur = cdr(cur))\n-\t\tif (car(cur)->t == TSP_PAIR && caar(cur)->t & (TSP_SYM|TSP_STR)) {\n+\t\tif (car(cur)->t == TSP_PAIR && caar(cur)->t & TSP_SYM) {\n \t\t\tif (!(v = tisp_eval(st, r, cdar(cur)->v.p.car)))\n \t\t\t\treturn NULL;\n \t\t\trec_add(ret->v.r, caar(cur)->v.s, v);\n"
+  },
+  {
+   "id": "m78",
+   "function": "rec_add",
+   "reachable_via": "tisp_env_add",
+   "fault_class": "invariant",
+   "semantic_change": "Updating an existing key becomes a no-op because the new value is stored only when the slot was previously empty.",
+   "observable_effect": "Rebinding a record field or environment variable leaves the old value visible instead of replacing it.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -238,9 +238,9 @@\n rec_add(Rec rec, char *key, Val val)\n {\n \tEntry e = entry_get(rec, key);\n-\te->val = val;\n \tif (!e->key) {\n \t\te->key = key;\n+\t\te->val = val;\n \t\t/* grow record if it is more than half full */\n \t\tif (++rec->size > rec->cap / TSP_REC_FACTOR)\n \t\t\trec_grow(rec);\n"
+  },
+  {
+   "id": "m79",
+   "function": "rec_get",
+   "reachable_via": "tisp_eval",
+   "fault_class": "ordering",
+   "semantic_change": "Parent records are searched before the current record, so outer bindings win over nearer bindings.",
+   "observable_effect": "A local override is ignored if the same name exists in an enclosing record chain.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -209,9 +209,11 @@\n static Val\n rec_get(Rec rec, char *key)\n {\n-\tEntry e;\n+\tVal v;\n+\tif (rec->next && (v = rec_get(rec->next, key)))\n+\t\treturn v;\n \tfor (; rec; rec = rec->next) {\n-\t\te = entry_get(rec, key);\n+\t\tEntry e = entry_get(rec, key);\n \t\tif (e->key)\n \t\t\treturn e->val;\n \t}\n"
+  },
+  {
+   "id": "m80",
+   "function": "rec_grow",
+   "reachable_via": "mk_rec",
+   "fault_class": "invariant",
+   "semantic_change": "When a record grows, the new table is allocated but the old entries are never copied into it.",
+   "observable_effect": "As soon as a record crosses its growth threshold, the bindings already stored in it disappear.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -227,9 +227,6 @@\n \trec->cap *= TSP_REC_FACTOR;\n \tif (!(rec->items = calloc(rec->cap, sizeof(struct Entry))))\n \t\tperror(\"; calloc\"), exit(1);\n-\tfor (i = 0; i < ocap; i++) /* repopulate new record with old values */\n-\t\tif (oitems[i].key)\n-\t\t\trec_add(rec, oitems[i].key, oitems[i].val);\n \tfree(oitems);\n }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "hash",
+   "reachable_via": "entry_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "The rolling hash combines characters in the wrong order, adding before multiplying instead of multiplying before adding.",
+   "observable_effect": "The hash value for most strings changes, which in turn changes which slot a key is probed from in record lookups.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -170,7 +170,7 @@\n \tuint32_t h = 0;\n \tchar c;\n \twhile (h < UINT32_MAX && (c = *key++))\n-\t\th = h * 33 + c;\n+\t\th = (h + c) * 33;\n \treturn h;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "skip_ws",
+   "reachable_via": "tisp_read",
+   "fault_class": "boundary",
+   "semantic_change": "Newlines are no longer treated as skippable whitespace even in the mode that is supposed to ignore line breaks.",
+   "observable_effect": "Blank lines and newline-separated forms stop being skipped correctly during ordinary expression reading.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -107,7 +107,7 @@\n static void\n skip_ws(Tsp st, int skipnl)\n {\n-\tconst char *s = skipnl ? \" \\t\\n\\r\" : \" \\t\";\n+\tconst char *s = skipnl ? \" \\t\\r\" : \" \\t\";\n \twhile (tsp_fget(st) && (strchr(s, tsp_fget(st)) || tsp_fget(st) == ';')) {\n \t\tst->filec += strspn(st->file+st->filec, s); /* skip white space */\n \t\tfor (; tsp_fget(st) == ';'; tsp_finc(st)) /* skip comments until newline */\n"
+  },
+  {
+   "id": "m83",
+   "function": "tisp_env_init",
+   "reachable_via": "tisp_env_init",
+   "fault_class": "state_update",
+   "semantic_change": "The initial backtrace binding is seeded with the void value instead of the empty list.",
+   "observable_effect": "Early error reporting starts with Void in the backtrace slot rather than with an empty stack.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -920,7 +920,7 @@\n \ttisp_env_add(st, \"True\", st->t);\n \ttisp_env_add(st, \"Nil\", st->nil);\n \ttisp_env_add(st, \"Void\", st->none);\n-\ttisp_env_add(st, \"bt\", st->nil);\n+\ttisp_env_add(st, \"bt\", st->none);\n \ttisp_env_add(st, \"version\", mk_str(st, \"0.1\"));\n \n \tst->libh = NULL;\n"
+  },
+  {
+   "id": "m84",
+   "function": "tsp_type_str",
+   "reachable_via": "tsp_type_str",
+   "fault_class": "return_value",
+   "semantic_change": "The library's names for the void sentinel and the empty-list sentinel are swapped. A caller asking for one of those type names receives the other label instead.",
+   "observable_effect": "Any API that renders a value's type name reports Void as Nil and Nil as Void, which can be read back directly from the type-string function.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -52,8 +52,8 @@\n tsp_type_str(TspType t)\n {\n \tswitch (t) {\n-\tcase TSP_NONE:  return \"Void\";\n-\tcase TSP_NIL:   return \"Nil\";\n+\tcase TSP_NONE:  return \"Nil\";\n+\tcase TSP_NIL:   return \"Void\";\n \tcase TSP_INT:   return \"Int\";\n \tcase TSP_DEC:   return \"Dec\";\n \tcase TSP_RATIO: return \"Ratio\";\n"
+  },
+  {
+   "id": "m85",
+   "function": "is_sym",
+   "reachable_via": "is_sym",
+   "fault_class": "boundary",
+   "semantic_change": "Digits are no longer considered valid symbol characters. Identifiers that contain numerals stop being recognized as a single symbol token.",
+   "observable_effect": "Reading or classifying a name such as a1 now stops before the digit, so mixed alphanumeric symbols are split or rejected instead of being accepted whole.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -82,7 +82,7 @@\n {\n \t/* TODO expand for all UTF: if c > 255 */\n \treturn BETWEEN(c, 'a', 'z') || BETWEEN(c, 'A', 'Z') ||\n-\t       BETWEEN(c, '0', '9') || strchr(TSP_SYM_CHARS, c);\n+\t       strchr(TSP_SYM_CHARS, c);\n }\n \n /* check if character can be a part of an operator */\n"
+  },
+  {
+   "id": "m86",
+   "function": "isnum",
+   "reachable_via": "isnum",
+   "fault_class": "edge_case",
+   "semantic_change": "A leading sign only counts as the start of a number when it is followed by a digit, not when it is followed by a decimal point.",
+   "observable_effect": "Inputs like -.5 or +.5 stop being recognized as numbers at all and are handed to the non-numeric reader instead.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -99,7 +99,7 @@\n isnum(char *str)\n {\n \treturn isdigit(*str) || (*str == '.' &&  isdigit(str[1])) ||\n-\t       ((*str == '-' || *str == '+') && (isdigit(str[1]) || str[1] == '.'));\n+\t       ((*str == '-' || *str == '+') && isdigit(str[1]));\n }\n \n /* skip over comments and white space */\n"
+  },
+  {
+   "id": "m87",
+   "function": "frac_reduce",
+   "reachable_via": "frac_reduce",
+   "fault_class": "arithmetic",
+   "semantic_change": "Fraction reduction only scales the numerator down and leaves the denominator unchanged, so equivalent fractions are no longer normalized to the same representation.",
+   "observable_effect": "Reducing 2/4 now produces 1/4 rather than 1/2, and values that should compare equal after normalization can remain distinct.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -158,7 +158,6 @@\n \t\tc = a % b;\n \t}\n \t*num = *num / b;\n-\t*den = *den / b;\n }\n \n /* records */\n"
+  },
+  {
+   "id": "m88",
+   "function": "hash",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The rolling hash starts from a nonzero seed instead of from zero, so every key is assigned a different bucket sequence.",
+   "observable_effect": "The direct hash API returns different numbers for every string, and record lookups that depend on those bucket positions follow a different probe path.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -167,7 +167,7 @@\n static uint32_t\n hash(char *key)\n {\n-\tuint32_t h = 0;\n+\tuint32_t h = 5381;\n \tchar c;\n \twhile (h < UINT32_MAX && (c = *key++))\n \t\th = h * 33 + c;\n"
+  },
+  {
+   "id": "m89",
+   "function": "entry_get",
+   "reachable_via": "entry_get",
+   "fault_class": "boundary",
+   "semantic_change": "Open-addressing starts probing one slot after the hash home bucket instead of starting at the home bucket itself.",
+   "observable_effect": "Inserted keys no longer occupy their natural hash slot, so the table's collision pattern and printed bucket order change even when no key is missing.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -193,7 +193,7 @@\n static Entry\n entry_get(Rec rec, char *key)\n {\n-\tint i = hash(key) % rec->cap;\n+\tint i = (hash(key) + 1) % rec->cap;\n \tchar *s;\n \t/* look for key starting at hash until empty entry is found */\n \twhile ((s = rec->items[i].key)) {\n"
+  },
+  {
+   "id": "m90",
+   "function": "rec_add",
+   "reachable_via": "rec_add",
+   "fault_class": "state_update",
+   "semantic_change": "Writing an existing key no longer replaces the stored value; only inserting into an empty slot writes the new value.",
+   "observable_effect": "Rebinding a name leaves the old value in place, so later lookups see stale data instead of the caller's update.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -238,9 +238,9 @@\n rec_add(Rec rec, char *key, Val val)\n {\n \tEntry e = entry_get(rec, key);\n-\te->val = val;\n \tif (!e->key) {\n \t\te->key = key;\n+\t\te->val = val;\n \t\t/* grow record if it is more than half full */\n \t\tif (++rec->size > rec->cap / TSP_REC_FACTOR)\n \t\t\trec_grow(rec);\n"
+  },
+  {
+   "id": "m91",
+   "function": "rec_grow",
+   "reachable_via": "rec_grow",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only every other occupied slot is copied into the resized table, so some entries are silently dropped during a grow.",
+   "observable_effect": "After a record grows, lookups for keys that happened to live in the skipped buckets start failing even though those keys were previously present.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -227,7 +227,7 @@\n \trec->cap *= TSP_REC_FACTOR;\n \tif (!(rec->items = calloc(rec->cap, sizeof(struct Entry))))\n \t\tperror(\"; calloc\"), exit(1);\n-\tfor (i = 0; i < ocap; i++) /* repopulate new record with old values */\n+\tfor (i = 0; i < ocap; i += 2) /* repopulate new record with old values */\n \t\tif (oitems[i].key)\n \t\t\trec_add(rec, oitems[i].key, oitems[i].val);\n \tfree(oitems);\n"
+  },
+  {
+   "id": "m92",
+   "function": "vals_eq",
+   "reachable_via": "vals_eq",
+   "fault_class": "condition",
+   "semantic_change": "Pairs are compared by identity instead of by recursively comparing their contents.",
+   "observable_effect": "Two separately built lists with the same elements now compare unequal even though their printed structure is the same.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -137,7 +137,7 @@\n \tif (a->t != b->t)\n \t\treturn 0;\n \tif (a->t == TSP_PAIR) /* PAIR */\n-\t\treturn vals_eq(car(a), car(b)) && vals_eq(cdr(a), cdr(b));\n+\t\treturn a == b;\n \t/* TODO function var names should not matter in comparison */\n \tif (a->t & (TSP_FUNC | TSP_MACRO)) /* FUNCTION, MACRO */\n \t\treturn vals_eq(a->v.f.args, b->v.f.args) &&\n"
+  },
+  {
+   "id": "m93",
+   "function": "mk_int",
+   "reachable_via": "mk_int",
+   "fault_class": "return_value",
+   "semantic_change": "The integer constructor produces a decimal value instead of an integer value.",
+   "observable_effect": "Creating an integer now yields the decimal type and prints like a decimal, so callers can distinguish it immediately through type inspection.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -288,7 +288,7 @@\n Val\n mk_int(int i)\n {\n-\tVal ret = mk_val(TSP_INT);\n+\tVal ret = mk_val(TSP_DEC);\n \tnum(ret) = i;\n \tden(ret) = 1;\n \treturn ret;\n"
+  },
+  {
+   "id": "m94",
+   "function": "mk_dec",
+   "reachable_via": "mk_dec",
+   "fault_class": "arithmetic",
+   "semantic_change": "Decimal construction rounds the supplied floating-point value to the nearest whole number before storing it.",
+   "observable_effect": "Values like 1.4 and 1.6 collapse to whole numbers instead of preserving their fractional part, so callers lose precision immediately.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -297,10 +297,7 @@\n Val\n mk_dec(double d)\n {\n-\tVal ret = mk_val(TSP_DEC);\n-\tnum(ret) = d;\n-\tden(ret) = 1;\n-\treturn ret;\n+\treturn mk_int((int)(d + (d >= 0 ? 0.5 : -0.5)));\n }\n \n Val\n"
+  },
+  {
+   "id": "m95",
+   "function": "mk_rat",
+   "reachable_via": "mk_rat",
+   "fault_class": "spec_misread",
+   "semantic_change": "The simplification rule is keyed on a zero numerator instead of a unit denominator, so zero fractions collapse while ordinary denominator-one fractions no longer do.",
+   "observable_effect": "A value like 0/5 is returned as the plain integer 0, while 3/1 stays represented as a ratio instead of simplifying away.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -314,8 +314,8 @@\n \t\tden = abs(den);\n \t\tnum = -num;\n \t}\n-\tif (den == 1) /* simplify into integer if denominator is 1 */\n-\t\treturn mk_int(num);\n+\tif (num == 0) /* simplify into integer if numerator is 0 */\n+\t\treturn mk_int(0);\n \tret = mk_val(TSP_RATIO);\n \tnum(ret) = num;\n \tden(ret) = den;\n"
+  },
+  {
+   "id": "m96",
+   "function": "mk_func",
+   "reachable_via": "mk_func",
+   "fault_class": "ordering",
+   "semantic_change": "The function constructor stores the parameter list and the body in the opposite fields.",
+   "observable_effect": "Definitions still parse, but when the function is called the evaluator treats the body as the parameter list and the parameter list as executable code.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -361,8 +361,8 @@\n {\n \tVal ret = mk_val(t);\n \tret->v.f.name = name;\n-\tret->v.f.args = args;\n-\tret->v.f.body = body;\n+\tret->v.f.args = body;\n+\tret->v.f.body = args;\n \tret->v.f.env  = env;\n \treturn ret;\n }\n"
+  },
+  {
+   "id": "m97",
+   "function": "mk_list",
+   "reachable_via": "mk_list",
+   "fault_class": "ordering",
+   "semantic_change": "The varargs list builder prepends each argument, so the list comes back in reverse order.",
+   "observable_effect": "A call that asked for (a b c) now produces (c b a), which changes both printed lists and any later evaluation that depends on argument order.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -406,9 +406,9 @@\n \tVal lst;\n \tva_list argp;\n \tva_start(argp, n);\n-\tlst = mk_pair(va_arg(argp, Val), st->nil);\n-\tfor (Val cur = lst; n > 1; n--, cur = cdr(cur))\n-\t\tcdr(cur) = mk_pair(va_arg(argp, Val), st->nil);\n+\tlst = st->nil;\n+\twhile (n-- > 0)\n+\t\tlst = mk_pair(va_arg(argp, Val), lst);\n \tva_end(argp);\n \treturn lst;\n }\n"
+  },
+  {
+   "id": "m98",
+   "function": "read_sign",
+   "reachable_via": "read_sign",
+   "fault_class": "boundary",
+   "semantic_change": "A leading minus sign is treated as if it were a plus sign, so signed numbers lose their negativity.",
+   "observable_effect": "Parsing -3 or -2.5 yields the positive magnitude instead of a negative value.",
+   "diff": "--- a/tisp.c\n+++ b/tisp.c\n@@ -420,7 +420,7 @@\n read_sign(Tsp st)\n {\n \tswitch (tsp_fget(st)) {\n-\tcase '-': tsp_finc(st); return -1;\n+\tcase '-': tsp_finc(st); return 1;\n \tcase '+': tsp_finc(st); return 1;\n \tdefault: return 1;\n \t}\n"
+  }
+ ]
+}

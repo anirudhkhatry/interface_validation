@@ -1,0 +1,979 @@
+{
+ "project": "fs_c",
+ "baseline": "fs_c",
+ "cbench": "fs_c",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "fs_fnread",
+   "reachable_via": "fs_fnread",
+   "fault_class": "alloc_size",
+   "semantic_change": "The read buffer is allocated with room for exactly the requested number of bytes, forgetting that the routine also stores a string terminator after the bytes actually read. The requested length is treated as the buffer capacity including the terminator instead of excluding it. Whenever the read actually delivers the full requested count (i.e. the source has at least that many bytes left), the terminator is written one slot past the end of the allocation.",
+   "observable_effect": "Reading exactly as many bytes as the buffer was sized for writes one byte beyond the buffer: in a memory-safe port this is an out-of-range index (panic/error) on the terminator store; in C it is heap corruption or a returned string that is not properly terminated. Short reads (fewer bytes available than requested) still behave normally.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -199,7 +199,7 @@\n \n char *\n fs_fnread (FILE *file, int len) {\n-  char *buffer = (char*) malloc(sizeof(char) * (len + 1));\n+  char *buffer = (char*) malloc(sizeof(char) * len);\n   size_t n = fread(buffer, 1, len, file);\n   buffer[n] = '\\0';\n   return buffer;\n"
+  },
+  {
+   "id": "m02",
+   "function": "fs_fsize",
+   "reachable_via": "fs_fsize, fs_fread, fs_read",
+   "fault_class": "invariant",
+   "semantic_change": "Querying the size of an open file handle no longer restores the stream position it saved before seeking to the end. The size returned is still correct, but the handle is left positioned at end-of-file instead of where the caller had it. Any subsequent read through the same handle therefore starts at EOF.",
+   "observable_effect": "The size query itself still reports the right number, but the file handle is silently consumed: reading the whole contents of an open handle (which first asks for the size and then reads that many bytes) yields an empty string, and any read the caller performs after a size query returns nothing. Reading a path by name is affected too, since it opens a handle and then reads it through this path.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -165,7 +165,6 @@\n   rewind(file);\n   fseek(file, 0, SEEK_END);\n   size_t size = ftell(file);\n-  fseek(file, pos, SEEK_SET);\n   return size;\n }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "error_path",
+   "semantic_change": "When the size-by-path query cannot open the file at all, it now reports a size of zero instead of the all-ones error sentinel that the unsigned return value uses to mean failure. A nonexistent or unreadable path is thus reported as an existing empty file.",
+   "observable_effect": "Asking for the size of a path that does not exist (or cannot be opened) returns 0 rather than the error sentinel (the maximum unsigned value / -1 cast to the unsigned size type). Callers that test for the sentinel to detect failure now believe the operation succeeded and the file is empty. Sizes of real files are unchanged.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -150,7 +150,7 @@\n fs_size (const char *path) {\n   size_t size;\n   FILE *file = fs_open(path, FS_OPEN_READ);\n-  if (NULL == file) return -1;\n+  if (NULL == file) return 0;\n   fseek(file, 0, SEEK_END);\n   size = ftell(file);\n   fs_close(file);\n"
+  },
+  {
+   "id": "m04",
+   "function": "fs_exists",
+   "reachable_via": "fs_exists",
+   "fault_class": "return_value",
+   "semantic_change": "The existence check switches from the 'system-call status' convention (0 means the path exists, a negative value means it does not) to a boolean convention (1 means the path exists, 0 means it does not). The two conventions collide exactly on the value 0, so the meaning of every result is inverted for callers using the documented convention.",
+   "observable_effect": "For an existing path the function now returns 1 where it used to return 0; for a missing path it returns 0 where it used to return a negative error status. Any caller that treats a zero result as 'exists' now concludes the file is missing when it is present and present when it is missing.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -253,5 +253,5 @@\n int\n fs_exists (const char *path) {\n   struct stat b;\n-  return stat(path, &b);\n-}\n+  return 0 == stat(path, &b);\n+}\n"
+  },
+  {
+   "id": "m05",
+   "function": "fs_nwrite",
+   "reachable_via": "fs_nwrite, fs_write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Writing a buffer to a path now opens the destination in append mode instead of truncating-write mode. The file is still created if absent, but existing contents are preserved and the new bytes are added at the end rather than replacing what was there.",
+   "observable_effect": "Writing to a path that already has content leaves the old content in place and appends the new content, so reading the file back yields old+new instead of just new. Writing twice to the same path accumulates instead of overwriting; writing shorter data over longer data no longer shrinks the file. Writing to a fresh path behaves identically.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -214,7 +214,7 @@\n \n int\n fs_nwrite (const char *path, const char *buffer, int len) {\n-  FILE *file = fs_open(path, FS_OPEN_WRITE);\n+  FILE *file = fs_open(path, \"a\");\n   if (NULL == file) return -1;\n   int result = fs_fnwrite(file, buffer, len);\n   fclose(file);\n"
+  },
+  {
+   "id": "m06",
+   "function": "fs_write",
+   "reachable_via": "fs_write, fs_fwrite",
+   "fault_class": "boundary",
+   "semantic_change": "Both string-writing entry points (write-to-path and write-to-open-handle) compute the byte count as the string length plus one, i.e. they treat the in-memory string terminator as part of the payload. One extra zero byte is emitted after the text and the reported count of bytes written is one larger than the text length.",
+   "observable_effect": "A file written with the string form is one byte longer than the string and ends with a NUL byte, so reading it back gives content that does not compare equal to what was written and a size one larger than expected. The return value (bytes written) is also one greater than the string's length. The explicit length-taking write functions are unaffected.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -208,7 +208,7 @@\n \n int\n fs_write (const char *path, const char *buffer) {\n-  return fs_nwrite(path, buffer, strlen(buffer));\n+  return fs_nwrite(path, buffer, strlen(buffer) + 1);\n }\n \n \n@@ -224,7 +224,7 @@\n \n int\n fs_fwrite (FILE *file, const char *buffer) {\n-  return fs_fnwrite(file, buffer, strlen(buffer));\n+  return fs_fnwrite(file, buffer, strlen(buffer) + 1);\n }\n \n \n"
+  },
+  {
+   "id": "m07",
+   "function": "fs_mkdir",
+   "reachable_via": "fs_mkdir",
+   "fault_class": "spec_misread",
+   "semantic_change": "The mode argument of the directory-creation call is interpreted as a mask of permission bits to *deny* rather than the permission bits to *grant*. The bits actually requested from the operating system are the complement of the supplied mode within the read/write/execute bits for owner, group and other.",
+   "observable_effect": "A directory created with mode 0755 comes out with permissions 0022 (and 0700 comes out as 0077, 0777 as 0000), as visible by stat'ing the new directory's mode bits; in many cases the creator can no longer enter or write the directory it just made. Creation still succeeds and returns the same status.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -239,7 +239,7 @@\n #ifdef _WIN32\n   return mkdir(path);\n #else\n-  return mkdir(path, (mode_t) mode);\n+  return mkdir(path, (mode_t) (0777 & ~mode));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "fs_chown",
+   "reachable_via": "fs_chown, fs_fchown, fs_lchown",
+   "fault_class": "spec_misread",
+   "semantic_change": "All three ownership-changing operations (by path, by open handle, and by path without following symlinks) pass the caller's user id where the group id belongs and the caller's group id where the user id belongs; the two ownership parameters are transposed at every call site.",
+   "observable_effect": "Whenever the supplied user id and group id differ, the wrong owner and group are applied \u2014 or, far more commonly, the call is rejected by the operating system (permission denied, because a non-privileged process cannot hand the file to another user) and the function returns a failure status where it previously returned success. When user id and group id happen to be equal the behaviour is identical.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -118,7 +118,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return chown(path, (uid_t) uid, (gid_t) gid);\n+  return chown(path, (uid_t) gid, (gid_t) uid);\n #endif\n }\n \n@@ -130,7 +130,7 @@\n   return -1;\n #else\n   int fd = fileno(file);\n-  return fchown(fd, (uid_t) uid, (gid_t) gid);\n+  return fchown(fd, (uid_t) gid, (gid_t) uid);\n #endif\n }\n \n@@ -141,7 +141,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return lchown(path, (uid_t) uid, (gid_t) gid);\n+  return lchown(path, (uid_t) gid, (gid_t) uid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "fs_nread",
+   "reachable_via": "fs_nread",
+   "fault_class": "boundary",
+   "semantic_change": "Reading a fixed number of bytes from a path requests one byte fewer from the underlying handle-based read, so the returned data is one byte short of the requested length.",
+   "observable_effect": "Reading n bytes from a file returns the first n-1 bytes; requesting 1 byte returns an empty string. Reading the whole file by name (no explicit length) is unaffected.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -184,7 +184,7 @@\n fs_nread (const char *path, int len) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n-  char *buffer = fs_fnread(file, len);\n+  char *buffer = fs_fnread(file, len - 1);\n   fs_close(file);\n   return buffer;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "fs_fnwrite",
+   "reachable_via": "fs_fnwrite, fs_fwrite, fs_nwrite, fs_write",
+   "fault_class": "boundary",
+   "semantic_change": "The primitive that writes a counted buffer to an open handle emits one byte fewer than asked for and reports that smaller count as the number of bytes written.",
+   "observable_effect": "Every write ends up missing its last byte: the file's contents are truncated by one character relative to the buffer supplied, and the returned byte count is one less than the requested length. Writing a single byte writes nothing.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -230,7 +230,7 @@\n \n int\n fs_fnwrite (FILE *file, const char *buffer, int len) {\n-  return (int) fwrite(buffer, 1, len, file);\n+  return (int) fwrite(buffer, 1, len - 1, file);\n }\n \n \n"
+  },
+  {
+   "id": "m100",
+   "function": "fs_fnread",
+   "reachable_via": "fs_fnread",
+   "fault_class": "memory_bound",
+   "semantic_change": "The counted read terminates the returned string at the requested length rather than at the number of bytes actually read. The difference is visible on short reads where EOF arrives before the requested count.",
+   "observable_effect": "Short reads keep whatever bytes were left in the gap between the actual read count and the requested length instead of stopping cleanly at the bytes that were read.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -201,7 +201,7 @@\n fs_fnread (FILE *file, int len) {\n   char *buffer = (char*) malloc(sizeof(char) * (len + 1));\n   size_t n = fread(buffer, 1, len, file);\n-  buffer[n] = '\\0';\n+  buffer[len] = '\\0';\n   return buffer;\n }\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "fs_write",
+   "reachable_via": "fs_write",
+   "fault_class": "return_value",
+   "semantic_change": "The path-based string write now reports boolean-style success instead of the byte count written. The difference is visible on every successful write because the caller receives zero rather than a length.",
+   "observable_effect": "Successful writes no longer return the number of bytes written, so callers that use the return value as a length see 0 instead.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -208,7 +208,7 @@\n \n int\n fs_write (const char *path, const char *buffer) {\n-  return fs_nwrite(path, buffer, strlen(buffer));\n+  return fs_nwrite(path, buffer, strlen(buffer)) == (int) strlen(buffer) ? 0 : -1;\n }\n \n \n"
+  },
+  {
+   "id": "m102",
+   "function": "fs_nwrite",
+   "reachable_via": "fs_nwrite",
+   "fault_class": "error_path",
+   "semantic_change": "The path-based write uses update mode instead of a create-and-truncate mode, so it no longer creates a missing destination file. The difference is visible when the caller writes to a path that does not yet exist.",
+   "observable_effect": "Writes to new files fail where they used to create the file and succeed.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -214,7 +214,7 @@\n \n int\n fs_nwrite (const char *path, const char *buffer, int len) {\n-  FILE *file = fs_open(path, FS_OPEN_WRITE);\n+  FILE *file = fs_open(path, \"r+\");\n   if (NULL == file) return -1;\n   int result = fs_fnwrite(file, buffer, len);\n   fclose(file);\n"
+  },
+  {
+   "id": "m103",
+   "function": "fs_fwrite",
+   "reachable_via": "fs_fwrite",
+   "fault_class": "return_value",
+   "semantic_change": "The open-handle string write now returns a boolean success flag instead of the byte count. The difference is visible whenever callers inspect the returned integer after a successful write.",
+   "observable_effect": "A successful write reports 1 rather than the number of bytes written.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -224,7 +224,7 @@\n \n int\n fs_fwrite (FILE *file, const char *buffer) {\n-  return fs_fnwrite(file, buffer, strlen(buffer));\n+  return fs_fnwrite(file, buffer, strlen(buffer)) == (int) strlen(buffer);\n }\n \n \n"
+  },
+  {
+   "id": "m104",
+   "function": "fs_fnwrite",
+   "reachable_via": "fs_fnwrite",
+   "fault_class": "arithmetic",
+   "semantic_change": "The counted write rounds the requested byte count up to the next four-byte boundary before writing. The difference is visible whenever the caller asks to write a length that is not already a multiple of four.",
+   "observable_effect": "Writes emit extra trailing bytes beyond the requested payload, so files become longer than the caller expected.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -230,6 +230,7 @@\n \n int\n fs_fnwrite (FILE *file, const char *buffer, int len) {\n+  if (len > 0) len = (len + 3) & ~3;\n   return (int) fwrite(buffer, 1, len, file);\n }\n \n"
+  },
+  {
+   "id": "m105",
+   "function": "fs_mkdir",
+   "reachable_via": "fs_mkdir",
+   "fault_class": "edge_case",
+   "semantic_change": "An already-existing path is treated as a successful directory creation. The difference is visible when the caller tries to create the same directory twice.",
+   "observable_effect": "Recreating an existing directory now returns success instead of reporting that the path already exists.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -239,6 +239,7 @@\n #ifdef _WIN32\n   return mkdir(path);\n #else\n+  if (0 == access(path, F_OK)) return 0;\n   return mkdir(path, (mode_t) mode);\n #endif\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "fs_rmdir",
+   "reachable_via": "fs_rmdir",
+   "fault_class": "spec_misread",
+   "semantic_change": "The directory-removal entry point now uses the generic remove operation instead of the directory-only primitive. The difference is visible when the caller passes a regular file path, which will now be deleted successfully.",
+   "observable_effect": "Removing through the directory API can delete files as well as directories, so file paths no longer fail as they should.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -246,7 +246,7 @@\n \n int\n fs_rmdir (const char *path) {\n-  return rmdir(path);\n+  return remove(path);\n }\n \n \n"
+  },
+  {
+   "id": "m107",
+   "function": "fs_exists",
+   "reachable_via": "fs_exists",
+   "fault_class": "condition",
+   "semantic_change": "Existence is now judged by execute permission rather than by metadata presence. The difference is visible for readable-but-not-executable files and for executable paths that would otherwise count as existing.",
+   "observable_effect": "Paths that exist but are not executable now look absent, while executable paths are reported as present even if the caller only meant to test existence.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -252,6 +252,5 @@\n \n int\n fs_exists (const char *path) {\n-  struct stat b;\n-  return stat(path, &b);\n-}\n+  return access(path, X_OK);\n+}\n"
+  },
+  {
+   "id": "m108",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "return_value",
+   "semantic_change": "A size query that cannot open the file returns a small positive value instead of the failure sentinel. The difference is visible for missing or unreadable paths.",
+   "observable_effect": "Nonexistent files are reported as having size one instead of triggering the usual error value.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -150,7 +150,7 @@\n fs_size (const char *path) {\n   size_t size;\n   FILE *file = fs_open(path, FS_OPEN_READ);\n-  if (NULL == file) return -1;\n+  if (NULL == file) return 1;\n   fseek(file, 0, SEEK_END);\n   size = ftell(file);\n   fs_close(file);\n"
+  },
+  {
+   "id": "m109",
+   "function": "fs_fsize",
+   "reachable_via": "fs_fsize",
+   "fault_class": "stale_state",
+   "semantic_change": "The stream-position save is hard-coded to zero, so measuring the file size always restores the handle to the beginning rather than the caller's current position. The difference is visible after the caller has moved the stream away from offset zero.",
+   "observable_effect": "After a size query, the open file handle is unexpectedly rewound to the start.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -161,7 +161,7 @@\n size_t\n fs_fsize (FILE *file) {\n   // store current position\n-  unsigned long pos = ftell(file);\n+  unsigned long pos = 0;\n   rewind(file);\n   fseek(file, 0, SEEK_END);\n   size_t size = ftell(file);\n"
+  },
+  {
+   "id": "m11",
+   "function": "fs_truncate",
+   "reachable_via": "fs_truncate, fs_ftruncate",
+   "fault_class": "boundary",
+   "semantic_change": "Both truncation operations (truncate-by-path and truncate-by-open-handle) reinterpret their length argument as the zero-based index of the last byte that must survive, rather than as the resulting size of the file. Consequently the file is resized to one byte more than the caller asked for: asking for a size of N leaves a file of N+1 bytes, and asking for a size of 0 leaves a 1-byte file instead of an empty one. When the request extends the file, the file is padded with one extra zero byte; when it shrinks the file, one byte that should have been discarded is kept.",
+   "observable_effect": "After truncating a 10-byte file to 4, querying the size (by path or by handle) reports 5 and reading the file back yields 5 bytes instead of 4. Truncating to 0 yields a 1-byte file containing a single leftover/zero byte instead of an empty file.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -92,7 +92,7 @@\n int\n fs_ftruncate (FILE *file, int len) {\n   int fd = fileno(file);\n-  return ftruncate(fd, (off_t) len);\n+  return ftruncate(fd, (off_t) (len + 1));\n }\n \n \n@@ -107,7 +107,7 @@\n   }\n   return ret;\n #else\n-  return truncate(path, (off_t) len);\n+  return truncate(path, (off_t) (len + 1));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "fs_nwrite",
+   "reachable_via": "fs_nwrite",
+   "fault_class": "return_value",
+   "semantic_change": "A successful counted write now reports zero instead of the number of bytes written. The difference is visible on every full write because callers no longer receive the byte count.",
+   "observable_effect": "Successful writes through the path-based counted writer now look like 'zero bytes written' to the caller.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -218,7 +218,7 @@\n   if (NULL == file) return -1;\n   int result = fs_fnwrite(file, buffer, len);\n   fclose(file);\n-  return result;\n+  return (result == len) ? 0 : result;\n }\n \n \n"
+  },
+  {
+   "id": "m111",
+   "function": "fs_read",
+   "reachable_via": "fs_read",
+   "fault_class": "boundary",
+   "semantic_change": "A whole-file read discards the first byte of the returned buffer before handing it back. The difference is visible on any non-empty file.",
+   "observable_effect": "The returned string starts at the second byte of the file instead of the first, so every non-empty file is shifted left by one character.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -175,6 +175,9 @@\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n   char *data = fs_fread(file);\n+  if (NULL != data && '\\0' != data[0]) {\n+    memmove(data, data + 1, strlen(data));\n+  }\n   fclose(file);\n   return data;\n }\n"
+  },
+  {
+   "id": "m112",
+   "function": "fs_fnread",
+   "reachable_via": "fs_fnread",
+   "fault_class": "memory_bound",
+   "semantic_change": "Short fixed-length reads are padded with spaces out to the requested length instead of terminating at the actual byte count. The difference is visible whenever the file contains fewer bytes than were requested.",
+   "observable_effect": "Reading past EOF returns a string with trailing spaces rather than the exact file contents, so partial reads are no longer preserved faithfully.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -201,7 +201,8 @@\n fs_fnread (FILE *file, int len) {\n   char *buffer = (char*) malloc(sizeof(char) * (len + 1));\n   size_t n = fread(buffer, 1, len, file);\n-  buffer[n] = '\\0';\n+  if (n < (size_t) len) memset(buffer + n, ' ', (size_t) (len - n));\n+  buffer[len] = '\\0';\n   return buffer;\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "fs_rename",
+   "reachable_via": "fs_rename",
+   "fault_class": "error_path",
+   "semantic_change": "The rename operation now refuses to overwrite an existing destination: before moving anything it checks whether the destination path already exists, and if it does it reports a failure (an 'already exists' error) and performs no rename at all. Previously a rename onto an existing path succeeded and silently replaced the destination. The difference is visible whenever the destination path exists before the call.",
+   "observable_effect": "Renaming 'a.txt' onto an existing 'b.txt' returns an error instead of success; afterwards 'a.txt' still exists with its original contents and 'b.txt' still holds its old contents, whereas correct behaviour leaves only 'b.txt' holding the contents of 'a.txt'. Renames to a non-existent destination behave as before.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -39,6 +39,11 @@\n \n int\n fs_rename (const char *from, const char *to) {\n+  struct stat b;\n+  if (0 == stat(to, &b)) {\n+    errno = EEXIST;\n+    return -1;\n+  }\n   return rename(from, to);\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "fs_close",
+   "reachable_via": "fs_close",
+   "fault_class": "spec_misread",
+   "semantic_change": "Closing a file now only flushes buffered data instead of releasing the file handle. The difference is visible after a successful close: the handle remains open and may still consume an operating-system file descriptor.",
+   "observable_effect": "Repeatedly opening and closing files can exhaust file descriptors, and operations that depend on the handle really being closed behave as though the file is still open.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -33,7 +33,7 @@\n \n int\n fs_close (FILE *file) {\n-  return fclose(file);\n+  return fflush(file);\n }\n \n \n"
+  },
+  {
+   "id": "m14",
+   "function": "fs_lstat",
+   "reachable_via": "fs_lstat",
+   "fault_class": "spec_misread",
+   "semantic_change": "The link-stat operation now follows symbolic links and reports metadata for the link target instead of reporting metadata for the link itself. The difference is visible when the path names a symbolic link.",
+   "observable_effect": "For a symlink, the returned mode, size, inode, and other metadata correspond to the target file rather than to the symlink object.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -79,7 +79,7 @@\n #ifdef _WIN32\n   int e = stat(path, stats);\n #else\n-  int e = lstat(path, stats);\n+  int e = stat(path, stats);\n #endif\n   if (-1 == e) {\n     free(stats);\n"
+  },
+  {
+   "id": "m15",
+   "function": "fs_ftruncate",
+   "reachable_via": "fs_ftruncate",
+   "fault_class": "arithmetic",
+   "semantic_change": "File truncation by handle now treats the requested length as relative to the current file position rather than as the absolute final file size. The difference is visible whenever the stream position is not at the beginning.",
+   "observable_effect": "Calling truncate with length 3 while positioned at byte 5 leaves an 8-byte file instead of a 3-byte file.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -92,7 +92,8 @@\n int\n fs_ftruncate (FILE *file, int len) {\n   int fd = fileno(file);\n-  return ftruncate(fd, (off_t) len);\n+  long pos = ftell(file);\n+  return ftruncate(fd, (off_t) (pos + len));\n }\n \n \n"
+  },
+  {
+   "id": "m16",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "edge_case",
+   "semantic_change": "Asking for the size of a path that cannot be opened now reports zero bytes instead of reporting the operation's failure sentinel. The difference is visible for missing or unreadable paths.",
+   "observable_effect": "A missing file is indistinguishable from an existing empty file when observed through the size operation.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -150,7 +150,7 @@\n fs_size (const char *path) {\n   size_t size;\n   FILE *file = fs_open(path, FS_OPEN_READ);\n-  if (NULL == file) return -1;\n+  if (NULL == file) return 0;\n   fseek(file, 0, SEEK_END);\n   size = ftell(file);\n   fs_close(file);\n"
+  },
+  {
+   "id": "m17",
+   "function": "fs_fsize",
+   "reachable_via": "fs_fsize",
+   "fault_class": "spec_misread",
+   "semantic_change": "The file-size operation on an open handle now reports the number of bytes remaining from the current position to the end instead of the total file size. The difference is visible after the caller has moved or read from the stream.",
+   "observable_effect": "For a ten-byte file positioned at byte four, the function returns six instead of ten.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -162,9 +162,8 @@\n fs_fsize (FILE *file) {\n   // store current position\n   unsigned long pos = ftell(file);\n-  rewind(file);\n   fseek(file, 0, SEEK_END);\n-  size_t size = ftell(file);\n+  size_t size = ftell(file) - pos;\n   fseek(file, pos, SEEK_SET);\n   return size;\n }\n"
+  },
+  {
+   "id": "m18",
+   "function": "fs_fnread",
+   "reachable_via": "fs_fnread",
+   "fault_class": "alloc_size",
+   "semantic_change": "The fixed-length read now allocates space for exactly the requested bytes but still appends a string terminator after the bytes read. When the read fills the requested length, the terminator is written just past the allocated buffer.",
+   "observable_effect": "Reading exactly N bytes can corrupt adjacent memory or fail under memory checking, instead of returning an N-byte string with a valid terminator.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -199,7 +199,7 @@\n \n char *\n fs_fnread (FILE *file, int len) {\n-  char *buffer = (char*) malloc(sizeof(char) * (len + 1));\n+  char *buffer = (char*) malloc(sizeof(char) * len);\n   size_t n = fread(buffer, 1, len, file);\n   buffer[n] = '\\0';\n   return buffer;\n"
+  },
+  {
+   "id": "m19",
+   "function": "fs_nread",
+   "reachable_via": "fs_nread",
+   "fault_class": "boundary",
+   "semantic_change": "Reading a requested number of bytes from a path now asks the lower-level reader for one extra byte. The difference is visible when the file contains more data than the requested length.",
+   "observable_effect": "Requesting the first 5 bytes of a longer file returns 6 bytes instead of 5.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -184,7 +184,7 @@\n fs_nread (const char *path, int len) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n-  char *buffer = fs_fnread(file, len);\n+  char *buffer = fs_fnread(file, len + 1);\n   fs_close(file);\n   return buffer;\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "fs_exists",
+   "reachable_via": "fs_exists",
+   "fault_class": "return_value",
+   "semantic_change": "The existence check now returns boolean-style success values instead of forwarding the underlying status code. Existing paths return 1 rather than 0, and missing paths return 0 rather than -1.",
+   "observable_effect": "Callers expecting the original status convention invert or misclassify both successful and failed existence checks.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -253,5 +253,5 @@\n int\n fs_exists (const char *path) {\n   struct stat b;\n-  return stat(path, &b);\n-}\n+  return 0 == stat(path, &b);\n+}\n"
+  },
+  {
+   "id": "m21",
+   "function": "fs_stat",
+   "reachable_via": "fs_stat",
+   "fault_class": "condition",
+   "semantic_change": "The path metadata operation now treats a successful metadata lookup as failure and treats a failed lookup as success. The difference is visible for both existing and missing paths.",
+   "observable_effect": "Existing paths return no metadata, while missing paths return a metadata object whose contents are not the result of a successful lookup.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -51,7 +51,7 @@\n   #else\n     int e = _stat(path, stats);\n   #endif\n-  if (-1 == e) {\n+  if (0 == e) {\n     free(stats);\n     return NULL;\n   }\n"
+  },
+  {
+   "id": "m22",
+   "function": "fs_fnwrite",
+   "reachable_via": "fs_fnwrite",
+   "fault_class": "arithmetic",
+   "semantic_change": "Writing a fixed number of bytes to an open file now uses zero-byte elements, so no data is written regardless of the requested length. The difference is visible for any nonempty write.",
+   "observable_effect": "A call that should append or overwrite data reports no bytes written and leaves the file contents unchanged.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -230,7 +230,7 @@\n \n int\n fs_fnwrite (FILE *file, const char *buffer, int len) {\n-  return (int) fwrite(buffer, 1, len, file);\n+  return (int) fwrite(buffer, 0, len, file);\n }\n \n \n"
+  },
+  {
+   "id": "m23",
+   "function": "fs_error",
+   "reachable_via": "fs_error",
+   "fault_class": "spec_misread",
+   "semantic_change": "The diagnostic text now puts the fixed word \"error\" before the caller-supplied prefix instead of after it, so the emitted message has a different wording for every failure.",
+   "observable_effect": "Captured stderr changes from \"fs: <prefix>: error\" to \"fs: error: <prefix>\".",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -20,7 +20,7 @@\n void\n fs_error (const char *prefix) {\n   char fmt[256];\n-  sprintf(fmt, \"fs: %s: error\", prefix);\n+  sprintf(fmt, \"fs: error: %s\", prefix);\n   perror(fmt);\n }\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "fs_open",
+   "reachable_via": "fs_open",
+   "fault_class": "spec_misread",
+   "semantic_change": "The open helper ignores the caller's requested mode and always opens paths in read-only mode.",
+   "observable_effect": "Calls that are supposed to create or write to a file now fail or return a read-only handle instead of honoring the supplied flags.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -27,7 +27,7 @@\n \n FILE *\n fs_open (const char *path, const char *flags) {\n-  return fopen(path, flags);\n+  return fopen(path, \"r\");\n }\n \n \n"
+  },
+  {
+   "id": "m25",
+   "function": "fs_close",
+   "reachable_via": "fs_close",
+   "fault_class": "return_value",
+   "semantic_change": "A successful close is reported as 1 instead of the standard fclose success code 0.",
+   "observable_effect": "Callers that check the return value see a different status even when the file is closed correctly.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -33,7 +33,7 @@\n \n int\n fs_close (FILE *file) {\n-  return fclose(file);\n+  return fclose(file) == 0;\n }\n \n \n"
+  },
+  {
+   "id": "m26",
+   "function": "fs_rename",
+   "reachable_via": "fs_rename",
+   "fault_class": "ordering",
+   "semantic_change": "The source and destination paths are passed to the move operation in the wrong order, so it tries to rename the destination back to the source instead of moving the source to the destination.",
+   "observable_effect": "Renaming A to B no longer produces B; the operation usually fails or affects the wrong path.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -39,7 +39,7 @@\n \n int\n fs_rename (const char *from, const char *to) {\n-  return rename(from, to);\n+  return rename(to, from);\n }\n \n \n"
+  },
+  {
+   "id": "m27",
+   "function": "fs_stat",
+   "reachable_via": "fs_stat",
+   "fault_class": "condition",
+   "semantic_change": "The path metadata query stops following symbolic links and reports link metadata instead of target metadata on non-Windows systems.",
+   "observable_effect": "A symlink that used to be reported as its target now yields link-specific metadata.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -47,7 +47,7 @@\n fs_stat (const char *path) {\n   fs_stats *stats = (fs_stats*) malloc(sizeof(fs_stats));\n   #ifndef _WIN32\n-    int e = stat(path, stats);\n+    int e = lstat(path, stats);\n   #else\n     int e = _stat(path, stats);\n   #endif\n"
+  },
+  {
+   "id": "m28",
+   "function": "fs_fstat",
+   "reachable_via": "fs_fstat",
+   "fault_class": "arithmetic",
+   "semantic_change": "After a successful metadata lookup, the reported file size is incremented by one byte before being returned.",
+   "observable_effect": "Any caller that reads the size field from the returned metadata sees a value that is one byte too large.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -69,6 +69,7 @@\n     free(stats);\n     return NULL;\n   }\n+  stats->st_size++;\n   return stats;\n }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "fs_ftruncate",
+   "reachable_via": "fs_ftruncate",
+   "fault_class": "boundary",
+   "semantic_change": "The requested truncation length is treated as one byte less than the caller asked for, so the resulting file is shorter than requested for every positive length.",
+   "observable_effect": "Truncating to N bytes leaves only N-1 bytes behind.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -92,7 +92,7 @@\n int\n fs_ftruncate (FILE *file, int len) {\n   int fd = fileno(file);\n-  return ftruncate(fd, (off_t) len);\n+  return ftruncate(fd, (off_t) (len > 0 ? len - 1 : 0));\n }\n \n \n"
+  },
+  {
+   "id": "m32",
+   "function": "fs_chown",
+   "reachable_via": "fs_chown",
+   "fault_class": "spec_misread",
+   "semantic_change": "Ownership changes by path no longer follow symbolic links and instead apply to the link itself.",
+   "observable_effect": "On a symlink input, the ownership of the link changes while the target remains untouched.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -118,7 +118,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return chown(path, (uid_t) uid, (gid_t) gid);\n+  return lchown(path, (uid_t) uid, (gid_t) gid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "fs_fchown",
+   "reachable_via": "fs_fchown",
+   "fault_class": "ordering",
+   "semantic_change": "The user and group identifiers are supplied to the ownership call in the wrong order.",
+   "observable_effect": "When the process has permission to change ownership, the file ends up with the caller's group where the owner should be and vice versa.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -130,7 +130,7 @@\n   return -1;\n #else\n   int fd = fileno(file);\n-  return fchown(fd, (uid_t) uid, (gid_t) gid);\n+  return fchown(fd, (uid_t) gid, (gid_t) uid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "fs_lchown",
+   "reachable_via": "fs_lchown",
+   "fault_class": "spec_misread",
+   "semantic_change": "The no-follow ownership update is replaced by the ordinary follow-symlink version.",
+   "observable_effect": "On a symlink, the target object's ownership changes instead of the link's ownership.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -141,7 +141,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return lchown(path, (uid_t) uid, (gid_t) gid);\n+  return chown(path, (uid_t) uid, (gid_t) gid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "boundary",
+   "semantic_change": "The size-by-path operation now reports the current stream position instead of first seeking to the end and measuring the file length.",
+   "observable_effect": "A newly opened file is reported as size 0, and any nonzero position at open time would be mistaken for the file size.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -151,7 +151,6 @@\n   size_t size;\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return -1;\n-  fseek(file, 0, SEEK_END);\n   size = ftell(file);\n   fs_close(file);\n   return size;\n"
+  },
+  {
+   "id": "m36",
+   "function": "fs_fsize",
+   "reachable_via": "fs_fsize",
+   "fault_class": "stale_state",
+   "semantic_change": "The handle-based size query returns the saved stream position rather than the actual length of the file.",
+   "observable_effect": "After seeking or reading partway through a file, the reported size becomes that offset instead of the total file size.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -164,7 +164,7 @@\n   unsigned long pos = ftell(file);\n   rewind(file);\n   fseek(file, 0, SEEK_END);\n-  size_t size = ftell(file);\n+  size_t size = pos;\n   fseek(file, pos, SEEK_SET);\n   return size;\n }\n"
+  },
+  {
+   "id": "m37",
+   "function": "fs_read",
+   "reachable_via": "fs_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whole-file read asks for one byte less than the file's actual size, so the last byte is dropped from the returned string.",
+   "observable_effect": "Nonempty files come back missing their final byte.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -174,7 +174,7 @@\n fs_read (const char *path) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n-  char *data = fs_fread(file);\n+  char *data = fs_fnread(file, (int) (fs_fsize(file) > 0 ? fs_fsize(file) - 1 : 0));\n   fclose(file);\n   return data;\n }\n"
+  },
+  {
+   "id": "m38",
+   "function": "fs_nread",
+   "reachable_via": "fs_nread",
+   "fault_class": "error_path",
+   "semantic_change": "A failure to open the path is treated as if the file were empty: the function returns an allocated empty string instead of NULL.",
+   "observable_effect": "Missing or unreadable files no longer produce a failure result; callers receive a zero-length string.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -183,7 +183,11 @@\n char *\n fs_nread (const char *path, int len) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n-  if (NULL == file) return NULL;\n+  if (NULL == file) {\n+    char *buffer = (char*) malloc(1);\n+    buffer[0] = '\\0';\n+    return buffer;\n+  }\n   char *buffer = fs_fnread(file, len);\n   fs_close(file);\n   return buffer;\n"
+  },
+  {
+   "id": "m39",
+   "function": "fs_fnread",
+   "reachable_via": "fs_fnread",
+   "fault_class": "memory_bound",
+   "semantic_change": "The low-level read swaps the byte-count and element-count arguments, so a successful read is treated as a single logical item and the returned C string is terminated after that item count.",
+   "observable_effect": "The returned string is truncated to the first byte for ordinary nonempty inputs even though the buffer allocation still allows the full request.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -200,7 +200,7 @@\n char *\n fs_fnread (FILE *file, int len) {\n   char *buffer = (char*) malloc(sizeof(char) * (len + 1));\n-  size_t n = fread(buffer, 1, len, file);\n+  size_t n = fread(buffer, len, 1, file);\n   buffer[n] = '\\0';\n   return buffer;\n }\n"
+  },
+  {
+   "id": "m40",
+   "function": "fs_write",
+   "reachable_via": "fs_write",
+   "fault_class": "boundary",
+   "semantic_change": "The counted write drops the last byte of every nonempty string before writing it to the path.",
+   "observable_effect": "Text written through the string API is missing its final character.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -208,7 +208,7 @@\n \n int\n fs_write (const char *path, const char *buffer) {\n-  return fs_nwrite(path, buffer, strlen(buffer));\n+  return fs_nwrite(path, buffer, strlen(buffer) ? strlen(buffer) - 1 : 0);\n }\n \n \n"
+  },
+  {
+   "id": "m41",
+   "function": "fs_nwrite",
+   "reachable_via": "fs_nwrite",
+   "fault_class": "spec_misread",
+   "semantic_change": "The path-based write opens the destination in read-only mode, so writes are attempted on a handle that was never opened for output.",
+   "observable_effect": "Existing writable paths stop accepting data and the file contents remain unchanged.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -214,7 +214,7 @@\n \n int\n fs_nwrite (const char *path, const char *buffer, int len) {\n-  FILE *file = fs_open(path, FS_OPEN_WRITE);\n+  FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return -1;\n   int result = fs_fnwrite(file, buffer, len);\n   fclose(file);\n"
+  },
+  {
+   "id": "m42",
+   "function": "fs_fwrite",
+   "reachable_via": "fs_fwrite",
+   "fault_class": "boundary",
+   "semantic_change": "The handle-based string write is reduced to writing only the first character of the buffer.",
+   "observable_effect": "A multi-character string written through an open handle leaves only its leading byte in the file.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -224,7 +224,7 @@\n \n int\n fs_fwrite (FILE *file, const char *buffer) {\n-  return fs_fnwrite(file, buffer, strlen(buffer));\n+  return fs_fnwrite(file, buffer, buffer[0] ? 1 : 0);\n }\n \n \n"
+  },
+  {
+   "id": "m43",
+   "function": "fs_fnwrite",
+   "reachable_via": "fs_fnwrite",
+   "fault_class": "return_value",
+   "semantic_change": "The low-level write now uses the requested byte count as the element size and asks for one element, so the reported count is the number of elements rather than the number of bytes.",
+   "observable_effect": "A successful call returns 1 instead of the number of bytes written, even though the data may still be emitted correctly.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -230,7 +230,7 @@\n \n int\n fs_fnwrite (FILE *file, const char *buffer, int len) {\n-  return (int) fwrite(buffer, 1, len, file);\n+  return (int) fwrite(buffer, len, 1, file);\n }\n \n \n"
+  },
+  {
+   "id": "m44",
+   "function": "fs_mkdir",
+   "reachable_via": "fs_mkdir",
+   "fault_class": "spec_misread",
+   "semantic_change": "Directory creation ignores the caller's requested permissions and always asks for full rwx bits.",
+   "observable_effect": "The created directory gets broader permissions than the caller requested.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -239,7 +239,7 @@\n #ifdef _WIN32\n   return mkdir(path);\n #else\n-  return mkdir(path, (mode_t) mode);\n+  return mkdir(path, 0777);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "fs_rmdir",
+   "reachable_via": "fs_rmdir",
+   "fault_class": "spec_misread",
+   "semantic_change": "The directory-removal entry point now uses the plain file unlink operation instead of the directory removal primitive.",
+   "observable_effect": "Removing a directory fails or behaves like a file deletion attempt rather than deleting the empty directory as intended.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -246,7 +246,7 @@\n \n int\n fs_rmdir (const char *path) {\n-  return rmdir(path);\n+  return unlink(path);\n }\n \n \n"
+  },
+  {
+   "id": "m46",
+   "function": "fs_exists",
+   "reachable_via": "fs_exists",
+   "fault_class": "condition",
+   "semantic_change": "Existence is now treated as writability: the check succeeds only when the path is writable, not merely present.",
+   "observable_effect": "A read-only but existing path is reported differently from a writable one.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -253,5 +253,5 @@\n int\n fs_exists (const char *path) {\n   struct stat b;\n-  return stat(path, &b);\n-}\n+  return access(path, W_OK);\n+}\n"
+  },
+  {
+   "id": "m47",
+   "function": "fs_fread",
+   "reachable_via": "fs_fread",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whole-file reader ignores the measured file size and always asks for just one byte from the underlying reader.",
+   "observable_effect": "Reading an open file through the full-file API returns only its first byte.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -193,7 +193,7 @@\n char *\n fs_fread (FILE *file) {\n   size_t fsize = fs_fsize(file);\n-  return fs_fnread(file, fsize);\n+  return fs_fnread(file, 1);\n }\n \n \n"
+  },
+  {
+   "id": "m48",
+   "function": "fs_error",
+   "reachable_via": "fs_error",
+   "fault_class": "spec_misread",
+   "semantic_change": "The caller-supplied prefix is ignored in the final diagnostic, so every error report uses the same generic label.",
+   "observable_effect": "Captured stderr no longer includes the supplied prefix text.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -21,7 +21,7 @@\n fs_error (const char *prefix) {\n   char fmt[256];\n   sprintf(fmt, \"fs: %s: error\", prefix);\n-  perror(fmt);\n+  perror(\"fs: error\");\n }\n \n \n"
+  },
+  {
+   "id": "m49",
+   "function": "fs_open",
+   "reachable_via": "fs_open",
+   "fault_class": "ordering",
+   "semantic_change": "The two string arguments are passed to the open primitive in reverse order, so the mode string is treated as the file name and the file name is treated as the mode.",
+   "observable_effect": "Opening a real path usually fails because the library tries to open a file whose name is the mode string.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -27,7 +27,7 @@\n \n FILE *\n fs_open (const char *path, const char *flags) {\n-  return fopen(path, flags);\n+  return fopen(flags, path);\n }\n \n \n"
+  },
+  {
+   "id": "m50",
+   "function": "fs_stat",
+   "reachable_via": "fs_stat",
+   "fault_class": "error_path",
+   "semantic_change": "A metadata lookup failure now returns an allocated, zeroed stats object instead of NULL.",
+   "observable_effect": "Missing or unreadable paths no longer produce a null result; callers receive a stats structure filled with zeros.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -52,8 +52,8 @@\n     int e = _stat(path, stats);\n   #endif\n   if (-1 == e) {\n-    free(stats);\n-    return NULL;\n+    memset(stats, 0, sizeof(fs_stats));\n+    return stats;\n   }\n   return stats;\n }\n"
+  },
+  {
+   "id": "m51",
+   "function": "fs_write",
+   "reachable_via": "fs_write",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty string is treated as an error instead of as a valid zero-length write.",
+   "observable_effect": "Writing an empty string returns failure even though the correct behaviour is to write zero bytes successfully.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -208,6 +208,7 @@\n \n int\n fs_write (const char *path, const char *buffer) {\n+  if ('\\0' == buffer[0]) return -1;\n   return fs_nwrite(path, buffer, strlen(buffer));\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "fs_exists",
+   "reachable_via": "fs_exists",
+   "fault_class": "condition",
+   "semantic_change": "Existence is now approximated by readability: the path is considered present only when it can be read.",
+   "observable_effect": "An existing but unreadable path is reported differently from a readable one.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -253,5 +253,5 @@\n int\n fs_exists (const char *path) {\n   struct stat b;\n-  return stat(path, &b);\n-}\n+  return access(path, R_OK);\n+}\n"
+  },
+  {
+   "id": "m53",
+   "function": "fs_error",
+   "reachable_via": "fs_error",
+   "fault_class": "spec_misread",
+   "semantic_change": "The error helper stops forwarding the system's textual explanation and instead writes only the composed prefix line itself.",
+   "observable_effect": "Callers that capture diagnostics now see a plain label with no strerror text, so distinct OS failures no longer produce distinct messages.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -21,7 +21,8 @@\n fs_error (const char *prefix) {\n   char fmt[256];\n   sprintf(fmt, \"fs: %s: error\", prefix);\n-  perror(fmt);\n+  fputs(fmt, stderr);\n+  fputc('\\n', stderr);\n }\n \n \n"
+  },
+  {
+   "id": "m54",
+   "function": "fs_open",
+   "reachable_via": "fs_open",
+   "fault_class": "spec_misread",
+   "semantic_change": "A failed write-mode open is retried in append mode instead of being reported as a plain failure.",
+   "observable_effect": "Paths that should be opened for truncating write or rejected outright can now be opened successfully at end-of-file, preserving old contents.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -27,7 +27,11 @@\n \n FILE *\n fs_open (const char *path, const char *flags) {\n-  return fopen(path, flags);\n+  FILE *file = fopen(path, flags);\n+  if (NULL == file && flags && flags[0] == 'w') {\n+    file = fopen(path, \"a\");\n+  }\n+  return file;\n }\n \n \n"
+  },
+  {
+   "id": "m55",
+   "function": "fs_close",
+   "reachable_via": "fs_close",
+   "fault_class": "return_value",
+   "semantic_change": "A successful close is translated to the EOF failure sentinel instead of the normal zero success code.",
+   "observable_effect": "Every close that actually succeeds is reported as a failure to the caller.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -33,7 +33,8 @@\n \n int\n fs_close (FILE *file) {\n-  return fclose(file);\n+  int e = fclose(file);\n+  return 0 == e ? EOF : e;\n }\n \n \n"
+  },
+  {
+   "id": "m56",
+   "function": "fs_rename",
+   "reachable_via": "fs_rename",
+   "fault_class": "edge_case",
+   "semantic_change": "Renaming a path to itself is now rejected as invalid instead of being treated as a harmless no-op.",
+   "observable_effect": "Code that uses rename as an identity-preserving normalization step now gets a failure on identical source and destination paths.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -39,6 +39,10 @@\n \n int\n fs_rename (const char *from, const char *to) {\n+  if (0 == strcmp(from, to)) {\n+    errno = EINVAL;\n+    return -1;\n+  }\n   return rename(from, to);\n }\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "fs_fstat",
+   "reachable_via": "fs_fstat",
+   "fault_class": "stale_state",
+   "semantic_change": "The reported size is overwritten with the stream's current cursor position instead of the actual file length.",
+   "observable_effect": "After seeking or reading through a handle, callers see a size that matches the current offset rather than the file's real size.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -69,6 +69,7 @@\n     free(stats);\n     return NULL;\n   }\n+  stats->st_size = ftell(file);\n   return stats;\n }\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "fs_ftruncate",
+   "reachable_via": "fs_ftruncate",
+   "fault_class": "boundary",
+   "semantic_change": "The requested truncation length is interpreted as one byte short of the desired final size.",
+   "observable_effect": "Every truncation leaves the file one byte longer than requested.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -92,7 +92,7 @@\n int\n fs_ftruncate (FILE *file, int len) {\n   int fd = fileno(file);\n-  return ftruncate(fd, (off_t) len);\n+  return ftruncate(fd, (off_t) (len + 1));\n }\n \n \n"
+  },
+  {
+   "id": "m60",
+   "function": "fs_truncate",
+   "reachable_via": "fs_truncate",
+   "fault_class": "boundary",
+   "semantic_change": "The path-based truncation call grows the file one byte beyond the requested length.",
+   "observable_effect": "Truncating a file to N bytes now leaves it at N+1 bytes instead.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -107,7 +107,7 @@\n   }\n   return ret;\n #else\n-  return truncate(path, (off_t) len);\n+  return truncate(path, (off_t) (len + 1));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "fs_chown",
+   "reachable_via": "fs_chown",
+   "fault_class": "spec_misread",
+   "semantic_change": "The group id is ignored and left unchanged while only the user id is applied.",
+   "observable_effect": "Ownership updates that are supposed to change both owner and group now only affect the owner side.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -118,7 +118,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return chown(path, (uid_t) uid, (gid_t) gid);\n+  return chown(path, (uid_t) uid, (gid_t) -1);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "fs_fchown",
+   "reachable_via": "fs_fchown",
+   "fault_class": "ordering",
+   "semantic_change": "The file-handle ownership call uses the user id for both owner and group.",
+   "observable_effect": "Changing group ownership through an open handle now sets the group to the same value as the user id.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -130,7 +130,7 @@\n   return -1;\n #else\n   int fd = fileno(file);\n-  return fchown(fd, (uid_t) uid, (gid_t) gid);\n+  return fchown(fd, (uid_t) uid, (gid_t) uid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "fs_lchown",
+   "reachable_via": "fs_lchown",
+   "fault_class": "spec_misread",
+   "semantic_change": "The symlink ownership update ignores the requested user id and only changes the group.",
+   "observable_effect": "Calls that are meant to change the link owner leave the owner untouched.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -141,7 +141,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return lchown(path, (uid_t) uid, (gid_t) gid);\n+  return lchown(path, (uid_t) -1, (gid_t) gid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty file is reported as having one byte instead of zero.",
+   "observable_effect": "Size queries on empty files return 1 rather than 0.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -153,6 +153,7 @@\n   if (NULL == file) return -1;\n   fseek(file, 0, SEEK_END);\n   size = ftell(file);\n+  if (0 == size) size = 1;\n   fs_close(file);\n   return size;\n }\n"
+  },
+  {
+   "id": "m65",
+   "function": "fs_read",
+   "reachable_via": "fs_read",
+   "fault_class": "edge_case",
+   "semantic_change": "A successfully opened empty file is treated as an error after reading.",
+   "observable_effect": "Reading an empty file now returns NULL instead of an allocated empty string.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -176,6 +176,10 @@\n   if (NULL == file) return NULL;\n   char *data = fs_fread(file);\n   fclose(file);\n+  if (NULL != data && '\\0' == data[0]) {\n+    free(data);\n+    return NULL;\n+  }\n   return data;\n }\n \n"
+  },
+  {
+   "id": "m66",
+   "function": "fs_nread",
+   "reachable_via": "fs_nread",
+   "fault_class": "error_path",
+   "semantic_change": "A read request that asks for more bytes than the file contains is rejected outright instead of returning the partial data that is available.",
+   "observable_effect": "Callers who request a count larger than the file length get NULL instead of a shorter string.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -184,6 +184,13 @@\n fs_nread (const char *path, int len) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n+  if (len > 0) {\n+    size_t size = fs_fsize(file);\n+    if ((size_t) len > size) {\n+      fs_close(file);\n+      return NULL;\n+    }\n+  }\n   char *buffer = fs_fnread(file, len);\n   fs_close(file);\n   return buffer;\n"
+  },
+  {
+   "id": "m67",
+   "function": "fs_fread",
+   "reachable_via": "fs_fread",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whole-file reader drops the final byte before handing the data back.",
+   "observable_effect": "Reading an entire file through an open handle now returns a string missing the last character for any nonempty file.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -193,6 +193,7 @@\n char *\n fs_fread (FILE *file) {\n   size_t fsize = fs_fsize(file);\n+  if (fsize > 0) fsize--;\n   return fs_fnread(file, fsize);\n }\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "fs_fwrite",
+   "reachable_via": "fs_fwrite",
+   "fault_class": "boundary",
+   "semantic_change": "The handle-based string write only emits the first half of the buffer.",
+   "observable_effect": "Writing a string through an already-open file handle truncates the payload to floor(length/2) bytes.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -224,7 +224,7 @@\n \n int\n fs_fwrite (FILE *file, const char *buffer) {\n-  return fs_fnwrite(file, buffer, strlen(buffer));\n+  return fs_fnwrite(file, buffer, strlen(buffer) / 2);\n }\n \n \n"
+  },
+  {
+   "id": "m69",
+   "function": "fs_fnwrite",
+   "reachable_via": "fs_fnwrite",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero-length counted write is treated as an error instead of a successful no-op.",
+   "observable_effect": "Callers that intentionally write zero bytes now receive a failure code.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -230,6 +230,7 @@\n \n int\n fs_fnwrite (FILE *file, const char *buffer, int len) {\n+  if (0 == len) return -1;\n   return (int) fwrite(buffer, 1, len, file);\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "fs_mkdir",
+   "reachable_via": "fs_mkdir",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only the owner permission bits are forwarded to the directory creation call.",
+   "observable_effect": "Directories are created without the requested group and other permission bits.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -239,7 +239,7 @@\n #ifdef _WIN32\n   return mkdir(path);\n #else\n-  return mkdir(path, (mode_t) mode);\n+  return mkdir(path, (mode_t) (mode & 0700));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "fs_rmdir",
+   "reachable_via": "fs_rmdir",
+   "fault_class": "edge_case",
+   "semantic_change": "Removing a directory that does not exist is treated as a successful no-op.",
+   "observable_effect": "A missing directory now reports success instead of failure.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -246,7 +246,9 @@\n \n int\n fs_rmdir (const char *path) {\n-  return rmdir(path);\n+  int e = rmdir(path);\n+  if (-1 == e && errno == ENOENT) return 0;\n+  return e;\n }\n \n \n"
+  },
+  {
+   "id": "m72",
+   "function": "fs_exists",
+   "reachable_via": "fs_exists",
+   "fault_class": "condition",
+   "semantic_change": "Only regular files count as existing; directories and other valid filesystem objects are rejected.",
+   "observable_effect": "A directory path that is present on disk now reports as missing.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -253,5 +253,6 @@\n int\n fs_exists (const char *path) {\n   struct stat b;\n-  return stat(path, &b);\n-}\n+  if (stat(path, &b) != 0) return -1;\n+  return S_ISREG(b.st_mode) ? 0 : -1;\n+}\n"
+  },
+  {
+   "id": "m73",
+   "function": "fs_nwrite",
+   "reachable_via": "fs_nwrite",
+   "fault_class": "error_path",
+   "semantic_change": "Failure to open the destination is reported as if zero bytes were written.",
+   "observable_effect": "A write-to-path failure can look like a successful no-op write returning 0.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -215,7 +215,7 @@\n int\n fs_nwrite (const char *path, const char *buffer, int len) {\n   FILE *file = fs_open(path, FS_OPEN_WRITE);\n-  if (NULL == file) return -1;\n+  if (NULL == file) return 0;\n   int result = fs_fnwrite(file, buffer, len);\n   fclose(file);\n   return result;\n"
+  },
+  {
+   "id": "m74",
+   "function": "fs_write",
+   "reachable_via": "fs_write",
+   "fault_class": "boundary",
+   "semantic_change": "The path-based string write emits only the first byte of any nonempty string.",
+   "observable_effect": "Multi-character strings written by path are truncated to a single byte.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -208,7 +208,7 @@\n \n int\n fs_write (const char *path, const char *buffer) {\n-  return fs_nwrite(path, buffer, strlen(buffer));\n+  return fs_nwrite(path, buffer, strlen(buffer) ? 1 : 0);\n }\n \n \n"
+  },
+  {
+   "id": "m75",
+   "function": "fs_fsize",
+   "reachable_via": "fs_fsize",
+   "fault_class": "stale_state",
+   "semantic_change": "The reported file size is inflated by the stream's saved position.",
+   "observable_effect": "After moving around within the stream, callers get a file size that grows with the current offset.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -166,7 +166,7 @@\n   fseek(file, 0, SEEK_END);\n   size_t size = ftell(file);\n   fseek(file, pos, SEEK_SET);\n-  return size;\n+  return size + pos;\n }\n \n \n"
+  },
+  {
+   "id": "m76",
+   "function": "fs_lstat",
+   "reachable_via": "fs_lstat",
+   "fault_class": "spec_misread",
+   "semantic_change": "The returned mode is reduced to permission bits only, discarding the file-type information that distinguishes regular files, directories, links and devices.",
+   "observable_effect": "Callers inspecting metadata can no longer tell what kind of filesystem object was queried.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -85,6 +85,12 @@\n     free(stats);\n     return NULL;\n   }\n+  stats->st_mode &= 0777;\n+  return stats;\n+  if (-1 == e) {\n+    free(stats);\n+    return NULL;\n+  }\n   return stats;\n }\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "fs_fnread",
+   "reachable_via": "fs_fnread",
+   "fault_class": "memory_bound",
+   "semantic_change": "The terminating zero is written one byte early, so the returned string is truncated by one byte whenever any data is read.",
+   "observable_effect": "Counted reads return a shorter string than the bytes actually read from the file.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -201,7 +201,7 @@\n fs_fnread (FILE *file, int len) {\n   char *buffer = (char*) malloc(sizeof(char) * (len + 1));\n   size_t n = fread(buffer, 1, len, file);\n-  buffer[n] = '\\0';\n+  buffer[n > 0 ? n - 1 : 0] = '\\0';\n   return buffer;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "fs_error",
+   "reachable_via": "fs_error",
+   "fault_class": "spec_misread",
+   "semantic_change": "The diagnostic is routed to standard output and the operating-system error text is omitted.",
+   "observable_effect": "Error reporting now appears on the wrong stream and no longer includes the errno-derived explanation.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -21,7 +21,7 @@\n fs_error (const char *prefix) {\n   char fmt[256];\n   sprintf(fmt, \"fs: %s: error\", prefix);\n-  perror(fmt);\n+  fprintf(stdout, \"%s\\n\", fmt);\n }\n \n \n"
+  },
+  {
+   "id": "m79",
+   "function": "fs_open",
+   "reachable_via": "fs_open",
+   "fault_class": "spec_misread",
+   "semantic_change": "Requests for append mode are converted into truncating write mode instead of preserving existing contents.",
+   "observable_effect": "Opening a file in append mode now erases the previous contents rather than appending after them.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -27,6 +27,9 @@\n \n FILE *\n fs_open (const char *path, const char *flags) {\n+  if (flags && flags[0] == 'a') {\n+    return fopen(path, \"w\");\n+  }\n   return fopen(path, flags);\n }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "boundary",
+   "semantic_change": "Every successful size query is inflated by one byte.",
+   "observable_effect": "All non-error file sizes come back one larger than the real file length.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -154,7 +154,7 @@\n   fseek(file, 0, SEEK_END);\n   size = ftell(file);\n   fs_close(file);\n-  return size;\n+  return size + 1;\n }\n \n \n"
+  },
+  {
+   "id": "m82",
+   "function": "fs_nread",
+   "reachable_via": "fs_nread",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero-length counted read is rejected as an error instead of being accepted as a valid empty read.",
+   "observable_effect": "Calling the path-based read with length 0 now returns NULL rather than an allocated empty string.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -184,6 +184,10 @@\n fs_nread (const char *path, int len) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n+  if (len <= 0) {\n+    fs_close(file);\n+    return NULL;\n+  }\n   char *buffer = fs_fnread(file, len);\n   fs_close(file);\n   return buffer;\n"
+  },
+  {
+   "id": "m83",
+   "function": "fs_error",
+   "reachable_via": "fs_error",
+   "fault_class": "spec_misread",
+   "semantic_change": "The diagnostic helper no longer appends the fixed trailing word to the composed message; it prints only the prefix and the system error text. The difference is visible whenever a caller inspects stderr for the exact wording of an error report.",
+   "observable_effect": "Error messages change from the old fixed phrasing to a shorter prefix-only form, so tests that match the reported text will fail.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -20,7 +20,7 @@\n void\n fs_error (const char *prefix) {\n   char fmt[256];\n-  sprintf(fmt, \"fs: %s: error\", prefix);\n+  sprintf(fmt, \"fs: %s\", prefix);\n   perror(fmt);\n }\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "fs_open",
+   "reachable_via": "fs_open",
+   "fault_class": "spec_misread",
+   "semantic_change": "The open helper ignores the caller's requested mode and always opens the path in update mode. The difference shows up when the caller asked for append, write-only, or a mode that should create a missing file.",
+   "observable_effect": "Opening a path through this entry point no longer honours the requested flags, so missing files can fail to open and existing files may become readable and writable when they should not be.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -27,7 +27,7 @@\n \n FILE *\n fs_open (const char *path, const char *flags) {\n-  return fopen(path, flags);\n+  return fopen(path, \"r+\");\n }\n \n \n"
+  },
+  {
+   "id": "m85",
+   "function": "fs_close",
+   "reachable_via": "fs_close",
+   "fault_class": "return_value",
+   "semantic_change": "A null file handle is treated as an already-closed stream and reported as success. The difference is visible when a caller passes a null pointer and expects the underlying close primitive's failure convention.",
+   "observable_effect": "Closing a null handle now returns success instead of an error code, so invalid-close tests no longer see failure.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -33,6 +33,7 @@\n \n int\n fs_close (FILE *file) {\n+  if (NULL == file) return 0;\n   return fclose(file);\n }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "fs_rename",
+   "reachable_via": "fs_rename",
+   "fault_class": "error_path",
+   "semantic_change": "A missing source path is treated as a harmless no-op and reported as success instead of being forwarded to the rename primitive as an error. The difference is visible whenever the caller tries to move a path that does not exist.",
+   "observable_effect": "Renaming a nonexistent path now returns success and leaves the destination unchanged, instead of reporting failure.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -39,6 +39,7 @@\n \n int\n fs_rename (const char *from, const char *to) {\n+  if (0 != access(from, F_OK)) return 0;\n   return rename(from, to);\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "fs_stat",
+   "reachable_via": "fs_stat",
+   "fault_class": "state_update",
+   "semantic_change": "After a successful metadata lookup, the returned structure has its reported size overwritten with zero. The difference is visible for every file whose size is later inspected through the returned stats object.",
+   "observable_effect": "Metadata queries still succeed, but the size field always reads as zero instead of the real file length.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -55,6 +55,7 @@\n     free(stats);\n     return NULL;\n   }\n+  stats->st_size = 0;\n   return stats;\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "fs_fstat",
+   "reachable_via": "fs_fstat",
+   "fault_class": "stale_state",
+   "semantic_change": "The returned metadata keeps only the file-type bits in the mode field and discards the permission bits. The difference is visible whenever a caller inspects the access permissions reported for an open file.",
+   "observable_effect": "The file still exists and can be statted, but its permissions appear to be zeroed out in the returned metadata.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -69,6 +69,7 @@\n     free(stats);\n     return NULL;\n   }\n+  stats->st_mode &= S_IFMT;\n   return stats;\n }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "fs_lstat",
+   "reachable_via": "fs_lstat",
+   "fault_class": "stale_state",
+   "semantic_change": "The link-stat result now reports a link count of zero after successful lookup. The difference is visible whenever a caller checks the link count of a regular file or symbolic link.",
+   "observable_effect": "Metadata still comes back, but the link-count field is no longer trustworthy and always reads as zero.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -85,6 +85,7 @@\n     free(stats);\n     return NULL;\n   }\n+  stats->st_nlink = 0;\n   return stats;\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "fs_ftruncate",
+   "reachable_via": "fs_ftruncate",
+   "fault_class": "arithmetic",
+   "semantic_change": "The requested truncation length is interpreted as twice the requested byte count. The difference is visible for any nonzero requested size, especially when the file is shorter than the doubled length.",
+   "observable_effect": "Truncating a file by handle now leaves it much larger than the caller asked for instead of resizing it to the exact length.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -92,7 +92,7 @@\n int\n fs_ftruncate (FILE *file, int len) {\n   int fd = fileno(file);\n-  return ftruncate(fd, (off_t) len);\n+  return ftruncate(fd, (off_t) (len * 2));\n }\n \n \n"
+  },
+  {
+   "id": "m91",
+   "function": "fs_truncate",
+   "reachable_via": "fs_truncate",
+   "fault_class": "arithmetic",
+   "semantic_change": "The path-based truncation length is rounded down to half of what the caller requested on non-Windows builds. The difference is visible whenever the requested length is not already zero.",
+   "observable_effect": "Files become shorter than requested after truncation, with the final size tracking roughly half the requested length instead of the exact length.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -107,7 +107,7 @@\n   }\n   return ret;\n #else\n-  return truncate(path, (off_t) len);\n+  return truncate(path, (off_t) (len / 2));\n #endif\n }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "fs_chown",
+   "reachable_via": "fs_chown",
+   "fault_class": "spec_misread",
+   "semantic_change": "The path ownership change ignores the requested user id and instead applies the caller's effective user id, while still using the requested group id. The difference is visible when the caller tries to change ownership to a different account.",
+   "observable_effect": "Ownership changes by path no longer land on the requested owner, so a later metadata check sees the caller's id instead.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -118,7 +118,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return chown(path, (uid_t) uid, (gid_t) gid);\n+  return chown(path, (uid_t) geteuid(), (gid_t) gid);\n #endif\n }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "fs_fchown",
+   "reachable_via": "fs_fchown",
+   "fault_class": "spec_misread",
+   "semantic_change": "The handle-based ownership change ignores the requested group id and uses the caller's effective group id instead. The difference is visible when the caller tries to assign a file to a different group.",
+   "observable_effect": "Changing ownership through an open file no longer applies the requested group and the metadata stays tied to the process group instead.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -130,7 +130,7 @@\n   return -1;\n #else\n   int fd = fileno(file);\n-  return fchown(fd, (uid_t) uid, (gid_t) gid);\n+  return fchown(fd, (uid_t) uid, (gid_t) getegid());\n #endif\n }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "fs_lchown",
+   "reachable_via": "fs_lchown",
+   "fault_class": "spec_misread",
+   "semantic_change": "The no-follow ownership change ignores both requested ids and applies the caller's current user and group instead. The difference is visible whenever the caller tries to assign a symbolic link to a different owner or group.",
+   "observable_effect": "Symbolic-link ownership updates no longer honour either requested id; the link ends up owned by the process credentials instead.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -141,7 +141,7 @@\n   errno = ENOSYS;\n   return -1;\n #else\n-  return lchown(path, (uid_t) uid, (gid_t) gid);\n+  return lchown(path, (uid_t) geteuid(), (gid_t) getegid());\n #endif\n }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "fs_size",
+   "reachable_via": "fs_size",
+   "fault_class": "boundary",
+   "semantic_change": "The reported file length is reduced by one byte after the end-of-file position is measured. The difference is visible for every non-empty file.",
+   "observable_effect": "Size queries on non-empty files under-report by one byte instead of returning the true length.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -152,7 +152,7 @@\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return -1;\n   fseek(file, 0, SEEK_END);\n-  size = ftell(file);\n+  size = ftell(file) - 1;\n   fs_close(file);\n   return size;\n }\n"
+  },
+  {
+   "id": "m96",
+   "function": "fs_fsize",
+   "reachable_via": "fs_fsize",
+   "fault_class": "stale_state",
+   "semantic_change": "The saved stream position is hard-coded to the start of the file, so the handle is always restored to the beginning after measuring size. The difference is visible whenever the caller had already moved the stream elsewhere.",
+   "observable_effect": "Calling the size query on an open handle unexpectedly rewinds it to offset zero instead of preserving the caller's current position.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -161,7 +161,7 @@\n size_t\n fs_fsize (FILE *file) {\n   // store current position\n-  unsigned long pos = ftell(file);\n+  unsigned long pos = 0;\n   rewind(file);\n   fseek(file, 0, SEEK_END);\n   size_t size = ftell(file);\n"
+  },
+  {
+   "id": "m97",
+   "function": "fs_read",
+   "reachable_via": "fs_read",
+   "fault_class": "edge_case",
+   "semantic_change": "A whole-file read strips one trailing newline character from the returned buffer if present. The difference is visible for text files that end with a newline.",
+   "observable_effect": "Reading a file that ends with a newline now returns the contents without that final line break.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -175,6 +175,10 @@\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n   char *data = fs_fread(file);\n+  if (NULL != data) {\n+    size_t len = strlen(data);\n+    if (len > 0 && '\\n' == data[len - 1]) data[len - 1] = '\\0';\n+  }\n   fclose(file);\n   return data;\n }\n"
+  },
+  {
+   "id": "m98",
+   "function": "fs_nread",
+   "reachable_via": "fs_nread",
+   "fault_class": "boundary",
+   "semantic_change": "A fixed-length read from a path returns the last requested bytes of the file whenever the file is longer than the requested length. The difference is visible on files that contain more data than the caller asked for.",
+   "observable_effect": "Instead of returning the file prefix, the function now returns a suffix of the same length.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -184,6 +184,8 @@\n fs_nread (const char *path, int len) {\n   FILE *file = fs_open(path, FS_OPEN_READ);\n   if (NULL == file) return NULL;\n+  size_t size = fs_size(path);\n+  if ((size_t) len < size) fseek(file, (long) (size - (size_t) len), SEEK_SET);\n   char *buffer = fs_fnread(file, len);\n   fs_close(file);\n   return buffer;\n"
+  },
+  {
+   "id": "m99",
+   "function": "fs_fread",
+   "reachable_via": "fs_fread",
+   "fault_class": "memory_bound",
+   "semantic_change": "The whole-file reader asks the counted reader for one byte more than the measured file size. The difference is visible whenever the file is not empty.",
+   "observable_effect": "Reads can include one extra byte beyond the actual file contents, which may show up as a stray character or terminator issue.",
+   "diff": "--- a/fs.c\n+++ b/fs.c\n@@ -193,7 +193,7 @@\n char *\n fs_fread (FILE *file) {\n   size_t fsize = fs_fsize(file);\n-  return fs_fnread(file, fsize);\n+  return fs_fnread(file, fsize + 1);\n }\n \n \n"
+  }
+ ]
+}

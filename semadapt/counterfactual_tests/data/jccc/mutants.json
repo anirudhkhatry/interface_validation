@@ -1,0 +1,952 @@
+{
+ "project": "jccc",
+ "baseline": "jccc",
+ "cbench": "jccc",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "ladd_element",
+   "reachable_via": "ladd_element",
+   "fault_class": "invariant",
+   "semantic_change": "When appending to a list whose last chunk is full, a new chunk is created and linked as the successor of the full chunk, but the list's cached 'last chunk' pointer is left pointing at the old full chunk. The forward link is repointed while the tail bookkeeping is not restored. Consequently every subsequent append again sees a full last chunk, allocates yet another chunk, and overwrites the previous successor link, so all but the most recently added element beyond the first chunk boundary are lost (and leaked).",
+   "observable_effect": "With a chunk size of N, the first N appends behave normally; after that, the list only ever retains the single most recent element past the boundary. Reading index N returns the value of the latest append instead of the (N+1)-th value, and elements N..len-2 are unreachable. Iterating over the list visits N+1 elements no matter how many were appended.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -116,8 +116,7 @@\n         lb->array[lb->full++] = element;\n     } else {\n         // Make a new block and put the element in there.\n-        l->tail = new_block(l);\n-        lb->next = l->tail;\n+        lb->next = new_block(l);\n         lb = lb->next;\n         lb->array[lb->full++] = element;\n     }\n"
+  },
+  {
+   "id": "m02",
+   "function": "hm_set",
+   "reachable_via": "hm_set",
+   "fault_class": "state_update",
+   "semantic_change": "The map's element counter is incremented as soon as an insertion is attempted, before it is known whether the entry can actually be stored. An insertion that collides with an already-occupied slot is still rejected (failure is reported and nothing is stored), but the count has already been raised. In addition, the growth check now compares the already-incremented count against the capacity, so the map grows one insertion earlier than before.",
+   "observable_effect": "After an insertion that fails because the target slot is taken, the map reports a size one larger than the number of stored entries; repeated failing insertions inflate the size without limit, and the capacity-doubling triggers one insertion sooner than it should.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -73,12 +73,12 @@\n \n     struct BucketNode *b = h->buckets[a];\n \n+    h->size++;\n+\n     if (b == NULL) {\n         if (h->size == h->cap) {\n             double_cap(h);\n         }\n-\n-        h->size++;\n \n         h->buckets[a] = malloc(sizeof(struct BucketNode *));\n         h->buckets[a]->key = key;\n"
+  },
+  {
+   "id": "m03",
+   "function": "double_cap",
+   "reachable_via": "double_cap",
+   "fault_class": "alloc_size",
+   "semantic_change": "The grow operation allocates the replacement bucket array at the *old* capacity while still recording the capacity as doubled. Redistribution of existing entries succeeds (it still uses the old capacity as its modulus, so all indices land in the lower half), but afterwards the map claims to have twice as many slots as its storage actually provides.",
+   "observable_effect": "Any lookup or insertion after a grow whose key maps to a slot index in the upper half of the claimed capacity addresses storage that does not exist \u2014 out-of-range access (a panic in a bounds-checked implementation, corrupted or garbage data otherwise). Small maps whose keys happen to fall in the lower half behave normally, so the fault only shows up for some keys.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -94,7 +94,7 @@\n \n void double_cap(struct Hashmap *h) {\n     struct BucketNode **new_buckets =\n-        calloc(h->cap * 2, sizeof(struct BucketNode *));\n+        calloc(h->cap, sizeof(struct BucketNode *));\n \n     for (int i = 0; i < h->cap; i++) {\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "lexer_getchar",
+   "reachable_via": "lexer_getchar",
+   "fault_class": "stale_state",
+   "semantic_change": "The saved 'column before this character' value is captured after the column counter has already been advanced instead of before, so it records the column after the read rather than the one to restore. Pushing a character back therefore does not rewind the column counter at all: it restores the post-read column. When the pushed-back character was a newline, the restore leaves the column at 0 instead of the last column of the previous line, even though the line counter is decremented.",
+   "observable_effect": "Read-then-unread no longer leaves the lexer's column position where it was: the column stays advanced by one (or collapses to 0 across a newline). Since token scanning pushes back the character that ends a token, reported token columns are shifted, and repeated unread/read cycles drift the column monotonically.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -88,7 +88,6 @@\n \n int lexer_getchar(Lexer* l) {\n     l->position++;\n-    l->last_column = l->column;\n     l->buffer[0] = getc(l->fp);\n     if (l->buffer[0] == '\\n') {\n         l->line++;\n@@ -96,6 +95,7 @@\n     } else {\n         l->column++;\n     }\n+    l->last_column = l->column;\n     return l->buffer[0];\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "skip_to_token",
+   "reachable_via": "skip_to_token",
+   "fault_class": "edge_case",
+   "semantic_change": "When a block comment opens, the number of following characters during which a closing delimiter is not allowed to be recognised is reduced by one. As a result the '*' belonging to the opening delimiter can be reused as the '*' of a closing delimiter, so the three-character sequence slash-star-slash is treated as a complete, already-closed block comment instead of as an unterminated comment that continues.",
+   "observable_effect": "Input where a block comment opens and is immediately followed by a slash (e.g. `/*/ int x;`) is skipped only up to that slash: the following text is lexed as ordinary tokens. Correct behaviour is to keep skipping until a genuine closing delimiter (or end of file) is found, so the mutant emits tokens from inside what should still be comment text.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -298,7 +298,7 @@\n             in_block = 1; // Single line comment\n         } else if (cur == '*' && prev == '/' && in_block == 0) {\n             in_block = 2; // Block comment\n-            pass = 2;\n+            pass = 1;\n         } else if ((in_block == 1 && cur == '\\n') ||\n                    (in_block == 2 && cur == '/' && prev == '*' && pass <= 0)) {\n             in_block = 0; // Out of comment\n"
+  },
+  {
+   "id": "m06",
+   "function": "real_lex",
+   "reachable_via": "lex",
+   "fault_class": "memory_bound",
+   "semantic_change": "The overflow guard on the identifier/number accumulation buffer treats the buffer capacity as the last writable index and also stops reserving room for the string terminator. Characters are therefore accepted until the write position exceeds the capacity, so two characters are written beyond the intended limit \u2014 one at the final slot that was reserved for the terminator, and one entirely past the end of the buffer \u2014 and the terminator itself is then written past the end as well.",
+   "observable_effect": "An identifier or numeric literal whose length reaches the token buffer capacity is no longer rejected with an 'identifier too long' error; instead the lexer writes past the end of the token's character buffer (bounds-check panic or memory corruption / an unterminated token string) and reports success.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -224,7 +224,7 @@\n             if (!is_valid_numeric_or_id_char(c))\n                 break;\n             // OOB check\n-            if (pos >= TOKEN_LENGTH - 1) {\n+            if (pos > TOKEN_LENGTH) {\n                 PRINT_ERROR(\"identifier too long, over %d characters\",\n                             TOKEN_LENGTH);\n                 PRINT_ERROR(\"identifier began with the following:\");\n"
+  },
+  {
+   "id": "m07",
+   "function": "ttype_many_chars",
+   "reachable_via": "ttype_from_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Classification of an all-digits-plus-'u' word as an unsigned integer literal no longer requires the 'u' to be the final character; a single 'u' anywhere in the word is accepted as the unsigned suffix.",
+   "observable_effect": "Words such as `u12` or `1u2`, which should be classified as identifiers, are classified as numeric literals. Correctly suffixed words like `100u` and plain numbers are unaffected.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -539,7 +539,7 @@\n \n     if (all_numeric) {\n         // 100u\n-        if (count_us == 1 && contents[i - 1] == 'u') {\n+        if (count_us == 1) {\n             return TT_LITERAL;\n         }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "init_int_literal",
+   "reachable_via": "init_int_literal",
+   "fault_class": "ordering",
+   "semantic_change": "The stack slot for an integer literal is emitted at the current stack offset and the offset is bumped afterwards, instead of reserving a fresh slot first and emitting into it. Every emitted literal therefore lands one slot lower than intended: the first literal is written at offset 0 (the slot the stack pointer itself points at) rather than at offset 8, the second at 8 instead of 16, and so on.",
+   "observable_effect": "The generated instruction for the first literal after code-generation state is initialised names offset 0 instead of 8; each subsequent literal's offset is 8 less than before, so successive literals are stored at 0, 8, 16 rather than 8, 16, 24.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -94,11 +94,11 @@\n }\n \n char *init_int_literal(int val) {\n-    GEN_STATE.rsp_offset += 8;\n-\n     char *init;\n     init = (char *)malloc(256 * sizeof(char));\n     sprintf(init, \"\tmov [rsp+%d], %d\", GEN_STATE.rsp_offset, val);\n+\n+    GEN_STATE.rsp_offset += 8;\n \n     return init;\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "ttype_one_char",
+   "reachable_via": "ttype_one_char",
+   "fault_class": "condition",
+   "semantic_change": "The fallback classification of a single character that is not a punctuation/operator token tests whether the character is alphanumeric rather than whether it is a decimal digit; letters therefore fall into the numeric-literal category instead of the identifier category.",
+   "observable_effect": "Classifying the single character 'a' (or any letter) yields the literal token type instead of the identifier token type; single digits are unchanged.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -374,7 +374,7 @@\n     case '?':\n         return TT_QMARK;\n     default:\n-\t\tif (isdigit(c)) {\n+\t\tif (isalnum(c)) {\n \t\t\treturn TT_LITERAL;\n \t\t} else {\n \t\t\treturn TT_IDENTIFIER;\n"
+  },
+  {
+   "id": "m10",
+   "function": "lget_element",
+   "reachable_via": "lget_element",
+   "fault_class": "boundary",
+   "semantic_change": "The bounds check when reading an element treats the number of occupied slots in a chunk as a valid index, so a read at exactly the occupied count is admitted instead of rejected and returns the contents of the first unused slot.",
+   "observable_effect": "Reading a list at index equal to its element count (within the first chunk) returns uninitialised/stale contents instead of reporting an out-of-bounds error; in a bounds-checked implementation it reads or panics past the live region rather than returning the 'missing' result.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -66,7 +66,7 @@\n     ListBlock* lb;\n     lfind_index(l, &lb, &i);\n     // Now the index is in range and we are at the list block we wish to access.\n-    if (i >= lb->full) {\n+    if (i > lb->full) {\n         PRINT_ERROR(\"internal: list index %d out of bounds\", index);\n         return NULL;\n     }\n"
+  },
+  {
+   "id": "m100",
+   "function": "ttype_from_string",
+   "reachable_via": "ttype_from_string",
+   "fault_class": "condition",
+   "semantic_change": "Two-character strings are handled as if only their first character mattered, so compound tokens collapse to a single-character classification.",
+   "observable_effect": "Inputs like `==`, `++`, `&&`, and `if` are misclassified as the token for their first character instead of as multi-character tokens.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -559,7 +559,7 @@\n     len = strlen(contents);\n \n     // Single character contents\n-    if (len == 1) {\n+    if (len <= 2) {\n         TokenType token = ttype_one_char(contents[0]);\n \t\treturn token;\n     }\n"
+  },
+  {
+   "id": "m101",
+   "function": "create_hashmap",
+   "reachable_via": "create_hashmap",
+   "fault_class": "alloc_size",
+   "semantic_change": "The bucket array is created one slot smaller than the capacity that the map advertises, so the final hash bucket has no backing storage even though lookups and inserts still compute indices as if it existed.",
+   "observable_effect": "A map built with capacity 1 has no usable bucket, and any key whose hash lands in the last bucket can no longer be stored or retrieved safely.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -24,7 +24,8 @@\n struct Hashmap *create_hashmap(int capacity) {\n     struct Hashmap *h = malloc(sizeof(struct Hashmap));\n \n-    h->buckets = calloc(capacity, sizeof(struct BucketNode *));\n+    h->buckets = calloc(capacity > 0 ? capacity - 1 : 0,\n+                        sizeof(struct BucketNode *));\n \n     h->size = 0;\n     h->cap = capacity;\n"
+  },
+  {
+   "id": "m102",
+   "function": "create_list",
+   "reachable_via": "create_list",
+   "fault_class": "memory_bound",
+   "semantic_change": "The requested block size is treated as the first invalid index rather than the number of usable slots, so every block holds one fewer element than the caller asked for.",
+   "observable_effect": "Appending exactly the requested blocksize items now forces a new block one insert too early, and the list reports a shorter per-block capacity than expected.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -21,7 +21,7 @@\n         PRINT_ERROR(\"internal: failed to allocate memory\");\n         return NULL;\n     }\n-    l->blocksize = blocksize;\n+    l->blocksize = blocksize > 0 ? blocksize - 1 : 0;\n     l->head = l->tail = NULL;\n     return l;\n }\n"
+  },
+  {
+   "id": "m103",
+   "function": "new_block",
+   "reachable_via": "new_block",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created block starts out marked as already containing one element, so the first append into that block skips slot 0 and writes into slot 1 instead.",
+   "observable_effect": "After a list grows to a new block, reading back the first element of that block yields stale or uninitialised data rather than the value that was just appended.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -95,7 +95,7 @@\n         free(lb);\n         return NULL;\n     }\n-    lb->full = 0;\n+    lb->full = 1;\n     lb->size = l->blocksize;\n     lb->next = NULL;\n     return lb;\n"
+  },
+  {
+   "id": "m104",
+   "function": "op_on_rax_with_rdi",
+   "reachable_via": "op_on_rax_with_rdi",
+   "fault_class": "ordering",
+   "semantic_change": "The opcode table is consulted one entry later than intended, so each requested arithmetic operation is emitted as the next mnemonic in the table instead of the one the caller asked for.",
+   "observable_effect": "Requests for ADD, SUB, and MOV no longer produce the matching assembly mnemonic; each call generates a different instruction than the enum name implies.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -64,7 +64,7 @@\n     char *end;\n     end = (char *)malloc(256 * sizeof(char));\n \n-    char *op_str = op_strs[op];\n+    char *op_str = op_strs[(op + 1) % 3];\n \n     sprintf(end, \"\t%s rax, rdi\\n\", op_str);\n \n"
+  },
+  {
+   "id": "m105",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "error_path",
+   "semantic_change": "A missing input file is treated as a successful parse instead of an error, so the caller gets a success status even though no file was opened and no tokens were read.",
+   "observable_effect": "Calling parse on a nonexistent filename now reports success rather than failure.",
+   "diff": "--- a/src/parser/parse.c\n+++ b/src/parser/parse.c\n@@ -20,7 +20,7 @@\n \n     if (!fp) {\n         PRINT_ERROR(\"File %s not found\", filename);\n-        return 1;\n+        return 0;\n     }\n \n     lexer.fp = fp;\n"
+  },
+  {
+   "id": "m106",
+   "function": "ttype_name",
+   "reachable_via": "ttype_name",
+   "fault_class": "return_value",
+   "semantic_change": "The name for identifier tokens is reported as the literal token name instead of as an identifier name, so two different token kinds become indistinguishable in diagnostics.",
+   "observable_effect": "ttype_name(TT_IDENTIFIER) now returns the same string as ttype_name(TT_LITERAL).",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -569,7 +569,7 @@\n \n static const char *ttype_names[] = {\n     \"literal\",       // a quote, integer, floating-point thing, etc.\n-    \"identifier\",    // an identifier, including user-defined types!\n+    \"literal\",       // an identifier, including user-defined types!\n     \"open paren\",    // (\n     \"close paren\",   // )\n     \"open brace\",    // {\n"
+  },
+  {
+   "id": "m107",
+   "function": "fnva1",
+   "reachable_via": "fnva1",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each byte is mixed into the hash only after the accumulator has already been multiplied, so the byte sequence is combined in the wrong order and every non-empty string hashes differently.",
+   "observable_effect": "Keys that used to land in one bucket now land in different buckets, and any stored entries become unreachable under the old hash mapping.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -11,8 +11,8 @@\n     long int prime = 2166136261;\n \n     while (*value != '\\0') {\n+        h *= prime;\n         h ^= *value;\n-        h *= prime;\n         ++value;\n     }\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "ttype_many_chars",
+   "reachable_via": "ttype_many_chars",
+   "fault_class": "spec_misread",
+   "semantic_change": "The keyword `return` is no longer recognised as a reserved word and is instead classified as an ordinary identifier.",
+   "observable_effect": "Lexing the word `return` now yields an identifier token instead of a return-statement token.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -421,7 +421,7 @@\n     } else if (STREQ(contents, \"long\")) {\n         return TT_LONG;\n     } else if (STREQ(contents, \"return\")) {\n-        return TT_RETURN;\n+        return TT_IDENTIFIER;\n     } else if (STREQ(contents, \"register\")) {\n         return TT_REGISTER;\n     } else if (STREQ(contents, \"struct\")) {\n"
+  },
+  {
+   "id": "m109",
+   "function": "starts_operator",
+   "reachable_via": "starts_operator",
+   "fault_class": "condition",
+   "semantic_change": "The assignment character is no longer treated as an operator starter, so a bare `=` never enters the operator lexing path.",
+   "observable_effect": "An isolated `=` token stops being recognised as an operator and is instead reported as an unidentifiable character.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -66,7 +66,7 @@\n \n int starts_operator(char c) {\n     switch (c) {\n-    case '-': case '+': case '*': case '/': case '=': case ':': case '%':\n+    case '-': case '+': case '*': case '/': case ':': case '%':\n     case '&': case '|': case '<': case '>': case '!': case '~': case '^':\n         return 1;\n     default:\n"
+  },
+  {
+   "id": "m11",
+   "function": "fnva1",
+   "reachable_via": "fnva1",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash computation starts from the wrong offset basis, so the same byte sequence produces a different hash progression than before, including a zero hash for the empty string.",
+   "observable_effect": "A caller that hashes the same key before and after the mutation gets a different result, and any hashmap built on that hash function places keys into different buckets.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -7,7 +7,7 @@\n #include <testing/test_utils.h>\n \n unsigned fnva1(char *value) {\n-    unsigned long h = 16777619;\n+    unsigned long h = 0;\n     long int prime = 2166136261;\n \n     while (*value != '\\0') {\n"
+  },
+  {
+   "id": "m110",
+   "function": "is_valid_numeric_or_id_char",
+   "reachable_via": "is_valid_numeric_or_id_char",
+   "fault_class": "condition",
+   "semantic_change": "A colon is now accepted as part of identifiers and numeric literals, so the lexer keeps colon-separated text as one token instead of splitting at the colon.",
+   "observable_effect": "Inputs like `a:b` or `path:child` are tokenised as a single identifier-like token rather than being broken at `:`.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -83,7 +83,7 @@\n }\n \n int is_valid_numeric_or_id_char(char c) {\n-    return isalnum(c) || (c == '_') || (c == '.');\n+    return isalnum(c) || (c == '_') || (c == '.') || (c == ':');\n }\n \n int lexer_getchar(Lexer* l) {\n"
+  },
+  {
+   "id": "m111",
+   "function": "in_string",
+   "reachable_via": "in_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Membership is now reported only when the character appears more than once in the candidate string, so a character must be duplicated before it counts as present.",
+   "observable_effect": "Queries like in_string('(', \"(){}\") now return false even though the character is present, while repeated characters such as `~` in the token whitelist still return true.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -14,11 +14,12 @@\n \n // Is a character in the given string?\n int in_string(char c, char s[]) {\n+    int seen = 0;\n     for (char *d = s; *d; ++d) {\n         if (*d == c)\n-            return 1;\n-    }\n-    return 0;\n+            seen++;\n+    }\n+    return seen > 1;\n }\n \n char single_char_tokens[] = \"(){}[];~#,.:?~\";\n"
+  },
+  {
+   "id": "m12",
+   "function": "equal_key",
+   "reachable_via": "equal_key",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equality is now treated as a prefix test based on the first string, so a shorter key can be considered equal to a longer key that begins with the same characters.",
+   "observable_effect": "equal_key(\"ab\", \"abc\") now reports equality, which can also make hashmap lookups accept the wrong key when names share prefixes.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -19,7 +19,7 @@\n     return h;\n }\n \n-unsigned equal_key(char *a, char *b) { return strcmp(a, b) == 0; }\n+unsigned equal_key(char *a, char *b) { return strncmp(a, b, strlen(a)) == 0; }\n \n struct Hashmap *create_hashmap(int capacity) {\n     struct Hashmap *h = malloc(sizeof(struct Hashmap));\n"
+  },
+  {
+   "id": "m13",
+   "function": "double_cap",
+   "reachable_via": "double_cap",
+   "fault_class": "stale_state",
+   "semantic_change": "Resizing copies each entry back to its old slot number instead of rehashing it for the larger table, so the post-growth layout no longer matches the lookup modulus.",
+   "observable_effect": "After a resize, some previously inserted keys can no longer be found even though they are still present in the map.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -100,8 +100,7 @@\n \n         if (h->buckets[i] != NULL) {\n             struct BucketNode *b = h->buckets[i];\n-            unsigned a = h->hash(b->key) % h->cap;\n-            new_buckets[a] = b;\n+            new_buckets[i] = b;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "hm_set",
+   "reachable_via": "hm_set",
+   "fault_class": "condition",
+   "semantic_change": "A duplicate key is treated as an update instead of a rejected insertion, so the map silently replaces the stored value on repeated writes.",
+   "observable_effect": "Setting the same key twice now changes what hm_get returns instead of reporting a failed insert.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -87,6 +87,10 @@\n \n         return 0;\n     } else {\n+        if (h->equals(b->key, key)) {\n+            b->value = value;\n+            return 0;\n+        }\n         // Handle linear probing\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m15",
+   "function": "hm_get",
+   "reachable_via": "hm_get",
+   "fault_class": "return_value",
+   "semantic_change": "A matching key is now treated as absent, while a non-matching occupied bucket is returned as if it were a hit.",
+   "observable_effect": "Lookups for keys that are actually present can return NULL, and lookups that collide with a different stored key can return the wrong entry.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -60,12 +60,12 @@\n     }\n \n     if (h->equals(b->key, key)) {\n-        return b;\n+        return NULL;\n     }\n \n     // check for linear probing\n \n-    return NULL;\n+    return b;\n }\n \n int hm_set(struct Hashmap *h, char *key, void *value) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "in_string",
+   "reachable_via": "in_string",
+   "fault_class": "boundary",
+   "semantic_change": "Membership testing skips the first character of the candidate string, so values that appear only at the front are never reported as present.",
+   "observable_effect": "A character that is the first element of the string returns false even though the rest of the string is searched normally.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -14,7 +14,7 @@\n \n // Is a character in the given string?\n int in_string(char c, char s[]) {\n-    for (char *d = s; *d; ++d) {\n+    for (char *d = s + 1; *d; ++d) {\n         if (*d == c)\n             return 1;\n     }\n"
+  },
+  {
+   "id": "m17",
+   "function": "is_valid_numeric_or_id_char",
+   "reachable_via": "is_valid_numeric_or_id_char",
+   "fault_class": "spec_misread",
+   "semantic_change": "Periods are no longer treated as valid token characters, so dotted names and decimal literals are split at the dot.",
+   "observable_effect": "A caller sees '.' rejected where it was previously accepted, and lexing of tokens like 1.2 changes shape.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -83,7 +83,7 @@\n }\n \n int is_valid_numeric_or_id_char(char c) {\n-    return isalnum(c) || (c == '_') || (c == '.');\n+    return isalnum(c) || (c == '_');\n }\n \n int lexer_getchar(Lexer* l) {\n"
+  },
+  {
+   "id": "m18",
+   "function": "lex",
+   "reachable_via": "lex",
+   "fault_class": "control_flow",
+   "semantic_change": "The wrapper no longer skips newline tokens, so callers receive the raw newline token stream instead of the preprocessed token stream.",
+   "observable_effect": "Input beginning with blank lines now yields TT_NEWLINE from lex instead of advancing to the first real token.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -126,12 +126,7 @@\n  * ;\n  */\n int lex(Lexer *l, Token *t) {\n-    // For now, all we need to do is skip newlines\n-    for (;;) {\n-        real_lex(l, t);\n-        if (t->type != TT_NEWLINE)\n-            break;\n-    }\n+    real_lex(l, t);\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m19",
+   "function": "lexer_ungetchar",
+   "reachable_via": "lexer_ungetchar",
+   "fault_class": "stale_state",
+   "semantic_change": "Pushing a character back no longer restores it to the input stream, so the next read advances to the following character instead of replaying the same one.",
+   "observable_effect": "A get/unget/get sequence returns two different characters where it used to return the same character twice.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -106,7 +106,6 @@\n     if (l->buffer[0] == '\\n') {\n         l->line--;\n     }\n-    ungetc(l->buffer[0], l->fp);\n     return 1;\n }\n \n"
+  },
+  {
+   "id": "m20",
+   "function": "lfind_index",
+   "reachable_via": "lfind_index",
+   "fault_class": "boundary",
+   "semantic_change": "An index exactly equal to the block size is no longer advanced into the next block, so boundary accesses stay in the wrong chunk.",
+   "observable_effect": "Reading or writing at the first position of a later block is misrouted to the previous block boundary instead of the intended block.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -49,7 +49,7 @@\n     }\n     // We see if the index is in range of the current block length. If not,\n     // repeat with the next block.\n-    while (*i >= (*lb)->size) {\n+    while (*i > (*lb)->size) {\n         if (lb) {\n             *lb = (*lb)->next;\n             *i -= (*lb)->size;\n"
+  },
+  {
+   "id": "m21",
+   "function": "lset_element",
+   "reachable_via": "lset_element",
+   "fault_class": "memory_bound",
+   "semantic_change": "Writing at exactly the current number of stored elements is now allowed, so the first unused slot is treated as a valid element position.",
+   "observable_effect": "A caller can write to an index equal to the current length and have that write succeed instead of being rejected.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -78,7 +78,7 @@\n     ListBlock* lb;\n     if ((ret = lfind_index(l, &lb, &i))) return ret;\n     // Now the index is in range and we are at the list block we wish to access.\n-    if (i >= lb->full) {\n+    if (i > lb->full) {\n         PRINT_ERROR(\"internal: list index %d out of bounds\", index);\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m22",
+   "function": "ladd_element",
+   "reachable_via": "ladd_element",
+   "fault_class": "invariant",
+   "semantic_change": "When a block fills, the next appended element overwrites the block's last existing element instead of occupying the new block.",
+   "observable_effect": "After a block boundary is crossed, the previous last item disappears and the newly appended value is not stored in the new block.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -119,7 +119,7 @@\n         l->tail = new_block(l);\n         lb->next = l->tail;\n         lb = lb->next;\n-        lb->array[lb->full++] = element;\n+        lb->array[lb->full - 1] = element;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m23",
+   "function": "literate",
+   "reachable_via": "literate",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fold starts from one instead of zero, so every reduction result is offset by one even when the callback contributes nothing.",
+   "observable_effect": "On an empty list, the function now returns 1 instead of 0, and non-empty results are all shifted upward by one.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -126,7 +126,7 @@\n \n int literate(List* l, int (*fn)(void*)) {\n     ListBlock* lb = l->head;\n-    int acc = 0;\n+    int acc = 1;\n     while (lb != NULL) {\n         for (int i = 0; i < lb->full; ++i) {\n             acc += fn(lb->array[i]);\n"
+  },
+  {
+   "id": "m24",
+   "function": "new_block",
+   "reachable_via": "new_block",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each block is allocated one element smaller than its advertised capacity, so the last write into a block runs out of backing storage.",
+   "observable_effect": "Filling a block to its declared size now overflows or corrupts the element storage one slot early.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -90,7 +90,7 @@\n static ListBlock* new_block(List* l) {\n     ListBlock* lb = malloc(sizeof(ListBlock));\n     if (lb == NULL) return NULL;\n-    lb->array = malloc(l->blocksize * sizeof(void *));\n+    lb->array = malloc((l->blocksize - 1) * sizeof(void *));\n     if (lb->array == NULL) {\n         free(lb);\n         return NULL;\n"
+  },
+  {
+   "id": "m25",
+   "function": "op_on_rax_with_rdi",
+   "reachable_via": "op_on_rax_with_rdi",
+   "fault_class": "ordering",
+   "semantic_change": "The generated instruction applies the operation with the operands reversed, so the destination register is no longer rax.",
+   "observable_effect": "The emitted assembly string changes from operating on rax with rdi to operating on rdi with rax.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -66,7 +66,7 @@\n \n     char *op_str = op_strs[op];\n \n-    sprintf(end, \"\t%s rax, rdi\\n\", op_str);\n+    sprintf(end, \"\t%s rdi, rax\\n\", op_str);\n \n     return end;\n }\n"
+  },
+  {
+   "id": "m26",
+   "function": "start_main",
+   "reachable_via": "start_main",
+   "fault_class": "spec_misread",
+   "semantic_change": "The preamble declares the output as data instead of executable text, so the emitted program header is wrong for code generation.",
+   "observable_effect": "A caller comparing the generated start sequence sees the section declaration change from text to data.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -34,7 +34,7 @@\n char *start_main() {\n     static char start[256] = \"\\\n global _start\\n\\\n-section .text\\n\\\n+section .data\\n\\\n \\n\\\n _start:\\n\";\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "end_main",
+   "reachable_via": "end_main",
+   "fault_class": "return_value",
+   "semantic_change": "The default exit status is emitted as one instead of zero, so a program that should terminate successfully now reports failure.",
+   "observable_effect": "The generated exit sequence returns status 1 rather than 0.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -44,7 +44,7 @@\n char *end_main() {\n     static char end[256] = \"\\\n \tmov rax, 60\\\n-\tmov rdi, 0\\\n+\tmov rdi, 1\\\n \tsyscall\";\n \n     return end;\n"
+  },
+  {
+   "id": "m28",
+   "function": "end_main_custom_return",
+   "reachable_via": "end_main_custom_return",
+   "fault_class": "arithmetic",
+   "semantic_change": "The requested return code is incremented before being emitted, so the generated program exits with a value one higher than the caller asked for.",
+   "observable_effect": "end_main_custom_return(7) now prints code that exits with 8 instead of 7.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -53,7 +53,7 @@\n char *end_main_custom_return(int val) {\n     char *end;\n     end = (char *)malloc(256 * sizeof(char));\n-    sprintf(end, \"\tmov rax, 60\\n\tmov rdi, %d\\n\tsyscall\\n\", val);\n+    sprintf(end, \"\tmov rax, 60\\n\tmov rdi, %d\\n\tsyscall\\n\", val + 1);\n \n     return end;\n }\n"
+  },
+  {
+   "id": "m29",
+   "function": "start_func",
+   "reachable_via": "start_func",
+   "fault_class": "state_update",
+   "semantic_change": "The prologue reserves less stack space than the saved-register sequence assumes, so the generated function frame no longer matches its spill layout.",
+   "observable_effect": "The emitted prologue text changes the stack reservation from 32 bytes to 24 bytes.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -73,7 +73,7 @@\n \n char *start_func() {\n     static char start[256] = \"\\\n-\tsub rsp, 32\\\n+\tsub rsp, 24\\\n \tmov [rsp], r12\\\n \tmov [rsp+8], r13\\\n \tmov [rsp+16], r14\\\n"
+  },
+  {
+   "id": "m30",
+   "function": "end_func",
+   "reachable_via": "end_func",
+   "fault_class": "state_update",
+   "semantic_change": "The epilogue releases less stack space than the function prologue reserved, so the generated restore sequence no longer balances the frame.",
+   "observable_effect": "The emitted function trailer changes the stack pop amount from 32 bytes to 24 bytes.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -88,7 +88,7 @@\n \tmov r13, [rsp+8]\\\n \tmov r14, [rsp+16]\\\n \tmov r15, [rsp+24]\\\n-\tadd rsp, 32\";\n+\tadd rsp, 24\";\n \n     return end;\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "init_int_literal",
+   "reachable_via": "init_int_literal",
+   "fault_class": "memory_bound",
+   "semantic_change": "Integer literals advance the stack slot counter by four bytes instead of eight, so successive literals are packed too tightly and overlap 64-bit storage slots.",
+   "observable_effect": "The second call emits a write at rsp+4 instead of rsp+8, changing the returned assembly and the stack layout it describes.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -94,7 +94,7 @@\n }\n \n char *init_int_literal(int val) {\n-    GEN_STATE.rsp_offset += 8;\n+    GEN_STATE.rsp_offset += 4;\n \n     char *init;\n     init = (char *)malloc(256 * sizeof(char));\n"
+  },
+  {
+   "id": "m33",
+   "function": "ttype_name",
+   "reachable_via": "ttype_name",
+   "fault_class": "return_value",
+   "semantic_change": "The name reported for newline tokens is wrong, so diagnostics and debugging output can no longer distinguish a newline from end-of-file.",
+   "observable_effect": "ttype_name(TT_NEWLINE) now returns the end-of-file label instead of the newline label.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -579,7 +579,7 @@\n     \"semicolon\",     // ;\n     \"no token\",      // Not a token\n     \"end of file\",   // End-of-file, lex until we hit the end of the file\n-    \"newline\",       // Newline, used in preprocessing\n+    \"end of file\",   // Newline, used in preprocessing\n     \"pound\",\n     \".\",\n     \",\",\n"
+  },
+  {
+   "id": "m34",
+   "function": "ttype_one_char",
+   "reachable_via": "ttype_one_char",
+   "fault_class": "condition",
+   "semantic_change": "A lone period is classified as a literal token instead of punctuation, so dot tokens are no longer recognized as periods.",
+   "observable_effect": "ttype_one_char('.') now reports TT_LITERAL instead of TT_PERIOD.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -338,7 +338,7 @@\n     case ';':\n         return TT_SEMI; // ;\n     case '.':\n-        return TT_PERIOD; // .\n+        return TT_LITERAL; // .\n     case ',':\n         return TT_COMMA; // ,\n     case '-':\n"
+  },
+  {
+   "id": "m35",
+   "function": "ttype_many_chars",
+   "reachable_via": "ttype_many_chars",
+   "fault_class": "spec_misread",
+   "semantic_change": "Any token that begins with a digit is now treated as a literal even if it contains trailing letters, so malformed alphanumerics are accepted as numbers.",
+   "observable_effect": "ttype_many_chars(\"12abc\") now returns TT_LITERAL instead of TT_IDENTIFIER.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -549,6 +549,10 @@\n         }\n     }\n \n+    if (isdigit(contents[0])) {\n+        return TT_LITERAL;\n+    }\n+\n     return TT_IDENTIFIER;\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "unlex",
+   "reachable_via": "unlex",
+   "fault_class": "state_update",
+   "semantic_change": "The putback buffer never advances after storing a token, so the pushed-back token is effectively forgotten and later putbacks overwrite the same slot.",
+   "observable_effect": "A token that was unlexed is not returned by the next lex call, because the buffer count still says there is nothing waiting.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -273,7 +273,6 @@\n         return -1; // Error return code\n     }\n     memcpy(&l->unlexed[l->unlexed_count], t, sizeof(Token));\n-    l->unlexed_count++;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "valid_operator_sequence",
+   "reachable_via": "valid_operator_sequence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function now accepts any string that merely starts with a valid operator, instead of requiring an exact operator match.",
+   "observable_effect": "A token like \">>x\" is accepted as a valid operator sequence and the lexer can keep consuming past the true operator boundary.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -76,7 +76,7 @@\n \n int valid_operator_sequence(char* op) {\n     for (char** top = operator_strings; *top; ++top) {\n-        if (STREQ(*top, op))\n+        if (strncmp(op, *top, strlen(*top)) == 0)\n             return 1;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m38",
+   "function": "starts_operator",
+   "reachable_via": "starts_operator",
+   "fault_class": "condition",
+   "semantic_change": "Exclamation marks are no longer considered operator starters, so logical-not and not-equal tokens stop entering the operator path.",
+   "observable_effect": "starts_operator('!') now returns false, and lexing of ! or != changes classification.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -67,7 +67,7 @@\n int starts_operator(char c) {\n     switch (c) {\n     case '-': case '+': case '*': case '/': case '=': case ':': case '%':\n-    case '&': case '|': case '<': case '>': case '!': case '~': case '^':\n+    case '&': case '|': case '<': case '>': case '~': case '^':\n         return 1;\n     default:\n         return 0;\n"
+  },
+  {
+   "id": "m39",
+   "function": "code_gen_init",
+   "reachable_via": "code_gen_init",
+   "fault_class": "stale_state",
+   "semantic_change": "Reinitialisation clears the register bookkeeping but leaves the stack literal offset untouched, so a fresh code-generation session resumes from stale state.",
+   "observable_effect": "After calling code_gen_init, the next init_int_literal call does not restart at rsp+8 if the offset had previously advanced.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -17,7 +17,6 @@\n \n void code_gen_init() {\n     GEN_STATE.registers_in_use = 0;\n-    GEN_STATE.rsp_offset = 0;\n }\n \n enum Op ttype_to_op(TokenType t) {\n"
+  },
+  {
+   "id": "m40",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "error_path",
+   "semantic_change": "The closing-brace check no longer gates code generation, so malformed main functions are still translated instead of being rejected.",
+   "observable_effect": "An input with a missing final brace now still produces emitted main-function assembly rather than stopping with the closing-brace error.",
+   "diff": "--- a/src/parser/parse.c\n+++ b/src/parser/parse.c\n@@ -64,23 +64,22 @@\n                 isdigit(tokens[6].contents[0]) && tokens[7].type == TT_SEMI) {\n \n                 // Correct matched closed brace\n-                if (tokens[8].type == TT_CBRACE) {\n-                    printf(\"\\n\");\n-\n-                    // Generate preamble main code\n-                    char *code_start = start_main();\n-\n-                    printf(code_start);\n-\n-                    // Add custom return code\n-                    char *code_end =\n-                        end_main_custom_return(atoi(tokens[6].contents));\n-\n-                    printf(code_end);\n-\n-                } else {\n+                if (tokens[8].type != TT_CBRACE) {\n                     PRINT_ERROR(\"Wrong closing brace.\\n\");\n                 }\n+\n+                printf(\"\\n\");\n+\n+                // Generate preamble main code\n+                char *code_start = start_main();\n+\n+                printf(code_start);\n+\n+                // Add custom return code\n+                char *code_end =\n+                    end_main_custom_return(atoi(tokens[6].contents));\n+\n+                printf(code_end);\n             } else {\n                 PRINT_ERROR(\"Return value is wrong.\\n\");\n             }\n"
+  },
+  {
+   "id": "m41",
+   "function": "code_gen_init",
+   "reachable_via": "init_int_literal",
+   "fault_class": "stale_state",
+   "semantic_change": "Reinitialisation now leaves one stack slot already reserved, so the first literal emitted after a reset is placed one slot farther from the stack pointer than expected.",
+   "observable_effect": "After a reset, the first integer literal is emitted at offset 16 instead of 8, and every later literal is shifted as well.",
+   "diff": "--- a/src/codegen/RISCV/codegen.c\n+++ b/src/codegen/RISCV/codegen.c\n@@ -13,7 +13,7 @@\n \n void r_code_gen_init() {\n     RGEN_STATE.registers_in_use = 0;\n-    RGEN_STATE.sp_offset = 0;\n+    RGEN_STATE.sp_offset = 8;\n }\n \n char *r_start_main() {\n"
+  },
+  {
+   "id": "m42",
+   "function": "start_main",
+   "reachable_via": "start_main",
+   "fault_class": "spec_misread",
+   "semantic_change": "The emitted program header now names a normal symbol as the entry label instead of the process entry point, so downstream code generation targets the wrong symbol.",
+   "observable_effect": "The returned assembly no longer defines `_start:` and instead defines `main:`, so a consumer looking for the entry label gets the wrong preamble.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -36,7 +36,7 @@\n global _start\\n\\\n section .text\\n\\\n \\n\\\n-_start:\\n\";\n+main:\\n\";\n \n     return start;\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "end_main",
+   "reachable_via": "end_main",
+   "fault_class": "spec_misread",
+   "semantic_change": "The default process epilogue now uses the system-call number for a write-like operation instead of the exit operation, so the generated program no longer terminates correctly.",
+   "observable_effect": "The returned assembly string changes the syscall number from 60 to 1, producing a different end-of-program sequence.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -43,7 +43,7 @@\n \n char *end_main() {\n     static char end[256] = \"\\\n-\tmov rax, 60\\\n+\tmov rax, 1\\\n \tmov rdi, 0\\\n \tsyscall\";\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "end_main_custom_return",
+   "reachable_via": "end_main_custom_return",
+   "fault_class": "type_width",
+   "semantic_change": "The requested exit status is now formatted as an unsigned quantity, so negative return values are rendered as large positive numbers in the generated code.",
+   "observable_effect": "Calling the function with a negative value yields assembly text containing a wrapped unsigned decimal instead of the signed number the caller supplied.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -53,7 +53,7 @@\n char *end_main_custom_return(int val) {\n     char *end;\n     end = (char *)malloc(256 * sizeof(char));\n-    sprintf(end, \"\tmov rax, 60\\n\tmov rdi, %d\\n\tsyscall\\n\", val);\n+    sprintf(end, \"\tmov rax, 60\\n\tmov rdi, %u\\n\tsyscall\\n\", val);\n \n     return end;\n }\n"
+  },
+  {
+   "id": "m45",
+   "function": "equal_key",
+   "reachable_via": "equal_key",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equality is now decided only by length, so two different strings of the same size are treated as equal and two equal strings of different lengths are not.",
+   "observable_effect": "Comparing same-length but different keys returns true, while longer and shorter strings with the same content no longer compare equal.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -19,7 +19,7 @@\n     return h;\n }\n \n-unsigned equal_key(char *a, char *b) { return strcmp(a, b) == 0; }\n+unsigned equal_key(char *a, char *b) { return strlen(a) == strlen(b); }\n \n struct Hashmap *create_hashmap(int capacity) {\n     struct Hashmap *h = malloc(sizeof(struct Hashmap));\n"
+  },
+  {
+   "id": "m46",
+   "function": "fnva1",
+   "reachable_via": "fnva1",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash accumulator combines each byte by addition instead of the intended mixing step, so every key produces a different hash stream from the original algorithm.",
+   "observable_effect": "The same input string now hashes to a different value, including the empty-string case remaining at the initial basis rather than following the original byte mixing.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -11,7 +11,7 @@\n     long int prime = 2166136261;\n \n     while (*value != '\\0') {\n-        h ^= *value;\n+        h += *value;\n         h *= prime;\n         ++value;\n     }\n"
+  },
+  {
+   "id": "m47",
+   "function": "hm_get",
+   "reachable_via": "hm_get",
+   "fault_class": "condition",
+   "semantic_change": "Any occupied bucket is now treated as a successful lookup regardless of whether the stored key matches the requested key.",
+   "observable_effect": "When two different keys land in the same bucket, looking up the second key returns the first entry instead of reporting a miss.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -59,13 +59,7 @@\n         return NULL;\n     }\n \n-    if (h->equals(b->key, key)) {\n-        return b;\n-    }\n-\n-    // check for linear probing\n-\n-    return NULL;\n+    return b;\n }\n \n int hm_set(struct Hashmap *h, char *key, void *value) {\n"
+  },
+  {
+   "id": "m48",
+   "function": "hm_set",
+   "reachable_via": "hm_set",
+   "fault_class": "state_update",
+   "semantic_change": "An occupied bucket is now updated in place even when the incoming key is different, so colliding inserts overwrite the resident entry instead of being rejected.",
+   "observable_effect": "Inserting a second key that hashes to the same bucket silently replaces the first key/value pair rather than failing.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -87,8 +87,9 @@\n \n         return 0;\n     } else {\n-        // Handle linear probing\n-        return -1;\n+        b->key = key;\n+        b->value = value;\n+        return 0;\n     }\n }\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "in_string",
+   "reachable_via": "in_string",
+   "fault_class": "boundary",
+   "semantic_change": "Membership testing now stops before the final character of the candidate string, so values that appear only at the end are never reported as present.",
+   "observable_effect": "A character that is present only in the last position of the string is reported as absent.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -14,7 +14,7 @@\n \n // Is a character in the given string?\n int in_string(char c, char s[]) {\n-    for (char *d = s; *d; ++d) {\n+    for (char *d = s; *d && d[1]; ++d) {\n         if (*d == c)\n             return 1;\n     }\n"
+  },
+  {
+   "id": "m50",
+   "function": "init_int_literal",
+   "reachable_via": "init_int_literal",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each integer literal now reserves two stack slots instead of one, so the generated stores march twice as far down the stack as intended.",
+   "observable_effect": "Successive calls emit offsets of 16, 32, 48, and so on rather than 8-byte steps.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -94,7 +94,7 @@\n }\n \n char *init_int_literal(int val) {\n-    GEN_STATE.rsp_offset += 8;\n+    GEN_STATE.rsp_offset += 16;\n \n     char *init;\n     init = (char *)malloc(256 * sizeof(char));\n"
+  },
+  {
+   "id": "m51",
+   "function": "is_valid_numeric_or_id_char",
+   "reachable_via": "lex",
+   "fault_class": "spec_misread",
+   "semantic_change": "Underscores are no longer accepted as part of identifiers or numeric tokens, so dotted and underscore-separated names are split apart differently.",
+   "observable_effect": "A token like `cat_` or `foo_bar` is broken at the underscore instead of being lexed as a single token.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -83,7 +83,7 @@\n }\n \n int is_valid_numeric_or_id_char(char c) {\n-    return isalnum(c) || (c == '_') || (c == '.');\n+    return isalnum(c) || (c == '.');\n }\n \n int lexer_getchar(Lexer* l) {\n"
+  },
+  {
+   "id": "m52",
+   "function": "lfind_index",
+   "reachable_via": "lget_element",
+   "fault_class": "boundary",
+   "semantic_change": "When an index moves into a later block, the first slot of that later block is now skipped, so every block after the first is addressed from position 1 rather than 0.",
+   "observable_effect": "Values stored at block boundaries are read and written one position too late, so multi-block lists return the wrong elements after the first block.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -53,6 +53,8 @@\n         if (lb) {\n             *lb = (*lb)->next;\n             *i -= (*lb)->size;\n+            if (*i == 0)\n+                *i = 1;\n         } else {\n             PRINT_ERROR(\"internal: list index %d out of bounds\", *i);\n             return -1;\n"
+  },
+  {
+   "id": "m53",
+   "function": "lget_element",
+   "reachable_via": "lget_element",
+   "fault_class": "memory_bound",
+   "semantic_change": "Reads are now taken from the slot after the one that was located, so each successful lookup returns the next element rather than the requested one.",
+   "observable_effect": "Fetching index 0 yields the value that was stored at index 1, and the last valid index reads one slot past the stored data.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -70,7 +70,7 @@\n         PRINT_ERROR(\"internal: list index %d out of bounds\", index);\n         return NULL;\n     }\n-    return lb->array[i];\n+    return lb->array[i + 1];\n }\n \n int lset_element(List* l, int index, void* value) {\n"
+  },
+  {
+   "id": "m54",
+   "function": "lset_element",
+   "reachable_via": "lset_element",
+   "fault_class": "memory_bound",
+   "semantic_change": "Writes are stored one position after the requested slot, so updates land in the wrong element and the final valid slot writes off the end.",
+   "observable_effect": "Setting index 0 changes the next element instead of the first, and writing the last valid index can run past the allocated storage.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -82,7 +82,7 @@\n         PRINT_ERROR(\"internal: list index %d out of bounds\", index);\n         return -1;\n     }\n-    lb->array[i] = value;\n+    lb->array[i + 1] = value;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "ladd_element",
+   "reachable_via": "ladd_element",
+   "fault_class": "memory_bound",
+   "semantic_change": "Appending now treats element slots as one-based, leaving slot 0 unused and pushing every stored item one place later than intended.",
+   "observable_effect": "The first inserted element is not retrievable at index 0, and every full block wastes its first slot while the last slot becomes overflow-prone.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -113,13 +113,13 @@\n     // The last block is always where the free slots are.\n     ListBlock* lb = l->tail;\n     if (lb->full < lb->size) {\n-        lb->array[lb->full++] = element;\n+        lb->array[++lb->full] = element;\n     } else {\n         // Make a new block and put the element in there.\n         l->tail = new_block(l);\n         lb->next = l->tail;\n         lb = lb->next;\n-        lb->array[lb->full++] = element;\n+        lb->array[++lb->full] = element;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m56",
+   "function": "literate",
+   "reachable_via": "literate",
+   "fault_class": "edge_case",
+   "semantic_change": "The fold now stops before the last block, so the final chunk of a list is never included in the reduction.",
+   "observable_effect": "A single-block list now reduces to zero because no elements are visited, and any multi-block list silently drops its last block from the total.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -127,7 +127,7 @@\n int literate(List* l, int (*fn)(void*)) {\n     ListBlock* lb = l->head;\n     int acc = 0;\n-    while (lb != NULL) {\n+    while (lb != NULL && lb->next != NULL) {\n         for (int i = 0; i < lb->full; ++i) {\n             acc += fn(lb->array[i]);\n         }\n"
+  },
+  {
+   "id": "m57",
+   "function": "lex",
+   "reachable_via": "lex",
+   "fault_class": "control_flow",
+   "semantic_change": "Only blank lines at the very start of the file are suppressed; newline tokens that occur later are passed through instead of being skipped.",
+   "observable_effect": "A source file with a blank line after the first line now yields a newline token instead of being transparently skipped.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -129,7 +129,7 @@\n     // For now, all we need to do is skip newlines\n     for (;;) {\n         real_lex(l, t);\n-        if (t->type != TT_NEWLINE)\n+        if (t->type != TT_NEWLINE || l->line != 1)\n             break;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m59",
+   "function": "lexer_ungetchar",
+   "reachable_via": "lexer_ungetchar",
+   "fault_class": "stale_state",
+   "semantic_change": "Pushing a character back now restores the stream but leaves the cursor one column too far forward, so the saved position is not fully rewound.",
+   "observable_effect": "After a get/unget pair, the next read returns the same character but the tracked column number is still advanced by one.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -102,7 +102,7 @@\n int lexer_ungetchar(Lexer *l) {\n     assert(l->position >= 0);\n     l->position--;\n-    l->column = l->last_column;\n+    l->column = l->last_column + 1;\n     if (l->buffer[0] == '\\n') {\n         l->line--;\n     }\n"
+  },
+  {
+   "id": "m60",
+   "function": "skip_to_token",
+   "reachable_via": "lex",
+   "fault_class": "error_path",
+   "semantic_change": "Single-line comments are no longer terminated by a newline, so once a line comment begins the scanner keeps discarding input until end of file.",
+   "observable_effect": "Source code after `//` disappears from the token stream instead of resuming at the next line.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -299,8 +299,7 @@\n         } else if (cur == '*' && prev == '/' && in_block == 0) {\n             in_block = 2; // Block comment\n             pass = 2;\n-        } else if ((in_block == 1 && cur == '\\n') ||\n-                   (in_block == 2 && cur == '/' && prev == '*' && pass <= 0)) {\n+        } else if (in_block == 2 && cur == '/' && prev == '*' && pass <= 0) {\n             in_block = 0; // Out of comment\n         } else if (prev == '/' && !(cur == '*' || cur == '/') &&\n                    in_block == 0) {\n"
+  },
+  {
+   "id": "m61",
+   "function": "real_lex",
+   "reachable_via": "real_lex",
+   "fault_class": "return_value",
+   "semantic_change": "End-of-file is now reported as the generic no-token sentinel instead of as a real EOF token, so callers can no longer tell that the stream is finished.",
+   "observable_effect": "At the end of input, the token type becomes no-token rather than end-of-file, which changes both direct callers and the higher-level lexer wrapper.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -160,7 +160,7 @@\n     if (init == EOF) {\n         strcpy(t->contents, eof);\n         t->length = strlen(eof);\n-        t->type = TT_EOF;\n+        t->type = TT_NO_TOKEN;\n         t->line = l->line;\n         t->column = l->column;\n         return 0;\n"
+  },
+  {
+   "id": "m62",
+   "function": "ttype_many_chars",
+   "reachable_via": "ttype_many_chars",
+   "fault_class": "spec_misread",
+   "semantic_change": "Any token containing an `f` character is now treated as a literal, even when the `f` is part of an identifier or keyword rather than a floating-point suffix.",
+   "observable_effect": "Words such as `for` or `foo` are classified as literals instead of identifiers because they contain the letter `f`.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -519,7 +519,7 @@\n \n         // Count 'f'\n         if (c == 'f') {\n-            count_fs++;\n+            return TT_LITERAL;\n         }\n \n         // Count 'u'\n"
+  },
+  {
+   "id": "m63",
+   "function": "ttype_name",
+   "reachable_via": "ttype_name",
+   "fault_class": "return_value",
+   "semantic_change": "The end-of-file token now reports the same name as the no-token sentinel, so diagnostics can no longer distinguish between them.",
+   "observable_effect": "Formatting a TT_EOF value yields `no token` instead of `end of file`.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -578,7 +578,7 @@\n     \"close bracket\", // ]\n     \"semicolon\",     // ;\n     \"no token\",      // Not a token\n-    \"end of file\",   // End-of-file, lex until we hit the end of the file\n+    \"no token\",     // End-of-file, lex until we hit the end of the file\n     \"newline\",       // Newline, used in preprocessing\n     \"pound\",\n     \".\",\n"
+  },
+  {
+   "id": "m64",
+   "function": "ttype_one_char",
+   "reachable_via": "ttype_one_char",
+   "fault_class": "condition",
+   "semantic_change": "The comparison operators are swapped, so a greater-than character is classified as less-than and vice versa.",
+   "observable_effect": "Single-character `>` and `<` tokens now produce the opposite token kinds from what callers expect.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -360,9 +360,9 @@\n     case '|':\n         return TT_BOR; // |\n     case '>':\n-        return TT_GREATER; // >\n+        return TT_LESS; // >\n     case '<':\n-        return TT_LESS; // <\n+        return TT_GREATER; // <\n     case '!':\n         return TT_LNOT; // !\n     case '~':\n"
+  },
+  {
+   "id": "m66",
+   "function": "valid_operator_sequence",
+   "reachable_via": "valid_operator_sequence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only operators of length one or two are accepted, so every three-character compound operator is rejected even though it is listed as valid.",
+   "observable_effect": "Sequences such as `&&=`, `<<=`, and `>>=` are no longer recognized as valid operators.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -76,6 +76,8 @@\n \n int valid_operator_sequence(char* op) {\n     for (char** top = operator_strings; *top; ++top) {\n+        if (strlen(*top) > 2)\n+            continue;\n         if (STREQ(*top, op))\n             return 1;\n     }\n"
+  },
+  {
+   "id": "m67",
+   "function": "starts_operator",
+   "reachable_via": "starts_operator",
+   "fault_class": "condition",
+   "semantic_change": "The caret character is no longer treated as an operator starter, so XOR-related tokens stop entering the operator lexing path.",
+   "observable_effect": "A `^` or `^=` token is no longer recognized as an operator at all.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -67,7 +67,7 @@\n int starts_operator(char c) {\n     switch (c) {\n     case '-': case '+': case '*': case '/': case '=': case ':': case '%':\n-    case '&': case '|': case '<': case '>': case '!': case '~': case '^':\n+    case '&': case '|': case '<': case '>': case '!': case '~':\n         return 1;\n     default:\n         return 0;\n"
+  },
+  {
+   "id": "m68",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "condition",
+   "semantic_change": "Only zero-valued return statements are now accepted as the simple main-body form, so any other numeric return is rejected as malformed.",
+   "observable_effect": "A valid `return 1;` main function no longer reaches code generation, while `return 0;` still does.",
+   "diff": "--- a/src/parser/parse.c\n+++ b/src/parser/parse.c\n@@ -61,7 +61,8 @@\n \n             // Return value\n             if (tokens[5].type == TT_RETURN && tokens[6].type == TT_LITERAL &&\n-                isdigit(tokens[6].contents[0]) && tokens[7].type == TT_SEMI) {\n+                isdigit(tokens[6].contents[0]) && tokens[6].contents[0] == '0' &&\n+                tokens[7].type == TT_SEMI) {\n \n                 // Correct matched closed brace\n                 if (tokens[8].type == TT_CBRACE) {\n"
+  },
+  {
+   "id": "m69",
+   "function": "double_cap",
+   "reachable_via": "hm_set",
+   "fault_class": "edge_case",
+   "semantic_change": "The resize loop now stops one bucket early, so any entry that happened to live in the last bucket of the old table is discarded during growth.",
+   "observable_effect": "After a resize, a key that was stored in the final occupied bucket can no longer be found.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -96,7 +96,7 @@\n     struct BucketNode **new_buckets =\n         calloc(h->cap * 2, sizeof(struct BucketNode *));\n \n-    for (int i = 0; i < h->cap; i++) {\n+    for (int i = 0; i < h->cap - 1; i++) {\n \n         if (h->buckets[i] != NULL) {\n             struct BucketNode *b = h->buckets[i];\n"
+  },
+  {
+   "id": "m70",
+   "function": "new_block",
+   "reachable_via": "ladd_element",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each block now claims to hold one more element than was actually allocated, so the list accepts a slot that does not exist in memory.",
+   "observable_effect": "When a block is filled to its advertised capacity, the final append writes past the end of the allocated array instead of fitting safely.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -96,7 +96,7 @@\n         return NULL;\n     }\n     lb->full = 0;\n-    lb->size = l->blocksize;\n+    lb->size = l->blocksize + 1;\n     lb->next = NULL;\n     return lb;\n }\n"
+  },
+  {
+   "id": "m71",
+   "function": "equal_key",
+   "reachable_via": "equal_key",
+   "fault_class": "spec_misread",
+   "semantic_change": "String equality is mistaken for pointer equality, so two distinct buffers with the same contents are no longer considered equal.",
+   "observable_effect": "Lookup and duplicate-key handling fail whenever the caller passes equivalent strings from different allocations.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -19,7 +19,7 @@\n     return h;\n }\n \n-unsigned equal_key(char *a, char *b) { return strcmp(a, b) == 0; }\n+unsigned equal_key(char *a, char *b) { return a == b; }\n \n struct Hashmap *create_hashmap(int capacity) {\n     struct Hashmap *h = malloc(sizeof(struct Hashmap));\n"
+  },
+  {
+   "id": "m72",
+   "function": "fnva1",
+   "reachable_via": "fnva1",
+   "fault_class": "edge_case",
+   "semantic_change": "The hash loop stops one character too early, so the final byte of every string is ignored when computing the hash.",
+   "observable_effect": "Strings that differ only in their last character collide, and one-character strings hash like the empty string.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -10,7 +10,7 @@\n     unsigned long h = 16777619;\n     long int prime = 2166136261;\n \n-    while (*value != '\\0') {\n+    while (value[1] != '\\0') {\n         h ^= *value;\n         h *= prime;\n         ++value;\n"
+  },
+  {
+   "id": "m73",
+   "function": "in_string",
+   "reachable_via": "in_string",
+   "fault_class": "boundary",
+   "semantic_change": "Membership is checked only on every other character, so characters at odd positions are skipped entirely.",
+   "observable_effect": "A character present in the string may be reported absent unless it happens to sit at one of the checked positions.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -14,7 +14,7 @@\n \n // Is a character in the given string?\n int in_string(char c, char s[]) {\n-    for (char *d = s; *d; ++d) {\n+    for (char *d = s; *d; d += 2) {\n         if (*d == c)\n             return 1;\n     }\n"
+  },
+  {
+   "id": "m74",
+   "function": "is_valid_numeric_or_id_char",
+   "reachable_via": "is_valid_numeric_or_id_char",
+   "fault_class": "spec_misread",
+   "semantic_change": "Hyphens are mistakenly accepted as part of identifiers and numeric tokens.",
+   "observable_effect": "Inputs such as hyphenated names are kept as one token instead of being split around the minus sign.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -83,7 +83,7 @@\n }\n \n int is_valid_numeric_or_id_char(char c) {\n-    return isalnum(c) || (c == '_') || (c == '.');\n+    return isalnum(c) || (c == '_') || (c == '.') || (c == '-');\n }\n \n int lexer_getchar(Lexer* l) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "ttype_one_char",
+   "reachable_via": "ttype_one_char",
+   "fault_class": "condition",
+   "semantic_change": "The pound character is treated as an identifier instead of as its own token.",
+   "observable_effect": "A lone '#' token is no longer recognized as punctuation and is classified as an identifier.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -370,7 +370,7 @@\n     case '^':\n         return TT_XOR; // ^\n     case '#':\n-        return TT_POUND;\n+        return TT_IDENTIFIER;\n     case '?':\n         return TT_QMARK;\n     default:\n"
+  },
+  {
+   "id": "m78",
+   "function": "starts_operator",
+   "reachable_via": "starts_operator",
+   "fault_class": "condition",
+   "semantic_change": "The caret character is no longer treated as the start of an operator.",
+   "observable_effect": "Tokens beginning with '^' stop entering the operator lexing path and are classified differently.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -67,7 +67,7 @@\n int starts_operator(char c) {\n     switch (c) {\n     case '-': case '+': case '*': case '/': case '=': case ':': case '%':\n-    case '&': case '|': case '<': case '>': case '!': case '~': case '^':\n+    case '&': case '|': case '<': case '>': case '!': case '~':\n         return 1;\n     default:\n         return 0;\n"
+  },
+  {
+   "id": "m80",
+   "function": "create_hashmap",
+   "reachable_via": "create_hashmap",
+   "fault_class": "alloc_size",
+   "semantic_change": "The map is constructed with one extra bucket and records that larger capacity as its normal size.",
+   "observable_effect": "Hash placement and resize timing shift because every modulo and capacity check uses the inflated bucket count.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -24,10 +24,10 @@\n struct Hashmap *create_hashmap(int capacity) {\n     struct Hashmap *h = malloc(sizeof(struct Hashmap));\n \n-    h->buckets = calloc(capacity, sizeof(struct BucketNode *));\n+    h->buckets = calloc(capacity + 1, sizeof(struct BucketNode *));\n \n     h->size = 0;\n-    h->cap = capacity;\n+    h->cap = capacity + 1;\n \n     h->hash = fnva1;\n     h->equals = equal_key;\n"
+  },
+  {
+   "id": "m81",
+   "function": "hm_get",
+   "reachable_via": "hm_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful key match returns the next bucket node instead of the matching one.",
+   "observable_effect": "Exact hits are reported as missing whenever the matching entry is the last node in its chain.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -60,7 +60,7 @@\n     }\n \n     if (h->equals(b->key, key)) {\n-        return b;\n+        return b->next;\n     }\n \n     // check for linear probing\n"
+  },
+  {
+   "id": "m82",
+   "function": "hm_set",
+   "reachable_via": "hm_set",
+   "fault_class": "state_update",
+   "semantic_change": "Inserted entries store the key pointer in the value field instead of the caller's value pointer.",
+   "observable_effect": "A later lookup returns the key text where the stored value should be, so value comparisons fail.",
+   "diff": "--- a/src/util/hashmap.c\n+++ b/src/util/hashmap.c\n@@ -82,7 +82,7 @@\n \n         h->buckets[a] = malloc(sizeof(struct BucketNode *));\n         h->buckets[a]->key = key;\n-        h->buckets[a]->value = value;\n+        h->buckets[a]->value = key;\n         h->buckets[a]->next = NULL;\n \n         return 0;\n"
+  },
+  {
+   "id": "m83",
+   "function": "init_int_literal",
+   "reachable_via": "init_int_literal",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each integer literal reserves two stack slots instead of one.",
+   "observable_effect": "Successive literal stores are emitted at offsets 16, 32, 48, and so on rather than 8-byte steps.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -94,7 +94,7 @@\n }\n \n char *init_int_literal(int val) {\n-    GEN_STATE.rsp_offset += 8;\n+    GEN_STATE.rsp_offset += 16;\n \n     char *init;\n     init = (char *)malloc(256 * sizeof(char));\n"
+  },
+  {
+   "id": "m84",
+   "function": "end_main",
+   "reachable_via": "end_main",
+   "fault_class": "return_value",
+   "semantic_change": "The default exit path uses the syscall number as the process status instead of zero.",
+   "observable_effect": "Generated programs terminate with status 60 rather than a clean zero exit.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -44,7 +44,7 @@\n char *end_main() {\n     static char end[256] = \"\\\n \tmov rax, 60\\\n-\tmov rdi, 0\\\n+\tmov rdi, rax\\\n \tsyscall\";\n \n     return end;\n"
+  },
+  {
+   "id": "m85",
+   "function": "end_main_custom_return",
+   "reachable_via": "end_main_custom_return",
+   "fault_class": "arithmetic",
+   "semantic_change": "The requested exit status is negated before being emitted.",
+   "observable_effect": "A caller asking for return code 5 gets code -5 instead, and zero remains unchanged.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -53,7 +53,7 @@\n char *end_main_custom_return(int val) {\n     char *end;\n     end = (char *)malloc(256 * sizeof(char));\n-    sprintf(end, \"\tmov rax, 60\\n\tmov rdi, %d\\n\tsyscall\\n\", val);\n+    sprintf(end, \"\tmov rax, 60\\n\tmov rdi, %d\\n\tsyscall\\n\", -val);\n \n     return end;\n }\n"
+  },
+  {
+   "id": "m86",
+   "function": "start_func/end_func",
+   "reachable_via": "start_func / end_func",
+   "fault_class": "state_update",
+   "semantic_change": "Function prologues and epilogues now reserve and release 40 bytes instead of 32.",
+   "observable_effect": "The emitted frame layout changes for every generated function, shifting the stack adjustment by eight bytes.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -73,7 +73,7 @@\n \n char *start_func() {\n     static char start[256] = \"\\\n-\tsub rsp, 32\\\n+\tsub rsp, 40\\\n \tmov [rsp], r12\\\n \tmov [rsp+8], r13\\\n \tmov [rsp+16], r14\\\n@@ -88,7 +88,7 @@\n \tmov r13, [rsp+8]\\\n \tmov r14, [rsp+16]\\\n \tmov r15, [rsp+24]\\\n-\tadd rsp, 32\";\n+\tadd rsp, 40\";\n \n     return end;\n }\n"
+  },
+  {
+   "id": "m87",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "condition",
+   "semantic_change": "The entry function check accepts any identifier that begins with the required name instead of requiring an exact match.",
+   "observable_effect": "A function named `main2` is parsed as though it were the program entry point.",
+   "diff": "--- a/src/parser/parse.c\n+++ b/src/parser/parse.c\n@@ -53,7 +53,7 @@\n \n     // Main function\n     if (tokens[0].type == TT_INT && tokens[1].type == TT_IDENTIFIER &&\n-        (strcmp(tokens[1].contents, \"main\") == 0)) {\n+        (strncmp(tokens[1].contents, \"main\", 4) == 0)) {\n \n         // Correct empty function body\n         if (tokens[2].type == TT_OPAREN && tokens[3].type == TT_CPAREN &&\n"
+  },
+  {
+   "id": "m88",
+   "function": "lget_element",
+   "reachable_via": "lget_element",
+   "fault_class": "boundary",
+   "semantic_change": "Index zero is rejected even when it is the first valid element.",
+   "observable_effect": "Reading the first element of a list now reports an out-of-bounds error.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -66,7 +66,7 @@\n     ListBlock* lb;\n     lfind_index(l, &lb, &i);\n     // Now the index is in range and we are at the list block we wish to access.\n-    if (i >= lb->full) {\n+    if (i == 0 || i >= lb->full) {\n         PRINT_ERROR(\"internal: list index %d out of bounds\", index);\n         return NULL;\n     }\n"
+  },
+  {
+   "id": "m89",
+   "function": "lset_element",
+   "reachable_via": "lset_element",
+   "fault_class": "memory_bound",
+   "semantic_change": "The list is treated as 1-based, so index zero is rejected and every other write lands one slot earlier than requested.",
+   "observable_effect": "Setting element 1 overwrites element 0, and setting element 0 is no longer allowed.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -78,11 +78,11 @@\n     ListBlock* lb;\n     if ((ret = lfind_index(l, &lb, &i))) return ret;\n     // Now the index is in range and we are at the list block we wish to access.\n-    if (i >= lb->full) {\n+    if (i <= 0 || i >= lb->full) {\n         PRINT_ERROR(\"internal: list index %d out of bounds\", index);\n         return -1;\n     }\n-    lb->array[i] = value;\n+    lb->array[i - 1] = value;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "ladd_element",
+   "reachable_via": "ladd_element",
+   "fault_class": "memory_bound",
+   "semantic_change": "Appending now treats slot 0 as unused and increments the occupancy count before writing the element.",
+   "observable_effect": "The first element in each block is skipped, and the last append into a full block writes one slot past the end.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -113,13 +113,13 @@\n     // The last block is always where the free slots are.\n     ListBlock* lb = l->tail;\n     if (lb->full < lb->size) {\n-        lb->array[lb->full++] = element;\n+        lb->array[++lb->full] = element;\n     } else {\n         // Make a new block and put the element in there.\n         l->tail = new_block(l);\n         lb->next = l->tail;\n         lb = lb->next;\n-        lb->array[lb->full++] = element;\n+        lb->array[++lb->full] = element;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m91",
+   "function": "literate",
+   "reachable_via": "literate",
+   "fault_class": "ordering",
+   "semantic_change": "The reduction replaces the accumulator with each callback result instead of combining it into the running total.",
+   "observable_effect": "Only the final element's callback result contributes to the returned value.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -129,7 +129,7 @@\n     int acc = 0;\n     while (lb != NULL) {\n         for (int i = 0; i < lb->full; ++i) {\n-            acc += fn(lb->array[i]);\n+            acc = fn(lb->array[i]);\n         }\n         lb = lb->next;\n     }\n"
+  },
+  {
+   "id": "m92",
+   "function": "new_block",
+   "reachable_via": "new_block",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created block is treated as if it already contains one element.",
+   "observable_effect": "The first append into a new block skips the first slot and later reads see an uninitialized element as occupied.",
+   "diff": "--- a/src/util/list.c\n+++ b/src/util/list.c\n@@ -95,7 +95,7 @@\n         free(lb);\n         return NULL;\n     }\n-    lb->full = 0;\n+    lb->full = 1;\n     lb->size = l->blocksize;\n     lb->next = NULL;\n     return lb;\n"
+  },
+  {
+   "id": "m93",
+   "function": "unlex",
+   "reachable_via": "unlex",
+   "fault_class": "state_update",
+   "semantic_change": "Putback tokens are stored one slot too far forward, leaving a hole at the current top of the buffer.",
+   "observable_effect": "The next token returned from the putback buffer is not the one most recently unlexed.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -272,7 +272,7 @@\n                     TOKEN_PUTBACKS);\n         return -1; // Error return code\n     }\n-    memcpy(&l->unlexed[l->unlexed_count], t, sizeof(Token));\n+    memcpy(&l->unlexed[l->unlexed_count + 1], t, sizeof(Token));\n     l->unlexed_count++;\n     return 0;\n }\n"
+  },
+  {
+   "id": "m94",
+   "function": "lexer_getchar",
+   "reachable_via": "lexer_getchar",
+   "fault_class": "state_update",
+   "semantic_change": "Reading a newline leaves the column counter at 1 instead of rewinding it to the start of the line.",
+   "observable_effect": "Positions reported after newline reads are off by one column, and ungetting that newline restores the wrong location.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -92,7 +92,7 @@\n     l->buffer[0] = getc(l->fp);\n     if (l->buffer[0] == '\\n') {\n         l->line++;\n-        l->column = 0;\n+        l->column = 1;\n     } else {\n         l->column++;\n     }\n"
+  },
+  {
+   "id": "m95",
+   "function": "lexer_ungetchar",
+   "reachable_via": "lexer_ungetchar",
+   "fault_class": "stale_state",
+   "semantic_change": "Pushing back a normal character now rewinds the line counter instead of leaving it alone.",
+   "observable_effect": "Any non-newline unget makes the lexer report an earlier line number than it should.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -103,7 +103,7 @@\n     assert(l->position >= 0);\n     l->position--;\n     l->column = l->last_column;\n-    if (l->buffer[0] == '\\n') {\n+    if (l->buffer[0] != '\\n') {\n         l->line--;\n     }\n     ungetc(l->buffer[0], l->fp);\n"
+  },
+  {
+   "id": "m96",
+   "function": "skip_to_token",
+   "reachable_via": "skip_to_token",
+   "fault_class": "control_flow",
+   "semantic_change": "A block comment opener is treated like a single-line comment opener, so its body is discarded only until the next newline.",
+   "observable_effect": "Text inside a `/* ... */` comment can leak back into the token stream when the comment spans multiple lines.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -297,7 +297,7 @@\n         if (cur == '/' && prev == '/' && in_block == 0) {\n             in_block = 1; // Single line comment\n         } else if (cur == '*' && prev == '/' && in_block == 0) {\n-            in_block = 2; // Block comment\n+            in_block = 1; // Block comment\n             pass = 2;\n         } else if ((in_block == 1 && cur == '\\n') ||\n                    (in_block == 2 && cur == '/' && prev == '*' && pass <= 0)) {\n"
+  },
+  {
+   "id": "m97",
+   "function": "real_lex",
+   "reachable_via": "real_lex",
+   "fault_class": "control_flow",
+   "semantic_change": "The lookahead character that ends an operator is consumed instead of being put back for the next token.",
+   "observable_effect": "Adjacent tokens lose their boundary character, so the token stream skips over separators after operator lexing.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -252,7 +252,6 @@\n         }\n         // We've ended!\n         // Can we reduce this code duplication from above in a smart way?\n-        lexer_ungetchar(l);\n         t->contents[pos - 1] = '\\0';\n         t->type = ttype_from_string(t->contents);\n         t->length = pos;\n"
+  },
+  {
+   "id": "m98",
+   "function": "lex",
+   "reachable_via": "lex",
+   "fault_class": "control_flow",
+   "semantic_change": "The wrapper skips at most one newline before returning the next token, rather than filtering out all consecutive newline tokens.",
+   "observable_effect": "Blank lines are only partially collapsed, so an extra newline token can leak through from a run of line breaks.",
+   "diff": "--- a/src/lexer/lex.c\n+++ b/src/lexer/lex.c\n@@ -131,6 +131,8 @@\n         real_lex(l, t);\n         if (t->type != TT_NEWLINE)\n             break;\n+        real_lex(l, t);\n+        break;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m99",
+   "function": "start_main",
+   "reachable_via": "start_main",
+   "fault_class": "spec_misread",
+   "semantic_change": "The generated program exports the wrong symbol as its entry point.",
+   "observable_effect": "The emitted assembly names `start` as global instead of the actual `_start` entry label.",
+   "diff": "--- a/src/codegen/x86/codegen.c\n+++ b/src/codegen/x86/codegen.c\n@@ -33,7 +33,7 @@\n \n char *start_main() {\n     static char start[256] = \"\\\n-global _start\\n\\\n+global start\\n\\\n section .text\\n\\\n \\n\\\n _start:\\n\";\n"
+  }
+ ]
+}

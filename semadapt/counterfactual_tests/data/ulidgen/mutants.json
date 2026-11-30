@@ -1,0 +1,97 @@
+{
+ "project": "ulidgen",
+ "baseline": "ulidgen",
+ "cbench": "ulidgen",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 32-symbol digit set used to render both the timestamp field and the random field is switched from the Crockford ordering (digits 0-9 first, then letters, with I, L, O and U omitted) to the standard RFC4648 base32 ordering (letters A-Z first, then digits 2-7). The two places that depend on which symbol is the highest and which is the lowest are updated consistently: the carry loop that scans for a maxed-out digit now looks for the last symbol of the new set, and a digit that carries is reset to the first symbol of the new set. Every generated identifier is therefore spelled with a different symbol set, and because in the new set the six highest-valued symbols are characters that sort *before* the twenty-six lowest-valued ones, the byte-wise ordering of two identifiers no longer matches the ordering of the values they encode.",
+   "observable_effect": "Generated identifiers contain the characters I, L, O and U and never contain the digits 0, 1, 8 or 9; decoding a timestamp with the Crockford table yields nonsense; and two identifiers generated in increasing order can compare as decreasing when the differing digit crosses the letter/digit boundary of the substituted alphabet.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -16,7 +16,7 @@\n void\n ulidgen_r(char ulid[27])\n {\n-\tstatic const char *b32alphabet = \"0123456789ABCDEFGHJKMNPQRSTVWXYZ\";\n+\tstatic const char *b32alphabet = \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\";\n \n \tchar *buf = ulid + 10;\n \tint same = 1;\n@@ -33,8 +33,8 @@\n \n \tif (same) {             /* increment random part in place */\n \t\tint i = 15;\n-\t\twhile (i >= 0 && buf[i] == 'Z')\n-\t\t\tbuf[i--] = '0';\n+\t\twhile (i >= 0 && buf[i] == '7')\n+\t\t\tbuf[i--] = 'A';\n \n \t\tif (i < 0) {\n                         /* restart 1ms + a bit later */\n"
+  },
+  {
+   "id": "m02",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "ordering",
+   "semantic_change": "The millisecond timestamp is peeled apart five bits at a time from the low end, and those digits are now stored starting at the first character of the 10-character timestamp field and running forward, instead of starting at the tenth character and running backward. The field therefore holds the timestamp least-significant-digit-first. The check for \"timestamp unchanged since the last call\" still works, but the encoded value is byte-reversed relative to the specification.",
+   "observable_effect": "The first ten characters of the identifier no longer decode to the current time in milliseconds (they decode to the digit-reversed value), and identifiers generated at increasing times are not in increasing lexicographic order: e.g. the leading character rolls over every 32 ms while the trailing timestamp character barely ever changes.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -27,7 +27,7 @@\n \tclock_gettime(CLOCK_REALTIME, &tv);\n \tuint64_t t = tv.tv_sec*1000 + tv.tv_nsec/1000000;\n \n-\tfor (int i = 9; i >= 0; i--, t /= 32)\n+\tfor (int i = 0; i < 10; i++, t /= 32)\n \t\tif (ulid[i] != b32alphabet[t % 32])\n \t\t\tulid[i] = b32alphabet[t % 32], same = 0;\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "ordering",
+   "semantic_change": "When two identifiers are generated within the same millisecond, the 16-character random field is incremented by one to keep the sequence strictly increasing. The increment now treats the *first* character of the random field as the least-significant digit: it starts the carry scan at the front of the field, resets maxed-out digits to the lowest symbol while walking forward, and bumps the first non-maxed digit it meets. The overflow condition is correspondingly reached when the scan runs off the far end of the field.",
+   "observable_effect": "Two identifiers produced in the same millisecond differ in the first character of the random field rather than the last, and whenever that first character was already the highest symbol the increment wraps it to the lowest symbol and bumps the second character, so the second identifier sorts *before* the first \u2014 the monotonicity guarantee within a millisecond is broken roughly one time in thirty-two.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -32,11 +32,11 @@\n \t\t\tulid[i] = b32alphabet[t % 32], same = 0;\n \n \tif (same) {             /* increment random part in place */\n-\t\tint i = 15;\n-\t\twhile (i >= 0 && buf[i] == 'Z')\n-\t\t\tbuf[i--] = '0';\n+\t\tint i = 0;\n+\t\twhile (i < 16 && buf[i] == 'Z')\n+\t\t\tbuf[i++] = '0';\n \n-\t\tif (i < 0) {\n+\t\tif (i >= 16) {\n                         /* restart 1ms + a bit later */\n \t\t\tnanosleep(&(struct timespec) { 0, 1234567 }, 0);\n \t\t\tulidgen_r(ulid);\n"
+  },
+  {
+   "id": "m04",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "memory_bound",
+   "semantic_change": "The random field is taken to begin at offset 11 of the 27-byte identifier buffer instead of offset 10 \u2014 i.e. \"the random part starts at the 11th character\" is read as a 0-based index. All 16 random characters, and all in-place increments of them, are therefore shifted one position to the right: they occupy the last 16 bytes of the buffer, overwriting the byte reserved for the string terminator, while the character at offset 10 (the first character of the random field) is never written at all.",
+   "observable_effect": "The 27th byte of the buffer holds a base32 character instead of the terminator, so the identifier is not properly terminated / is 27 characters long, and character 11 of the identifier keeps whatever value the caller's buffer already had there (zero or leftover data from a previous call) instead of being random.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -18,7 +18,7 @@\n {\n \tstatic const char *b32alphabet = \"0123456789ABCDEFGHJKMNPQRSTVWXYZ\";\n \n-\tchar *buf = ulid + 10;\n+\tchar *buf = ulid + 11;\n \tint same = 1;\n \n \tulid[26] = 0;\n"
+  },
+  {
+   "id": "m05",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "alloc_size",
+   "semantic_change": "The amount of entropy requested is computed as the number of *bits* the random field carries (16 symbols of 5 bits = 80 bits = 10 bytes) rather than the size of the byte buffer that the encoder actually consumes (one byte per output symbol, 16 bytes). Only the first 10 bytes of the 16-byte entropy buffer are filled; the remaining 6 bytes keep whatever they held before (zero in a zero-initialised buffer, stale data otherwise) and are still mapped through the alphabet into the last 6 characters of the random field.",
+   "observable_effect": "The final six characters of the random field are not random: across repeated generations they are constant (all the lowest alphabet symbol if the buffer starts zeroed), so the entropy of a fresh identifier drops from 80 bits to 50 bits and collisions between identifiers generated in the same millisecond by different processes become likely.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -52,7 +52,7 @@\n \t}\n \n \tunsigned char rnd[16];  /* use 16 bytes for easier encoding */\n-\tif (getentropy(rnd, sizeof rnd) < 0)\n+\tif (getentropy(rnd, 10) < 0)  /* 16 chars * 5 bits = 80 bits = 10 bytes */\n \t\tabort();\n \n \tfor (int i = 0; i < 16; i++)\n"
+  },
+  {
+   "id": "m06",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "state_update",
+   "semantic_change": "The flag that records \"the timestamp field the caller handed us is identical to the one we are about to write\" is now *assigned* from each individual digit comparison instead of being accumulated across all ten digits (it should only stay true if every digit matched). Since the loop finishes on the most significant digit, the flag ends up reflecting that single digit alone. The most significant timestamp digit changes only once every ~35 years, so the flag is essentially always true once the buffer has been used at least once.",
+   "observable_effect": "Whenever a caller reuses the same buffer, the routine takes the \"same millisecond\" path even though the millisecond has changed: instead of drawing a fresh random field it increments the previous one by one. Successive identifiers minutes apart carry random fields that differ by exactly one symbol in the last position, so the random part becomes fully predictable from a single observed identifier.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -27,9 +27,10 @@\n \tclock_gettime(CLOCK_REALTIME, &tv);\n \tuint64_t t = tv.tv_sec*1000 + tv.tv_nsec/1000000;\n \n-\tfor (int i = 9; i >= 0; i--, t /= 32)\n-\t\tif (ulid[i] != b32alphabet[t % 32])\n-\t\t\tulid[i] = b32alphabet[t % 32], same = 0;\n+\tfor (int i = 9; i >= 0; i--, t /= 32) {\n+\t\tsame = (ulid[i] == b32alphabet[t % 32]);\n+\t\tulid[i] = b32alphabet[t % 32];\n+\t}\n \n \tif (same) {             /* increment random part in place */\n \t\tint i = 15;\n"
+  },
+  {
+   "id": "m07",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "edge_case",
+   "semantic_change": "The wrap-around case of the within-a-millisecond increment \u2014 every one of the 16 random characters was already the highest symbol, so the carry runs off the end of the field \u2014 is treated as an ordinary completion rather than as a failure. Previously the routine waited just over a millisecond and regenerated the identifier from a fresh timestamp and fresh entropy; now it simply returns with the random field left as the all-zero value the carry loop produced, keeping the unchanged timestamp.",
+   "observable_effect": "If the random field is at its maximum value and another identifier is requested in the same millisecond, the returned identifier is the lowest possible value for that millisecond \u2014 strictly smaller than the one just returned, and a duplicate of any earlier identifier from that millisecond. A caller that primes the buffer with a maximal random field and calls again immediately sees an all-lowest-symbol random field returned instantly, instead of a slightly later timestamp with a fresh random field.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -38,8 +38,6 @@\n \n \t\tif (i < 0) {\n                         /* restart 1ms + a bit later */\n-\t\t\tnanosleep(&(struct timespec) { 0, 1234567 }, 0);\n-\t\t\tulidgen_r(ulid);\n \t\t\treturn;\n \t\t}\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "type_width",
+   "semantic_change": "The Unix-epoch millisecond count that is rendered into the timestamp field is held in a 32-bit unsigned value instead of a 64-bit one, so it is reduced modulo 2^32 before being encoded. The timestamp field still has room for 50 bits, but only the low 32 bits of the real time ever reach it; the upper timestamp digits are always zero.",
+   "observable_effect": "The decoded timestamp does not match the current time (it is the true millisecond count taken modulo 4294967296, about 49.7 days), and identifiers stop being time-ordered every ~49.7 days when the truncated counter wraps back to zero: an identifier generated after the wrap sorts before every identifier generated in the preceding seven weeks.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -25,7 +25,7 @@\n \n \tstruct timespec tv;\n \tclock_gettime(CLOCK_REALTIME, &tv);\n-\tuint64_t t = tv.tv_sec*1000 + tv.tv_nsec/1000000;\n+\tuint32_t t = tv.tv_sec*1000 + tv.tv_nsec/1000000;\n \n \tfor (int i = 9; i >= 0; i--, t /= 32)\n \t\tif (ulid[i] != b32alphabet[t % 32])\n"
+  },
+  {
+   "id": "m09",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "arithmetic",
+   "semantic_change": "While emitting the timestamp digits, the running value is shifted down by a factor of 16 per digit while each digit is still extracted as a value modulo 32. Consecutive digits therefore overlap by one bit instead of tiling the value, so the ten-character timestamp field encodes a mangled function of the millisecond count rather than its base-32 representation.",
+   "observable_effect": "The first ten characters no longer decode to the current time; only the low ~14 bits of the millisecond count influence them, so the timestamp field repeats every ~16 seconds and identifiers are not time-ordered across that boundary.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -27,7 +27,7 @@\n \tclock_gettime(CLOCK_REALTIME, &tv);\n \tuint64_t t = tv.tv_sec*1000 + tv.tv_nsec/1000000;\n \n-\tfor (int i = 9; i >= 0; i--, t /= 32)\n+\tfor (int i = 9; i >= 0; i--, t /= 16)\n \t\tif (ulid[i] != b32alphabet[t % 32])\n \t\t\tulid[i] = b32alphabet[t % 32], same = 0;\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "ulidgen_r",
+   "reachable_via": "ulidgen_r",
+   "fault_class": "condition",
+   "semantic_change": "The flag that starts out asserting \"the timestamp field is unchanged until proven otherwise\" is initialised to false instead of true, so it can never be true after the timestamp digits are scanned. The monotonic in-place increment of the random field is consequently never taken; every call draws a completely fresh random field.",
+   "observable_effect": "Two identifiers generated within the same millisecond have unrelated random fields instead of differing by exactly one in the last position, so about half of such consecutive pairs compare as decreasing rather than increasing.",
+   "diff": "--- a/src/ulid.c\n+++ b/src/ulid.c\n@@ -19,7 +19,7 @@\n \tstatic const char *b32alphabet = \"0123456789ABCDEFGHJKMNPQRSTVWXYZ\";\n \n \tchar *buf = ulid + 10;\n-\tint same = 1;\n+\tint same = 0;\n \n \tulid[26] = 0;\n \n"
+  }
+ ]
+}

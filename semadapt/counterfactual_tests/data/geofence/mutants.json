@@ -1,0 +1,1060 @@
+{
+ "project": "geofence",
+ "baseline": "geofence",
+ "cbench": "geofence",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The latitude-to-northing (Mercator) projection is misremembered: instead of taking the tangent of half the latitude plus a quarter turn, it takes the tangent of the whole latitude plus a quarter turn. The resulting vertical mapping is no longer the Mercator stretch, and its domain shrinks: latitudes at or beyond 45 degrees (in absolute value beyond 45 north / below -135) push the tangent argument past a quarter+quarter turn, so the tangent becomes non-positive and the logarithm of it is undefined (NaN / negative infinity).",
+   "observable_effect": "For polygons and points confined to low latitudes the answer usually still agrees, but the vertical distortion is wrong, so points close to a slanted boundary flip their inside/outside verdict. As soon as any vertex or the query point has latitude of magnitude 45 degrees or more, its projected northing becomes a non-finite value; all subsequent comparisons in the crossing test fail, no crossings are counted, and the query is always reported as outside the fence.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m02",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Before converting a longitude to an easting, negative longitudes are 'normalised' by adding a full turn (360 degrees), i.e. longitudes are mapped into the range 0..360 instead of -180..180. This is applied to polygon vertices and to the query point alike. Because the shift is conditional on the sign, it is not a uniform translation of the plane: any fence whose vertices straddle longitude 0 gets torn apart, with its western vertices landing near the far east of the projected plane.",
+   "observable_effect": "Fences entirely east or entirely west of the prime meridian behave exactly as before. A fence that crosses longitude 0 (or a query point on the opposite side of longitude 0 from the fence) is grossly mis-shaped: interior points are reported outside and exterior points can be reported inside. The antimeridian is silently made the seam instead of the prime meridian.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,6 +14,9 @@\n }\n \n double lon2x_m(double lon) { \n+    if (lon < 0) {\n+        lon += 360;\n+    }\n     return DEG2RAD(lon) * EARTH_RADIUS; \n }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The convention for which component of a geographic point holds longitude and which holds latitude is inverted at every projection site: the easting is computed by feeding the point's second (latitude) component through the longitude conversion, and the northing by feeding the point's first (longitude) component through the latitude conversion. The same swap is applied consistently to all polygon vertices and to the query point.",
+   "observable_effect": "The projected polygon and query point are reflected and non-uniformly distorted, so inside/outside verdicts change for asymmetric fences. Worse, whenever a longitude value exceeds 90 degrees in magnitude it is fed to the latitude projection, which is only defined up to a quarter turn: the result is non-finite, no crossings are counted, and every query against such a fence is reported as outside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,13 +21,13 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].x = lon2x_m(vertices[i].y);\n+        xy[i].y = lat2y_m(vertices[i].x);        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n-    p_m->x = lon2x_m(p_ptr->x);\n-    p_m->y = lat2y_m(p_ptr->y);\n+    p_m->x = lon2x_m(p_ptr->y);\n+    p_m->y = lat2y_m(p_ptr->x);\n \n     return is_point_in_polygon(p_m, xy, number_of_vertices);\n }\n"
+  },
+  {
+   "id": "m04",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The vertex count is reinterpreted as the length of a *closed* ring whose final entry merely repeats the first, so one less than the supplied count is handed to the point-in-polygon test (clamped at zero for an empty list). All vertices are still projected, but the last one is never seen by the crossing test: the polygon is effectively the input with its final vertex deleted, and the closing edge runs from the second-to-last vertex straight back to the first.",
+   "observable_effect": "Every fence loses its last vertex. A triangle degenerates to two vertices and is rejected outright as not a polygon, so all queries against a 3-vertex fence report outside. A quadrilateral is treated as the triangle formed by its first three vertices, so points inside the discarded corner report outside and points in the region cut off by the new closing edge report inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -29,7 +29,9 @@\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n \n-    return is_point_in_polygon(p_m, xy, number_of_vertices);\n+    size_t ring_size = number_of_vertices > 0 ? number_of_vertices - 1 : 0;\n+\n+    return is_point_in_polygon(p_m, xy, ring_size);\n }\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m05",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The loop that fills the projected-coordinate buffer is bounded by the number of *edges* (count minus one) rather than the number of vertices, so the final slot of the buffer never receives a projected value; the last vertex is carried over with its raw degree coordinates instead. The full vertex count is still passed to the point-in-polygon test, so the polygon it sees has one vertex expressed in the wrong units.",
+   "observable_effect": "Since degrees are about six orders of magnitude smaller than the projected metres, the last vertex collapses to essentially the origin of the projected plane. Any fence of three or more vertices is therefore replaced by a huge sliver reaching from its real vertices down to (0,0): points genuinely inside the fence near that last corner report outside, and points far away along the line to the origin can report inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -20,7 +20,11 @@\n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n     point xy[number_of_vertices];\n \n-    for (size_t i=0; i < number_of_vertices; i++) {\n+    if (number_of_vertices > 0) {\n+        xy[number_of_vertices - 1] = vertices[number_of_vertices - 1];\n+    }\n+\n+    for (size_t i=0; i + 1 < number_of_vertices; i++) {\n         xy[i].x = lon2x_m(vertices[i].x);\n         xy[i].y = lat2y_m(vertices[i].y);        \n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "control_flow",
+   "semantic_change": "The edge enumeration no longer wraps around: it walks consecutive vertex pairs and stops at the last pair, so the closing edge from the final vertex back to the first is never tested for a crossing. The polygon is treated as an open polyline of count-minus-one edges instead of a closed ring of count edges.",
+   "observable_effect": "The crossing count is short by the crossings of the missing closing edge, so the parity \u2014 and therefore the inside/outside answer \u2014 flips for every query point whose leftward ray crosses that one edge. For a triangle only two of its three sides are considered: points inside the triangle but whose ray exits through the omitted side are reported outside, and points outside on the far side of the omitted edge are reported inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -42,12 +42,12 @@\n         return false;\n     } \n \n-    for (size_t i=0; i < number_of_vertices; i++) {\n+    for (size_t i=0; i + 1 < number_of_vertices; i++) {\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n-        double x2 = vertices[(i + 1) % number_of_vertices].x;\n-        double y2 = vertices[(i + 1) % number_of_vertices].y;\n+        double x2 = vertices[i + 1].x;\n+        double y2 = vertices[i + 1].y;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n"
+  },
+  {
+   "id": "m07",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "The de-duplication bookkeeping around vertices is dropped: every edge whose vertical span contains the query's vertical coordinate and whose horizontal crossing lies at or to the left of the query now contributes exactly one crossing, with no compensation for the case where the crossing falls precisely on a shared vertex (or where the query point itself coincides with a vertex). Since each vertex belongs to two edges, such a crossing is counted twice instead of once.",
+   "observable_effect": "Answers are unchanged for query points whose horizontal ray misses all vertices. But when the query point lies at exactly the same latitude as one of the fence's vertices and that vertex is at or to the west of it, the crossing through that vertex is double-counted, so the parity flips: such points get the opposite verdict \u2014 notably a query point placed exactly on a fence vertex or level with one now reports the wrong side.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -58,13 +58,6 @@\n \n             if(s <= x) {\n                 number_of_intersections++;\n-                if (x == x1 && y == y1) {\n-                    // if the point is at the vertex, then we need to reduce one count\n-                    number_of_intersections--;\n-                } else if (s == x1 && y == y1) {\n-                    // if the intersection is at a vertex, then we need to reduce one count\n-                    number_of_intersections--;\n-                }\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m08",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The horizontal position where an edge crosses the query's horizontal line is interpolated with the fraction measured from the wrong end of the edge: the fraction used is the distance from the edge's *second* endpoint to the query line divided by the edge's vertical span, while the interpolation still starts from the *first* endpoint. The computed crossing is therefore the mirror image of the correct one about the edge's horizontal midpoint (it equals the correct point only when the query line passes exactly through the edge's midpoint).",
+   "observable_effect": "Crossing positions of all non-vertical edges are reflected within their edge, so the count of crossings lying to the west of the query point is wrong whenever an edge's two endpoints differ in longitude. Points near a slanted boundary, and many points well inside or well outside a non-axis-aligned fence, receive the opposite verdict. Fences whose edges are all vertical or horizontal are unaffected.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = x1 + (x2-x1) * ((y2-y)/(y2-y1));\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m09",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The degeneracy guard that rejects vertex lists too small to form a polygon now also rejects lists of exactly three vertices: the minimum count of 3 is treated as the largest invalid count rather than the smallest valid one.",
+   "observable_effect": "Any triangular fence \u2014 the smallest legal polygon \u2014 is treated as degenerate and every query against it reports 'outside', regardless of where the point lies. Fences with four or more vertices behave as before.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -38,7 +38,7 @@\n     double x = p_ptr->x;\n     double y = p_ptr->y;\n \n-    if(number_of_vertices < 3){\n+    if(number_of_vertices <= 3){\n         return false;\n     } \n \n"
+  },
+  {
+   "id": "m10",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The parity rule of the ray-crossing test is inverted: an even number of crossings is reported as 'inside' and an odd number as 'outside'.",
+   "observable_effect": "Every query that reaches the crossing count returns the opposite verdict: points inside the fence report outside and points outside report inside. Only the early degenerate rejection (fewer than three vertices) still reports outside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections%2 == 0);\n }\n"
+  },
+  {
+   "id": "m100",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The inside/outside decision is based on whether the polygon has an odd number of vertices rather than on the number of ray crossings.",
+   "observable_effect": "Any triangle-like fence is reported inside for all query points and any even-sided fence is reported outside for all query points, regardless of geometry.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_vertices%2 == 1);\n }\n"
+  },
+  {
+   "id": "m101",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The function now reports success only when the scan found no crossings at all, so any point with a genuine intersection is rejected instead of classified by parity.",
+   "observable_effect": "Points inside a fenced region that require one or more crossings are reported outside, while only zero-crossing cases return true.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections == 0);\n }\n"
+  },
+  {
+   "id": "m102",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each edge's starting vertex is read with longitude and latitude swapped, so the polygon boundary is built from the wrong coordinates.",
+   "observable_effect": "The projected fence outline changes shape, which can move a point from inside to outside or vice versa even when the query point is unchanged.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -43,8 +43,8 @@\n     } \n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        double x1 = vertices[i].x;\n-        double y1 = vertices[i].y;\n+        double x1 = vertices[i].y;\n+        double y1 = vertices[i].x;\n \n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n"
+  },
+  {
+   "id": "m103",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each edge's ending vertex is read in the wrong coordinate order, so the segment endpoints are assembled with longitude and latitude swapped on the far end as well.",
+   "observable_effect": "Edges point to the wrong places in projected space, which changes the ray-crossing count for ordinary fences.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -46,8 +46,8 @@\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n-        double x2 = vertices[(i + 1) % number_of_vertices].x;\n-        double y2 = vertices[(i + 1) % number_of_vertices].y;\n+        double x2 = vertices[(i + 1) % number_of_vertices].y;\n+        double y2 = vertices[(i + 1) % number_of_vertices].x;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n"
+  },
+  {
+   "id": "m104",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "The edge filter compares the scan line against the query point's x coordinate instead of its y coordinate, so vertical and horizontal roles are swapped in the crossing test.",
+   "observable_effect": "Many edges that should intersect the horizontal ray are discarded or accepted for the wrong reason, producing different containment results for ordinary points.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,7 +49,7 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n-        if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n+        if ( (y1 > x && y2 > x) || (y1 < x && y2 < x) ){\n             // No intersection\n             continue;\n         } else {\n"
+  },
+  {
+   "id": "m105",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "The ray-crossing count is gated by the query point's y coordinate instead of its x coordinate, so the decision depends on the wrong axis when checking whether the crossing lies to the left of the point.",
+   "observable_effect": "Moving a point vertically can change how many edge crossings are counted even when its horizontal position is unchanged, flipping inside/outside outcomes.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if(s <= y) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m106",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "A crossing is now counted whenever the edge runs left-to-right, even if the crossing itself is not on the relevant side of the query point.",
+   "observable_effect": "Exterior points can be misclassified as inside simply because the polygon contains enough left-to-right edges, not because the ray actually crossed them.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if(s <= x || x1 <= x2) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m107",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The vertex special case now fires when either coordinate matches the vertex instead of requiring the point to be exactly on the vertex, so many non-vertex boundary alignments are treated as if they were the vertex itself.",
+   "observable_effect": "Points sharing only one coordinate with a vertex can be incorrectly de-duplicated, changing the crossing count for ordinary boundary-adjacent inputs.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -58,7 +58,7 @@\n \n             if(s <= x) {\n                 number_of_intersections++;\n-                if (x == x1 && y == y1) {\n+                if (x == x1 || y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n                 } else if (s == x1 && y == y1) {\n"
+  },
+  {
+   "id": "m108",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The intersection-at-vertex correction is triggered when either the crossing x or the point's y coordinate matches, instead of requiring the intersection to land exactly on the vertex.",
+   "observable_effect": "Any point sharing only one coordinate with a vertex can lose a crossing count, which changes the odd/even result for near-boundary inputs.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -61,7 +61,7 @@\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n-                } else if (s == x1 && y == y1) {\n+                } else if (s == x1 || y == y1) {\n                     // if the intersection is at a vertex, then we need to reduce one count\n                     number_of_intersections--;\n                 }\n"
+  },
+  {
+   "id": "m109",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The final answer is based on whether the crossing count exactly matches the vertex count, rather than on odd parity.",
+   "observable_effect": "Most ordinary polygons will now reject points that should be inside, because the number of crossings almost never equals the number of vertices.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections == number_of_vertices);\n }\n"
+  },
+  {
+   "id": "m11",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The latitude projection now treats the input as if it were already in radians instead of converting degrees first, so ordinary degree-valued coordinates are mapped to the wrong north/south position.",
+   "observable_effect": "A point can be reported inside or outside the fence incorrectly whenever the fence or query point depends on latitude placement, especially away from the equator.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( lat / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m110",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Vertex lists that are too short to form a polygon are now accepted as containing the point instead of being rejected.",
+   "observable_effect": "Empty, one-point, and two-point fences return true through the public API even though they do not describe a valid polygon.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -39,7 +39,7 @@\n     double y = p_ptr->y;\n \n     if(number_of_vertices < 3){\n-        return false;\n+        return true;\n     } \n \n     for (size_t i=0; i < number_of_vertices; i++) {\n"
+  },
+  {
+   "id": "m111",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The latitude projection no longer adds the quarter-turn offset before the Mercator stretch, so the equator is pushed into the logarithm's singular branch instead of being mapped to the middle of the projected northing range.",
+   "observable_effect": "A fence or query point near 0\u00b0 latitude can project to a very different vertical position, flipping inside/outside results for shapes that straddle the equator.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 2 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m112",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Latitude is converted from degrees to radians twice before the Mercator projection is applied, so the vertical mapping is compressed toward the equator instead of spanning the intended range.",
+   "observable_effect": "Latitudes that should be well separated can collapse onto nearly the same projected y value, changing ray-crossing results for ordinary geofences.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(DEG2RAD(lat)) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m113",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Longitude is converted to radians twice before being scaled to metres, so east-west distances become far too small and nonzero longitudes bunch up near the prime meridian.",
+   "observable_effect": "A fence that should span a meaningful width can collapse horizontally, altering containment decisions for points that ought to be clearly inside or outside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(DEG2RAD(lon)) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m114",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Longitude is projected with the latitude Mercator formula instead of with a linear east-west scale, so x now has the same nonlinear singular behavior as y rather than representing distance along a meridian.",
+   "observable_effect": "Longitudes near the poles or beyond the normal latitude band can explode or become undefined, and even ordinary fences can change shape enough to flip containment results.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return lat2y_m(lon); \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m115",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "stale_state",
+   "semantic_change": "Every fence vertex is filled from the projected query point instead of from its own coordinates, so the polygon collapses to a single repeated location.",
+   "observable_effect": "The fence effectively degenerates into one point; only a query coincident with that location can behave as though it were inside, while ordinary fences lose their shape.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,8 +21,8 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].x = lon2x_m(p_ptr->x);\n+        xy[i].y = lat2y_m(p_ptr->y);        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n"
+  },
+  {
+   "id": "m116",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fence vertices are left in raw degree units instead of being converted into the projected metre-based coordinate system, while the query point is still projected.",
+   "observable_effect": "The polygon and the point are compared in mixed coordinate systems, so ordinary inputs can be classified differently from the correct projected version.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,8 +21,8 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].x = vertices[i].x;\n+        xy[i].y = vertices[i].y;        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n"
+  },
+  {
+   "id": "m117",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The query point is appended as an extra synthetic vertex and the polygon length is increased by one, so the containment test is run against a ring that includes the point being tested as part of the boundary.",
+   "observable_effect": "Points can be pulled onto the fence's boundary logic and alter the parity count, so some cases that should be outside become inside or vice versa.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -18,7 +18,7 @@\n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n-    point xy[number_of_vertices];\n+    point xy[number_of_vertices + 1];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n         xy[i].x = lon2x_m(vertices[i].x);\n@@ -28,8 +28,9 @@\n     point *p_m = (point*) malloc(sizeof(point));\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n+    xy[number_of_vertices] = *p_m;\n \n-    return is_point_in_polygon(p_m, xy, number_of_vertices);\n+    return is_point_in_polygon(p_m, xy, number_of_vertices + 1);\n }\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m118",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "ordering",
+   "semantic_change": "The projected fence is translated by the projected query point before testing, as if the fence vertices were stored in local coordinates relative to the point being checked.",
+   "observable_effect": "A fence that should surround the point can be shifted away from it, and a point that should be outside can be dragged into the translated geometry.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -20,14 +20,14 @@\n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n     point xy[number_of_vertices];\n \n-    for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n-    }\n-\n     point *p_m = (point*) malloc(sizeof(point));\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n+\n+    for (size_t i=0; i < number_of_vertices; i++) {\n+        xy[i].x = lon2x_m(vertices[i].x) + p_m->x;\n+        xy[i].y = lat2y_m(vertices[i].y) + p_m->y;        \n+    }\n \n     return is_point_in_polygon(p_m, xy, number_of_vertices);\n }\n"
+  },
+  {
+   "id": "m119",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The ring is closed on the wrong corner by overwriting the first projected vertex with the last one, so the polygon outline changes whenever the fence is non-empty.",
+   "observable_effect": "The first edge of the fence can collapse or be replaced by a different edge, changing inside/outside answers for ordinary polygons.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -28,6 +28,10 @@\n     point *p_m = (point*) malloc(sizeof(point));\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n+\n+    if (number_of_vertices > 0) {\n+        xy[0] = xy[number_of_vertices - 1];\n+    }\n \n     return is_point_in_polygon(p_m, xy, number_of_vertices);\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The longitude projection now uses the conversion that turns radians into degrees, so a normal degree-valued longitude is scaled the wrong way before being measured on the x axis.",
+   "observable_effect": "East/west distances become wildly distorted, so containment decisions can flip for any fence that is not symmetric around the query point.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return RAD2DEG(lon) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m120",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "control_flow",
+   "semantic_change": "Edges that are entirely on one side of the scan line are counted as crossings instead of being ignored, so non-intersecting edges now inflate the parity count.",
+   "observable_effect": "Ordinary polygons can flip inside/outside classification because every safe edge adds a crossing even when the ray never meets that edge.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -50,7 +50,7 @@\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n-            // No intersection\n+            number_of_intersections++;\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n"
+  },
+  {
+   "id": "m121",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "Horizontal edges are treated as guaranteed crossings even when the scan line is elsewhere, so flat sides inject phantom intersections into the parity count.",
+   "observable_effect": "Polygons with horizontal boundaries can be reported inside or outside incorrectly because flat edges contribute crossings that the real ray never makes.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,6 +49,10 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n+        if (y1 == y2) {\n+            number_of_intersections++;\n+            continue;\n+        }\n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n             continue;\n"
+  },
+  {
+   "id": "m122",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "state_update",
+   "semantic_change": "The inside/outside state starts from whether the polygon has an odd number of vertices and is toggled on each qualifying crossing, so the final answer depends on both vertex count and crossings instead of crossings alone.",
+   "observable_effect": "Two geometrically equivalent polygons with different vertex counts can classify the same query point differently, especially if one representation includes extra duplicated corners.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -34,7 +34,7 @@\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n     int number_of_intersections = 0;\n-    bool inside = false;\n+    bool inside = (number_of_vertices % 2 == 1);\n     double x = p_ptr->x;\n     double y = p_ptr->y;\n \n@@ -58,6 +58,7 @@\n \n             if(s <= x) {\n                 number_of_intersections++;\n+                inside = !inside;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n@@ -69,5 +70,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return inside && number_of_intersections >= 0;\n }\n"
+  },
+  {
+   "id": "m13",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The temporary projected vertex buffer is allocated one element too short, so copying the fence coordinates writes the last projected point past the end of the stack array.",
+   "observable_effect": "Valid polygons can corrupt nearby stack data or crash during the projection step, especially once the fence has three or more vertices.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -18,7 +18,7 @@\n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n-    point xy[number_of_vertices];\n+    point xy[number_of_vertices - 1];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n         xy[i].x = lon2x_m(vertices[i].x);\n"
+  },
+  {
+   "id": "m14",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "alloc_size",
+   "semantic_change": "The temporary projected query point is allocated using the size of a pointer instead of the size of the point structure, so writing both coordinates overruns the heap block.",
+   "observable_effect": "A normal containment query can corrupt heap metadata or crash before the polygon test completes.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -25,7 +25,7 @@\n         xy[i].y = lat2y_m(vertices[i].y);        \n     }\n \n-    point *p_m = (point*) malloc(sizeof(point));\n+    point *p_m = (point*) malloc(sizeof(point *));\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The x coordinate of each fence vertex is built from the latitude field instead of the longitude field, so the fence geometry is assembled with the axes mixed up.",
+   "observable_effect": "Asymmetric fences are projected into the wrong shape and can include or exclude points that should clearly be on the other side of the boundary.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,7 +21,7 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n+        xy[i].x = lon2x_m(vertices[i].y);\n         xy[i].y = lat2y_m(vertices[i].y);        \n     }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The polygon validity check now requires four or more vertices, so triangles are rejected before the edge-crossing test runs.",
+   "observable_effect": "Any triangular geofence is reported as outside for every query point, even when the point is clearly inside the triangle.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -38,7 +38,7 @@\n     double x = p_ptr->x;\n     double y = p_ptr->y;\n \n-    if(number_of_vertices < 3){\n+    if(number_of_vertices < 4){\n         return false;\n     } \n \n"
+  },
+  {
+   "id": "m17",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "ordering",
+   "semantic_change": "The code still computes the projected query point, but it passes the original degree-valued point into the polygon test instead of the converted one.",
+   "observable_effect": "Containment becomes wrong whenever the projected fence and the unprojected query point are not in the same coordinate system, which is the normal case.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -29,7 +29,7 @@\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n \n-    return is_point_in_polygon(p_m, xy, number_of_vertices);\n+    return is_point_in_polygon(p_ptr, xy, number_of_vertices);\n }\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m18",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Each edge is connected to the vertex after the next one instead of the immediate successor, so the ray-casting test is run against the wrong polygon outline.",
+   "observable_effect": "Polygons with four or more vertices can produce different inside/outside answers because the code is effectively testing a different shape.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -46,8 +46,8 @@\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n-        double x2 = vertices[(i + 1) % number_of_vertices].x;\n-        double y2 = vertices[(i + 1) % number_of_vertices].y;\n+        double x2 = vertices[(i + 2) % number_of_vertices].x;\n+        double y2 = vertices[(i + 2) % number_of_vertices].y;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n"
+  },
+  {
+   "id": "m19",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The final parity test is inverted, so the function now treats even numbers of crossings as inside and odd numbers of crossings as outside.",
+   "observable_effect": "For any non-boundary query, every inside result becomes outside and every outside result becomes inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections%2 == 0);\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "A crossing that lands exactly on the query x position is no longer counted, so points lying on or aligned with an edge are handled as if the edge were not there.",
+   "observable_effect": "Boundary-touching points can flip from inside to outside, especially when the ray intersects a vertex or vertical edge exactly at the query x coordinate.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if(s < x) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m21",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The latitude projection treats the Earth's radius as a divisor instead of a multiplier, so projected northings are scaled down by a huge factor. Any call using nonzero latitudes returns values in the wrong unit scale.",
+   "observable_effect": "Projected fence and query coordinates collapse toward zero, so polygons that should contain a point can fail containment tests because the geometry is no longer in the same scale.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) / EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m22",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Negative latitudes are projected as if they were their positive mirror image, so the southern hemisphere shares the same northing values as the northern hemisphere.",
+   "observable_effect": "Two points with equal magnitude latitude but opposite signs become indistinguishable after projection, which can flip containment results for fences that straddle the equator.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(fabs(lat)) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m23",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The quarter-turn offset in the Mercator formula is replaced with a half-turn, so the projection is shifted to the wrong latitude band and its singular behavior moves to the wrong place.",
+   "observable_effect": "Even ordinary latitudes are mapped to wildly incorrect northings, so points that should be inside a fence can be projected far outside it.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 2 + M_PI/2 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m24",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The projected northing is negated, so north and south are reflected across the equator after conversion.",
+   "observable_effect": "Points in the northern hemisphere are tested against a south-flipped fence and vice versa, changing containment for any non-symmetric polygon.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return -log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m25",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The projection uses half the Earth's radius, so every latitude is compressed toward the equator by a factor of two.",
+   "observable_effect": "Projected polygons shrink vertically, which changes inside/outside decisions for points near the top or bottom edges of a geofence.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * (EARTH_RADIUS / 2); \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m26",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "Longitude is divided by the Earth's radius instead of multiplied by it, producing an easting that is many orders of magnitude too small.",
+   "observable_effect": "All projected x coordinates collapse near zero, so a fence that should enclose a point may appear far narrower than intended.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(lon) / EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The easting axis is flipped, so east and west are exchanged after conversion.",
+   "observable_effect": "Polygons that are not symmetric about the prime meridian are mirrored left-to-right, changing containment for western versus eastern points.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return -DEG2RAD(lon) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Negative longitudes are treated as if they were positive, so western and eastern longitudes with the same magnitude project to the same x coordinate.",
+   "observable_effect": "Any fence that relies on distinguishing east from west can classify mirrored points the same way, especially around the prime meridian.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(fabs(lon)) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Every longitude is shifted by half a turn before projection, so the entire world map is translated eastward instead of merely normalizing negative values.",
+   "observable_effect": "All projected fence and query x coordinates move by a constant offset, so containment results change for any polygon that is not globally wrapped.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(lon + 180) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m30",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The longitude projection uses half the intended scale, compressing all east-west distances.",
+   "observable_effect": "Projected polygons become too narrow in x, which can flip containment decisions for points near the left or right edges.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(lon) * (EARTH_RADIUS / 2); \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The projected vertex list is treated as if it contains one extra closing vertex, and the first vertex is copied again at the end before the polygon test sees it.",
+   "observable_effect": "For polygons where the first edge or first vertex matters, the extra duplicate point changes the crossing count and can flip an inside result to outside or vice versa.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -18,18 +18,18 @@\n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n-    point xy[number_of_vertices];\n+    point xy[number_of_vertices + 1];\n \n-    for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+    for (size_t i=0; i <= number_of_vertices; i++) {\n+        xy[i].x = lon2x_m(vertices[i % number_of_vertices].x);\n+        xy[i].y = lat2y_m(vertices[i % number_of_vertices].y);        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n \n-    return is_point_in_polygon(p_m, xy, number_of_vertices);\n+    return is_point_in_polygon(p_m, xy, number_of_vertices + 1);\n }\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m32",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The query point is projected and then folded into the first quadrant by taking absolute values, so west and south coordinates are mirrored to the east and north.",
+   "observable_effect": "Any fence test involving negative projected coordinates can change outcome because the query point is compared against a mirrored position instead of its true location.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -26,8 +26,8 @@\n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n-    p_m->x = lon2x_m(p_ptr->x);\n-    p_m->y = lat2y_m(p_ptr->y);\n+    p_m->x = fabs(lon2x_m(p_ptr->x));\n+    p_m->y = fabs(lat2y_m(p_ptr->y));\n \n     return is_point_in_polygon(p_m, xy, number_of_vertices);\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The edge scan runs one iteration too many, so the first edge is evaluated again at the end of the loop instead of stopping after the last real vertex.",
+   "observable_effect": "For polygons where the first edge contributes a crossing, that edge is counted twice and the odd/even result can flip.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -42,9 +42,9 @@\n         return false;\n     } \n \n-    for (size_t i=0; i < number_of_vertices; i++) {\n-        double x1 = vertices[i].x;\n-        double y1 = vertices[i].y;\n+    for (size_t i=0; i <= number_of_vertices; i++) {\n+        double x1 = vertices[i % number_of_vertices].x;\n+        double y1 = vertices[i % number_of_vertices].y;\n \n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n"
+  },
+  {
+   "id": "m34",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The projected point's coordinates are read in the wrong order, so horizontal position is taken from the northing and vertical position from the easting.",
+   "observable_effect": "Containment checks are performed against a transposed point, which changes the result for any fence that is not symmetric across the diagonal.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -35,8 +35,8 @@\n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n     int number_of_intersections = 0;\n     bool inside = false;\n-    double x = p_ptr->x;\n-    double y = p_ptr->y;\n+    double x = p_ptr->y;\n+    double y = p_ptr->x;\n \n     if(number_of_vertices < 3){\n         return false;\n"
+  },
+  {
+   "id": "m35",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "Horizontal edges are skipped outright, even when the query ray lies on them, so flat sides never contribute a crossing.",
+   "observable_effect": "Points that lie on or interact with horizontal boundaries can be classified differently because those edges are no longer part of the intersection count.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,7 +49,9 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n-        if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n+        if (y1 == y2) {\n+            continue;\n+        } else if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n             continue;\n         } else {\n"
+  },
+  {
+   "id": "m36",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "Edges that merely touch the query latitude at an endpoint are treated as if they never intersected the scan line.",
+   "observable_effect": "Boundary points that lie on a vertex or line up with an edge endpoint can change from inside to outside because touching edges are discarded.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,7 +49,7 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n-        if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n+        if ( (y1 >= y && y2 >= y) || (y1 <= y && y2 <= y) ){\n             // No intersection\n             continue;\n         } else {\n"
+  },
+  {
+   "id": "m37",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The sign of the edge's vertical span is discarded, so downward-sloping edges are intersected as if they always rose upward.",
+   "observable_effect": "For polygons with descending edges, the computed crossing x coordinate is wrong and the inside/outside result can change.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = x1 + (x2-x1) * ((y-y1)/fabs(y2-y1));\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m38",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "The ray test counts crossings on the right side of the query point instead of the left side.",
+   "observable_effect": "A point that should be inside may be reported outside, because the intersection count is taken from the opposite half-line.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if(s >= x) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m39",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Only the edge-vertex compensation remains, so a query point that lands exactly on a polygon vertex is no longer neutralized in the crossing count.",
+   "observable_effect": "Vertex hits can now contribute a net crossing where the original code tried to cancel them out, changing the parity result at boundary points.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -58,10 +58,7 @@\n \n             if(s <= x) {\n                 number_of_intersections++;\n-                if (x == x1 && y == y1) {\n-                    // if the point is at the vertex, then we need to reduce one count\n-                    number_of_intersections--;\n-                } else if (s == x1 && y == y1) {\n+                if (s == x1 && y == y1) {\n                     // if the intersection is at a vertex, then we need to reduce one count\n                     number_of_intersections--;\n                 }\n"
+  },
+  {
+   "id": "m40",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "A query point exactly on a vertex is rejected immediately instead of being treated by the vertex de-duplication rule.",
+   "observable_effect": "Points on polygon vertices are classified as outside even when the surrounding edges would otherwise make the point count as on the boundary or inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -59,8 +59,7 @@\n             if(s <= x) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n-                    // if the point is at the vertex, then we need to reduce one count\n-                    number_of_intersections--;\n+                    return false;\n                 } else if (s == x1 && y == y1) {\n                     // if the intersection is at a vertex, then we need to reduce one count\n                     number_of_intersections--;\n"
+  },
+  {
+   "id": "m41",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The final decision uses 'any crossing at all' instead of odd parity, so one intersection is enough to declare the point inside.",
+   "observable_effect": "Points outside a polygon but to the side of a single edge crossing can be reported as inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections > 0);\n }\n"
+  },
+  {
+   "id": "m42",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The point is considered inside only after more than one crossing, instead of after any odd number of crossings.",
+   "observable_effect": "Valid points inside simple polygons that produce a single crossing are now rejected.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections > 1);\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "The crossing test is compared against the edge start coordinate instead of the query coordinate, so the point location no longer determines whether the crossing is counted.",
+   "observable_effect": "Depending on the polygon shape, the same query point can be classified differently because the edge geometry now drives the decision.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if(s <= x1) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m44",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "The crossing test is compared against the edge end coordinate instead of the query coordinate, so counting depends on the polygon vertex rather than the point being tested.",
+   "observable_effect": "Some edges that should contribute a crossing will be ignored or counted differently because the threshold moves with the polygon itself.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if(s <= x2) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m45",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Each edge is taken from the previous vertex instead of the next one, so the walk around the polygon uses the wrong neighboring point.",
+   "observable_effect": "The ray-casting test is performed against a different outline, changing containment results whenever the polygon is not symmetrical.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -46,8 +46,8 @@\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n-        double x2 = vertices[(i + 1) % number_of_vertices].x;\n-        double y2 = vertices[(i + 1) % number_of_vertices].y;\n+        double x2 = vertices[(i + number_of_vertices - 1) % number_of_vertices].x;\n+        double y2 = vertices[(i + number_of_vertices - 1) % number_of_vertices].y;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n"
+  },
+  {
+   "id": "m46",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The next vertex's coordinates are swapped when constructing each edge, so longitude and latitude are mixed up for every segment.",
+   "observable_effect": "Edges are tested against a transposed polygon, producing different inside/outside results for any fence that is not symmetric under x/y swap.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -46,8 +46,8 @@\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n-        double x2 = vertices[(i + 1) % number_of_vertices].x;\n-        double y2 = vertices[(i + 1) % number_of_vertices].y;\n+        double x2 = vertices[(i + 1) % number_of_vertices].y;\n+        double y2 = vertices[(i + 1) % number_of_vertices].x;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n"
+  },
+  {
+   "id": "m47",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "Each edge collapses to a zero-length segment at the current vertex, so the polygon is no longer traced by actual edges.",
+   "observable_effect": "The crossing test degenerates on many inputs and boundary cases can flip because most real edges are never examined.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -46,8 +46,8 @@\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n-        double x2 = vertices[(i + 1) % number_of_vertices].x;\n-        double y2 = vertices[(i + 1) % number_of_vertices].y;\n+        double x2 = vertices[i].x;\n+        double y2 = vertices[i].y;\n \n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n"
+  },
+  {
+   "id": "m48",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The computed crossing point is mirrored across the edge start instead of being advanced from it, reversing the direction of the interpolation.",
+   "observable_effect": "Edges intersect the scan line at the wrong x coordinate, so points near slanted edges can switch sides of the fence.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = x1 - (x2-x1) * ((y-y1)/(y2-y1));\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m49",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The interpolation uses the magnitude of the vertical offset instead of its signed value, so whether the query lies above or below the edge start no longer matters.",
+   "observable_effect": "Crossings on descending edges are computed at the wrong horizontal position, changing containment for points near those segments.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = x1 + (x2-x1) * ((fabs(y-y1))/(y2-y1));\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m50",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "return_value",
+   "semantic_change": "The function accepts only exactly one crossing, instead of any odd number of crossings.",
+   "observable_effect": "Inside points whose ray crosses the polygon three or more times are rejected even though the odd/even rule would classify them as inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -69,5 +69,5 @@\n         }\n     }\n \n-    return (number_of_intersections%2 == 1);\n+    return (number_of_intersections == 1);\n }\n"
+  },
+  {
+   "id": "m51",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The latitude projection returns the angle itself after the tangent step instead of the Mercator logarithmic stretch, so the northing stays bounded instead of expanding rapidly toward the poles.",
+   "observable_effect": "Fences and query points at higher latitudes are projected to the wrong vertical band, so some points that should be inside become outside and vice versa.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return atan(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m52",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The northing is derived from cosine instead of tangent, so the vertical projection follows the wrong trigonometric rule and no longer matches the intended Mercator mapping.",
+   "observable_effect": "Projected fences are shifted to the wrong north/south positions, which can flip containment results for ordinary points near the fence edges.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(cos( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m53",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The projection is centered on the wrong angular offset, so the latitude band that maps cleanly through the formula is shifted away from the equator.",
+   "observable_effect": "Every projected northing is displaced, and points that used to lie inside a fence can fall outside after the fence is projected.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 2 + M_PI/6 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m54",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The latitude is scaled by the wrong angular fraction before projection, so the vertical position changes too slowly with latitude.",
+   "observable_effect": "The projected fence is vertically compressed, which can make a point near the top or bottom edge switch containment status.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 3 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m55",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "control_flow",
+   "semantic_change": "The logarithmic part of the Mercator projection is omitted, so the latitude is treated as a simple tangent height instead of a stretched map coordinate.",
+   "observable_effect": "Projected northings become far too large in the wrong places, changing the inside/outside result for geofences that rely on vertical placement.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return tan( DEG2RAD(lat) / 2 + M_PI/4 ) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m56",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Longitude is treated as if it were already in radians, so the east-west projection uses degree values at the wrong scale.",
+   "observable_effect": "Fences spread far too wide or too narrow along the x axis, and the containment decision changes for points that depend on horizontal placement.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return lon * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m57",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The longitude is measured from the wrong zero point, as if east-west position were a co-longitude instead of a standard longitude.",
+   "observable_effect": "The whole fence is translated to the wrong east-west band, so points near the meridian can be classified differently.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(90 - lon) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The east-west scale uses a slightly wrong Earth radius, so every projected longitude is stretched by a small but systematic amount.",
+   "observable_effect": "Containment can change for points near a fence boundary because the projected fence and query point no longer land on the same scale.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(lon) * (EARTH_RADIUS + 1); \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m59",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "Every longitude is translated east by one Earth radius after scaling, instead of being centered on the prime meridian.",
+   "observable_effect": "The entire projected fence is shifted horizontally, which can turn an inside point into an outside point even when the fence shape is otherwise correct.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(lon) * EARTH_RADIUS + EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m60",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The longitude is projected as though it were shifted east by a fixed quarter-turn before conversion, so the zero point of the x axis is wrong.",
+   "observable_effect": "All fences and query points move sideways by a constant amount, changing containment results whenever the geometry depends on absolute longitude.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return DEG2RAD(lon + 45) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m61",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "The projected fence vertices are folded into the first quadrant by taking absolute values, so west and south coordinates are mirrored into east and north.",
+   "observable_effect": "Fences that should straddle the equator or prime meridian are distorted, and points on the mirrored side can be classified incorrectly.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,8 +21,8 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].x = fabs(lon2x_m(vertices[i].x));\n+        xy[i].y = fabs(lat2y_m(vertices[i].y));        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n"
+  },
+  {
+   "id": "m62",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Fence longitudes are projected but fence latitudes are left in degree units, so only one coordinate axis is converted to the working map space.",
+   "observable_effect": "The fence shape is warped because its vertical edges are measured in the wrong units, which can flip the containment decision near many boundaries.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -22,7 +22,7 @@\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n         xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].y = vertices[i].y;        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n"
+  },
+  {
+   "id": "m63",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Fence latitudes are projected but fence longitudes remain in degree units, so the horizontal axis is left in the wrong coordinate system.",
+   "observable_effect": "The polygon's east-west extent is mismeasured and points that should be inside the fence can be reported outside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,7 +21,7 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n+        xy[i].x = vertices[i].x;\n         xy[i].y = lat2y_m(vertices[i].y);        \n     }\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "stale_state",
+   "semantic_change": "The first fence vertex is assumed to already be in projected units and is copied through unchanged, while the rest of the fence is converted normally.",
+   "observable_effect": "Any fence with at least one vertex ends up with one corner in the wrong units, so edge crossings near that corner can be misclassified.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,6 +21,10 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n+        if (i == 0) {\n+            xy[i] = vertices[i];\n+            continue;\n+        }\n         xy[i].x = lon2x_m(vertices[i].x);\n         xy[i].y = lat2y_m(vertices[i].y);        \n     }\n"
+  },
+  {
+   "id": "m65",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "Two vertices are dropped from the count handed to the point-in-polygon test, so the caller's fence is treated as shorter than the projected vertex buffer actually contains.",
+   "observable_effect": "Polygons lose their last two corners at test time, which changes the reported containment for many valid fences and points near the skipped edges.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -29,7 +29,7 @@\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n \n-    return is_point_in_polygon(p_m, xy, number_of_vertices);\n+    return is_point_in_polygon(p_m, xy, number_of_vertices > 1 ? number_of_vertices - 2 : 0);\n }\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m66",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "ordering",
+   "semantic_change": "The query point is translated east by one Earth radius after projection instead of being left in the same map frame as the fence.",
+   "observable_effect": "Every containment test is shifted horizontally, so a point that was inside the original fence can be reported outside without the fence itself changing.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -26,7 +26,7 @@\n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n-    p_m->x = lon2x_m(p_ptr->x);\n+    p_m->x = lon2x_m(p_ptr->x) + EARTH_RADIUS;\n     p_m->y = lat2y_m(p_ptr->y);\n \n     return is_point_in_polygon(p_m, xy, number_of_vertices);\n"
+  },
+  {
+   "id": "m67",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "ordering",
+   "semantic_change": "The query point is translated north by one Earth radius after projection, so it is tested in the wrong vertical band.",
+   "observable_effect": "Points that should be inside a fence can be displaced above it, changing the boolean result for any fence with a bounded north-south extent.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -27,7 +27,7 @@\n \n     point *p_m = (point*) malloc(sizeof(point));\n     p_m->x = lon2x_m(p_ptr->x);\n-    p_m->y = lat2y_m(p_ptr->y);\n+    p_m->y = lat2y_m(p_ptr->y) + EARTH_RADIUS;\n \n     return is_point_in_polygon(p_m, xy, number_of_vertices);\n }\n"
+  },
+  {
+   "id": "m68",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The projected fence corners are rounded down to whole meters before the polygon test instead of being kept at full floating-point precision.",
+   "observable_effect": "Edges move inward and downward by up to almost one unit, so points near the boundary can switch from inside to outside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,8 +21,8 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].x = floor(lon2x_m(vertices[i].x));\n+        xy[i].y = floor(lat2y_m(vertices[i].y));        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n"
+  },
+  {
+   "id": "m69",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The projected fence corners are rounded up to whole meters before the polygon test instead of preserving the exact coordinates.",
+   "observable_effect": "Edges move outward and upward by up to almost one unit, which can make points near the boundary be classified differently.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -21,8 +21,8 @@\n     point xy[number_of_vertices];\n \n     for (size_t i=0; i < number_of_vertices; i++) {\n-        xy[i].x = lon2x_m(vertices[i].x);\n-        xy[i].y = lat2y_m(vertices[i].y);        \n+        xy[i].x = ceil(lon2x_m(vertices[i].x));\n+        xy[i].y = ceil(lat2y_m(vertices[i].y));        \n     }\n \n     point *p_m = (point*) malloc(sizeof(point));\n"
+  },
+  {
+   "id": "m70",
+   "function": "is_position_in_geofence",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "One extra vertex count is handed to the polygon test, so the test reads one slot past the end of the projected fence as if it were part of the shape.",
+   "observable_effect": "The reported containment becomes dependent on whatever value happens to follow the allocated fence array, so a caller can see inconsistent answers for the same fence.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -29,7 +29,7 @@\n     p_m->x = lon2x_m(p_ptr->x);\n     p_m->y = lat2y_m(p_ptr->y);\n \n-    return is_point_in_polygon(p_m, xy, number_of_vertices);\n+    return is_point_in_polygon(p_m, xy, number_of_vertices + 1);\n }\n \n bool is_point_in_polygon(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m71",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The ray-casting test is performed against a vertical scan line through the query point instead of the intended horizontal scan line, and the interpolation is done in the other axis.",
+   "observable_effect": "Polygons are judged using the wrong crossing geometry, so many points that should be inside a fence are reported outside and vice versa.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,14 +49,14 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n-        if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n+        if ( (x1 > x && x2 > x) || (x1 < x && x2 < x) ){\n             // No intersection\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = y1 + (y2-y1) * ((x-x1)/(x2-x1));\n \n-            if(s <= x) {\n+            if(s <= y) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m72",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "control_flow",
+   "semantic_change": "Edges are ignored whenever they run from right to left, as if the polygon were only supposed to contain monotone left-to-right segments.",
+   "observable_effect": "Any fence containing clockwise or alternating edges is tested with missing crossings, which can flip the containment answer for ordinary points.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,6 +49,10 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n+        if (x1 > x2) {\n+            continue;\n+        }\n+\n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n             continue;\n"
+  },
+  {
+   "id": "m73",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "control_flow",
+   "semantic_change": "Edges are ignored whenever they run from left to right, so only one orientation of segment can contribute to the crossing count.",
+   "observable_effect": "The polygon is effectively incomplete whenever its boundary contains left-to-right edges, and the inside/outside result can change for many points.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,6 +49,10 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n+        if (x1 < x2) {\n+            continue;\n+        }\n+\n         if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n             // No intersection\n             continue;\n"
+  },
+  {
+   "id": "m74",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "Every qualifying crossing contributes two counts instead of one, so the parity test is fed an even increment each time an edge intersects the scan line.",
+   "observable_effect": "Most points that should be inside a polygon become outside because the crossing count no longer has the intended odd/even meaning.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -57,7 +57,7 @@\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n             if(s <= x) {\n-                number_of_intersections++;\n+                number_of_intersections += 2;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n"
+  },
+  {
+   "id": "m75",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "edge_case",
+   "semantic_change": "A point that lands exactly on a vertex is counted extra instead of being neutralized, so vertex hits contribute to the crossing total rather than cancelling out.",
+   "observable_effect": "Queries placed exactly on polygon vertices can flip from the intended boundary handling to the opposite parity result.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -60,10 +60,10 @@\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n-                    number_of_intersections--;\n+                    number_of_intersections++;\n                 } else if (s == x1 && y == y1) {\n                     // if the intersection is at a vertex, then we need to reduce one count\n-                    number_of_intersections--;\n+                    number_of_intersections++;\n                 }\n             }\n         }\n"
+  },
+  {
+   "id": "m76",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The code uses the edge midpoint as the crossing position instead of interpolating where the scan line actually meets the segment.",
+   "observable_effect": "Wide or slanted edges are judged against the wrong horizontal location, so points near those edges can be classified incorrectly.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = (x1 + x2) / 2;\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m77",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The minimum accepted vertex count is loosened so that a two-point input is treated as a valid polygon instead of being rejected.",
+   "observable_effect": "Degenerate fences with only two vertices now reach the ray-casting logic and can return a non-false answer instead of being rejected up front.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -38,7 +38,7 @@\n     double x = p_ptr->x;\n     double y = p_ptr->y;\n \n-    if(number_of_vertices < 3){\n+    if(number_of_vertices < 2){\n         return false;\n     } \n \n"
+  },
+  {
+   "id": "m78",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "Only upward-sloping edges are allowed to contribute crossings, as if the ray-casting rule depended on the sign of the edge slope.",
+   "observable_effect": "Polygons with downward or flat relevant edges lose crossings and can misclassify points that should be inside.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if ((x2 - x1) > 0 && s <= x) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m79",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "condition",
+   "semantic_change": "Only downward-sloping edges are allowed to contribute crossings, so the other half of the boundary is ignored by the parity count.",
+   "observable_effect": "Polygons that rely on upward-sloping edges for their crossings can report the wrong inside/outside result.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -56,7 +56,7 @@\n             // intersection of line segment from vertices and line segment from given point\n             double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n \n-            if(s <= x) {\n+            if ((x2 - x1) < 0 && s <= x) {\n                 number_of_intersections++;\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n"
+  },
+  {
+   "id": "m80",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "An intersection that lands exactly on the query x position is counted twice instead of once, so boundary hits inflate the crossing total.",
+   "observable_effect": "Points aligned with an edge crossing can change from the intended boundary behavior to a different parity result.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -58,6 +58,9 @@\n \n             if(s <= x) {\n                 number_of_intersections++;\n+                if (s == x) {\n+                    number_of_intersections++;\n+                }\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n"
+  },
+  {
+   "id": "m81",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The latitude projection uses a base-10 logarithm instead of the natural logarithm in the Mercator formula, so northing is stretched by the wrong nonlinear scale.",
+   "observable_effect": "Any fence or query point with nonzero latitude is projected to a different y coordinate, which can flip containment for polygons that depend on vertical placement.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log10(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m82",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The Mercator stretch is replaced with an inverse-trigonometric angle, so latitude is mapped by a bounded angle instead of by an unbounded projected distance.",
+   "observable_effect": "Projected northings no longer expand toward the poles, so a polygon and query point that were separated vertically in Mercator space can collapse together or drift apart.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return atan(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m83",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Latitude is projected with cosine instead of tangent, so the vertical map coordinate follows the wrong trigonometric rule entirely.",
+   "observable_effect": "The y coordinate of every projected fence vertex and query point changes, and polygons that should contain a point near the top or bottom edge can misclassify it.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(cos( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m84",
+   "function": "lat2y_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The Earth radius is added after the logarithm instead of being used as a scale factor, so every projected latitude is shifted by a huge constant rather than converted to metres.",
+   "observable_effect": "All projected y coordinates are displaced by roughly one Earth radius, which can move both fence vertices and the query point into the wrong band and change the inside/outside result.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -10,7 +10,7 @@\n #define EARTH_RADIUS 6378137\n \n double lat2y_m(double lat) { \n-    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) * EARTH_RADIUS; \n+    return log(tan( DEG2RAD(lat) / 2 + M_PI/4 )) + EARTH_RADIUS; \n }\n \n double lon2x_m(double lon) { \n"
+  },
+  {
+   "id": "m85",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Longitude is projected with sine instead of with a linear angular distance, so east-west position is compressed into a bounded wave rather than a metre scale.",
+   "observable_effect": "Different longitudes can map to the same x coordinate, causing fences that are far apart horizontally to overlap or collapse incorrectly.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return sin(DEG2RAD(lon)) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m86",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "Longitude is mapped with cosine instead of a linear projection, so the x axis no longer preserves east-west distance.",
+   "observable_effect": "The projected fence can be mirrored or squeezed horizontally, changing whether the projected query point falls inside it.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return cos(DEG2RAD(lon)) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m87",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The east-west projection is flattened through arctangent, so large longitudes stop growing linearly and compress toward a finite range.",
+   "observable_effect": "Points and fences that should remain far apart in x can crowd together, changing the polygon hit test for wide shapes.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return atan(DEG2RAD(lon)) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m88",
+   "function": "lon2x_m",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "Longitude is turned into a tangent before scaling, so east-west distance explodes near quarter turns instead of remaining linear.",
+   "observable_effect": "Projected x coordinates can become wildly larger than expected, which makes the containment test disagree for ordinary longitudes away from the prime meridian.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -14,7 +14,7 @@\n }\n \n double lon2x_m(double lon) { \n-    return DEG2RAD(lon) * EARTH_RADIUS; \n+    return tan(DEG2RAD(lon)) * EARTH_RADIUS; \n }\n \n bool is_position_in_geofence(point *p_ptr, const point *vertices, size_t number_of_vertices) {\n"
+  },
+  {
+   "id": "m93",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "memory_bound",
+   "semantic_change": "The scan over polygon edges starts at the second vertex instead of the first, so the edge from the last vertex back to the first is effectively treated as if it were not part of the first pass through the ring.",
+   "observable_effect": "Polygons whose deciding crossing lies on the omitted first edge can be misclassified, while others still behave normally.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -42,7 +42,7 @@\n         return false;\n     } \n \n-    for (size_t i=0; i < number_of_vertices; i++) {\n+    for (size_t i=1; i < number_of_vertices; i++) {\n         double x1 = vertices[i].x;\n         double y1 = vertices[i].y;\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decision about whether an edge crosses the scan line is made from the edge's x coordinates instead of its y coordinates, so vertical containment is tested against the wrong axis.",
+   "observable_effect": "Edges that should contribute a crossing are skipped or included incorrectly, causing ordinary polygons to accept or reject points on the wrong side.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -49,7 +49,7 @@\n         double x2 = vertices[(i + 1) % number_of_vertices].x;\n         double y2 = vertices[(i + 1) % number_of_vertices].y;\n \n-        if ( (y1 > y && y2 > y) || (y1 < y && y2 < y) ){\n+        if ( (x1 > y && x2 > y) || (x1 < y && x2 < y) ){\n             // No intersection\n             continue;\n         } else {\n"
+  },
+  {
+   "id": "m95",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The crossing position is interpolated from the query point's horizontal offset instead of from its vertical offset, so the ray-crossing calculation depends on the wrong coordinate.",
+   "observable_effect": "A point's x position can now change how many edges are counted as crossings even when its y position is unchanged, which flips the containment result on many shapes.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = x1 + (x2-x1) * ((x-x1)/(x2-x1));\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m96",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "arithmetic",
+   "semantic_change": "The interpolation fraction is divided by the edge's horizontal span instead of its vertical span, so the crossing estimate is built from the wrong dimensional scale.",
+   "observable_effect": "Vertical edges and wide shallow edges no longer produce the same crossing count as before, which changes inside/outside results for ordinary polygons.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -54,7 +54,7 @@\n             continue;\n         } else {\n             // intersection of line segment from vertices and line segment from given point\n-            double s = x1 + (x2-x1) * ((y-y1)/(y2-y1));\n+            double s = x1 + (x2-x1) * ((y-y1)/(x2-x1));\n \n             if(s <= x) {\n                 number_of_intersections++;\n"
+  },
+  {
+   "id": "m98",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The vertex de-duplication check fires on the second endpoint of an edge instead of on the actual point being tested against the first endpoint, so shared-vertex cases are handled at the wrong corner.",
+   "observable_effect": "Points that land exactly on a polygon vertex can be counted or uncounted on the wrong edge, changing the parity result at boundary cases.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -58,7 +58,7 @@\n \n             if(s <= x) {\n                 number_of_intersections++;\n-                if (x == x1 && y == y1) {\n+                if (x == x2 && y == y2) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n                 } else if (s == x1 && y == y1) {\n"
+  },
+  {
+   "id": "m99",
+   "function": "is_point_in_polygon",
+   "reachable_via": "is_position_in_geofence",
+   "fault_class": "boundary",
+   "semantic_change": "The correction for an intersection that lands exactly on a vertex is applied to the far endpoint instead of the near endpoint, so the de-duplication rule triggers on the wrong corner of the segment.",
+   "observable_effect": "Boundary points that should be neutralized can still contribute to the crossing count, or vice versa, when they coincide with the opposite endpoint of an edge.",
+   "diff": "--- a/src/geofence.c\n+++ b/src/geofence.c\n@@ -61,7 +61,7 @@\n                 if (x == x1 && y == y1) {\n                     // if the point is at the vertex, then we need to reduce one count\n                     number_of_intersections--;\n-                } else if (s == x1 && y == y1) {\n+                } else if (s == x2 && y == y2) {\n                     // if the intersection is at a vertex, then we need to reduce one count\n                     number_of_intersections--;\n                 }\n"
+  }
+ ]
+}

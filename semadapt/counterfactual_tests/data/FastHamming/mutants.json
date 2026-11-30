@@ -1,0 +1,511 @@
+{
+ "project": "FastHamming",
+ "baseline": "FastHamming",
+ "cbench": "FastHamming",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The number of ECC bytes the encoder needs is computed as a truncating division of the input length by the block size (15) instead of a rounding-up division. A trailing partial block therefore gets no ECC byte counted, so the required output size reported/checked is one byte smaller than the number of bytes the encoder will actually write whenever the input length is not an exact multiple of 15. The check that the caller's output buffer is large enough now accepts a buffer that is exactly one byte too small, and the encoder then writes the trailing ECC byte one position past the end of that buffer.",
+   "observable_effect": "For an input whose length is not a multiple of 15 (e.g. 1 byte), querying the required output size yields insize instead of insize+1; supplying a buffer of exactly that size makes encoding report success while writing one byte beyond the buffer (out-of-bounds write / panic in a bounds-checked port). Buffers that are generously sized behave as before.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -49,7 +49,7 @@\n         return false;\n     }\n \n-    size_t reqsize = insize + 14;\t//Round up to next full block\n+    size_t reqsize = insize;\t//Round up to next full block\n     reqsize /= 15;\t\t\t//Number of ECC data\n     reqsize += insize;\t\t\t//Number of total bytes\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length reported back to the caller after a successful encode counts only the data bytes copied into the output, not the ECC byte appended to each block: a full 15-byte block is reported as 15 output bytes instead of 16, and a trailing partial block of n bytes is reported as n instead of n+1. The bytes actually written to the buffer are unchanged, only the reported output length is short by one byte per block.",
+   "observable_effect": "hecc_encode succeeds but reports an output length equal to the input length; the caller's view of the encoded message is missing the final ECC byte of every block, so feeding the reported prefix back to hecc_decode fails or yields wrong data.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -67,7 +67,7 @@\n         insize -= 15;\n \n         outbuf += 16;\n-        *outsize += 16;\n+        *outsize += 15;\n     }\n \n     if(insize) {\n@@ -82,7 +82,7 @@\n         inbuf += insize;\n \n         outbuf += insize + 1;\n-        *outsize += insize + 1;\n+        *outsize += insize;\n     }\n \n     return true;\n"
+  },
+  {
+   "id": "m03",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "invariant",
+   "semantic_change": "When building the trailing ECC byte of a block (low 7 bits = Hamming syndrome, top bit = overall parity), the overall-parity bit is now computed as the parity of the data bytes only, omitting the parity of the 7 syndrome bits that are stored in the same byte. The invariant that the whole codeword (data bytes plus ECC byte) has even parity is no longer established.",
+   "observable_effect": "Encoding produces a different top bit in the ECC byte for any block whose syndrome has odd population count, so encoded output no longer matches reference vectors; decoding such a block after injecting a single-bit error mistakes it for a multi-bit error and rejects the block (or accepts a genuinely double error) depending on the data.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -30,7 +30,7 @@\n     }\n \n #if 1\n-    p2 ^= __builtin_parity(p1);\n+    p2 ^= 0;\n #else\n     p2 ^= p1;\n     p2 ^= p2 >> 4;\n"
+  },
+  {
+   "id": "m04",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bit-numbering convention inside each byte is reversed everywhere it matters: when walking the data bits to build/verify the Hamming syndrome, both the encoder and the decoder now take the most significant bit of a byte first and shift towards the least significant bit, instead of least significant bit first; correspondingly, when a corrected bit position is turned back into a mask, bit index 0 within a byte means the most significant bit rather than the least. Encoder and decoder remain mutually consistent, but the code word produced for given data is a different one.",
+   "observable_effect": "hecc_encode emits a different ECC byte for almost any input (the syndrome, and hence the low 7 bits of the check byte, changes), so encoded output no longer matches previously produced or reference-encoded data; decoding a code word produced by the original convention corrects the wrong bit or rejects the block.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -21,10 +21,10 @@\n             p2 ^= __builtin_parity(data);\n         }\n \n-        if(data & 1) {\n+        if(data & 0x80) {\n             p1 = p1 ^ (uint8_t)i;\n         }\n-        data >>= 1;\n+        data <<= 1;\n \n         j++;\n     }\n@@ -144,10 +144,10 @@\n             p2 ^= __builtin_parity(data);\n         }\n \n-        if(data & 1) {\n+        if(data & 0x80) {\n             p1 = p1 ^ (uint8_t)i;\n         }\n-        data >>= 1;\n+        data <<= 1;\n \n         j++;\n     }\n@@ -181,7 +181,7 @@\n             p2 = p2 % 8;\n \n             //Actually fix that error\n-            outbuf[pm] ^= 1 << p2;\n+            outbuf[pm] ^= 0x80 >> p2;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "boundary",
+   "semantic_change": "The trailing partial block is treated as if all of its bytes were data bytes, forgetting that its last byte is the block's ECC byte. Consequently: the decoded-size requirement no longer subtracts one byte for the partial block's ECC byte, the copy of the partial block's decoded data emits n bytes instead of n-1, and the reported output length is increased by n instead of n-1. Full 16-byte blocks are unaffected.",
+   "observable_effect": "For inputs whose length is not a multiple of 16, decoding returns one extra byte (a zero byte, or garbage from the scratch area) appended to the data and an output length one too large; a caller that sized its buffer from the true decoded length gets a write one past the end (out-of-bounds / panic in a bounds-checked port).",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -196,7 +196,7 @@\n     }\n \n     size_t reqsize = insize / 16;\t//Number of full blocks\n-    reqsize += !!(insize % 16);\t\t//Partial block\n+    reqsize += 0;\t\t//Partial block\n     reqsize = insize - reqsize;\t\t//Remove ECC info from input size\n \n     if(*outsize < reqsize) {\n@@ -225,14 +225,14 @@\n             return false;\n         }\n \n-        for(size_t i = 0; i < insize - 1; i++) {\n+        for(size_t i = 0; i < insize; i++) {\n             outbuf[i] = buf[i];\n         }\n \n         inbuf += insize;\n \n-        outbuf += insize - 1;\n-        *outsize += insize - 1;\n+        outbuf += insize;\n+        *outsize += insize;\n     }\n \n     return true;\n"
+  },
+  {
+   "id": "m06",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "error_path",
+   "semantic_change": "A block that the per-block decoder reports as uncorrectable (two or more bit errors detected) no longer makes the whole decode fail: decoding simply stops at that block and reports success, with the output length covering only the blocks decoded before it. The inner failure indication is swallowed and turned into a partial success.",
+   "observable_effect": "Decoding a message in which some block carries two bit errors returns success with a truncated output length (0 if the very first block is damaged) instead of returning failure; callers that only check the success flag silently accept a corrupted, shortened message.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -208,7 +208,7 @@\n \n     while(insize >= 16) {\n         if(!hecc_decode_impl(inbuf, outbuf, 16)) {\n-            return false;\n+            return true;\n         }\n \n         inbuf += 16;\n@@ -222,7 +222,7 @@\n         uint8_t buf[16] = {0};\n \n         if(!hecc_decode_impl(inbuf, buf, insize)) {\n-            return false;\n+            return true;\n         }\n \n         for(size_t i = 0; i < insize - 1; i++) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "condition",
+   "semantic_change": "When a non-zero syndrome has been found and the decoder cross-checks the overall (whole-code-word) parity to distinguish a single correctable error from an even number of errors, it now folds in the parity of only the low 7 syndrome bits of the received ECC byte, ignoring the stored overall-parity bit in the byte's top bit. The single/double error decision therefore no longer depends on the injected error but on the code word's own parity.",
+   "observable_effect": "Roughly half of all single-bit errors (those in blocks whose data-plus-syndrome parity is odd) are now rejected as uncorrectable: hecc_decode returns failure instead of returning the corrected data; conversely some genuine double errors are accepted and 'corrected' at a bogus position.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -156,7 +156,7 @@\n \n     if(p1) {\n         //Check overall message parity\n-        uint8_t pm = check;\n+        uint8_t pm = check & 0x7f;\n #if 1\n         p2 ^= __builtin_parity(pm);\n #else\n"
+  },
+  {
+   "id": "m08",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The corrected bit position within the block (a 0-based data-bit index) is split into a byte index and a bit-within-byte index the wrong way round: the byte index is taken as position modulo 8 and the bit index as position divided by 8. The repair is therefore applied to one of the first eight bytes of the block, at a bit number that can exceed 7 (in which case the mask covers no bit of the byte at all and nothing is repaired).",
+   "observable_effect": "Decoding a block containing one flipped data bit returns success but the wrong byte/bit is flipped: for bit positions below 8 the correction lands on a wrong byte, and for positions 8 and above either a wrong byte is altered or the error is left uncorrected, so the decoded data differs from the original message (a bounds-checked port may instead panic on the oversized bit shift).",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -177,8 +177,8 @@\n         if(0 != (p1 & (p1 - 1))) {\n             // Calculate error location\n             p2 = p1 - log2uint8(p1) - 2;\n-            pm = p2 / 8;\n-            p2 = p2 % 8;\n+            pm = p2 % 8;\n+            p2 = p2 / 8;\n \n             //Actually fix that error\n             outbuf[pm] ^= 1 << p2;\n"
+  },
+  {
+   "id": "m09",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "arithmetic",
+   "semantic_change": "The integer base-2 logarithm helper returns one more than the index of the value's highest set bit, i.e. every result is one too large.",
+   "observable_effect": "log2uint8(1) returns 1 instead of 0, log2uint8(255) returns 8 instead of 7, and so on; through the decoder the computed error position is shifted by one, so a single-bit error is repaired at the neighbouring bit position and the decoded data comes out wrong.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,7 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    return 32 - __builtin_clz(v);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "condition",
+   "semantic_change": "The test that distinguishes a single correctable error from two or more errors is inverted: the block is declared uncorrectable exactly when the overall parity check indicates an odd number of errors, and is treated as correctable when it indicates an even number.",
+   "observable_effect": "Decoding a block with one flipped data bit now fails instead of returning corrected data, while a block with two flipped bits is accepted and 'corrected' at a bogus position, returning success with corrupted data.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -167,7 +167,7 @@\n         p2 ^= pm;\n #endif\n \n-        if(!p2) {\n+        if(p2) {\n             // At least two errors ...\n             return false;\n         }\n"
+  },
+  {
+   "id": "m15",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The overall-parity bit is stored in the wrong bit position of the ECC byte, so the low seven syndrome bits are preserved but the top parity flag is written one slot too low.",
+   "observable_effect": "Every encoded block has an ECC byte with the parity bit in the wrong place, and decoding those bytes will misread the message parity.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -39,7 +39,7 @@\n     p2 &= 1;\n #endif\n \n-    *outbuf = p1 + (p2 << 7);\n+    *outbuf = p1 + (p2 << 6);\n }\n \n __attribute__((nonnull(1,3,4)))\n"
+  },
+  {
+   "id": "m17",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The maximum permitted input length is treated as already too large, so the encoder rejects the exact largest representable payload instead of accepting it.",
+   "observable_effect": "Calling the encoder with the largest valid input length now returns failure and zero output size even though the original code would encode it.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -44,7 +44,7 @@\n \n __attribute__((nonnull(1,3,4)))\n bool hecc_encode(const uint8_t *inbuf, size_t insize, uint8_t *outbuf, size_t *outsize) {\n-    if(insize > (~(size_t)0 >> 4) * 15) {\n+    if(insize >= (~(size_t)0 >> 4) * 15) {\n         *outsize = 0;\n         return false;\n     }\n"
+  },
+  {
+   "id": "m18",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "alloc_size",
+   "semantic_change": "The required output buffer length is rounded up to a whole 16-byte codeword for any partial block, rather than counting the actual n+1 bytes needed for the trailing fragment.",
+   "observable_effect": "For inputs whose length is not a multiple of 15, the encoder reports a larger required output size than the real encoded byte count and rejects exact-fit buffers that the original accepted.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -51,7 +51,7 @@\n \n     size_t reqsize = insize + 14;\t//Round up to next full block\n     reqsize /= 15;\t\t\t//Number of ECC data\n-    reqsize += insize;\t\t\t//Number of total bytes\n+    reqsize *= 16;\t\t\t//Number of total bytes\n \n     if(*outsize < reqsize) {\n         *outsize = reqsize;\n"
+  },
+  {
+   "id": "m20",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "A full block is encoded as if it contained only 14 data bytes, so the last byte of each nominal 15-byte block is not included in the syndrome computation.",
+   "observable_effect": "Any payload of at least one full block produces different encoded bytes, and the missing byte will not be protected by the generated ECC.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -61,7 +61,7 @@\n     *outsize = 0;\n \n     while(insize >= 15) {\n-        hecc_encode_impl(inbuf, outbuf, 15);\n+        hecc_encode_impl(inbuf, outbuf, 14);\n \n         inbuf += 15;\n         insize -= 15;\n"
+  },
+  {
+   "id": "m21",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "The trailing partial block is copied into the scratch buffer starting from the second byte, leaving the first payload byte zeroed before encoding.",
+   "observable_effect": "Encoding a final partial block now changes its first data byte and produces a different codeword whenever the input length is not a multiple of 15.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -73,7 +73,7 @@\n     if(insize) {\n         uint8_t buf[15] = {0};\n \n-        for(size_t i = 0; i < insize; i++) {\n+        for(size_t i = 1; i < insize; i++) {\n             buf[i] = inbuf[i];\n         }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "state_update",
+   "semantic_change": "The encoder reports the trailing partial block as a full 16-byte codeword instead of the actual n+1 bytes written for that fragment.",
+   "observable_effect": "For inputs with a final partial block, the returned output length is one or more bytes too large even though only the shorter encoded fragment was emitted.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -81,8 +81,8 @@\n \n         inbuf += insize;\n \n-        outbuf += insize + 1;\n-        *outsize += insize + 1;\n+        outbuf += 16;\n+        *outsize += 16;\n     }\n \n     return true;\n"
+  },
+  {
+   "id": "m23",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "arithmetic",
+   "semantic_change": "The helper returns the index of the least significant set bit instead of the most significant one.",
+   "observable_effect": "Odd values collapse to zero and other numbers report the wrong logarithm whenever the highest and lowest set bits differ.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,7 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    return __builtin_ctz(v);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "boundary",
+   "semantic_change": "The helper computes the exponent of the predecessor instead of the value itself, so exact powers of two are reported one too small.",
+   "observable_effect": "Inputs like 2, 4, 8, and so on return the previous exponent, which breaks any code that relies on the true highest-set-bit position.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,11 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    if(v <= 1) {\n+        return 0;\n+    }\n+\n+    return 31 - __builtin_clz(v - 1);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero is handled explicitly as 0 instead of relying on the bit-scan builtin's undefined case.",
+   "observable_effect": "A direct log2 call on 0 now returns 0 instead of producing whatever the original implementation did.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,6 +90,10 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n+    if(!v) {\n+        return 0;\n+    }\n+\n     return 31 - __builtin_clz(v);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n"
+  },
+  {
+   "id": "m26",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "type_width",
+   "semantic_change": "The helper ignores the top bit of the byte, so values 128..255 are treated as if only their low seven bits mattered.",
+   "observable_effect": "Any input with bit 7 set reports a logarithm one less than the true highest-set-bit position.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,7 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    return 31 - __builtin_clz(v & 0x7f);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "type_width",
+   "semantic_change": "The helper forces the top bit on before scanning, so every nonzero value is treated as if the highest set bit were already position 7.",
+   "observable_effect": "Values below 128 all return the same logarithm, and callers lose the ability to distinguish small magnitudes.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,7 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    return 31 - __builtin_clz(v | 0x80);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "arithmetic",
+   "semantic_change": "The helper computes the highest-set-bit position for half the value, so every result is one too small for inputs above 1.",
+   "observable_effect": "Any direct log2 call on a number greater than one now underreports by one, including the exponents used by the decoder's error-location math.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,11 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    if(v <= 1) {\n+        return 0;\n+    }\n+\n+    return 31 - __builtin_clz(v >> 1);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "boundary",
+   "semantic_change": "The per-block decoder now rejects the smallest valid codeword length as if it were too short.",
+   "observable_effect": "Decoding the one-byte payload that encodes to a 2-byte codeword now fails immediately instead of succeeding.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -115,7 +115,7 @@\n \n __attribute__((nonnull(1,2)))\n static inline bool hecc_decode_impl(const uint8_t *inbuf, uint8_t *outbuf, size_t insize) {\n-    if(insize < 2) {\n+    if(insize <= 2) {\n         return false;\n     }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "ordering",
+   "semantic_change": "The decoded data are copied starting from the second input byte, so the first payload byte is dropped and the check byte is shifted into the output.",
+   "observable_effect": "Even when decoding succeeds, the returned data stream starts at the wrong byte whenever the block is examined through the public API.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -128,7 +128,7 @@\n     uint8_t check = inbuf[--insize];\n \n     for(size_t i = 0; i < insize; i++) {\n-        outbuf[i] = inbuf[i];\n+        outbuf[i] = inbuf[i + 1];\n     }\n \n     insize *= 8;\n"
+  },
+  {
+   "id": "m31",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "condition",
+   "semantic_change": "The correction path runs on clean codewords instead of on blocks with a nonzero syndrome, so normal messages are subjected to the error-repair logic and real errors are skipped.",
+   "observable_effect": "Some valid encodings now fail or get altered during decode, while blocks that actually contain a correctable error are no longer repaired as intended.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -154,7 +154,7 @@\n \n     p1 ^= check & 0x7f;\n \n-    if(p1) {\n+    if(!p1) {\n         //Check overall message parity\n         uint8_t pm = check;\n #if 1\n"
+  },
+  {
+   "id": "m32",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "type_width",
+   "semantic_change": "The stored overall-parity bit is mixed into the syndrome calculation instead of being ignored, so the location code is polluted by the parity flag.",
+   "observable_effect": "Blocks whose ECC byte has the top parity bit set can be corrected to the wrong location or rejected as uncorrectable.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -152,7 +152,7 @@\n         j++;\n     }\n \n-    p1 ^= check & 0x7f;\n+    p1 ^= check;\n \n     if(p1) {\n         //Check overall message parity\n"
+  },
+  {
+   "id": "m33",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The computed error location is shifted by one bit, so a single-bit data error is repaired in the wrong place.",
+   "observable_effect": "Correctable blocks are still reported as successful, but the returned data have a different bit flipped than the one that was actually wrong.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -176,7 +176,7 @@\n         //A power of two means one of the parity bits that's wrong\n         if(0 != (p1 & (p1 - 1))) {\n             // Calculate error location\n-            p2 = p1 - log2uint8(p1) - 2;\n+            p2 = p1 - log2uint8(p1) - 1;\n             pm = p2 / 8;\n             p2 = p2 % 8;\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "state_update",
+   "semantic_change": "The repair step sets the suspect bit instead of toggling it, so only 0-to-1 errors are fixed and 1-to-0 errors remain wrong.",
+   "observable_effect": "Some single-bit corruptions continue to decode to corrupted data even though the decoder reports success.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -181,7 +181,7 @@\n             p2 = p2 % 8;\n \n             //Actually fix that error\n-            outbuf[pm] ^= 1 << p2;\n+            outbuf[pm] |= 1 << p2;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "boundary",
+   "semantic_change": "Exact block-aligned messages are treated as truncated, so the decoder now rejects the normal full-block case instead of the malformed trailing-byte case.",
+   "observable_effect": "Decoding any properly encoded 16-byte block now returns failure immediately, while the original code would accept it.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -190,7 +190,7 @@\n \n __attribute__((nonnull(1,3,4)))\n bool hecc_decode(const uint8_t *inbuf, size_t insize, uint8_t *outbuf, size_t *outsize) {\n-    if(insize % 16 == 1) {\t\t//This indicates a truncated message\n+    if(insize % 16 == 0) {\t\t//This indicates a truncated message\n         *outsize = 0;\n         return false;\n     }\n"
+  },
+  {
+   "id": "m36",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "alloc_size",
+   "semantic_change": "The required decoded output length is computed one byte too large for every message, so the caller is told to reserve more space than the actual data need.",
+   "observable_effect": "A decode call with an exactly sized output buffer now fails the preflight size check, even when the original code would have accepted the buffer.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -197,7 +197,7 @@\n \n     size_t reqsize = insize / 16;\t//Number of full blocks\n     reqsize += !!(insize % 16);\t\t//Partial block\n-    reqsize = insize - reqsize;\t\t//Remove ECC info from input size\n+    reqsize = insize - reqsize + 1;\t\t//Remove ECC info from input size\n \n     if(*outsize < reqsize) {\n         *outsize = reqsize;\n"
+  },
+  {
+   "id": "m38",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "A full encoded block is handed to the inner decoder with one byte missing from its declared length, so the inner routine treats the last data byte as if it were the check byte.",
+   "observable_effect": "Decoding a complete 16-byte codeword now yields wrong output bytes or failure because the inner block size is misreported.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -207,7 +207,7 @@\n     *outsize = 0;\n \n     while(insize >= 16) {\n-        if(!hecc_decode_impl(inbuf, outbuf, 16)) {\n+        if(!hecc_decode_impl(inbuf, outbuf, 15)) {\n             return false;\n         }\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The trailing partial block drops one additional decoded byte, and the reported output length is shortened to match that missing byte.",
+   "observable_effect": "A partial encoded block that should decode to n-1 data bytes now decodes to n-2 bytes instead, so callers lose the last payload byte of the message.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -225,14 +225,14 @@\n             return false;\n         }\n \n-        for(size_t i = 0; i < insize - 1; i++) {\n+        for(size_t i = 0; i < insize - 2; i++) {\n             outbuf[i] = buf[i];\n         }\n \n         inbuf += insize;\n \n-        outbuf += insize - 1;\n-        *outsize += insize - 1;\n+        outbuf += insize - 2;\n+        *outsize += insize - 2;\n     }\n \n     return true;\n"
+  },
+  {
+   "id": "m41",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The first reserved check position is assumed to begin one slot later than it should, so the Hamming layout starts skipping the wrong positions.",
+   "observable_effect": "Encoded bytes differ for every nonempty block, and the resulting codewords no longer match the decoder's expected parity layout.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -5,7 +5,7 @@\n     uint8_t p1 = 0;\n     uint8_t p2 = 0;\n \n-    size_t power2 = 4;\n+    size_t power2 = 8;\n     uint8_t data = 0;\n \n     insize *= 8;\n"
+  },
+  {
+   "id": "m42",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "ordering",
+   "semantic_change": "A new input byte is fetched after seven bits instead of after eight, so each byte boundary is shifted one bit too early.",
+   "observable_effect": "The emitted ECC bytes and data bytes are wrong whenever a block spans more than one input byte.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -16,7 +16,7 @@\n             continue;\n         }\n \n-        if(0 == j % 8) {\n+        if(7 == j % 8) {\n             *outbuf++ = data = *inbuf++;\n             p2 ^= __builtin_parity(data);\n         }\n"
+  },
+  {
+   "id": "m45",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "invariant",
+   "semantic_change": "The final overall-parity bit is saturated with OR instead of being toggled into the running parity, so a previously set parity bit can no longer be cleared.",
+   "observable_effect": "Some blocks that should end with overall parity 0 instead keep parity 1, changing the trailing ECC byte.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -30,7 +30,7 @@\n     }\n \n #if 1\n-    p2 ^= __builtin_parity(p1);\n+    p2 |= __builtin_parity(p1);\n #else\n     p2 ^= p1;\n     p2 ^= p2 >> 4;\n"
+  },
+  {
+   "id": "m46",
+   "function": "hecc_encode_impl",
+   "reachable_via": "hecc_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final parity check is computed from only the last emitted data byte instead of from the syndrome that was built from the whole block.",
+   "observable_effect": "Blocks with the same last byte but different earlier bytes can end with the same overall parity bit when they should not.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -30,7 +30,7 @@\n     }\n \n #if 1\n-    p2 ^= __builtin_parity(p1);\n+    p2 ^= __builtin_parity(outbuf[-1]);\n #else\n     p2 ^= p1;\n     p2 ^= p2 >> 4;\n"
+  },
+  {
+   "id": "m47",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The maximum accepted input length is computed as though each full block needed only 14 payload bytes, so the limit is reduced too early.",
+   "observable_effect": "Very large but otherwise valid inputs are rejected before encoding even though the real implementation can still handle them.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -44,7 +44,7 @@\n \n __attribute__((nonnull(1,3,4)))\n bool hecc_encode(const uint8_t *inbuf, size_t insize, uint8_t *outbuf, size_t *outsize) {\n-    if(insize > (~(size_t)0 >> 4) * 15) {\n+    if(insize > (~(size_t)0 >> 4) * 14) {\n         *outsize = 0;\n         return false;\n     }\n"
+  },
+  {
+   "id": "m49",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "state_update",
+   "semantic_change": "The success-path byte count starts from the required capacity instead of from zero written bytes, so the reported output length is double-counted.",
+   "observable_effect": "Successful encoding reports an output length that is larger than the number of bytes actually written.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -58,7 +58,7 @@\n         return false;\n     }\n \n-    *outsize = 0;\n+    *outsize = reqsize;\n \n     while(insize >= 15) {\n         hecc_encode_impl(inbuf, outbuf, 15);\n"
+  },
+  {
+   "id": "m50",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each full encoded block is treated as if it occupied 17 output bytes instead of 16, so the output cursor advances too far and the reported length is inflated.",
+   "observable_effect": "Multi-block encodings leave gaps between blocks and return a length one byte too large per full block.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -66,8 +66,8 @@\n         inbuf += 15;\n         insize -= 15;\n \n-        outbuf += 16;\n-        *outsize += 16;\n+        outbuf += 17;\n+        *outsize += 17;\n     }\n \n     if(insize) {\n"
+  },
+  {
+   "id": "m51",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "A trailing partial block is encoded as though its zero padding were also part of the message payload, so the fragment is interpreted as one byte longer than it really is.",
+   "observable_effect": "Any non-full final block produces different encoded bytes because the encoder folds an extra zero byte into the block layout.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -77,7 +77,7 @@\n             buf[i] = inbuf[i];\n         }\n \n-        hecc_encode_impl(buf, outbuf, insize);\n+        hecc_encode_impl(buf, outbuf, insize + 1);\n \n         inbuf += insize;\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "hecc_encode",
+   "reachable_via": "hecc_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "The trailing fragment is copied into the scratch block in reverse order instead of in its original order.",
+   "observable_effect": "Any partial block of two or more bytes produces a different encoded output even though the data bytes themselves are unchanged.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -74,7 +74,7 @@\n         uint8_t buf[15] = {0};\n \n         for(size_t i = 0; i < insize; i++) {\n-            buf[i] = inbuf[i];\n+            buf[insize - 1 - i] = inbuf[i];\n         }\n \n         hecc_encode_impl(buf, outbuf, insize);\n"
+  },
+  {
+   "id": "m53",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero is assigned an ordinary exponent instead of falling through the implementation's normal bit-scan behavior.",
+   "observable_effect": "Calling the helper with zero returns 1 rather than the value the correct implementation would produce for the same edge case.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,7 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    return v ? 31 - __builtin_clz(v) : 1;\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m54",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "condition",
+   "semantic_change": "Values with exactly one bit set are treated as if they had no usable exponent and collapse to zero instead of returning their bit position.",
+   "observable_effect": "Inputs 1, 2, 4, 8, and so on all return 0 instead of their true base-2 logarithm.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,6 +90,9 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n+    if(0 == (v & (v - 1))) {\n+        return 0;\n+    }\n     return 31 - __builtin_clz(v);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n"
+  },
+  {
+   "id": "m55",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "type_width",
+   "semantic_change": "Inputs whose top bit is set are clamped to the exponent for bit 6 instead of being allowed to report bit 7.",
+   "observable_effect": "Calling the helper with any value from 128 to 255 returns 6 instead of 7.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,6 +90,9 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n+    if(v & 0x80) {\n+        return 6;\n+    }\n     return 31 - __builtin_clz(v);\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n"
+  },
+  {
+   "id": "m56",
+   "function": "log2uint8",
+   "reachable_via": "log2uint8",
+   "fault_class": "arithmetic",
+   "semantic_change": "The helper returns the number of set bits minus one instead of the index of the highest set bit.",
+   "observable_effect": "Many values with multiple bits set map to the wrong exponent, even though single-bit values may sometimes appear correct.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -90,7 +90,7 @@\n \n static inline uint8_t log2uint8(uint8_t v) {\n #if 1\n-    return 31 - __builtin_clz(v);\n+    return __builtin_popcount(v) - 1;\n #else\n     register uint8_t r = 0; // result of log2(v) will go here\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "boundary",
+   "semantic_change": "The trailing check byte is read without removing it from the message length, so the decoder treats the check byte as if it were ordinary payload.",
+   "observable_effect": "Every decoded block includes one extra byte of input in the data scan, producing the wrong output and parity checks.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -125,7 +125,7 @@\n     size_t power2 = 4;\n     uint8_t data = 0;\n \n-    uint8_t check = inbuf[--insize];\n+    uint8_t check = inbuf[insize - 1];\n \n     for(size_t i = 0; i < insize; i++) {\n         outbuf[i] = inbuf[i];\n"
+  },
+  {
+   "id": "m58",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "ordering",
+   "semantic_change": "The byte parity is applied before the next data byte is loaded, so each byte's parity is attributed to the previous byte instead of the current one.",
+   "observable_effect": "The decoder computes the wrong syndrome and parity state for any block longer than one byte.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -140,8 +140,8 @@\n         }\n \n         if(0 == j % 8) {\n+            p2 ^= __builtin_parity(data);\n             data = *inbuf++;\n-            p2 ^= __builtin_parity(data);\n         }\n \n         if(data & 1) {\n"
+  },
+  {
+   "id": "m60",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "condition",
+   "semantic_change": "Only syndromes that look like a single parity-bit error are sent through the correction logic, while real data-bit syndromes are left untouched.",
+   "observable_effect": "Blocks with a correctable data-bit error are no longer repaired, but some parity-bit-only faults are still acted on.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -174,7 +174,7 @@\n \n         //Check for non-power of two in p1:\n         //A power of two means one of the parity bits that's wrong\n-        if(0 != (p1 & (p1 - 1))) {\n+        if(0 == (p1 & (p1 - 1)) && p1 > 1) {\n             // Calculate error location\n             p2 = p1 - log2uint8(p1) - 2;\n             pm = p2 / 8;\n"
+  },
+  {
+   "id": "m61",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The target bit is mirrored within the byte before being toggled, so the fix lands on the opposite bit lane in the chosen byte.",
+   "observable_effect": "A single-bit data error is repaired in the wrong bit position whenever the computed error location is otherwise correct.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -181,7 +181,7 @@\n             p2 = p2 % 8;\n \n             //Actually fix that error\n-            outbuf[pm] ^= 1 << p2;\n+            outbuf[pm] ^= 1 << (7 - p2);\n         }\n     }\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "hecc_decode_impl",
+   "reachable_via": "hecc_decode",
+   "fault_class": "state_update",
+   "semantic_change": "The overall-parity check replaces the accumulated parity state instead of being combined with it, so earlier evidence about the block is discarded.",
+   "observable_effect": "The decoder's single-error versus multi-error decision is wrong for blocks where the data parity and check-byte parity do not agree.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -158,7 +158,7 @@\n         //Check overall message parity\n         uint8_t pm = check;\n #if 1\n-        p2 ^= __builtin_parity(pm);\n+        p2 = __builtin_parity(pm);\n #else\n         pm ^= pm >> 4;\n         pm ^= pm >> 2;\n"
+  },
+  {
+   "id": "m65",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each full encoded block is treated as producing 16 decoded bytes instead of 15, so the output cursor and reported length advance too far.",
+   "observable_effect": "Multi-block decodes report an output length that is one byte too large per full block and leave the next block starting in the wrong place.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -214,8 +214,8 @@\n         inbuf += 16;\n         insize -= 16;\n \n-        outbuf += 15;\n-        *outsize += 15;\n+        outbuf += 16;\n+        *outsize += 16;\n     }\n \n     if(insize) {\n"
+  },
+  {
+   "id": "m66",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The trailing partial block copies its check byte out as though it were ordinary decoded data.",
+   "observable_effect": "Any partial encoded block produces one extra output byte containing the ECC byte instead of only the payload bytes.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -225,7 +225,7 @@\n             return false;\n         }\n \n-        for(size_t i = 0; i < insize - 1; i++) {\n+        for(size_t i = 0; i < insize; i++) {\n             outbuf[i] = buf[i];\n         }\n \n"
+  },
+  {
+   "id": "m67",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "state_update",
+   "semantic_change": "The trailing partial block still advances the destination by the payload length, but the reported byte count is incremented as if the check byte were also delivered.",
+   "observable_effect": "Decoding a partial final block reports one more output byte than was actually copied.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -232,7 +232,7 @@\n         inbuf += insize;\n \n         outbuf += insize - 1;\n-        *outsize += insize - 1;\n+        *outsize += insize;\n     }\n \n     return true;\n"
+  },
+  {
+   "id": "m68",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "control_flow",
+   "semantic_change": "The trailing partial-block path only runs for full blocks, so every non-full remainder is silently skipped instead of being decoded.",
+   "observable_effect": "Inputs with a valid partial final block return success but drop that fragment from the decoded output.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -218,7 +218,7 @@\n         *outsize += 15;\n     }\n \n-    if(insize) {\n+    if(insize >= 16) {\n         uint8_t buf[16] = {0};\n \n         if(!hecc_decode_impl(inbuf, buf, insize)) {\n"
+  },
+  {
+   "id": "m69",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "error_path",
+   "semantic_change": "A successful decode from the inner block routine is treated as failure, so the outer decoder aborts on clean input.",
+   "observable_effect": "Even valid encoded blocks cause the public decode call to fail instead of returning the decoded bytes.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -221,7 +221,7 @@\n     if(insize) {\n         uint8_t buf[16] = {0};\n \n-        if(!hecc_decode_impl(inbuf, buf, insize)) {\n+        if(hecc_decode_impl(inbuf, buf, insize)) {\n             return false;\n         }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "hecc_decode",
+   "reachable_via": "hecc_decode",
+   "fault_class": "edge_case",
+   "semantic_change": "The partial-block copy starts from the second decoded byte, so the first payload byte of the fragment is dropped and the rest shift left.",
+   "observable_effect": "Any partial block of two or more bytes loses its first decoded byte in the public output.",
+   "diff": "--- a/src/fast_hamming.c\n+++ b/src/fast_hamming.c\n@@ -225,8 +225,8 @@\n             return false;\n         }\n \n-        for(size_t i = 0; i < insize - 1; i++) {\n-            outbuf[i] = buf[i];\n+        for(size_t i = 1; i < insize; i++) {\n+            outbuf[i - 1] = buf[i];\n         }\n \n         inbuf += insize;\n"
+  }
+ ]
+}

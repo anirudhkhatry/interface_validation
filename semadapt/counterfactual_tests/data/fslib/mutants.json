@@ -1,0 +1,943 @@
+{
+ "project": "fslib",
+ "baseline": "fslib",
+ "cbench": "fslib",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "bitset_create",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "When a bit set is created for a requested number of bits, the number of backing machine words is computed by truncating division (floor) instead of rounding up (ceil). The storage therefore covers only the whole words that fit entirely inside the requested bit count; the bits belonging to the final partial word have no storage at all, and when the requested bit count is smaller than one word width the set is created with no storage whatsoever. Every other operation (set, clear, get, clear-all, set-all, union, intersect, toggle-all) still derives the word index from the bit index as before, so any bit at or above the last full word addresses storage that was never allocated.",
+   "observable_effect": "Creating a bit set of, say, 10 bits and then setting or reading bit 0 addresses memory outside the allocation (in a bounds-checked port: an out-of-range index panic); creating one of exactly two word widths behaves normally, so the fault only shows for sizes that are not exact multiples of the word width. Anything that builds a bit set sized to a state count \u2014 such as the trim/iteration machinery \u2014 is affected for most automaton sizes.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -15,7 +15,7 @@\n     struct _bitset * bitset;\n \n     bitset = malloc(sizeof(struct _bitset));\n-    bitset->n_words = (nbits / WORD_SIZE + 1);\n+    bitset->n_words = (nbits / WORD_SIZE);\n     bitset->words = malloc(sizeof(*bitset->words) * bitset->n_words);\n     bitset_clear_all(bitset);\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "symt_add",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When adding a symbol at a given id, the symbol table grows its slot array while the capacity is strictly less than the id, i.e. the capacity field is treated as 'largest usable index' rather than 'number of slots'. Consequently, adding a symbol whose id is exactly equal to the current capacity does not trigger any growth, and the symbol is stored one slot past the end of the array.",
+   "observable_effect": "Adding a symbol whose id equals the table's current capacity (for the default initial capacity, that is the first id equal to that capacity, and thereafter each power-of-two boundary) writes outside the slot array \u2014 a bounds-checked port panics with an out-of-range index, an unchecked one corrupts adjacent memory; the symbol is also not retrievable at that id afterwards. Ids strictly below the capacity behave normally.",
+   "diff": "--- a/src/symt.c\n+++ b/src/symt.c\n@@ -125,7 +125,7 @@\n     assert(st->sym != NULL);\n     assert(st->n_max != 0);\n \n-    while (st->n_max <= id) {\n+    while (st->n_max < id) {\n         st->n_max *= 2;\n     }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "fst_stack",
+   "reachable_via": "stack",
+   "fault_class": "spec_misread",
+   "semantic_change": "When one automaton is stacked (appended) onto another, the renumbering pass that adds the state offset to every arc destination is applied to *all* states of the combined automaton instead of only to the newly appended states. The first automaton's own arcs, which already refer to correct state ids, are additionally shifted by the offset (and their arc arrays are re-copied).",
+   "observable_effect": "After stacking B onto A, every arc that originally belonged to A now points to a destination that is too large by the number of A's states \u2014 typically pointing into B's region or past the end of the state list \u2014 while B's arcs are renumbered correctly. Printing, drawing or traversing the result shows A's transitions leading to the wrong (or non-existent) states.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -204,7 +204,7 @@\n \n     memcpy(&a->states[offset], b->states, b->n_states * sizeof(struct _state));\n \n-    for(state_t i=offset; i < a->n_states; ++i) {\n+    for(state_t i=0; i < a->n_states; ++i) {\n         state = &a->states[i];\n         arc_tmp = state->arcs;\n         state->arcs = malloc(state->n_max * sizeof(struct _arc));\n"
+  },
+  {
+   "id": "m04",
+   "function": "heap_heapify",
+   "reachable_via": "heapify",
+   "fault_class": "condition",
+   "semantic_change": "While sifting a node down the heap, the right child is compared against the original node rather than against the best candidate found so far (which may already be the left child). The chosen child to swap with is therefore the right child whenever the right child merely beats the parent, even if the left child beats it. The heap ordering property is consequently not restored along the path when both children outrank the parent and the left child outranks the right one.",
+   "observable_effect": "After a pop (or any operation that sifts down) on a heap where a node has two children that both outrank it and the left child outranks the right, the element promoted is the right child, leaving the left child \u2014 which is the true best \u2014 below an element that outranks it. Subsequent pops can return elements out of priority order; a shortest-path search built on this queue can therefore expand states in the wrong order and report a non-minimal path.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -156,7 +156,7 @@\n \n         mx = ( l < heap->n_items && heap->cmp(items + l*s, items + i*s)) \n             ?  l : i;  \n-        mx = ( r < heap->n_items && heap->cmp(items + r*s, items + mx*s)) \n+        mx = ( r < heap->n_items && heap->cmp(items + r*s, items + i*s)) \n             ? r : mx;\n         \n         if (mx != i) {\n"
+  },
+  {
+   "id": "m05",
+   "function": "match_full_sorted",
+   "reachable_via": "match_full_sorted",
+   "fault_class": "ordering",
+   "semantic_change": "In the linear merge that matches a sorted arc list against another sorted arc list on the shared label, after emitting all pairs for one run of equal labels the cursor into the *second* list is advanced past that whole run in addition to advancing the cursor into the first list. The second list's run is thus consumed once, as in a set merge, instead of being re-scanned for each arc of the first list carrying the same label.",
+   "observable_effect": "When the first automaton's state has two or more arcs with the same matching label, only the first of them is paired with the second automaton's arcs of that label; the remaining duplicates produce no pairs. Composition of automata that have non-deterministic (duplicate-label) transitions loses arcs and hence loses paths; with all labels distinct the behaviour is unchanged.",
+   "diff": "--- a/src/match.c\n+++ b/src/match.c\n@@ -144,6 +144,7 @@\n                     if (_match(a, b, i, t))\n                         queue_enque(q, &mi);\n                 }\n+                j = t;\n                 ++i;\n             }\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "match_arcs",
+   "reachable_via": "match_arcs",
+   "fault_class": "invariant",
+   "semantic_change": "When building the temporary arc lists used for matching, the synthetic epsilon self-loop arc is appended after the state's real arcs instead of being placed at the front. The matching routines, however, still identify the synthetic loop arc by position zero: the epsilon filter that decides which epsilon pairs are legal treats index 0 as 'the loop arc', and the sorted matchers assume the array is in label order with the epsilon loop first.",
+   "observable_effect": "Composition produces the wrong set of arcs whenever epsilon labels are involved: legal epsilon-shifting pairs are rejected and illegal ones (both sides taking a real epsilon arc, or both taking their loop) are accepted, so the composed automaton gains or loses epsilon transitions. With sorted inputs the binary/merge search also mis-locates matches because the epsilon arc is no longer in sorted position, so ordinary label matches can be missed as well.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -38,8 +38,8 @@\n     struct _arc * arcs_a = malloc(asize * m);\n     struct _arc * arcs_b = malloc(asize * n);\n \n-    memcpy(arcs_a + 1, state_a->arcs, asize * (m-1));\n-    memcpy(arcs_b + 1, state_b->arcs, asize * (n-1));\n+    memcpy(arcs_a, state_a->arcs, asize * (m-1));\n+    memcpy(arcs_b, state_b->arcs, asize * (n-1));\n \n     struct _arc loop_arc_a = { \n             .state = pair->a, \n@@ -55,8 +55,8 @@\n             .weight = sr->one \n     };\n \n-    arcs_a[0] = loop_arc_a;\n-    arcs_b[0] = loop_arc_b;\n+    arcs_a[m-1] = loop_arc_a;\n+    arcs_b[n-1] = loop_arc_b;\n \n     if (isort && osort)\n         match_full_sorted(arcs_a, arcs_b, m, n, mq);\n"
+  },
+  {
+   "id": "m07",
+   "function": "fst_trim",
+   "reachable_via": "trim",
+   "fault_class": "spec_misread",
+   "semantic_change": "Trimming combines the set of states reachable from the start with the set of states that can reach a final state. Instead of keeping the states in *both* sets (accessible AND co-accessible), the mutant keeps the states in *either* set (accessible OR co-accessible), and removes only states that are in neither.",
+   "observable_effect": "Trimming no longer removes dead ends or unreachable-but-productive states: a state that is reachable from the start but from which no final state can be reached survives, as does a state that leads to a final state but cannot be reached from the start. The trimmed automaton has more states (and arcs) than it should; for an automaton whose useless states are all of one of these two kinds, trim becomes a no-op.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -183,7 +183,7 @@\n \n         /* Remove non accessible and non coacessible states */\n \n-        bitset_intersect(iter->marked, iter_rev->marked);\n+        bitset_union(iter->marked, iter_rev->marked);\n \n         bitset_toggle_all(iter->marked);\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "fst_rm_states",
+   "reachable_via": "rm_states",
+   "fault_class": "invariant",
+   "semantic_change": "When states are deleted, a per-state renumbering table records how many states before it were deleted. The mutant fills that table for deleted states as well as for surviving ones (using the count of deletions strictly before the state). As a result, an arc whose destination was deleted is remapped to a valid, in-range new id \u2014 the id of the state that took its place \u2014 instead of ending up out of range and being dropped by the subsequent pruning check.",
+   "observable_effect": "Arcs pointing at removed states are no longer deleted; they are silently retargeted to whichever surviving state now occupies that slot (or to the boundary state). After removing states from an automaton, the survivors keep dangling transitions that now lead to unrelated states, so the language of the trimmed automaton gains spurious paths and its arc count is too high. If no surviving state has an arc into a deleted state, behaviour is unchanged.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -89,11 +89,11 @@\n     state_t shift = 0;\n \n     for(state_t s=0; s < fst->n_states; ++s) {\n+        idx[s] = shift;\n         if (bitset_get(mask, s) ) {\n             ++shift;\n         }\n         else {\n-            idx[s] = shift;\n             fst->states[s - shift] = fst->states[s];\n         }\n     } \n"
+  },
+  {
+   "id": "m09",
+   "function": "tropical_sum",
+   "reachable_via": "tropical_sum",
+   "fault_class": "arithmetic",
+   "semantic_change": "The addition operation of the tropical semiring returns the larger of its two operands instead of the smaller one, i.e. it becomes a max-plus rather than a min-plus combination.",
+   "observable_effect": "Combining two tropical weights yields the maximum instead of the minimum; anything built on tropical addition \u2014 in particular shortest-path search, which uses it both to compare candidate state weights and to order its priority queue \u2014 selects the most expensive path rather than the cheapest, or fails to relax any state at all.",
+   "diff": "--- a/src/sr.c\n+++ b/src/sr.c\n@@ -3,7 +3,7 @@\n \n weight_t real_sum(const weight_t a, const weight_t b) { return a+b; }\n weight_t real_product(const weight_t a, const weight_t b) { return a*b; }\n-weight_t tropical_sum(const weight_t a, const weight_t b) { return a < b ? a : b; }\n+weight_t tropical_sum(const weight_t a, const weight_t b) { return a > b ? a : b; }\n weight_t tropical_product(const weight_t a, const weight_t b) { return a + b; }\n \n const struct _sr sr_real = {\n"
+  },
+  {
+   "id": "m10",
+   "function": "fst_draw",
+   "reachable_via": "draw",
+   "fault_class": "condition",
+   "semantic_change": "In the graph rendering of an automaton, the highlighting that marks the start state is inverted: every non-final state that is *not* the start state is rendered filled, and the start state itself is rendered with the plain outline style.",
+   "observable_effect": "The emitted drawing text marks the wrong nodes: the start state's style attribute is 'solid' and all other non-final states are 'filled', so the rendered diagram identifies the wrong start state.",
+   "diff": "--- a/src/draw.c\n+++ b/src/draw.c\n@@ -23,7 +23,7 @@\n \n         if (!state->final) {\n             fprintf(fout, \"\\t%\"PRIu32\" [label = \\\"%\"PRIu32\"\\\", shape = circle, style = %s ];\\n\", \n-                s, s, s == fst->start ? \"filled\" : \"solid\");\n+                s, s, s != fst->start ? \"filled\" : \"solid\");\n         } else { \n             fprintf(fout, \"\\t%\"PRIu32\" [label = \\\"%\"PRIu32\"\\\", shape = doublecircle, style = filled ];\\n\", \n                 s, s);\n"
+  },
+  {
+   "id": "m100",
+   "function": "heap_find",
+   "reachable_via": "find",
+   "fault_class": "return_value",
+   "semantic_change": "The lookup still returns the stored item, but it no longer writes the item's index back to the caller.",
+   "observable_effect": "Callers that rely on the returned position receive an uninitialized or stale index, so later updates target the wrong heap slot.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -260,7 +260,7 @@\n void * heap_find(struct _heap * heap, void * item, size_t * pi) {\n     assert( heap->ht != NULL );\n \n-    return  hash_get(heap->ht, item, pi);\n-}\n-\n-\n+    return  hash_get(heap->ht, item, NULL);\n+}\n+\n+\n"
+  },
+  {
+   "id": "m101",
+   "function": "sr_get",
+   "reachable_via": "sr_get",
+   "fault_class": "return_value",
+   "semantic_change": "The semiring selector now returns the tropical definition when the caller asks for the real semiring, and the real definition when the caller asks for the tropical semiring. Any code that selects a built-in semiring by id receives the other algebra's zero/one values and arithmetic.",
+   "observable_effect": "Queries for the chosen semiring report the wrong identities and the wrong plus/prod behavior, so any path computation built from the selected semiring runs in the opposite algebra.",
+   "diff": "--- a/src/sr.c\n+++ b/src/sr.c\n@@ -30,9 +30,9 @@\n struct _sr sr_get(uint8_t sr_type) {\n     switch (sr_type) { \n         case SR_REAL:\n+            return sr_tropical;\n+        case SR_TROPICAL:\n             return sr_real;\n-        case SR_TROPICAL:\n-            return sr_tropical;\n         default:\n             return sr_tropical;\n     }\n"
+  },
+  {
+   "id": "m102",
+   "function": "fst_iter_create",
+   "reachable_via": "new",
+   "fault_class": "stale_state",
+   "semantic_change": "The iterator still seeds its queue with the start state, but it no longer records that start state as visited at construction time. The start state therefore remains eligible to be discovered again through an incoming arc.",
+   "observable_effect": "Immediately after creating an iterator, the start state is reported as unvisited, and graphs with cycles can enqueue the start state a second time instead of treating it as already discovered.",
+   "diff": "--- a/src/iter.c\n+++ b/src/iter.c\n@@ -24,7 +24,6 @@\n     iter->queue = queue_create(sizeof(state_t));\n \n     queue_enque(iter->queue, &iter->state);\n-    bitset_set(iter->marked, iter->state);\n \n     return iter;\n }\n"
+  },
+  {
+   "id": "m103",
+   "function": "fst_iter_next",
+   "reachable_via": "next",
+   "fault_class": "invariant",
+   "semantic_change": "When a neighbor is discovered, the iterator marks the just-dequeued state instead of the neighbor. Newly enqueued states therefore stay unmarked, so the visited cache no longer records discovery of the successor state.",
+   "observable_effect": "Discovered neighbors still look unvisited and can be queued again later, which changes traversal order and can cause repeated visits on graphs with merges or cycles.",
+   "diff": "--- a/src/iter.c\n+++ b/src/iter.c\n@@ -49,7 +49,7 @@\n             arc = &state->arcs[a];\n             if (bitset_get(iter->marked, arc->state) == 0) {\n                 queue_enque(iter->queue, &arc->state);\n-                bitset_set(iter->marked, arc->state);\n+                bitset_set(iter->marked, s);\n             }\n         }\n     } else {\n"
+  },
+  {
+   "id": "m104",
+   "function": "_parse_line_sym",
+   "reachable_via": "compile",
+   "fault_class": "spec_misread",
+   "semantic_change": "In the weighted symbolic-arc form, the left label is resolved through the output vocabulary and the right label is resolved through the input vocabulary. The parser now translates each side with the wrong symbol table whenever the two vocabularies differ.",
+   "observable_effect": "A symbolic transducer compiled with distinct input and output symbol tables acquires the wrong arc labels, or fails to parse tokens that should have been accepted by the correct table.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -106,8 +106,8 @@\n \n         _sa = strans(sa, sst);\n         _sb = strans(sb, sst);\n-        _li = itrans(li, ist); \n-        _lo = otrans(lo, ost); \n+        _li = itrans(li, ost); \n+        _lo = otrans(lo, ist); \n \n         if ( _sa == -1 || _sb == -1 || _li == -1 || _lo == -1 ) \n             return -1;\n"
+  },
+  {
+   "id": "m105",
+   "function": "_parse_line_sym_acc",
+   "reachable_via": "compile",
+   "fault_class": "spec_misread",
+   "semantic_change": "In the weighted acceptor form, the single arc label is resolved through the state-symbol vocabulary instead of the input-symbol vocabulary. The parser now looks up the arc label in the wrong namespace.",
+   "observable_effect": "Acceptors that use a dedicated input vocabulary are compiled with the wrong label ids, or compilation fails when the token exists only in the input table.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -172,7 +172,7 @@\n \n         _sa = strans(sa, sst);\n         _sb = strans(sb, sst);\n-        _li = itrans(li, ist); \n+        _li = strans(li, sst); \n \n         if ( _sa == -1 || _sb == -1 || _li == -1 ) \n             return -1;\n"
+  },
+  {
+   "id": "m106",
+   "function": "fst_compose",
+   "reachable_via": "compose",
+   "fault_class": "spec_misread",
+   "semantic_change": "The composed transition keeps the matched middle labels from the two input machines instead of the outer input label from the left machine and outer output label from the right machine. The topology and weights stay the same, but the visible labels on each composed arc are wrong.",
+   "observable_effect": "Composing two transducers produces arcs whose labels are the symbols that were matched, not the symbols that should survive composition, so printed or queried compositions show the wrong labels.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -164,8 +164,8 @@\n                 fst_c,\n                 sc, \n                 dst_sc, \n-                arc_a->ilabel, \n-                arc_b->olabel,\n+                arc_a->olabel, \n+                arc_b->ilabel,\n                 sr.prod(arc_a->weight, arc_b->weight));\n         }\n     }\n"
+  },
+  {
+   "id": "m107",
+   "function": "fst_arc_sort",
+   "reachable_via": "arc_sort",
+   "fault_class": "stale_state",
+   "semantic_change": "The sorter still orders arcs by the requested label side, but it records the sortedness flag on the opposite side. Later code that chooses a matching strategy from those flags now believes the wrong ordering is available.",
+   "observable_effect": "After sorting and then composing, the composition code can take the wrong matching branch even though the arc array itself was sorted correctly, changing which arcs are produced.",
+   "diff": "--- a/src/sort.c\n+++ b/src/sort.c\n@@ -20,10 +20,10 @@\n \n     if (sort_outer == 0)    {\n         comp=icomp;\n-        fst->flags |= ISORT;\n+        fst->flags |= OSORT;\n     } else {\n         comp=ocomp;\n-        fst->flags |= OSORT;\n+        fst->flags |= ISORT;\n     }\n     \n     for(state_t s = 0; s < fst->n_states; ++s) {\n"
+  },
+  {
+   "id": "m108",
+   "function": "match_unsorted",
+   "reachable_via": "match_unsorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The unsorted matcher compares input labels on both sides instead of matching the left output label against the right input label. The matching criterion is therefore wrong whenever the two label domains differ.",
+   "observable_effect": "Unsorted composition misses valid arc pairs and produces a smaller or different composed automaton than the correct matcher would.",
+   "diff": "--- a/src/match.c\n+++ b/src/match.c\n@@ -25,7 +25,7 @@\n \n     for (arc_t i = 0; i < M; ++i)\n         for (arc_t j = 0; j < N; ++j)\n-            if ( a[i].olabel == b[j].ilabel && _match(a, b, i, j)) {\n+            if ( a[i].ilabel == b[j].ilabel && _match(a, b, i, j)) {\n                 mi.a = a[i];\n                 mi.b = b[j];\n                 queue_enque(q, &mi);\n"
+  },
+  {
+   "id": "m109",
+   "function": "fst_close",
+   "reachable_via": "fst_close",
+   "fault_class": "state_update",
+   "semantic_change": "The closing pass still adds a new sink state and epsilon arcs from every former final, but it leaves those former finals marked as final instead of demoting them. The automaton therefore keeps all of the original accepting states as well as the synthetic one.",
+   "observable_effect": "After closing a machine with several final states, queries and printed output still show the old finals as accepting instead of collapsing them to a single final state.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -25,7 +25,6 @@\n \n     while(queue_deque(finals, &s) != NULL) {\n         state = &fst->states[s];\n-        state->final = 0;\n         fst_add_arc(    fst,\n                         s,\n                         final,\n"
+  },
+  {
+   "id": "m11",
+   "function": "bitset_get",
+   "reachable_via": "get",
+   "fault_class": "condition",
+   "semantic_change": "Bit lookup now tests whether any other bit in the word is set instead of testing the requested bit itself. A query can therefore report that a bit is present even when that specific position is clear.",
+   "observable_effect": "Reading a cleared bit from a word that contains some other set bit returns 1 instead of 0.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -36,7 +36,7 @@\n }\n \n int bitset_get(struct _bitset * bitset, int b) { \n-    return bitset->words[bindex(b)] & (1 << (boffset(b))) ? 1 : 0;\n+    return bitset->words[bindex(b)] & ~(1 << (boffset(b))) ? 1 : 0;\n }\n \n void bitset_clear_all(struct _bitset * bitset) { \n"
+  },
+  {
+   "id": "m13",
+   "function": "bitset_clear_all",
+   "reachable_via": "clear_all",
+   "fault_class": "memory_bound",
+   "semantic_change": "The clear-all pass stops one word too early and leaves the final backing word untouched. Clearing a non-empty bitset no longer guarantees that every stored bit is reset.",
+   "observable_effect": "Bits stored in the last machine word survive a clear-all call and can still be read back as set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -40,7 +40,7 @@\n }\n \n void bitset_clear_all(struct _bitset * bitset) { \n-    for(int i = 0; i < bitset->n_words; ++i)\n+    for(int i = 0; i + 1 < bitset->n_words; ++i)\n         bitset->words[i] = 0; \n }\n     \n"
+  },
+  {
+   "id": "m14",
+   "function": "bitset_union",
+   "reachable_via": "union",
+   "fault_class": "spec_misread",
+   "semantic_change": "Union is mistaken for replacement: the destination words are overwritten by the source instead of combining both sets. Any bits present only in the left operand are lost.",
+   "observable_effect": "After union, bits that were set only in the first bitset disappear instead of remaining set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -53,7 +53,7 @@\n     assert ( a->n_words == b->n_words ); \n \n     for(int i = 0; i < a->n_words; ++i)\n-        a->words[i] |= b->words[i]; \n+        a->words[i] = b->words[i]; \n }\n \n void bitset_intersect(struct _bitset * a, const struct _bitset * b) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "bitset_intersect",
+   "reachable_via": "intersect",
+   "fault_class": "spec_misread",
+   "semantic_change": "Intersection is mistaken for union. Instead of keeping only bits present in both inputs, the operation keeps any bit present in either input.",
+   "observable_effect": "Bits that are set in just one operand survive the intersect call when they should be cleared.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -60,7 +60,7 @@\n     assert ( a->n_words == b->n_words ); \n \n     for(int i = 0; i < a->n_words; ++i)\n-        a->words[i] &= b->words[i]; \n+        a->words[i] |= b->words[i]; \n }\n \n struct _bitset * bitset_toggle_all(struct _bitset * bitset) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "bitset_toggle_all",
+   "reachable_via": "toggle_all",
+   "fault_class": "boundary",
+   "semantic_change": "The toggle-all pass leaves the final word untouched. The bitset is complemented only partially, so the last chunk of bits stays in its original state.",
+   "observable_effect": "After toggling all bits, the final machine word is not inverted and still reads back as before.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -64,7 +64,7 @@\n }\n \n struct _bitset * bitset_toggle_all(struct _bitset * bitset) {\n-    for(int i = 0; i < bitset->n_words; ++i)\n+    for(int i = 0; i + 1 < bitset->n_words; ++i)\n         bitset->words[i] ^= ~0; \n     return bitset;\n }\n"
+  },
+  {
+   "id": "m17",
+   "function": "_parse_line",
+   "reachable_via": "compile",
+   "fault_class": "return_value",
+   "semantic_change": "An unlabeled arc now receives the semiring additive identity instead of the multiplicative identity. The parser still accepts the line, but the resulting transition has the wrong default weight.",
+   "observable_effect": "Parsing an arc line without an explicit weight produces an arc that behaves as zero-weight rather than the default unit-weight arc.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -67,7 +67,7 @@\n     } else {\n         if (sscanf(buf, \"%zd\\t%zd\\t%zd\\t%zd\",   // TODO: add marcro instead of %f\n                &sa, &sb, &li, &lo) == 4) {\n-            _add_arc(fst, sa, sb, li, lo, sr.one);\n+            _add_arc(fst, sa, sb, li, lo, sr.zero);\n         } else {\n             if (sscanf(buf, \"%zd\\t%f\", &sf, &w) == 2) { // TODO: add macro instead of %f\n                 _add_final(fst, sf, w);\n"
+  },
+  {
+   "id": "m20",
+   "function": "match_arcs",
+   "reachable_via": "compose",
+   "fault_class": "invariant",
+   "semantic_change": "The synthetic epsilon self-loops used for matching are given the absorbing weight instead of the neutral one. Composition still runs, but every path that relies on those loops acquires the wrong weight.",
+   "observable_effect": "Composed arcs that depend on the synthetic epsilon loops get zero/absorbing weights instead of neutral contribution.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -45,14 +45,14 @@\n             .state = pair->a, \n             .ilabel = EPS,\n             .olabel = EPS,\n-            .weight = sr->one \n+            .weight = sr->zero \n     };\n \n     struct _arc loop_arc_b = { \n             .state = pair->b, \n             .ilabel = EPS,\n             .olabel = EPS,\n-            .weight = sr->one \n+            .weight = sr->zero \n     };\n \n     arcs_a[0] = loop_arc_a;\n"
+  },
+  {
+   "id": "m21",
+   "function": "fst_compose",
+   "reachable_via": "compose",
+   "fault_class": "state_update",
+   "semantic_change": "A composed final state now inherits the product of the two source final weights instead of the neutral final weight. The output automaton therefore carries a combined terminal weight where the original algorithm deliberately used a neutral final marker.",
+   "observable_effect": "Composed final states report a non-neutral final weight when the inputs have weighted finals.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -118,7 +118,7 @@\n             sc = fst_add_state(fst_c);\n             \n             if (state_a->final && state_b->final)\n-                fst_set_final(fst_c, sc, sr.one);\n+                fst_set_final(fst_c, sc, sr.prod(state_a->weight, state_b->weight));\n \n             if (pair.a == fst_a->start && pair.b == fst_b->start)\n                 fst_c->start = sc;\n"
+  },
+  {
+   "id": "m22",
+   "function": "fst_draw_sym",
+   "reachable_via": "draw_sym",
+   "fault_class": "spec_misread",
+   "semantic_change": "Output labels are rendered through the input symbol table instead of the output symbol table. The automaton structure is unchanged, but the drawn labels are wrong whenever the two symbol tables differ.",
+   "observable_effect": "Drawing a symbolized transducer shows incorrect output labels in the graph text.",
+   "diff": "--- a/src/draw.c\n+++ b/src/draw.c\n@@ -104,7 +104,7 @@\n \n             strans(sst, arc->state, sb); \n             itrans(ist, arc->ilabel, li);\n-            otrans(ost, arc->olabel, lo);\n+            otrans(ist, arc->olabel, lo);\n \n             if (sb == NULL || li == NULL || lo == NULL) {\n                 fprintf(stderr, \"Invalid symbol\\n\");\n"
+  },
+  {
+   "id": "m23",
+   "function": "fst_write",
+   "reachable_via": "fwrite",
+   "fault_class": "ordering",
+   "semantic_change": "The serialized header writes the state count before the start-state id instead of after it. The file still contains both values, but readers that expect the original layout will interpret them in the wrong fields.",
+   "observable_effect": "A file written by this mutant cannot be read back into the same automaton layout correctly.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -105,8 +105,8 @@\n     struct _state * state;\n \n     fwrite( &_fst_header, sizeof(_fst_header), 1, fout);\n+    fwrite( &fst->n_states, sizeof(state_t), 1, fout);\n     fwrite( &fst->start, sizeof(state_t), 1, fout);\n-    fwrite( &fst->n_states, sizeof(state_t), 1, fout);\n     fwrite( &fst->sr_type, sizeof(uint8_t), 1, fout);\n     fwrite( &fst->flags, sizeof(uint8_t), 1, fout);\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "fst_read",
+   "reachable_via": "fread",
+   "fault_class": "ordering",
+   "semantic_change": "The reader interprets the header in the opposite order from the writer. Files are still accepted, but the start state and state count land in the wrong fields.",
+   "observable_effect": "Reading a file produced by the normal format yields an automaton with a bogus start state or bogus state count.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -131,8 +131,8 @@\n         exit(EXIT_FAILURE);\n     }\n \n+    fread( &fst->n_states, sizeof(state_t), 1, fin);\n     fread( &fst->start, sizeof(state_t), 1, fin);\n-    fread( &fst->n_states, sizeof(state_t), 1, fin);\n     fread( &fst->sr_type, sizeof(uint8_t), 1, fin);\n     fread( &fst->flags, sizeof(uint8_t), 1, fin);\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "fst_stack",
+   "reachable_via": "stack",
+   "fault_class": "state_update",
+   "semantic_change": "Stacking now makes the appended automaton's start state become the combined automaton's start state. The original front automaton is no longer the entry point after a stack operation.",
+   "observable_effect": "After stacking, traversals begin from the second automaton instead of the first one.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -190,6 +190,7 @@\n \n     state_t offset = a->n_states; \n     a->n_states = a->n_states + b->n_states; \n+    a->start = offset + b->start;\n \n     /*\n     Check if there is enough space for stacking.\n"
+  },
+  {
+   "id": "m26",
+   "function": "fst_relabel",
+   "reachable_via": "relabel",
+   "fault_class": "spec_misread",
+   "semantic_change": "Relabeling direction is reversed: input relabel requests touch output labels, and output relabel requests touch input labels. The operation still succeeds, but it changes the wrong side of each arc.",
+   "observable_effect": "Calling relabel on one direction leaves that direction unchanged and rewrites the other direction instead.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -244,9 +244,9 @@\n             arc = &state->arcs[a];\n \n             if (dir == 0) {\n+                if (arc->olabel == old) arc->olabel = new; \n+            } else {\n                 if (arc->ilabel == old) arc->ilabel = new; \n-            } else {\n-                if (arc->olabel == old) arc->olabel = new; \n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m27",
+   "function": "fst_add_arc",
+   "reachable_via": "add_arc",
+   "fault_class": "state_update",
+   "semantic_change": "An inserted arc is attached to the destination state's arc list instead of the source state's arc list. The graph still grows, but the transition appears from the wrong state.",
+   "observable_effect": "After adding an arc, the source state does not gain the transition while the destination state does.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -53,7 +53,7 @@\n             weight_t        weight) \n {\n     struct _arc * arc;\n-    struct _state * state = &fst->states[src];\n+    struct _state * state = &fst->states[dst];\n \n     ++state->n_arcs;\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "hash_get",
+   "reachable_via": "find",
+   "fault_class": "condition",
+   "semantic_change": "Lookup now examines only the first item in the bucket and ignores the rest of the collision chain. Any key that is not stored at the head becomes unreachable even though it was inserted.",
+   "observable_effect": "Finding a colliding key returns not found when that key is not the first entry in the bucket.",
+   "diff": "--- a/src/hash.c\n+++ b/src/hash.c\n@@ -132,15 +132,9 @@\n {\n     struct _bucket bucket = hash->buckets[hash->hash_f(key) % hash->size];\n \n-    for (\n-                struct _bitem * bi = bucket.head; \n-                bi != NULL; \n-                bi = bi->next\n-    ) {\n-        if ( hash->cmp_f(key, bi->key) ) {\n-            memcpy(item, bi->value, hash->item_size);\n-            return bi->value;\n-        }\n+    if (bucket.head != NULL && hash->cmp_f(key, bucket.head->key)) {\n+        memcpy(item, bucket.head->value, hash->item_size);\n+        return bucket.head->value;\n     }\n     return NULL;\n }\n"
+  },
+  {
+   "id": "m29",
+   "function": "hash_delete",
+   "reachable_via": "remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion is driven by the stored value instead of the key. A caller that asks to remove a key can end up removing a different entry whose payload happens to match the supplied item.",
+   "observable_effect": "Removing by key no longer reliably removes the requested mapping and can leave the key in the table.",
+   "diff": "--- a/src/hash.c\n+++ b/src/hash.c\n@@ -155,7 +155,7 @@\n \n     while(bi != NULL) {\n         bi_next = bi->next;\n-        if ( hash->cmp_f(key, bi->key) ) {\n+        if ( hash->cmp_f(item, bi->value) ) {\n             if (bi_prev == NULL) {\n                 // seems we are in the head \n                 bucket->head = bi_next;\n"
+  },
+  {
+   "id": "m30",
+   "function": "heap_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity check treats the limit as inclusive rather than exclusive. One extra item is accepted before the eviction path runs, so a bounded heap can grow one slot beyond its intended limit.",
+   "observable_effect": "Inserting into a heap at exactly its limit leaves one more item than the API promises.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -213,7 +213,7 @@\n \n     */\n \n-    if (heap->limit == 0 || heap->n_items < heap->limit) {\n+    if (heap->limit == 0 || heap->n_items <= heap->limit) {\n         heap_update(heap, NULL, heap->n_items++);\n     } else {\n         heap_delete_max(heap);\n"
+  },
+  {
+   "id": "m31",
+   "function": "heap_pop",
+   "reachable_via": "pop",
+   "fault_class": "boundary",
+   "semantic_change": "Reheapification is skipped for heaps of size two. After removing the top element, the remaining pair is left in whatever order it happened to have.",
+   "observable_effect": "Popping from a two-element heap can return the wrong next item on the following pop.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -133,7 +133,7 @@\n     }\n \n     // heapify if more than 1\n-    if (heap->n_items > 1)\n+    if (heap->n_items > 2)\n         heap_heapify(heap, 0);\n \n     return item;\n"
+  },
+  {
+   "id": "m32",
+   "function": "heap_update",
+   "reachable_via": "update",
+   "fault_class": "condition",
+   "semantic_change": "The sift-up test now compares the parent against the child in the wrong direction. An updated item no longer bubbles toward the root when it becomes better priority; it moves only when the heap relation is already satisfied.",
+   "observable_effect": "Updating an element to a higher-priority value leaves it too low in the heap, changing later pop order.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -248,7 +248,7 @@\n             hash_add(heap->ht, item, &i);\n     }\n \n-    while (i > 0 && heap->cmp(items + i*s, items + HEAP_PARENT(i)*s)) {\n+    while (i > 0 && heap->cmp(items + HEAP_PARENT(i)*s, items + i*s)) {\n         j = HEAP_PARENT(i);\n         heap_items_swap(heap, i, j);\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "fst_iter_next",
+   "reachable_via": "next",
+   "fault_class": "edge_case",
+   "semantic_change": "Exhausted iteration now reports state 0 instead of the end-of-iteration sentinel. Callers that loop until -1 will keep seeing a valid-looking state id after traversal is finished.",
+   "observable_effect": "A traversal that should terminate can appear to restart at state 0 when the queue becomes empty.",
+   "diff": "--- a/src/iter.c\n+++ b/src/iter.c\n@@ -53,7 +53,7 @@\n             }\n         }\n     } else {\n-        iter->state = -1;\n+        iter->state = 0;\n     }\n \n     return iter->state;\n"
+  },
+  {
+   "id": "m34",
+   "function": "match_unsorted",
+   "reachable_via": "compose",
+   "fault_class": "spec_misread",
+   "semantic_change": "The unsorted matcher compares output labels on both sides instead of matching the left output label to the right input label. Valid arc pairs are therefore missed whenever the two label domains differ.",
+   "observable_effect": "Composition using the unsorted matcher produces fewer or different arcs than expected.",
+   "diff": "--- a/src/match.c\n+++ b/src/match.c\n@@ -25,7 +25,7 @@\n \n     for (arc_t i = 0; i < M; ++i)\n         for (arc_t j = 0; j < N; ++j)\n-            if ( a[i].olabel == b[j].ilabel && _match(a, b, i, j)) {\n+            if ( a[i].olabel == b[j].olabel && _match(a, b, i, j)) {\n                 mi.a = a[i];\n                 mi.b = b[j];\n                 queue_enque(q, &mi);\n"
+  },
+  {
+   "id": "m35",
+   "function": "match_half_sorted_rev",
+   "reachable_via": "compose",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reverse half-sorted matcher searches on the output label of the right-hand automaton instead of its input label. The binary-search guide therefore looks in the wrong sorted dimension and misses legitimate matches.",
+   "observable_effect": "Composing sorted automata through this matcher drops valid arc matches or returns the wrong pairings.",
+   "diff": "--- a/src/match.c\n+++ b/src/match.c\n@@ -92,9 +92,9 @@\n         h = M-1;\n         while ( l <= h ) {\n             m = (l + h) >> 1;\n-            if (b[i].ilabel > a[m].olabel) l = m + 1; \n+            if (b[i].olabel > a[m].olabel) l = m + 1; \n             else  \n-                if (b[i].ilabel < a[m].olabel) {\n+                if (b[i].olabel < a[m].olabel) {\n                     if (m == 0) break;  // sentinel for unsigned index h\n                     h = m - 1;\n                 }\n"
+  },
+  {
+   "id": "m36",
+   "function": "fst_print_sym",
+   "reachable_via": "print_sym",
+   "fault_class": "ordering",
+   "semantic_change": "The symbolized printer renders output labels with the input symbol table. The printed transducer still has the same shape, but one side of each arc is translated through the wrong vocabulary.",
+   "observable_effect": "Printed labeled output shows the wrong names on the output side of each transition.",
+   "diff": "--- a/src/print.c\n+++ b/src/print.c\n@@ -89,7 +89,7 @@\n             strans(sst, s, sa);\n             strans(sst, arc.state, sb); \n             itrans(ist, arc.ilabel, li);\n-            otrans(ost, arc.olabel, lo);\n+            otrans(ist, arc.olabel, lo);\n \n             if (sa == NULL || sb == NULL || li == NULL || lo == NULL) {\n                 fprintf(stderr, \"Invalid symbol\\n\");\n"
+  },
+  {
+   "id": "m37",
+   "function": "real_product",
+   "reachable_via": "prod",
+   "fault_class": "arithmetic",
+   "semantic_change": "Real semiring multiplication is replaced by addition. Any code that multiplies real weights now accumulates them linearly instead of combining them multiplicatively.",
+   "observable_effect": "Products in the real semiring are numerically too large and no longer match ordinary multiplication.",
+   "diff": "--- a/src/sr.c\n+++ b/src/sr.c\n@@ -2,7 +2,7 @@\n #include \"sr.h\"\n \n weight_t real_sum(const weight_t a, const weight_t b) { return a+b; }\n-weight_t real_product(const weight_t a, const weight_t b) { return a*b; }\n+weight_t real_product(const weight_t a, const weight_t b) { return a+b; }\n weight_t tropical_sum(const weight_t a, const weight_t b) { return a < b ? a : b; }\n weight_t tropical_product(const weight_t a, const weight_t b) { return a + b; }\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "fst_print",
+   "reachable_via": "print",
+   "fault_class": "ordering",
+   "semantic_change": "Final states are serialized with the weight first and the state id second instead of the expected id-then-weight layout. The values are still printed, but in the wrong columns.",
+   "observable_effect": "The text form of the automaton's finals is no longer parseable by the normal reader format.",
+   "diff": "--- a/src/print.c\n+++ b/src/print.c\n@@ -34,7 +34,7 @@\n \n     while(queue_deque(finals, &s) != NULL) {\n         state = fst->states[s];\n-        printf(\"%\"PRIu32\"\\t%f\\n\", s, state.weight);\n+        printf(\"%f\\t%\"PRIu32\"\\n\", state.weight, s);\n     }\n \n     queue_remove(finals);\n"
+  },
+  {
+   "id": "m39",
+   "function": "symt_add",
+   "reachable_via": "add",
+   "fault_class": "stale_state",
+   "semantic_change": "Once a symbol slot is populated, later additions at the same id stop updating it and just return the old token. The table becomes sticky and can no longer be overwritten at an existing id.",
+   "observable_effect": "Re-adding an id with a new token leaves lookups and printing on the old token instead of the replacement.",
+   "diff": "--- a/src/symt.c\n+++ b/src/symt.c\n@@ -137,6 +137,9 @@\n     for(size_t i = s; i < st->n_max; ++i)\n         st->sym[i] = NULL;\n \n+    if (st->sym[id] != NULL)\n+        return st->sym[id];\n+\n     char * t = malloc(strlen(token) + 1);\n     //strncpy(t, token, TOKEN_SIZE);\n     strcpy(t, token);\n"
+  },
+  {
+   "id": "m40",
+   "function": "symt_get",
+   "reachable_via": "get",
+   "fault_class": "boundary",
+   "semantic_change": "The id check now rejects the largest id that the table count would otherwise permit. A symbol stored exactly at that boundary can no longer be retrieved.",
+   "observable_effect": "Looking up a symbol whose id equals the current item count returns null instead of the stored token.",
+   "diff": "--- a/src/symt.c\n+++ b/src/symt.c\n@@ -189,7 +189,7 @@\n }\n \n char * symt_get(struct _symt * st, size_t id) {\n-    if ( id > st->n_items ) \n+    if ( id >= st->n_items ) \n         return NULL;\n     return st->sym[id];\n }\n"
+  },
+  {
+   "id": "m41",
+   "function": "queue_enque",
+   "reachable_via": "enqueue",
+   "fault_class": "state_update",
+   "semantic_change": "The queue length counter is only advanced after the queue already contained an element, so the first enqueued item is not counted at all. The structure still stores the element, but its reported length is systematically one smaller than the number of nodes present.",
+   "observable_effect": "A one-element queue reports length 0, and every later length query undercounts by one; code that uses the count to decide whether the queue is empty can make the wrong choice.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -37,9 +37,8 @@\n     else {\n         q->tail->next = node;  \n         q->tail = node;\n+        ++q->n_items;\n     }\n-\n-    ++q->n_items;\n }\n \n void * queue_deque(struct _queue * q, void * item) {\n"
+  },
+  {
+   "id": "m42",
+   "function": "queue_deque",
+   "reachable_via": "dequeue",
+   "fault_class": "boundary",
+   "semantic_change": "Removing the last element no longer decrements the queue length, because the counter is only updated when another node remains after the pop. The last dequeue therefore leaves the queue reporting one phantom item.",
+   "observable_effect": "After dequeuing the final element, the queue still reports a nonzero length instead of becoming empty; any caller that relies on `len` or emptiness checks sees stale size information.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -56,7 +56,8 @@\n     q->head = t_node->next;\n     free(t_node);\n \n-    --q->n_items;\n+    if (q->head != NULL)\n+        --q->n_items;\n \n     return item;\n }    \n"
+  },
+  {
+   "id": "m43",
+   "function": "bitset_get",
+   "reachable_via": "get",
+   "fault_class": "condition",
+   "semantic_change": "Bit lookup now tests the mirrored position inside the machine word instead of the requested position itself. The bitset still stores values in the original layout, but reads interpret each word from the opposite end.",
+   "observable_effect": "Setting bit `b` and then reading bit `b` can return 0 unless the mirrored position in the same word happens to be set as well.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -36,7 +36,7 @@\n }\n \n int bitset_get(struct _bitset * bitset, int b) { \n-    return bitset->words[bindex(b)] & (1 << (boffset(b))) ? 1 : 0;\n+    return bitset->words[bindex(b)] & (1 << (WORD_SIZE - boffset(b) - 1)) ? 1 : 0;\n }\n \n void bitset_clear_all(struct _bitset * bitset) { \n"
+  },
+  {
+   "id": "m45",
+   "function": "_parse_line_sym",
+   "reachable_via": "compile",
+   "fault_class": "return_value",
+   "semantic_change": "A symbolic arc that explicitly provides a weight now ignores that weight and is inserted with the semiring unit instead. The transition structure is unchanged, but its cost information is lost.",
+   "observable_effect": "Compiling a weighted symbolic arc yields an arc whose weight is always the default unit value, regardless of the parsed number.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -112,7 +112,7 @@\n         if ( _sa == -1 || _sb == -1 || _li == -1 || _lo == -1 ) \n             return -1;\n \n-        _add_arc(fst, _sa, _sb, _li, _lo, w);\n+        _add_arc(fst, _sa, _sb, _li, _lo, sr.one);\n     } else {\n         if (sscanf(buf, \"%s\\t%s\\t%s\\t%s\",   // TODO: add marcro instead of %f\n                sa, sb, li, lo) == 4) {\n"
+  },
+  {
+   "id": "m46",
+   "function": "_parse_line_sym_acc",
+   "reachable_via": "compile",
+   "fault_class": "return_value",
+   "semantic_change": "A weighted acceptor arc now loses its explicit weight and is stored with the semiring unit. The acceptor topology is still parsed correctly, but all weighted acceptor arcs collapse to the default cost.",
+   "observable_effect": "When compiling a weighted acceptor line, the resulting arc has the unit weight rather than the caller-supplied value.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -177,7 +177,7 @@\n         if ( _sa == -1 || _sb == -1 || _li == -1 ) \n             return -1;\n \n-        _add_arc(fst, _sa, _sb, _li, _li, w);\n+        _add_arc(fst, _sa, _sb, _li, _li, sr.one);\n     } else {\n         if (sscanf(buf, \"%s\\t%s\\t%s\",   //\n                sa, sb, li) == 3) {\n"
+  },
+  {
+   "id": "m47",
+   "function": "fst_compose",
+   "reachable_via": "compose",
+   "fault_class": "arithmetic",
+   "semantic_change": "Composed arc weights are combined with the semiring additive operation instead of the multiplicative one. The composed transducer therefore keeps the cheaper of the two arc costs rather than accumulating them along the composed path.",
+   "observable_effect": "Composing weighted automata produces path weights that are too small or otherwise inconsistent with the intended path concatenation semantics.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -166,7 +166,7 @@\n                 dst_sc, \n                 arc_a->ilabel, \n                 arc_b->olabel,\n-                sr.prod(arc_a->weight, arc_b->weight));\n+                sr.sum(arc_a->weight, arc_b->weight));\n         }\n     }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "fst_draw",
+   "reachable_via": "draw",
+   "fault_class": "condition",
+   "semantic_change": "Final and non-final states are rendered with the wrong shapes and styles. Non-final states now look like final states, while final states are drawn with the ordinary circle decoration.",
+   "observable_effect": "The DOT output visually inverts acceptance status: a caller inspecting the drawing sees the wrong nodes marked as accepting.",
+   "diff": "--- a/src/draw.c\n+++ b/src/draw.c\n@@ -22,11 +22,11 @@\n         state = &fst->states[s];\n \n         if (!state->final) {\n+            fprintf(fout, \"\\t%\"PRIu32\" [label = \\\"%\"PRIu32\"\\\", shape = doublecircle, style = filled ];\\n\", \n+                s, s);\n+        } else { \n             fprintf(fout, \"\\t%\"PRIu32\" [label = \\\"%\"PRIu32\"\\\", shape = circle, style = %s ];\\n\", \n                 s, s, s == fst->start ? \"filled\" : \"solid\");\n-        } else { \n-            fprintf(fout, \"\\t%\"PRIu32\" [label = \\\"%\"PRIu32\"\\\", shape = doublecircle, style = filled ];\\n\", \n-                s, s);\n         }\n \n         for(arc_t a=0; a < state->n_arcs; ++a) {\n"
+  },
+  {
+   "id": "m49",
+   "function": "fst_add_state",
+   "reachable_via": "add_state",
+   "fault_class": "state_update",
+   "semantic_change": "Newly created states are treated as accepting by default instead of non-accepting. Unless the caller explicitly clears the flag, every fresh state behaves like a final state.",
+   "observable_effect": "After adding states, printing or drawing the automaton shows them as final even when the caller never marked them final.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -36,7 +36,7 @@\n \n     state->n_arcs = 0;\n     state->n_max = 0;\n-    state->final = 0; \n+    state->final = 1; \n     state->weight = 0;\n \n     state->arcs = NULL;\n"
+  },
+  {
+   "id": "m50",
+   "function": "fst_add_arc",
+   "reachable_via": "add_arc",
+   "fault_class": "spec_misread",
+   "semantic_change": "The input and output labels on each arc are stored on the wrong sides. The graph still gains an arc to the intended destination, but the label pair attached to it is transposed.",
+   "observable_effect": "Printing, drawing, or composing the automaton reveals arcs whose input and output symbols have been swapped.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -65,8 +65,8 @@\n \n     arc = &state->arcs[state->n_arcs - 1];\n     arc->state = dst;\n-    arc->ilabel = il;\n-    arc->olabel = ol;\n+    arc->ilabel = ol;\n+    arc->olabel = il;\n     arc->weight = weight;\n \n     return state->n_arcs - 1;\n"
+  },
+  {
+   "id": "m51",
+   "function": "fst_set_final",
+   "reachable_via": "set_final",
+   "fault_class": "state_update",
+   "semantic_change": "Marking a state final no longer preserves the caller-provided final weight; the stored weight is always reset to the semiring zero. The acceptance flag is still set, but the terminal cost is discarded.",
+   "observable_effect": "A final state that was given a nonzero weight prints or behaves as if its final cost were zero.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -97,7 +97,7 @@\n \n void fst_set_final(struct _fst * fst, state_t s, weight_t w) {\n     (&fst->states[s])->final = 1;\n-    (&fst->states[s])->weight = w;\n+    (&fst->states[s])->weight = 0;\n }\n \n // maybe I should replace it with a compact representation\n"
+  },
+  {
+   "id": "m52",
+   "function": "fst_get_n_arcs",
+   "reachable_via": "get_n_arcs",
+   "fault_class": "return_value",
+   "semantic_change": "The function now counts how many states have at least one arc instead of summing the total number of arcs. The answer is therefore a count of nonempty states, not a count of transitions.",
+   "observable_effect": "An automaton with multiple arcs from the same state reports too few arcs, and any state with many arcs contributes only one to the result.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -179,7 +179,8 @@\n arc_t fst_get_n_arcs(const struct _fst * fst) {\n     arc_t n = 0;\n     for (state_t s = 0; s < fst->n_states; ++s) {\n-        n += fst->states[s].n_arcs; \n+        if (fst->states[s].n_arcs > 0)\n+            ++n; \n     }\n     return n;\n }\n"
+  },
+  {
+   "id": "m53",
+   "function": "fst_write",
+   "reachable_via": "fwrite",
+   "fault_class": "ordering",
+   "semantic_change": "The per-state record is serialized in a different field order than the reader expects. The same values are still written, but they are laid out in the wrong sequence within each state record.",
+   "observable_effect": "A file written by the library can no longer be read back into the same automaton because the reader interprets the fields in the original order.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -113,9 +113,9 @@\n     for (int s=0; s < fst->n_states; ++s) {\n         state = &fst->states[s];  \n         \n+        fwrite( &state->final, sizeof(int), 1, fout);\n         fwrite( &state->weight, sizeof(weight_t), 1, fout);\n         fwrite( &state->n_arcs, sizeof(arc_t), 1, fout);\n-        fwrite( &state->final, sizeof(int), 1, fout);\n \n         fwrite( state->arcs, sizeof(struct _arc), state->n_arcs, fout);\n     }\n"
+  },
+  {
+   "id": "m54",
+   "function": "fst_copy",
+   "reachable_via": "copy",
+   "fault_class": "stale_state",
+   "semantic_change": "The copied automaton no longer preserves the original start state and is reset to start at state 0. All other structure is duplicated, but the entry point is lost.",
+   "observable_effect": "A caller that copies an automaton and then traverses or prints the copy sees the wrong start state highlighted and used as the initial state.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -219,6 +219,7 @@\n \n     memcpy(copy, orig, sizeof(struct _fst));\n     \n+    copy->start = 0;\n     copy->states = malloc(sizeof(struct _state) * orig->n_max);\n     memcpy(copy->states, orig->states, sizeof(struct _state) * orig->n_states);\n     \n"
+  },
+  {
+   "id": "m55",
+   "function": "fst_relabel",
+   "reachable_via": "relabel",
+   "fault_class": "spec_misread",
+   "semantic_change": "Relabeling is no longer directional: both the input and output side of every arc are rewritten whenever either side matches the old label. A request intended to affect only one half of the transducer now changes both halves.",
+   "observable_effect": "Calling relabel on one direction also rewrites the other direction, so arcs that were supposed to keep their input or output symbols lose them too.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -243,11 +243,8 @@\n         for (arc_t a = 0; a < state->n_arcs; ++a) {\n             arc = &state->arcs[a];\n \n-            if (dir == 0) {\n-                if (arc->ilabel == old) arc->ilabel = new; \n-            } else {\n-                if (arc->olabel == old) arc->olabel = new; \n-            }\n+            if (arc->ilabel == old) arc->ilabel = new; \n+            if (arc->olabel == old) arc->olabel = new; \n         }\n     }\n }\n"
+  },
+  {
+   "id": "m56",
+   "function": "heap_pop",
+   "reachable_via": "pop",
+   "fault_class": "stale_state",
+   "semantic_change": "After moving the last heap item to the root, the index cache is updated with the heap's new size instead of the item's actual position. The element is still moved correctly, but the auxiliary lookup table now records a stale index.",
+   "observable_effect": "A later `find` for the item moved by `pop` can report the wrong index or make a subsequent `update` operate on the wrong slot.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -127,9 +127,8 @@\n     if (heap->n_items > 0) {\n         memcpy(items, items + heap->n_items * s, s);\n         // index\n-        size_t i=0;\n         if (heap->ht != NULL)  \n-            hash_add(heap->ht, items, &i);\n+            hash_add(heap->ht, items, &heap->n_items);\n     }\n \n     // heapify if more than 1\n"
+  },
+  {
+   "id": "m57",
+   "function": "heap_update",
+   "reachable_via": "update",
+   "fault_class": "condition",
+   "semantic_change": "The sift-up test now asks whether the parent should move below the child instead of whether the child should move above the parent. An updated item therefore bubbles in the wrong situations and fails to restore the heap order after many decreases.",
+   "observable_effect": "After an update, the heap can return elements in the wrong order because a better item no longer reliably rises toward the root.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -248,7 +248,7 @@\n             hash_add(heap->ht, item, &i);\n     }\n \n-    while (i > 0 && heap->cmp(items + i*s, items + HEAP_PARENT(i)*s)) {\n+    while (i > 0 && heap->cmp(items + HEAP_PARENT(i)*s, items + i*s)) {\n         j = HEAP_PARENT(i);\n         heap_items_swap(heap, i, j);\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "fst_iter_next",
+   "reachable_via": "next",
+   "fault_class": "condition",
+   "semantic_change": "Neighbors are enqueued only when they are already marked as visited instead of when they are newly discovered. The iterator therefore refuses to discover fresh states and can end after the start state alone.",
+   "observable_effect": "Traversals driven by `next` stop too early and miss reachable states, so `visited` and iteration order no longer match the graph structure.",
+   "diff": "--- a/src/iter.c\n+++ b/src/iter.c\n@@ -47,7 +47,7 @@\n         state = &iter->fst->states[s]; \n         for(a=0; a < state->n_arcs; ++a) {\n             arc = &state->arcs[a];\n-            if (bitset_get(iter->marked, arc->state) == 0) {\n+            if (bitset_get(iter->marked, arc->state) != 0) {\n                 queue_enque(iter->queue, &arc->state);\n                 bitset_set(iter->marked, arc->state);\n             }\n"
+  },
+  {
+   "id": "m59",
+   "function": "symt_get",
+   "reachable_via": "get",
+   "fault_class": "boundary",
+   "semantic_change": "Symbol ids are treated as one-based instead of zero-based. The table now rejects id 0 and returns the entry immediately before the requested id for every other lookup.",
+   "observable_effect": "A token stored at id 0 becomes unreachable, and every lookup for a valid id returns the wrong symbol name.",
+   "diff": "--- a/src/symt.c\n+++ b/src/symt.c\n@@ -189,7 +189,7 @@\n }\n \n char * symt_get(struct _symt * st, size_t id) {\n-    if ( id > st->n_items ) \n+    if ( id == 0 || id > st->n_items ) \n         return NULL;\n-    return st->sym[id];\n+    return st->sym[id - 1];\n }\n"
+  },
+  {
+   "id": "m60",
+   "function": "fst_close",
+   "reachable_via": "fst_close",
+   "fault_class": "boundary",
+   "semantic_change": "A single final state is no longer treated as a terminal configuration that should be left alone. Instead, the closure logic now runs even when there is only one final state, creating an extra synthetic final state and epsilon arc.",
+   "observable_effect": "Closing an automaton with exactly one final state produces an extra state and extra transition where the original behavior was to leave the automaton unchanged.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -11,7 +11,7 @@\n     a single final state. \n \n     */\n-    if ( finals->n_items < 2)\n+    if ( finals->n_items < 1)\n         return;    \n \n     struct _state * state;\n"
+  },
+  {
+   "id": "m61",
+   "function": "fst_reverse",
+   "reachable_via": "reverse",
+   "fault_class": "state_update",
+   "semantic_change": "The final-state marker is applied to the current `start` field after that field has already been repointed to one of the former final states. The original start state is no longer the one made final in the reversed automaton.",
+   "observable_effect": "After reversing, the automaton accepts from the wrong end: the state that should become final is not the one marked final in the result.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -60,7 +60,7 @@\n     }\n \n     // set start as final\n-    fst_set_final(fst, start_s, sr.one);\n+    fst_set_final(fst, fst->start, sr.one);\n \n     // add reversed arcs to the automaton\n     for(s=0; s < orig->n_states; ++s) {\n"
+  },
+  {
+   "id": "m62",
+   "function": "fst_rm_states",
+   "reachable_via": "rm_states",
+   "fault_class": "invariant",
+   "semantic_change": "Destination renumbering now subtracts the number of removed states before the source state instead of the number removed before the destination state. Arcs keep their own source position aligned, but their targets are shifted using the wrong reference.",
+   "observable_effect": "After state removal, arcs point to incorrect destinations even when those destinations were meant to survive, so the trimmed automaton's connectivity changes unpredictably.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -110,7 +110,7 @@\n         \n         for(arc_t a=0; a < state->n_arcs; ++a) {\n             arc = &state->arcs[a];\n-            arc->state -= idx[arc->state];\n+            arc->state -= idx[s];\n \n             // found link to non-existing state\n             if (arc->state >= fst->n_states) {\n"
+  },
+  {
+   "id": "m63",
+   "function": "real_sum",
+   "reachable_via": "plus",
+   "fault_class": "arithmetic",
+   "semantic_change": "The real semiring's additive operation now subtracts its arguments instead of adding them. Every caller that expects ordinary addition receives a difference instead.",
+   "observable_effect": "Using the real semiring through `plus` produces negative or otherwise incorrect results whenever the operands differ.",
+   "diff": "--- a/src/sr.c\n+++ b/src/sr.c\n@@ -1,7 +1,7 @@\n #include <float.h>\n #include \"sr.h\"\n \n-weight_t real_sum(const weight_t a, const weight_t b) { return a+b; }\n+weight_t real_sum(const weight_t a, const weight_t b) { return a-b; }\n weight_t real_product(const weight_t a, const weight_t b) { return a*b; }\n weight_t tropical_sum(const weight_t a, const weight_t b) { return a < b ? a : b; }\n weight_t tropical_product(const weight_t a, const weight_t b) { return a + b; }\n"
+  },
+  {
+   "id": "m64",
+   "function": "tropical_product",
+   "reachable_via": "prod",
+   "fault_class": "arithmetic",
+   "semantic_change": "The tropical semiring's multiplication operation now multiplies numeric weights instead of adding path costs. Any algorithm using tropical composition accumulates costs in the wrong algebra.",
+   "observable_effect": "Shortest-path and composition computations in tropical mode return values that are far too small or otherwise unrelated to the intended path sum.",
+   "diff": "--- a/src/sr.c\n+++ b/src/sr.c\n@@ -4,7 +4,7 @@\n weight_t real_sum(const weight_t a, const weight_t b) { return a+b; }\n weight_t real_product(const weight_t a, const weight_t b) { return a*b; }\n weight_t tropical_sum(const weight_t a, const weight_t b) { return a < b ? a : b; }\n-weight_t tropical_product(const weight_t a, const weight_t b) { return a + b; }\n+weight_t tropical_product(const weight_t a, const weight_t b) { return a * b; }\n \n const struct _sr sr_real = {\n     .sum    = real_sum,\n"
+  },
+  {
+   "id": "m65",
+   "function": "sr_get",
+   "reachable_via": "sr_get",
+   "fault_class": "return_value",
+   "semantic_change": "An unknown semiring code now falls back to the real semiring instead of the tropical one. The supported semirings are unchanged, but the error/default case chooses a different algebra.",
+   "observable_effect": "Calling `sr_get` with an unrecognized type yields the wrong zero/one elements and arithmetic functions for callers that rely on the default branch.",
+   "diff": "--- a/src/sr.c\n+++ b/src/sr.c\n@@ -34,7 +34,7 @@\n         case SR_TROPICAL:\n             return sr_tropical;\n         default:\n-            return sr_tropical;\n+            return sr_real;\n     }\n }\n \n"
+  },
+  {
+   "id": "m66",
+   "function": "hash_add",
+   "reachable_via": "add",
+   "fault_class": "stale_state",
+   "semantic_change": "Updating an existing hash entry no longer overwrites the stored payload, only the stored key bytes. A caller that inserts the same key again receives the old value back on lookup because the map entry never refreshes its value.",
+   "observable_effect": "Adding a key a second time with a new value leaves the old value visible through `find`, so the map behaves like a stale cache instead of an updateable dictionary.",
+   "diff": "--- a/src/hash.c\n+++ b/src/hash.c\n@@ -93,7 +93,6 @@\n     ) {\n         if ( hash->cmp_f(key, bi->key) ) {\n             memcpy(bi->key, key, hash->key_size);\n-            memcpy(bi->value, value, hash->item_size);\n             return;\n         }\n     }\n"
+  },
+  {
+   "id": "m67",
+   "function": "heap_delete_max",
+   "reachable_via": "insert",
+   "fault_class": "condition",
+   "semantic_change": "When the bounded heap is full, the eviction scan now selects the opposite extremum from the one intended. Instead of discarding the worst element, it discards the best one according to the heap ordering.",
+   "observable_effect": "A bounded priority queue retains the wrong subset of items: inserting one more element can evict the current top item instead of the least desirable item.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -175,7 +175,7 @@\n \n     size_t m = 0; \n     for (size_t i = 1; i < heap->n_items + 1; ++i) {\n-        if ( heap->cmp(items +m*s, items + i*s))  m = i;\n+        if ( heap->cmp(items + i*s, items +m*s))  m = i;\n     }\n \n     // replace with the last element \n"
+  },
+  {
+   "id": "m69",
+   "function": "fst_print_sym",
+   "reachable_via": "print_sym",
+   "fault_class": "ordering",
+   "semantic_change": "The symbolic printer swaps the input and output labels when emitting each arc line. The structure and weights are still printed, but the label columns are in the wrong order.",
+   "observable_effect": "A caller reading the textual transducer output sees every arc's input and output symbols reversed in the printed line.",
+   "diff": "--- a/src/print.c\n+++ b/src/print.c\n@@ -99,8 +99,8 @@\n             printf(\"%s\\t%s\\t%s\\t%s\\t%.5f\\n\",\n                 sa,\n                 sb,\n+                lo,\n                 li,\n-                lo,\n                 arc.weight);\n         }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "fst_draw_sym",
+   "reachable_via": "draw_sym",
+   "fault_class": "spec_misread",
+   "semantic_change": "Arc destination names are rendered from the current source state id instead of the actual destination state id. Every arc still has the same labels and weights, but the drawn endpoint name is copied from the source.",
+   "observable_effect": "The DOT output shows every transition as a self-loop or otherwise mislabels the destination node, even though the underlying automaton still contains distinct target states.",
+   "diff": "--- a/src/draw.c\n+++ b/src/draw.c\n@@ -102,7 +102,7 @@\n         for(arc_t a=0; a < state->n_arcs; ++a) {\n             arc = &state->arcs[a];\n \n-            strans(sst, arc->state, sb); \n+            strans(sst, s, sb); \n             itrans(ist, arc->ilabel, li);\n             otrans(ost, arc->olabel, lo);\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "bitset_set",
+   "reachable_via": "set",
+   "fault_class": "boundary",
+   "semantic_change": "Setting a bit now writes the next bit position in the same machine word instead of the requested one, with wrap-around at the end of the word.",
+   "observable_effect": "A caller that sets bit n and then reads bit n sees it remain clear, while a neighbouring bit may become set instead.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -28,7 +28,7 @@\n }\n \n void bitset_set(struct _bitset * bitset, int b) { \n-    bitset->words[bindex(b)] |= 1 << (boffset(b)); \n+    bitset->words[bindex(b)] |= 1 << ((boffset(b) + 1) % WORD_SIZE); \n }\n \n void bitset_clear(struct _bitset * bitset, int b) { \n"
+  },
+  {
+   "id": "m72",
+   "function": "bitset_clear",
+   "reachable_via": "clear",
+   "fault_class": "boundary",
+   "semantic_change": "Clearing a bit now clears the next bit position instead of the requested one.",
+   "observable_effect": "After clearing bit n, bit n can remain set while an adjacent bit is unexpectedly cleared.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -32,7 +32,7 @@\n }\n \n void bitset_clear(struct _bitset * bitset, int b) { \n-    bitset->words[bindex(b)] &= ~(1 << (boffset(b)));\n+    bitset->words[bindex(b)] &= ~(1 << ((boffset(b) + 1) % WORD_SIZE));\n }\n \n int bitset_get(struct _bitset * bitset, int b) { \n"
+  },
+  {
+   "id": "m73",
+   "function": "bitset_clear_all",
+   "reachable_via": "clear_all",
+   "fault_class": "boundary",
+   "semantic_change": "The all-clear operation starts at the second backing word, leaving the first word untouched.",
+   "observable_effect": "Bits stored in the first machine word survive a clear-all call instead of being reset.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -40,7 +40,7 @@\n }\n \n void bitset_clear_all(struct _bitset * bitset) { \n-    for(int i = 0; i < bitset->n_words; ++i)\n+    for(int i = 1; i < bitset->n_words; ++i)\n         bitset->words[i] = 0; \n }\n     \n"
+  },
+  {
+   "id": "m74",
+   "function": "bitset_toggle_all",
+   "reachable_via": "toggle_all",
+   "fault_class": "boundary",
+   "semantic_change": "Toggling now skips the first backing word, so only the later words are complemented.",
+   "observable_effect": "A bitset whose meaningful bits are in the first word does not change at all after toggle_all.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -64,7 +64,7 @@\n }\n \n struct _bitset * bitset_toggle_all(struct _bitset * bitset) {\n-    for(int i = 0; i < bitset->n_words; ++i)\n+    for(int i = 1; i < bitset->n_words; ++i)\n         bitset->words[i] ^= ~0; \n     return bitset;\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "hash_resize",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "When the table grows, entries from the first old bucket are not reinserted into the new table.",
+   "observable_effect": "After enough insertions to trigger a resize, some previously inserted keys become unfindable.",
+   "diff": "--- a/src/hash.c\n+++ b/src/hash.c\n@@ -43,7 +43,7 @@\n         hash->buckets[i].head = hash->buckets[i].tail = NULL;\n \n     // rehash all the values \n-    for (size_t i = 0; i < old_size; i++) { \n+    for (size_t i = 1; i < old_size; i++) { \n         for (   struct _bitem * bi = old_buckets[i].head; \n                 bi != NULL;\n                 bi = bi->next\n"
+  },
+  {
+   "id": "m76",
+   "function": "heap_index",
+   "reachable_via": "index",
+   "fault_class": "stale_state",
+   "semantic_change": "The lookup index is rebuilt for every heap element except the first one.",
+   "observable_effect": "After indexing, searching for the heap's first item fails even though the item is still present.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -85,7 +85,7 @@\n                         ); \n     \n     // lets index all the items \n-    for (size_t i = 0;  i < heap->n_items; ++i)\n+    for (size_t i = 1;  i < heap->n_items; ++i)\n         hash_add(heap->ht, heap->items + i*heap->item_size, &i);\n     \n     return heap->ht;\n"
+  },
+  {
+   "id": "m77",
+   "function": "heap_create",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "A bounded heap now allocates exactly the requested limit rather than one extra slot of internal capacity.",
+   "observable_effect": "In a bounded heap, inserting up to the documented limit can overrun the backing storage instead of fitting safely.",
+   "diff": "--- a/src/heap.c\n+++ b/src/heap.c\n@@ -57,7 +57,7 @@\n     heap->cmp = cmp;\n \n     if (limit != 0) {\n-        heap->n_max = limit + 1; \n+        heap->n_max = limit; \n     } else {\n         if (init_size == 0) \n             heap->n_max = HEAP_INIT_SIZE;\n"
+  },
+  {
+   "id": "m78",
+   "function": "fst_arc_sort",
+   "reachable_via": "arc_sort",
+   "fault_class": "spec_misread",
+   "semantic_change": "The sort request for one label side now sorts by the opposite label side while still setting the original side's sorted flag.",
+   "observable_effect": "Later composition code trusts the wrong sortedness flag and can miss matches or choose the wrong matching strategy.",
+   "diff": "--- a/src/sort.c\n+++ b/src/sort.c\n@@ -19,10 +19,10 @@\n     int (*comp)(const void *, const void *);\n \n     if (sort_outer == 0)    {\n-        comp=icomp;\n+        comp=ocomp;\n         fst->flags |= ISORT;\n     } else {\n-        comp=ocomp;\n+        comp=icomp;\n         fst->flags |= OSORT;\n     }\n     \n"
+  },
+  {
+   "id": "m79",
+   "function": "match_arcs",
+   "reachable_via": "match_arcs",
+   "fault_class": "spec_misread",
+   "semantic_change": "The half-sorted matching strategy is chosen for the wrong side of the composed pair, so the sortedness information is interpreted backwards.",
+   "observable_effect": "Composition on a pair where only one automaton is sorted can miss valid arc matches that the original code would find.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -63,9 +63,9 @@\n     else\n         if (isort || osort) {\n             if (isort) {\n+                match_half_sorted_rev(arcs_a, arcs_b, m, n, mq);\n+            } else {\n                 match_half_sorted(arcs_a, arcs_b, m, n, mq);\n-            } else {\n-                match_half_sorted_rev(arcs_a, arcs_b, m, n, mq);\n             }\n         } else {\n             match_unsorted(arcs_a, arcs_b, m, n, mq);\n"
+  },
+  {
+   "id": "m80",
+   "function": "match_half_sorted",
+   "reachable_via": "match_arcs",
+   "fault_class": "edge_case",
+   "semantic_change": "When a label matches a run of equal labels, only the first matching arc pair is emitted instead of the whole run.",
+   "observable_effect": "Composition loses pairs whenever one side has multiple arcs with the same label.",
+   "diff": "--- a/src/match.c\n+++ b/src/match.c\n@@ -61,13 +61,10 @@\n                     while ((ll > l) && (a[i].olabel == b[ll-1].ilabel)) --ll;\n                     while ((hh < h) && (a[i].olabel == b[hh+1].ilabel)) ++hh;\n \n-                    while (ll <= hh ) {\n-                        mi.a = a[i]; \n-                        mi.b = b[ll];\n-                        if (_match(a, b, i, ll))\n-                            queue_enque(q, &mi);\n-                        ++ll;\n-                    }\n+                    mi.a = a[i]; \n+                    mi.b = b[ll];\n+                    if (_match(a, b, i, ll))\n+                        queue_enque(q, &mi);\n                     break;\n                 }\n         }\n"
+  },
+  {
+   "id": "m81",
+   "function": "fst_compose",
+   "reachable_via": "compose",
+   "fault_class": "condition",
+   "semantic_change": "A composed state is marked final when either source state is final, instead of requiring both source states to be final.",
+   "observable_effect": "Composition accepts paths that should have been rejected because one side is final too early.",
+   "diff": "--- a/src/compose.c\n+++ b/src/compose.c\n@@ -117,7 +117,7 @@\n             // Create a new state\n             sc = fst_add_state(fst_c);\n             \n-            if (state_a->final && state_b->final)\n+            if (state_a->final || state_b->final)\n                 fst_set_final(fst_c, sc, sr.one);\n \n             if (pair.a == fst_a->start && pair.b == fst_b->start)\n"
+  },
+  {
+   "id": "m82",
+   "function": "fst_iter_create",
+   "reachable_via": "next",
+   "fault_class": "state_update",
+   "semantic_change": "Iteration now always starts from state 0 rather than from the automaton's recorded start state.",
+   "observable_effect": "Traversing an automaton whose real start state is not 0 visits the wrong component or terminates early.",
+   "diff": "--- a/src/iter.c\n+++ b/src/iter.c\n@@ -19,7 +19,7 @@\n     struct _fst_iter * iter;\n     iter = malloc(sizeof(struct _fst_iter));\n     iter->fst = fst;\n-    iter->state = fst->start;\n+    iter->state = 0;\n     iter->marked = bitset_create(fst->n_states);\n     iter->queue = queue_create(sizeof(state_t));\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "fst_iter_visited",
+   "reachable_via": "visited",
+   "fault_class": "condition",
+   "semantic_change": "The visited query now reports unvisited states as visited and visited states as unvisited.",
+   "observable_effect": "A caller asking whether a state was already seen receives the opposite answer.",
+   "diff": "--- a/src/iter.c\n+++ b/src/iter.c\n@@ -60,7 +60,7 @@\n }\n \n int fst_iter_visited(struct _fst_iter * iter, state_t s) {\n-    return bitset_get(iter->marked, s);\n+    return bitset_get(iter->marked, s) == 0;\n }\n \n \n"
+  },
+  {
+   "id": "m84",
+   "function": "fst_shortest",
+   "reachable_via": "find_shortest_path",
+   "fault_class": "condition",
+   "semantic_change": "The shortest-path search now explores only zero-weight arcs and skips all non-zero-weight arcs.",
+   "observable_effect": "On ordinary weighted graphs, the search fails to discover the real cheapest path and may report no path at all.",
+   "diff": "--- a/src/shortest.c\n+++ b/src/shortest.c\n@@ -83,7 +83,7 @@\n             q = arc->state;\n             \n             // Technical check: do not explore unreacheble states\n-            if (arc->weight == sr.zero)\n+            if (arc->weight != sr.zero)\n                 continue;\n             \n             // Using the zero weights as marker of unexplored states\n"
+  },
+  {
+   "id": "m85",
+   "function": "backtrace",
+   "reachable_via": "find_shortest_path",
+   "fault_class": "state_update",
+   "semantic_change": "The reconstructed path is marked final with the semiring zero instead of the semiring one.",
+   "observable_effect": "The returned path still has the right shape, but its terminal weight is wrong and can no longer be combined correctly.",
+   "diff": "--- a/src/shortest.c\n+++ b/src/shortest.c\n@@ -37,7 +37,7 @@\n     for(s=f; s != 0; s=B[s].state, ++n)\n         fst_add_state(path);\n \n-    fst_set_final(path, n, sr.one);\n+    fst_set_final(path, n, sr.zero);\n     \n     for(s=f; s != 0; s=B[s].state, --n) {\n         arc=B[s];\n"
+  },
+  {
+   "id": "m86",
+   "function": "states_cmp",
+   "reachable_via": "find_shortest_path",
+   "fault_class": "condition",
+   "semantic_change": "The priority relation is reversed, so the heap treats a worse path cost as if it were better priority.",
+   "observable_effect": "Shortest-path search expands states in the wrong order and can return a non-shortest path.",
+   "diff": "--- a/src/shortest.c\n+++ b/src/shortest.c\n@@ -14,9 +14,9 @@\n static struct _arc * B = NULL;\n \n static int states_cmp(const void * a, const void * b) {\n-    return W[*(state_t*)a] == sr.sum(\n-                    W[*(state_t*)a],\n-                    W[*(state_t*)b]\n+    return W[*(state_t*)b] == sr.sum(\n+                    W[*(state_t*)b],\n+                    W[*(state_t*)a]\n     ) ? 1:0;\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "symt_reverse",
+   "reachable_via": "getr",
+   "fault_class": "boundary",
+   "semantic_change": "The reverse symbol table is built only from the first n_items slots instead of the whole slot array.",
+   "observable_effect": "Symbols stored at sparse high ids are missing from reverse lookup even though they are present in the forward table.",
+   "diff": "--- a/src/symt.c\n+++ b/src/symt.c\n@@ -166,7 +166,7 @@\n \n     char token[TOKEN_SIZE] = {0};\n \n-    for(size_t i=0; i < st->n_max; ++i) {\n+    for(size_t i=0; i < st->n_items; ++i) {\n         if ( st->sym[i] != NULL ) {\n             strncpy(token, st->sym[i], TOKEN_SIZE - 1);\n             //strcpy(token, st->sym[i]);\n"
+  },
+  {
+   "id": "m88",
+   "function": "fst_empty",
+   "reachable_via": "empty",
+   "fault_class": "stale_state",
+   "semantic_change": "Emptying the automaton frees the storage but leaves the state count unchanged.",
+   "observable_effect": "After clear/empty, the structure still reports its old length even though the states are gone.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -89,7 +89,6 @@\n     if ( fst->states != NULL )\n         free(fst->states);\n \n-    fst->n_states = 0;\n     fst->n_max = 0;\n     fst->states = NULL;\n     fst->start = 0;\n"
+  },
+  {
+   "id": "m89",
+   "function": "_add_arc",
+   "reachable_via": "compile",
+   "fault_class": "memory_bound",
+   "semantic_change": "The parser now grows the automaton only for the source state of an arc, not for its destination state.",
+   "observable_effect": "Compiling an arc whose destination id is beyond the current state count writes a transition to an out-of-range state instead of extending the automaton.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -39,7 +39,7 @@\n         size_t lo,\n         float w\n ) {\n-    while((sa + 1 > fst->n_states) || (sb + 1> fst->n_states))\n+    while((sa + 1 > fst->n_states))\n         fst_add_state(fst);\n \n     fst_add_arc(fst, sa, sb, (label_t)li, (label_t)lo, w);\n"
+  },
+  {
+   "id": "m90",
+   "function": "fst_write",
+   "reachable_via": "fwrite",
+   "fault_class": "ordering",
+   "semantic_change": "The serialized file writes the number of states where the start-state id should be, so the entry state is lost on disk.",
+   "observable_effect": "A save/load roundtrip restores the wrong start state even though the rest of the automaton is intact.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -105,7 +105,7 @@\n     struct _state * state;\n \n     fwrite( &_fst_header, sizeof(_fst_header), 1, fout);\n-    fwrite( &fst->start, sizeof(state_t), 1, fout);\n+    fwrite( &fst->n_states, sizeof(state_t), 1, fout);\n     fwrite( &fst->n_states, sizeof(state_t), 1, fout);\n     fwrite( &fst->sr_type, sizeof(uint8_t), 1, fout);\n     fwrite( &fst->flags, sizeof(uint8_t), 1, fout);\n"
+  },
+  {
+   "id": "m91",
+   "function": "fst_compile",
+   "reachable_via": "compile",
+   "fault_class": "control_flow",
+   "semantic_change": "The acceptor and transducer parsers are swapped, so the chosen line format no longer matches the caller's is_acc flag.",
+   "observable_effect": "A valid acceptor input is parsed as if it were a transducer input, and vice versa, causing otherwise correct files to fail or be misread.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -232,9 +232,9 @@\n         ++line;\n \n         if (is_acc == 0)\n+            res = _parse_line_sym_acc(fst, p, ist, sst);\n+        else\n             res = _parse_line_sym(fst, p, ist, ost, sst);\n-        else\n-            res = _parse_line_sym_acc(fst, p, ist, sst);\n         \n         if (res != 0) {\n                 fprintf(stderr, \"Invalid input line %zd: %s\", line, p);\n"
+  },
+  {
+   "id": "m92",
+   "function": "fst_compile_str",
+   "reachable_via": "compile_str",
+   "fault_class": "control_flow",
+   "semantic_change": "Each iteration still walks the newline-separated tokens, but the parser always receives the full original buffer instead of the current token.",
+   "observable_effect": "Only the first line of a multi-line string is effectively compiled; later lines are ignored or repeatedly reinterpreted as the first line.",
+   "diff": "--- a/src/compile.c\n+++ b/src/compile.c\n@@ -267,7 +267,7 @@\n         }\n \n         if (tok)\n-            if ( _parse_line(fst, tok) != 0) {\n+            if ( _parse_line(fst, p) != 0) {\n                     fprintf(stderr, \"Invalid input line %zd: %s\\n\", line, tok);\n                     exit(EXIT_FAILURE);\n             }\n"
+  },
+  {
+   "id": "m93",
+   "function": "fst_get_finals",
+   "reachable_via": "fst_trim",
+   "fault_class": "condition",
+   "semantic_change": "The final-state collector now queues non-final states instead of final states.",
+   "observable_effect": "Trimming and final-state closure operate on the wrong set of states and can remove or preserve the wrong parts of the automaton.",
+   "diff": "--- a/src/trim.c\n+++ b/src/trim.c\n@@ -131,7 +131,7 @@\n \n     for (state_t s=0; s < fst->n_states; ++s) {\n         state = fst->states + s;\n-        if (state->final)\n+        if (!state->final)\n             queue_enque(finals, &s);\n     }\n }\n"
+  },
+  {
+   "id": "m94",
+   "function": "trn",
+   "reachable_via": "draw_sym",
+   "fault_class": "spec_misread",
+   "semantic_change": "Untranslated numeric ids are rendered as one-based numbers instead of zero-based numbers.",
+   "observable_effect": "When no symbol table is supplied, drawn labels and state names are shifted by one and no longer match the actual ids.",
+   "diff": "--- a/src/draw.c\n+++ b/src/draw.c\n@@ -47,7 +47,7 @@\n typedef char * (*rtrans_f)(struct _symt * st, size_t id, char * token);\n \n static char * trn(struct _symt * st, size_t id, char * token) {\n-    sprintf(token, \"%zu\", id);\n+    sprintf(token, \"%zu\", id + 1);\n     return token;\n }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "trn",
+   "reachable_via": "print_sym",
+   "fault_class": "spec_misread",
+   "semantic_change": "Untranslated numeric ids are rendered in hexadecimal instead of decimal.",
+   "observable_effect": "Symbol-free printed automata contain ids like 0xA-style values rather than the expected decimal ids.",
+   "diff": "--- a/src/print.c\n+++ b/src/print.c\n@@ -43,7 +43,7 @@\n typedef char * (*rtrans_f)(struct _symt * st, size_t id, char * token);\n \n static char * trn(struct _symt * st, size_t id, char * token) {\n-    sprintf(token, \"%zu\", id);\n+    sprintf(token, \"%zx\", id);\n     return token;\n }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "trt",
+   "reachable_via": "draw_sym",
+   "fault_class": "error_path",
+   "semantic_change": "An unknown symbol is no longer treated as a fatal error; it silently falls back to the numeric id string.",
+   "observable_effect": "Drawing with a symbol table that is missing a label produces output instead of aborting, but the label is the wrong one.",
+   "diff": "--- a/src/draw.c\n+++ b/src/draw.c\n@@ -54,8 +54,7 @@\n static char * trt(struct _symt * st, size_t id, char * token) {\n     char * t = symt_get(st, id);\n     if (t == NULL) {\n-        token = NULL;\n-        fprintf(stderr, \"Unknown token: %s\\n\", token);\n+        sprintf(token, \"%zu\", id);\n     } else {\n         strcpy(token, t);\n     }\n"
+  },
+  {
+   "id": "m97",
+   "function": "trt",
+   "reachable_via": "print_sym",
+   "fault_class": "error_path",
+   "semantic_change": "A missing symbol is converted into a numeric label instead of triggering the original unknown-token path.",
+   "observable_effect": "Printed transducers continue after symbol-table mismatches, but the emitted labels no longer reflect the intended vocabulary.",
+   "diff": "--- a/src/print.c\n+++ b/src/print.c\n@@ -50,8 +50,7 @@\n static char * trt(struct _symt * st, size_t id, char * token) {\n     char * t = symt_get(st, id);\n     if (t == NULL) {\n-        token = NULL;\n-        fprintf(stderr, \"Unknown token: %s\\n\", token);\n+        sprintf(token, \"%zu\", id);\n     } else {\n         strcpy(token, t);\n     }\n"
+  },
+  {
+   "id": "m98",
+   "function": "fst_create",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A newly created automaton starts at state 1 instead of state 0.",
+   "observable_effect": "Before the caller explicitly sets a start state, traversal and rendering treat the wrong state as the entry point.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -13,7 +13,7 @@\n     fst->sr_type = SR_TROPICAL;\n     fst->n_states = 0;\n     fst->n_max = 0;\n-    fst->start = 0;\n+    fst->start = 1;\n \n     fst->flags = 0;\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "fst_read",
+   "reachable_via": "fread",
+   "fault_class": "error_path",
+   "semantic_change": "The file-format check is inverted, so a valid serialized automaton is rejected and an invalid one is accepted past the check.",
+   "observable_effect": "Reading a file that the library itself wrote now fails immediately with a wrong-format error.",
+   "diff": "--- a/src/fst.c\n+++ b/src/fst.c\n@@ -126,7 +126,7 @@\n     uint32_t header = 0;\n \n     fread( &header, sizeof(header), 1, fin);\n-    if (header != _fst_header) {\n+    if (header == _fst_header) {\n         printf(\"Wrong file format\\n\");\n         exit(EXIT_FAILURE);\n     }\n"
+  }
+ ]
+}

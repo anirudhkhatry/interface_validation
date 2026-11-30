@@ -1,0 +1,961 @@
+{
+ "project": "libpsbt",
+ "baseline": "libpsbt",
+ "cbench": "libpsbt",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "base_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "alloc_size",
+   "semantic_change": "The required output-buffer size for base64/base62 encoding is computed by counting only whole 3-byte input blocks (input length divided by three, rounded down, times four, plus one for the terminator) instead of rounding the block count up. When the input length is not a multiple of three, the encoder therefore believes it needs four fewer bytes than it will actually write. The capacity check that is supposed to reject undersized destination buffers now accepts buffers that are up to four bytes too small, and the encoder proceeds to emit the final padded quartet and terminator beyond the end of the buffer.",
+   "observable_effect": "Encoding an input whose length is not a multiple of 3 into a destination buffer sized just under the true requirement succeeds (returns the buffer / Ok) instead of failing, and writes up to four bytes past the end of the destination. With generously sized buffers the encoded text is unchanged, so only tight-buffer cases differ.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -38,7 +38,7 @@\n \tconst unsigned char *end, *in;\n \tsize_t olen;\n \n-\tolen = len * 4 / 3 + 4; /* 3-byte blocks to 4-byte */\n+\tolen = len / 3 * 4; /* 3-byte blocks to 4-byte */\n \tolen++; /* nul termination */\n \tif (olen < len)\n \t\treturn NULL; /* integer overflow */\n"
+  },
+  {
+   "id": "m02",
+   "function": "base64_decode",
+   "reachable_via": "base64_decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The meaning of the trailing padding characters is inverted when trimming the decoded output. One '=' should mean the final quartet carries two data bytes (drop one of the three bytes produced); two '=' should mean it carries one data byte (drop two). The mutant drops two bytes for a single '=' and one byte for a double '=', so the reported decoded length and content of the last block are wrong whenever the input is padded.",
+   "observable_effect": "Decoding padded base64: input with a single '=' yields one byte too few (the last real data byte is lost), input with '==' yields one byte too many (a spurious byte derived from the padding is included). Unpadded input (length a multiple of 3 before encoding) decodes correctly.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -152,9 +152,9 @@\n \t\t\tcount = 0;\n \t\t\tif (pad) {\n \t\t\t\tif (pad == 1)\n+\t\t\t\t\tpos -= 2;\n+\t\t\t\telse if (pad == 2)\n \t\t\t\t\tpos--;\n-\t\t\t\telse if (pad == 2)\n-\t\t\t\t\tpos -= 2;\n \t\t\t\telse {\n \t\t\t\t\t/* Invalid padding */\n \t\t\t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m03",
+   "function": "compactsize_length",
+   "reachable_via": "compactsize_write",
+   "fault_class": "boundary",
+   "semantic_change": "The compact-size encoding treats the value 253 as still fitting in the single-byte form, forgetting that 253 (0xFD) is itself the marker introducing the 2-byte form. Both the length calculator and the writer are affected consistently: the encoded length reported for 253 becomes 1 instead of 3, and writing 253 emits the single byte 0xFD with no following 16-bit value. Values 0..252 and 254 upward are unaffected.",
+   "observable_effect": "Encoding the value 253 produces a 1-byte encoding 0xFD; reading that back interprets 0xFD as the 2-byte-form marker and consumes two following bytes, yielding a bogus value or a non-canonical read error. Any structure whose length prefix happens to be exactly 253 serialises incorrectly and no longer round-trips.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -19,7 +19,7 @@\n }\n \n u32 compactsize_length(u64 data) {\n-\tif (data < 253)\n+\tif (data <= 253)\n \t\treturn sizeof(u8);\n \telse if (data <= USHRT_MAX)\n \t\treturn sizeof(u8) + sizeof(u16);\n@@ -72,7 +72,7 @@\n \n void compactsize_write(u8 *dest, u64 size)\n {\n-\tif (size < 253) {\n+\tif (size <= 253) {\n \t\tserialize_u8(dest, size);\n \t}\n \telse if (size <= USHRT_MAX) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "compactsize_peek_length",
+   "reachable_via": "compactsize_peek_length",
+   "fault_class": "boundary",
+   "semantic_change": "When inspecting the first byte of a compact-size field to decide how many bytes the whole field occupies, a leading byte of exactly 253 is now reported as a 1-byte field instead of a 3-byte field (marker plus 16-bit value).",
+   "observable_effect": "compactsize_peek_length(253) returns 1 instead of 3; parsers that use it to advance a cursor land two bytes early inside a 3-byte compact size, misreading everything that follows.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -8,7 +8,7 @@\n #include \"compactsize.h\"\n \n u32 compactsize_peek_length(u8 chsize) {\n-\tif (chsize < 253)\n+\tif (chsize <= 253)\n \t\treturn sizeof(u8);\n \telse if (chsize == 253)\n \t\treturn sizeof(u8) + sizeof(u16);\n"
+  },
+  {
+   "id": "m05",
+   "function": "psbt_write_record",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "invariant",
+   "semantic_change": "The key-length prefix of a PSBT key/value record is redefined to count only the key bytes, excluding the one-byte record type that follows the prefix. The writer emits the caller's key length verbatim as the prefix (instead of key length plus one), and the reader interprets the prefix as the key length directly and skips prefix-value plus one byte for the type. Writer and reader agree with each other but disagree with the PSBT format.",
+   "observable_effect": "Serialised records are one byte shorter in their length prefix than the format requires; a record with an empty key emits a zero length prefix, which any conforming reader (including this library's own reader scanning for section separators) mistakes for the end-of-map separator, so write-then-read round trips break. Parsing externally produced PSBTs reports key sizes one too large and key/value contents shifted by one byte, typically ending in a read error.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -101,7 +101,7 @@\n static enum psbt_result\n psbt_write_record(struct psbt *tx, struct psbt_record *rec) {\n \tu32 size;\n-\tu32 key_size_with_type = rec->key_size + 1;\n+\tu32 key_size_with_type = rec->key_size;\n \n \t// write key length\n \tsize = compactsize_length(key_size_with_type);\n@@ -287,11 +287,11 @@\n \n \tASSERT_SPACE(size);\n \n-\trec->key_size = size - 1; // don't include type in key size\n+\trec->key_size = size; // type byte is not part of the key length\n \trec->type = *tx->write_pos;\n \trec->key = tx->write_pos + 1;\n \n-\ttx->write_pos += size;\n+\ttx->write_pos += size + 1;\n \tdebug(\"%02x %02x %02x %02x %02x\\n\", *(tx->write_pos-2), *(tx->write_pos-1),\n \t      *tx->write_pos, *(tx->write_pos+1), *(tx->write_pos+2));\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "psbt_read",
+   "reachable_via": "psbt_read",
+   "fault_class": "stale_state",
+   "semantic_change": "The counter that tracks how many key/value maps of the current section have been completed is not reset to zero when parsing moves from the input section to the output section. It therefore enters the output section already holding the number of inputs consumed, and the output maps are counted starting from that stale value, so parsing considers the output section finished after (number of outputs minus number of inputs) maps instead of after all of them.",
+   "observable_effect": "Parsing a PSBT whose transaction has more outputs than inputs terminates early: the trailing output maps are never reported to the element callback and the parser stops at a position that is not the final separator, so psbt_read returns a read error ('expected null byte at end of psbt') instead of success. PSBTs with a single output (or with at least as many inputs as outputs) still parse identically.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -438,7 +438,6 @@\n \t\t\t\tcase PSBT_ST_INPUTS:\n \t\t\t\t\tif (++kvs >= counter.inputs) {\n \t\t\t\t\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n-\t\t\t\t\t\tkvs = 0;\n \t\t\t\t\t} else\n \t\t\t\t\t\ttx->state = PSBT_ST_INPUTS_NEW;\n \t\t\t\t\tbreak;\n"
+  },
+  {
+   "id": "m07",
+   "function": "parse_txin",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "ordering",
+   "semantic_change": "When parsing a transaction input, the cursor is advanced past the signature script before the script pointer is captured, so the reported script points at the bytes that follow the script (the 4-byte sequence number and whatever comes after) rather than at the script itself. The reported script length is unchanged, so the reported script region is the correct length but shifted forward by that length.",
+   "observable_effect": "For any transaction input with a non-empty script, the parse callback receives script bytes taken from after the script (sequence number and subsequent input/output data) instead of the actual script bytes; the script length and all other fields are correct. Inputs with empty scripts are unaffected.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -61,10 +61,10 @@\n \n \tp += size_len;\n \n+\tp += script_len;\n+\n \ttxin->script_len = script_len;\n \ttxin->script = script_len ? p : NULL;\n-\n-\tp += script_len;\n \n \tASSERT_SPACE(4);\n \ttxin->sequence_number = parse_le32(p);\n"
+  },
+  {
+   "id": "m08",
+   "function": "hex_encode",
+   "reachable_via": "psbt_encode_raw",
+   "fault_class": "memory_bound",
+   "semantic_change": "The capacity check for hex encoding requires only two output characters per input byte and no longer reserves room for the terminating NUL that the function unconditionally writes after the digits. A destination buffer of exactly twice the input length is accepted, and the terminator is then written one byte past the end of it.",
+   "observable_effect": "Hex-encoding N bytes into a buffer of exactly 2N bytes returns success instead of the out-of-bounds-write error, and stores a zero byte immediately after the buffer. Buffers of 2N+1 or more behave identically to before.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -714,7 +714,7 @@\n hex_encode(u8 *buf, size_t bufsize, u8 *dest, size_t dest_size) {\n \tsize_t i;\n \n-\tif (dest_size < bufsize * 2 + 1)\n+\tif (dest_size < bufsize * 2)\n \t\treturn PSBT_OOB_WRITE;\n \n \tfor (i = 0; i < bufsize; i++) {\n"
+  },
+  {
+   "id": "m09",
+   "function": "psbt_decode",
+   "reachable_via": "psbt_decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length of the base64 marker prefix used to auto-detect the encoding is taken as the marker's storage size including its string terminator (6) rather than its character count (5). The detection therefore compares six leading bytes of the input against the five marker characters plus a NUL, which can never match, so base64 input is never recognised. The minimum-size sanity check also demands one extra byte.",
+   "observable_effect": "psbt_decode of a base64-encoded PSBT (one beginning 'cHNid') no longer takes the base64 path; it falls through to hex decoding, which rejects the non-hex characters and returns a read error instead of the decoded PSBT. Hex-encoded input still decodes correctly, except that a 5-character input is now rejected as too small.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -682,7 +682,7 @@\n \t// TODO: detect base64 or hex encoding\n \t// default is hex encoding for now\n \n-\tsize_t b64_magic_size = sizeof(\"cHNid\") - 1;\n+\tsize_t b64_magic_size = sizeof(\"cHNid\");\n \n \t// simple sanity check before we look for base64 encoding\n \tif (src_size < b64_magic_size) {\n"
+  },
+  {
+   "id": "m10",
+   "function": "hexchar",
+   "reachable_via": "psbt_encode_raw",
+   "fault_class": "boundary",
+   "semantic_change": "The nibble-to-character conversion used by hex encoding treats the value 10 as a decimal digit, emitting the character that follows '9' in the character set instead of 'a'. Nibble values 0-9 and 11-15 are unaffected.",
+   "observable_effect": "Hex-encoding any byte containing the nibble 0xA produces ':' where 'a' is expected, e.g. the byte 0xAB encodes as ':b'.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -703,7 +703,7 @@\n \n static char hexchar(unsigned int val)\n {\n-\tif (val < 10)\n+\tif (val <= 10)\n \t\treturn '0' + val;\n \tif (val < 16)\n \t\treturn 'a' + val - 10;\n"
+  },
+  {
+   "id": "m100",
+   "function": "psbt_btc_tx_parse",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The declared output count is treated as if it were one larger than it really is. The parser stops after all but the last output.",
+   "observable_effect": "Transactions with outputs now lose the final output callback, so the reported transaction contents are incomplete.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -195,7 +195,7 @@\n \tp += size_len;\n \n \t// parse outputs\n-\tfor (i = 0; i < count; i++) {\n+\tfor (i = 0; i + 1 < count; i++) {\n \t\tres = parse_txout(&p, data, data_size, &txout);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n"
+  },
+  {
+   "id": "m101",
+   "function": "psbt_read",
+   "reachable_via": "psbt_read",
+   "fault_class": "state_update",
+   "semantic_change": "The parser decides when the input section is finished by comparing the number of seen input records against the output count instead of the input count. Section transitions now depend on the wrong half of the transaction.",
+   "observable_effect": "A PSBT with unequal numbers of inputs and outputs transitions to the next section too early or too late, causing parse failures or misplaced record callbacks.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -436,7 +436,7 @@\n \t\t\t\t\tbreak;\n \n \t\t\t\tcase PSBT_ST_INPUTS:\n-\t\t\t\t\tif (++kvs >= counter.inputs) {\n+\t\t\t\t\tif (++kvs >= counter.outputs) {\n \t\t\t\t\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n \t\t\t\t\t\tkvs = 0;\n \t\t\t\t\t} else\n"
+  },
+  {
+   "id": "m102",
+   "function": "psbt_write_global_record",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "state_update",
+   "semantic_change": "After emitting the PSBT header, the writer does not advance into the global-record state. The object still looks uninitialized to later calls.",
+   "observable_effect": "A caller can write one global record, but the transaction remains stuck in the initial state and subsequent section-changing calls behave as if no PSBT had been started.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -522,7 +522,6 @@\n \tif (tx->state == PSBT_ST_INIT) {\n \t\t// write header if we haven't yet\n \t\tpsbt_write_header(tx);\n-\t\ttx->state = PSBT_ST_GLOBAL;\n \t}\n \telse if (tx->state != PSBT_ST_GLOBAL) {\n \t\tpsbt_errmsg = \"psbt_write_global_record: you can only write a \"\n"
+  },
+  {
+   "id": "m103",
+   "function": "psbt_write_input_record",
+   "reachable_via": "psbt_write_input_record",
+   "fault_class": "state_update",
+   "semantic_change": "The first input record leaves the writer in the transitional input-start state instead of the steady input state. Later input-set handling now believes a fresh section boundary already exists.",
+   "observable_effect": "Starting the input section after the global records causes later input-set operations to insert extra separators or treat the section as if it had just been reopened.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -604,7 +604,7 @@\n \t\t// close global records\n \t\tif ((res = psbt_close_records(tx)) != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_INPUTS;\n+\t\ttx->state = PSBT_ST_INPUTS_NEW;\n \t}\n \telse if (tx->state != PSBT_ST_INPUTS && tx->state != PSBT_ST_INPUTS_NEW) {\n \t\tpsbt_errmsg = \"psbt_write_input_record: attempting to write an \"\n"
+  },
+  {
+   "id": "m104",
+   "function": "psbt_new_input_record_set",
+   "reachable_via": "psbt_new_input_record_set",
+   "fault_class": "invariant",
+   "semantic_change": "Opening another input record set no longer writes the zero-length separator unless the call comes directly after the global section. Reopening the input section from within inputs now just flips state and leaves the old map open.",
+   "observable_effect": "Multiple input maps written in sequence are merged without a separator, so readers treat them as one malformed map instead of distinct record sets.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -537,12 +537,15 @@\n enum psbt_result\n psbt_new_input_record_set(struct psbt *tx) {\n \tenum psbt_result res;\n-\tif (tx->state == PSBT_ST_GLOBAL\n-\t || tx->state == PSBT_ST_INPUTS_NEW\n-\t || tx->state == PSBT_ST_INPUTS) {\n+\tif (tx->state == PSBT_ST_GLOBAL) {\n \t\tres = psbt_close_records(tx);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n+\t\ttx->state = PSBT_ST_INPUTS_NEW;\n+\t\treturn PSBT_OK;\n+\t}\n+\telse if (tx->state == PSBT_ST_INPUTS_NEW\n+\t      || tx->state == PSBT_ST_INPUTS) {\n \t\ttx->state = PSBT_ST_INPUTS_NEW;\n \t\treturn PSBT_OK;\n \t}\n"
+  },
+  {
+   "id": "m105",
+   "function": "psbt_new_output_record_set",
+   "reachable_via": "psbt_new_output_record_set",
+   "fault_class": "invariant",
+   "semantic_change": "Starting an output record set no longer writes the separator that should terminate the input section. The section boundary becomes logical only and is missing from the serialized bytes.",
+   "observable_effect": "A transaction that transitions from inputs to outputs does not contain the required zero byte between the two maps, so a reader cannot reliably find the output section.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -566,9 +566,6 @@\n \t    || tx->state == PSBT_ST_OUTPUTS_NEW\n \t    || tx->state == PSBT_ST_OUTPUTS)\n \t{\n-\t\tres = psbt_close_records(tx);\n-\t\tif (res != PSBT_OK)\n-\t\t\treturn res;\n \t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n \t\treturn PSBT_OK;\n \t}\n"
+  },
+  {
+   "id": "m106",
+   "function": "psbt_write_output_record",
+   "reachable_via": "psbt_write_output_record",
+   "fault_class": "state_update",
+   "semantic_change": "After the first output record is started, the writer still thinks it is in the input section. Subsequent output handling now follows the input-section branch structure instead of the output-section branch.",
+   "observable_effect": "Writing multiple output records causes the section logic to behave as though the transaction never left inputs, so later output-set transitions become inconsistent.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -624,7 +624,7 @@\n \t\t// close global records\n \t\tif ((res = psbt_close_records(tx)) != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_OUTPUTS;\n+\t\ttx->state = PSBT_ST_INPUTS;\n \t}\n \telse if (tx->state != PSBT_ST_OUTPUTS && tx->state != PSBT_ST_OUTPUTS_NEW) {\n \t\tpsbt_errmsg = \"psbt_write_input_record: attempting to write an \"\n"
+  },
+  {
+   "id": "m107",
+   "function": "psbt_close_records",
+   "reachable_via": "psbt_new_input_record_set",
+   "fault_class": "invariant",
+   "semantic_change": "The section-terminating zero byte is no longer written, even though the cursor still advances as if it had been. The object now reserves a delimiter slot without actually populating it.",
+   "observable_effect": "Record sections are separated by whatever byte happened to already be in the buffer instead of a guaranteed zero, so parsing and re-encoding become unstable.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -74,7 +74,6 @@\n enum psbt_result\n psbt_close_records(struct psbt *tx) {\n \tASSERT_SPACE(1);\n-\t*tx->write_pos = '\\0';\n \ttx->write_pos++;\n \treturn PSBT_OK;\n }\n"
+  },
+  {
+   "id": "m108",
+   "function": "psbt_print",
+   "reachable_via": "psbt_print",
+   "fault_class": "spec_misread",
+   "semantic_change": "The printer ignores the caller-supplied output stream and always writes the hex dump to standard output. The bytes are still printed, but not to the requested destination.",
+   "observable_effect": "Passing a file or memory stream to psbt_print now leaves that stream empty while the hex output appears on stdout instead.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -589,9 +589,10 @@\n \t\treturn PSBT_INVALID_STATE;\n \t}\n \n+\t(void)stream;\n \tsize_t size = psbt_size(tx);\n \tfor (size_t i = 0; i < size; ++i)\n-\t\tfprintf(stream, \"%02x\", tx->data[i]);\n+\t\tprintf(\"%02x\", tx->data[i]);\n \tprintf(\"\\n\");\n \n \treturn PSBT_OK;\n"
+  },
+  {
+   "id": "m109",
+   "function": "base62_encode",
+   "reachable_via": "base62_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The Base62 alphabet is reordered so that digits come last instead of first. The grouping logic stays the same, but the emitted characters come from the wrong codebook.",
+   "observable_effect": "Base62 output changes for every nontrivial input and no longer matches the documented alphabet.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -15,7 +15,7 @@\n \t\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n \n static const unsigned char base62_table[] =\n-\t\"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\";\n+\t\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\";\n \n /**\n  * base64_encode - Base64 encode\n"
+  },
+  {
+   "id": "m11",
+   "function": "base_encode",
+   "reachable_via": "base64_encode or base62_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Base encoding now treats the output capacity as needing room only for the encoded characters, not for the terminating nul byte. When the caller supplies exactly enough space for the encoded text but not the terminator, the operation succeeds instead of being rejected.",
+   "observable_effect": "A call with capacity equal to the encoded payload length returns the output buffer and an encoded length, while the original returns failure; the terminator is written one byte beyond the declared capacity.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -42,7 +42,7 @@\n \tolen++; /* nul termination */\n \tif (olen < len)\n \t\treturn NULL; /* integer overflow */\n-\tif (olen > out_capacity)\n+\tif (olen - 1 > out_capacity)\n \t\treturn NULL; /* buffer overflow */\n \tif (out == NULL)\n \t\treturn NULL;\n"
+  },
+  {
+   "id": "m110",
+   "function": "psbt_write_header",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "spec_misread",
+   "semantic_change": "The mandatory 0xff separator after the PSBT magic is never written. The header now consists of only the magic bytes, even though the parser expects the extra separator.",
+   "observable_effect": "Transactions written through the API fail to parse as valid PSBTs because the first byte after the magic is missing.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -43,10 +43,6 @@\n \tASSERT_SPACE(sizeof(PSBT_MAGIC));\n \tmemcpy(tx->write_pos, PSBT_MAGIC, sizeof(PSBT_MAGIC));\n \ttx->write_pos += sizeof(PSBT_MAGIC);\n-\n-\tASSERT_SPACE(1);\n-\t*tx->write_pos = 0xff;\n-\ttx->write_pos++;\n \n \ttx->state = PSBT_ST_GLOBAL;\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "base64_decode",
+   "reachable_via": "base64_decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The Base64 decoder now checks the destination capacity against the final unpadded decoded length instead of the maximum three bytes produced per four-character block. For padded inputs, a buffer large enough for the final result but smaller than the intermediate full block is accepted.",
+   "observable_effect": "Decoding a padded value such as a one-byte payload with a one-byte destination succeeds instead of failing for insufficient capacity; internally the decoder still emits the full block before trimming padding.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -115,15 +115,21 @@\n \tdtable['='] = 0;\n \n \tcount = 0;\n+\tpad = 0;\n \tfor (i = 0; i < len; i++) {\n-\t\tif (dtable[src[i]] != 0x80)\n+\t\tif (dtable[src[i]] != 0x80) {\n \t\t\tcount++;\n+\t\t\tif (src[i] == '=')\n+\t\t\t\tpad++;\n+\t\t}\n \t}\n \n \tif (count == 0 || count % 4)\n \t\treturn NULL;\n \n \tolen = count / 4 * 3;\n+\tif (pad <= 2)\n+\t\tolen -= (size_t) pad;\n \n \tif (out_capacity < olen)\n \t\treturn NULL;\n@@ -132,6 +138,7 @@\n \tif (out == NULL)\n \t\treturn NULL;\n \n+\tpad = 0;\n \tcount = 0;\n \tfor (i = 0; i < len; i++) {\n \t\ttmp = dtable[src[i]];\n"
+  },
+  {
+   "id": "m13",
+   "function": "compactsize_read",
+   "reachable_via": "compactsize_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "CompactSize decoding now treats every extended-width marker as canonical for any value at least 253. It no longer requires the 32-bit form to be used only for values above 65535, or the 64-bit form only for values above 4294967295.",
+   "observable_effect": "Non-minimal encodings such as encoding 253 with the 32-bit marker, or encoding 65536 with the 64-bit marker, are accepted and returned instead of producing a read error.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -115,12 +115,12 @@\n \telse if (chsize == 254) {\n \t\tret_size = deserialize_u32(p);\n \n-\t\tif (ret_size < 0x10000u)\n+\t\tif (ret_size < 253)\n \t\t\tREADERR(\"non-canonical compactsize_read()\");\n \t}\n \telse {\n \t\tret_size = deserialize_u64(p);\n-\t\tif (ret_size < 0x100000000ULL)\n+\t\tif (ret_size < 253)\n \t\t\tREADERR(\"non-canonical compactsize_read()\");\n \t}\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "psbt_read_header",
+   "reachable_via": "psbt_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The PSBT header parser now considers the four magic bytes alone to be the complete header. It no longer requires or consumes the mandatory 0xff separator byte before global records.",
+   "observable_effect": "A valid PSBT containing the separator is parsed with that separator mistaken for the next record length, while malformed data that omits the separator can advance into record parsing instead of being rejected at the header.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -148,11 +148,6 @@\n \t}\n \n \ttx->write_pos += 4;\n-\n-\tif (*tx->write_pos++ != 0xff) {\n-\t\tpsbt_errmsg = \"psbt_read: no 0xff found after magic\";\n-\t\treturn PSBT_READ_ERROR;\n-\t}\n \n \ttx->state = PSBT_ST_GLOBAL;\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "psbt_read",
+   "reachable_via": "psbt_read",
+   "fault_class": "boundary",
+   "semantic_change": "The PSBT reader now advances from input records to output records, and from output records to finalized, only after seeing more record sets than the unsigned transaction declares. It should advance as soon as the declared count has been reached.",
+   "observable_effect": "A PSBT with exactly the declared number of input or output record sets is treated as if one more set should follow, so the next section separator or end marker is interpreted in the wrong state and valid inputs fail to parse.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -436,7 +436,7 @@\n \t\t\t\t\tbreak;\n \n \t\t\t\tcase PSBT_ST_INPUTS:\n-\t\t\t\t\tif (++kvs >= counter.inputs) {\n+\t\t\t\t\tif (++kvs > counter.inputs) {\n \t\t\t\t\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n \t\t\t\t\t\tkvs = 0;\n \t\t\t\t\t} else\n@@ -444,7 +444,7 @@\n \t\t\t\t\tbreak;\n \n \t\t\t\tcase PSBT_ST_OUTPUTS:\n-\t\t\t\t\tif (++kvs >= counter.outputs)\n+\t\t\t\t\tif (++kvs > counter.outputs)\n \t\t\t\t\t\ttx->state = PSBT_ST_FINALIZED;\n \t\t\t\t\telse\n \t\t\t\t\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n"
+  },
+  {
+   "id": "m16",
+   "function": "psbt_write_input_record",
+   "reachable_via": "psbt_write_input_record",
+   "fault_class": "state_update",
+   "semantic_change": "When the first input record is written after global records, the writer now changes the state to the input section without writing the required zero-length separator that closes the global section.",
+   "observable_effect": "A PSBT built through the writer has the first input record immediately after the last global record, so a reader sees it as another global record or rejects the serialized PSBT instead of parsing an input record set.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -599,11 +599,7 @@\n \n enum psbt_result\n psbt_write_input_record(struct psbt *tx, struct psbt_record *rec) {\n-\tenum psbt_result res;\n \tif (tx->state == PSBT_ST_GLOBAL) {\n-\t\t// close global records\n-\t\tif ((res = psbt_close_records(tx)) != PSBT_OK)\n-\t\t\treturn res;\n \t\ttx->state = PSBT_ST_INPUTS;\n \t}\n \telse if (tx->state != PSBT_ST_INPUTS && tx->state != PSBT_ST_INPUTS_NEW) {\n"
+  },
+  {
+   "id": "m17",
+   "function": "parse_txin",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "The transaction input parser now treats the first byte of every non-empty input script as if it were not part of the script. The parser still advances over the full script in the serialized transaction, but the callback view starts one byte later and reports one byte less.",
+   "observable_effect": "For a transaction input with a non-empty script, the handler receives truncated script data missing its first byte; a one-byte script is reported with length zero despite a non-null script pointer.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -61,8 +61,8 @@\n \n \tp += size_len;\n \n-\ttxin->script_len = script_len;\n-\ttxin->script = script_len ? p : NULL;\n+\ttxin->script_len = script_len ? script_len - 1 : 0;\n+\ttxin->script = script_len ? p + 1 : NULL;\n \n \tp += script_len;\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "psbt_btc_tx_parse",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The Bitcoin transaction parser now interprets the first byte of the input-count field as a witness flag. For legacy transactions whose compact-size input-count byte has the witness bit set, the parser later attempts to parse witness data even though no witness marker and flag were present.",
+   "observable_effect": "A normal non-witness transaction with an odd one-byte input count, such as a one-input transaction, fails after outputs by reading the lock-time bytes as witness data instead of parsing successfully.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -162,6 +162,7 @@\n \tp += 4;\n \n \tASSERT_SPACE(1);\n+\tflag = *p;\n \tsize_len = compactsize_peek_length(*p);\n \n \tASSERT_SPACE(size_len);\n"
+  },
+  {
+   "id": "m19",
+   "function": "psbt_finalize",
+   "reachable_via": "psbt_finalize",
+   "fault_class": "condition",
+   "semantic_change": "Finalization now rejects unless the PSBT state is both of the allowed output states at the same time. Since a PSBT can only be in one state, even a properly written PSBT in an output state is rejected.",
+   "observable_effect": "Calling finalize after writing output records always returns an invalid-state error instead of closing the final record set and marking the PSBT finalized.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -84,7 +84,7 @@\n psbt_finalize(struct psbt *tx) {\n \tenum psbt_result res;\n \n-\tif (tx->state != PSBT_ST_OUTPUTS_NEW && tx->state != PSBT_ST_OUTPUTS) {\n+\tif (tx->state != PSBT_ST_OUTPUTS_NEW || tx->state != PSBT_ST_OUTPUTS) {\n \t\tpsbt_errmsg = \"psbt_finalize: no output records found\";\n \t\treturn PSBT_INVALID_STATE;\n \t}\n"
+  },
+  {
+   "id": "m20",
+   "function": "compactsize_length",
+   "reachable_via": "compactsize_length",
+   "fault_class": "boundary",
+   "semantic_change": "The CompactSize length calculation now classifies the boundary value 253 as a one-byte encoding instead of the first value requiring the extended three-byte form.",
+   "observable_effect": "Calling the length function for value 253 returns 1 rather than 3, and callers that rely on this size reserve too little space for that boundary value.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -19,7 +19,7 @@\n }\n \n u32 compactsize_length(u64 data) {\n-\tif (data < 253)\n+\tif (data <= 253)\n \t\treturn sizeof(u8);\n \telse if (data <= USHRT_MAX)\n \t\treturn sizeof(u8) + sizeof(u16);\n"
+  },
+  {
+   "id": "m21",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The Base64 encoder now uses the Base62 alphabet instead of the Base64 alphabet, so encoded output no longer follows RFC 1341 and will not round-trip through a standard Base64 decoder.",
+   "observable_effect": "Encoding the same bytes produces a different text form for any value that maps above 9, and decoding that text with a normal Base64 decoder yields the wrong bytes or fails.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -80,7 +80,7 @@\n unsigned char *\n base64_encode(const unsigned char *src, size_t len, unsigned char *out,\n \t      size_t out_capacity, size_t *out_len) {\n-\treturn base_encode(src, len, out, out_capacity, out_len, base64_table);\n+\treturn base_encode(src, len, out, out_capacity, out_len, base62_table);\n }\n \n unsigned char *\n"
+  },
+  {
+   "id": "m22",
+   "function": "base64_decode",
+   "reachable_via": "base64_decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "Padding characters are no longer accepted as valid zero-valued trailer bytes, so standard padded Base64 text is rejected instead of decoding to the final one or two bytes.",
+   "observable_effect": "Inputs such as standard padded Base64 strings now return an error where they previously decoded successfully.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -112,7 +112,6 @@\n \tmemset(dtable, 0x80, 256);\n \tfor (i = 0; i < sizeof(base64_table) - 1; i++)\n \t\tdtable[base64_table[i]] = (unsigned char) i;\n-\tdtable['='] = 0;\n \n \tcount = 0;\n \tfor (i = 0; i < len; i++) {\n"
+  },
+  {
+   "id": "m23",
+   "function": "compactsize_length",
+   "reachable_via": "compactsize_length",
+   "fault_class": "boundary",
+   "semantic_change": "The 16-bit compact-size form stops one value early, so the maximum 16-bit size is reported as needing the wider encoding instead.",
+   "observable_effect": "A caller asking for the serialized length of the largest 16-bit value gets the wrong answer and will allocate or validate against a size that is too large.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -21,7 +21,7 @@\n u32 compactsize_length(u64 data) {\n \tif (data < 253)\n \t\treturn sizeof(u8);\n-\telse if (data <= USHRT_MAX)\n+\telse if (data < USHRT_MAX)\n \t\treturn sizeof(u8) + sizeof(u16);\n \telse if (data <= UINT_MAX)\n \t\treturn sizeof(u8) + sizeof(u32);\n"
+  },
+  {
+   "id": "m24",
+   "function": "compactsize_peek_length",
+   "reachable_via": "compactsize_peek_length",
+   "fault_class": "boundary",
+   "semantic_change": "The 32-bit compact-size marker is mistaken for the 16-bit form, so callers advance by three bytes instead of five and misread the following data.",
+   "observable_effect": "Parsing a compact-size field whose first byte is 254 now uses the wrong cursor step and interprets the next bytes as if the field were shorter than it really is.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -13,7 +13,7 @@\n \telse if (chsize == 253)\n \t\treturn sizeof(u8) + sizeof(u16);\n \telse if (chsize == 254)\n-\t\treturn sizeof(u8) + sizeof(u32);\n+\t\treturn sizeof(u8) + sizeof(u16);\n \telse\n \t\treturn sizeof(u8) + sizeof(u64);\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "compactsize_read",
+   "reachable_via": "compactsize_read",
+   "fault_class": "boundary",
+   "semantic_change": "The 32-bit compact-size decoder now treats 65536 as still noncanonical instead of only rejecting smaller values, so the first value that truly needs the 32-bit form is refused.",
+   "observable_effect": "Decoding a compact-size field for 65536 now fails even though the writer can legitimately produce that encoding.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -115,7 +115,7 @@\n \telse if (chsize == 254) {\n \t\tret_size = deserialize_u32(p);\n \n-\t\tif (ret_size < 0x10000u)\n+\t\tif (ret_size <= 0x10000u)\n \t\t\tREADERR(\"non-canonical compactsize_read()\");\n \t}\n \telse {\n"
+  },
+  {
+   "id": "m26",
+   "function": "compactsize_write",
+   "reachable_via": "compactsize_write",
+   "fault_class": "boundary",
+   "semantic_change": "The 32-bit encoding form stops one value early and the maximum 32-bit size falls through to the 64-bit form instead.",
+   "observable_effect": "Serializing the largest 32-bit size now emits a noncanonical 64-bit compact-size field, which the reader later rejects.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -79,7 +79,7 @@\n \t\tserialize_u8(dest, 253);\n \t\tserialize_u16(dest, size);\n \t}\n-\telse if (size <= UINT_MAX) {\n+\telse if (size < UINT_MAX) {\n \t\tserialize_u8(dest, 254);\n \t\tserialize_u32(dest, size);\n \t}\n"
+  },
+  {
+   "id": "m27",
+   "function": "psbt_size",
+   "reachable_via": "psbt_size",
+   "fault_class": "return_value",
+   "semantic_change": "The size accessor reports one byte more than has actually been written, so callers treat the serialized object as longer than it really is.",
+   "observable_effect": "Any code that allocates, slices, or compares based on the reported size overestimates the data by one byte.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -28,7 +28,7 @@\n \t}\n \n size_t psbt_size(struct psbt *tx) {\n-\treturn tx->write_pos - tx->data;\n+\treturn tx->write_pos - tx->data + 1;\n }\n \n static void hex_print(unsigned char *data, size_t len) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "psbt_write_header",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "spec_misread",
+   "semantic_change": "The separator byte after the PSBT magic is written as zero instead of the required 0xff, so the header no longer matches the format contract.",
+   "observable_effect": "A transaction started from a fresh writer now begins with an invalid header and parsers reject it.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -45,7 +45,7 @@\n \ttx->write_pos += sizeof(PSBT_MAGIC);\n \n \tASSERT_SPACE(1);\n-\t*tx->write_pos = 0xff;\n+\t*tx->write_pos = 0x00;\n \ttx->write_pos++;\n \n \ttx->state = PSBT_ST_GLOBAL;\n"
+  },
+  {
+   "id": "m29",
+   "function": "psbt_close_records",
+   "reachable_via": "psbt_new_input_record_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "Section terminators are written as a nonzero byte instead of a zero byte, so a map boundary is serialized as if it were the start of another record.",
+   "observable_effect": "Readers see a spurious length prefix where the end of the section should have been and reject the serialized transaction.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -74,7 +74,7 @@\n enum psbt_result\n psbt_close_records(struct psbt *tx) {\n \tASSERT_SPACE(1);\n-\t*tx->write_pos = '\\0';\n+\t*tx->write_pos = 0x01;\n \ttx->write_pos++;\n \treturn PSBT_OK;\n }\n"
+  },
+  {
+   "id": "m30",
+   "function": "psbt_finalize",
+   "reachable_via": "psbt_finalize",
+   "fault_class": "condition",
+   "semantic_change": "Finalization now accepts only the transient new-output state and rejects the normal output state, so a correctly written transaction is refused once its outputs have been closed.",
+   "observable_effect": "A PSBT that has written its outputs and entered the ordinary output state now fails to finalize even though it was otherwise valid.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -84,7 +84,7 @@\n psbt_finalize(struct psbt *tx) {\n \tenum psbt_result res;\n \n-\tif (tx->state != PSBT_ST_OUTPUTS_NEW && tx->state != PSBT_ST_OUTPUTS) {\n+\tif (tx->state != PSBT_ST_OUTPUTS_NEW) {\n \t\tpsbt_errmsg = \"psbt_finalize: no output records found\";\n \t\treturn PSBT_INVALID_STATE;\n \t}\n"
+  },
+  {
+   "id": "m31",
+   "function": "psbt_read_header",
+   "reachable_via": "psbt_read",
+   "fault_class": "state_update",
+   "semantic_change": "After consuming the PSBT header, the parser enters the input section instead of the global section, so the first records are interpreted under the wrong scope and global transaction discovery is skipped.",
+   "observable_effect": "A valid PSBT is no longer parsed as a PSBT with a global unsigned transaction; the parser misclassifies the first records and eventually reports the input/output structure as invalid.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -154,7 +154,7 @@\n \t\treturn PSBT_READ_ERROR;\n \t}\n \n-\ttx->state = PSBT_ST_GLOBAL;\n+\ttx->state = PSBT_ST_INPUTS;\n \n \treturn PSBT_OK;\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "psbt_read",
+   "reachable_via": "psbt_read",
+   "fault_class": "boundary",
+   "semantic_change": "The main parse loop stops one byte too early, so a valid PSBT whose final zero separator is the last byte is never fully consumed.",
+   "observable_effect": "A valid PSBT that ends exactly at the buffer boundary is reported invalid because the final terminator is left unread.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -416,7 +416,7 @@\n \n \tend = tx->data + src_size;\n \n-\twhile (tx->state != PSBT_ST_FINALIZED && tx->write_pos <= end) {\n+\twhile (tx->state != PSBT_ST_FINALIZED && tx->write_pos < end) {\n \t\tswitch(tx->state) {\n \t\tcase PSBT_ST_INIT:\n \t\t\tdebug(\"reading header at %zu\\n\", tx->write_pos - tx->data);\n"
+  },
+  {
+   "id": "m34",
+   "function": "psbt_write_global_record",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "ordering",
+   "semantic_change": "Starting the first global record no longer emits the PSBT header at all; the writer jumps straight into record bytes.",
+   "observable_effect": "A transaction created from scratch begins with record data instead of the mandatory magic and separator, so any parser rejects it as malformed.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -521,7 +521,6 @@\n psbt_write_global_record(struct psbt *tx, struct psbt_record *rec) {\n \tif (tx->state == PSBT_ST_INIT) {\n \t\t// write header if we haven't yet\n-\t\tpsbt_write_header(tx);\n \t\ttx->state = PSBT_ST_GLOBAL;\n \t}\n \telse if (tx->state != PSBT_ST_GLOBAL) {\n"
+  },
+  {
+   "id": "m35",
+   "function": "psbt_new_input_record_set",
+   "reachable_via": "psbt_new_input_record_set",
+   "fault_class": "state_update",
+   "semantic_change": "Opening a new input section leaves the writer flagged as if it had just entered the output section instead.",
+   "observable_effect": "After closing one input set and starting the next, subsequent input writes are rejected or misrouted because the writer believes it is already in the output area.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -543,7 +543,7 @@\n \t\tres = psbt_close_records(tx);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_INPUTS_NEW;\n+\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n \t\treturn PSBT_OK;\n \t}\n \telse if (tx->state != PSBT_ST_INPUTS) {\n"
+  },
+  {
+   "id": "m36",
+   "function": "psbt_new_output_record_set",
+   "reachable_via": "psbt_new_output_record_set",
+   "fault_class": "state_update",
+   "semantic_change": "Opening a new output section leaves the writer flagged as if it were still at the start of an input section.",
+   "observable_effect": "The next output write is treated as though the output boundary were not complete, so output records fail or get serialized under the wrong section state.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -569,7 +569,7 @@\n \t\tres = psbt_close_records(tx);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n+\t\ttx->state = PSBT_ST_INPUTS_NEW;\n \t\treturn PSBT_OK;\n \t}\n \telse if (tx->state != PSBT_ST_OUTPUTS) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "psbt_print",
+   "reachable_via": "psbt_print",
+   "fault_class": "spec_misread",
+   "semantic_change": "The printer appends a space instead of a line break after the hex bytes.",
+   "observable_effect": "Captured output no longer matches the expected one-line format and adjacent prints run together differently.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -592,7 +592,7 @@\n \tsize_t size = psbt_size(tx);\n \tfor (size_t i = 0; i < size; ++i)\n \t\tfprintf(stream, \"%02x\", tx->data[i]);\n-\tprintf(\"\\n\");\n+\tfprintf(stream, \" \");\n \n \treturn PSBT_OK;\n }\n"
+  },
+  {
+   "id": "m38",
+   "function": "psbt_write_input_record",
+   "reachable_via": "psbt_write_input_record",
+   "fault_class": "state_update",
+   "semantic_change": "The first input record after the global section switches the writer into the output section instead of the input section.",
+   "observable_effect": "What should be an input record is serialized as belonging to outputs, and later input writes fail because the writer believes it has already moved on.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -604,7 +604,7 @@\n \t\t// close global records\n \t\tif ((res = psbt_close_records(tx)) != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_INPUTS;\n+\t\ttx->state = PSBT_ST_OUTPUTS;\n \t}\n \telse if (tx->state != PSBT_ST_INPUTS && tx->state != PSBT_ST_INPUTS_NEW) {\n \t\tpsbt_errmsg = \"psbt_write_input_record: attempting to write an \"\n"
+  },
+  {
+   "id": "m39",
+   "function": "psbt_write_output_record",
+   "reachable_via": "psbt_write_output_record",
+   "fault_class": "state_update",
+   "semantic_change": "The first output record leaves the writer marked as still starting an input set, so the output section boundary is misclassified.",
+   "observable_effect": "After the first output record, another output write is no longer accepted normally because the writer believes it is in the wrong section state.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -624,7 +624,7 @@\n \t\t// close global records\n \t\tif ((res = psbt_close_records(tx)) != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_OUTPUTS;\n+\t\ttx->state = PSBT_ST_INPUTS_NEW;\n \t}\n \telse if (tx->state != PSBT_ST_OUTPUTS && tx->state != PSBT_ST_OUTPUTS_NEW) {\n \t\tpsbt_errmsg = \"psbt_write_input_record: attempting to write an \"\n"
+  },
+  {
+   "id": "m40",
+   "function": "psbt_decode",
+   "reachable_via": "psbt_decode",
+   "fault_class": "return_value",
+   "semantic_change": "The hex-decoding path now reports the source character count instead of the decoded byte count.",
+   "observable_effect": "Callers are told the decoded PSBT is twice as long as it really is, so any allocation or slicing based on the reported size is wrong.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -697,7 +697,7 @@\n \t\treturn c == NULL ? PSBT_READ_ERROR : PSBT_OK;\n \t}\n \n-\t*psbt_size = src_size / 2;\n+\t*psbt_size = src_size;\n \treturn psbt_hex_decode(src, src_size, dest, dest_size);\n }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "psbt_encode_raw",
+   "reachable_via": "psbt_encode_raw",
+   "fault_class": "return_value",
+   "semantic_change": "The hex-encoding path now reports a length that omits the terminating NUL byte.",
+   "observable_effect": "Callers that trust the returned length reserve one byte too little for the C string produced by the encoder.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -748,7 +748,7 @@\n \tswitch (encoding) {\n \tcase PSBT_ENCODING_HEX:\n \t\tres = hex_encode(psbt_data, psbt_len, dest, dest_size);\n-\t\t*out_len = psbt_len * 2 + 1;\n+\t\t*out_len = psbt_len * 2;\n \t\treturn res;\n \tcase PSBT_ENCODING_BASE64:\n \t\tc = base64_encode(psbt_data, psbt_len, dest, dest_size, out_len);\n"
+  },
+  {
+   "id": "m42",
+   "function": "hexdigit",
+   "reachable_via": "psbt_decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lowercase hexadecimal letters are no longer normalized before conversion.",
+   "observable_effect": "Lowercase hex text still passes the syntax check but decodes to the wrong bytes.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -638,7 +638,7 @@\n \n \n static inline u8 hexdigit( char hex ) {\n-\treturn (hex <= '9') ? hex - '0' : toupper(hex) - 'A' + 10 ;\n+\treturn (hex <= '9') ? hex - '0' : hex - 'A' + 10 ;\n }\n \n enum psbt_result\n"
+  },
+  {
+   "id": "m43",
+   "function": "hexchar",
+   "reachable_via": "psbt_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "Values 10 through 15 are rendered with uppercase letters instead of lowercase ones.",
+   "observable_effect": "Hex-encoded output changes case for every nibble above 9, so string comparisons against the library's normal lowercase format fail.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -706,7 +706,7 @@\n \tif (val < 10)\n \t\treturn '0' + val;\n \tif (val < 16)\n-\t\treturn 'a' + val - 10;\n+\t\treturn 'A' + val - 10;\n \tassert(!\"hexchar invalid val\");\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "hex_encode",
+   "reachable_via": "psbt_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The output-capacity check now requires one extra byte beyond the documented encoded text plus terminator.",
+   "observable_effect": "A buffer sized exactly to the stated requirement is wrongly rejected as too small.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -714,7 +714,7 @@\n hex_encode(u8 *buf, size_t bufsize, u8 *dest, size_t dest_size) {\n \tsize_t i;\n \n-\tif (dest_size < bufsize * 2 + 1)\n+\tif (dest_size <= bufsize * 2 + 1)\n \t\treturn PSBT_OOB_WRITE;\n \n \tfor (i = 0; i < bufsize; i++) {\n"
+  },
+  {
+   "id": "m45",
+   "function": "psbt_global_type_tostr",
+   "reachable_via": "psbt_global_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The single known global type is reported with a shortened label instead of the documented name.",
+   "observable_effect": "Code that stringifies global types gets a different tag for unsigned transactions and no longer matches the normal textual form.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -224,7 +224,7 @@\n const char *\n psbt_global_type_tostr(enum psbt_global_type type) {\n \tswitch (type) {\n-\tcase PSBT_GLOBAL_UNSIGNED_TX: return \"GLOBAL_UNSIGNED_TX\";\n+\tcase PSBT_GLOBAL_UNSIGNED_TX: return \"GLOBAL_UNSIGNED\";\n \t}\n \n \treturn \"UNKNOWN_GLOBAL_TYPE\";\n"
+  },
+  {
+   "id": "m46",
+   "function": "psbt_input_type_tostr",
+   "reachable_via": "psbt_input_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The final witness input type is labeled as a final script-sig instead.",
+   "observable_effect": "Stringified input types misidentify witness-finalization records, so callers comparing names see the wrong category.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -179,7 +179,7 @@\n \tcase PSBT_IN_FINAL_SCRIPTSIG:\n \t\treturn \"IN_FINAL_SCRIPTSIG\";\n \tcase PSBT_IN_FINAL_SCRIPTWITNESS:\n-\t\treturn \"IN_FINAL_SCRIPTWITNESS\";\n+\t\treturn \"IN_FINAL_SCRIPTSIG\";\n \t}\n \n \treturn \"UNKNOWN_INPUT_TYPE\";\n"
+  },
+  {
+   "id": "m47",
+   "function": "psbt_output_type_tostr",
+   "reachable_via": "psbt_output_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The witness-script output type is labeled as a redeem-script instead.",
+   "observable_effect": "Stringified output types misidentify witness-script outputs, so any caller that prints or matches the label sees the wrong category.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -213,7 +213,7 @@\n \tcase PSBT_OUT_REDEEM_SCRIPT:\n \t\treturn \"OUT_REDEEM_SCRIPT\";\n \tcase PSBT_OUT_WITNESS_SCRIPT:\n-\t\treturn \"OUT_WITNESS_SCRIPT\";\n+\t\treturn \"OUT_REDEEM_SCRIPT\";\n \tcase PSBT_OUT_BIP32_DERIVATION:\n \t\treturn \"OUT_BIP32_DERIVATION\";\n \t}\n"
+  },
+  {
+   "id": "m48",
+   "function": "psbt_state_tostr",
+   "reachable_via": "psbt_state_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The transitional input-start state is reported with the plain input-state name.",
+   "observable_effect": "Callers can no longer distinguish whether the parser or writer is at a section boundary or already inside the input section.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -195,7 +195,7 @@\n \tcase PSBT_ST_INPUTS:\n \t\treturn \"INPUTS\";\n \tcase PSBT_ST_INPUTS_NEW:\n-\t\treturn \"INPUTS_NEW\";\n+\t\treturn \"INPUTS\";\n \tcase PSBT_ST_OUTPUTS:\n \t\treturn \"OUTPUTS\";\n \tcase PSBT_ST_OUTPUTS_NEW:\n"
+  },
+  {
+   "id": "m49",
+   "function": "psbt_txelem_type_tostr",
+   "reachable_via": "psbt_txelem_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Witness-item callbacks are reported with the TXOUT label instead of the witness-item label.",
+   "observable_effect": "Code that prints or switches on the element type misidentifies witness data as an output element.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -240,7 +240,7 @@\n \tcase PSBT_TXELEM_TXOUT:\n \t\treturn \"TXOUT\";\n \tcase PSBT_TXELEM_WITNESS_ITEM:\n-\t\treturn \"WITNESS_ITEM\";\n+\t\treturn \"TXOUT\";\n \t}\n \n \treturn \"UNKNOWN_TXELEM\";\n"
+  },
+  {
+   "id": "m50",
+   "function": "psbt_type_tostr",
+   "reachable_via": "psbt_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "For output-scope lookups, the dispatcher now consults the input-type table instead of the output-type table.",
+   "observable_effect": "Output keys stringify with input-style names, so callers see the wrong namespace for every output type.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -254,7 +254,7 @@\n \tcase PSBT_SCOPE_INPUTS:\n \t\treturn psbt_input_type_tostr((enum psbt_input_type)type);\n \tcase PSBT_SCOPE_OUTPUTS:\n-\t\treturn psbt_output_type_tostr((enum psbt_output_type)type);\n+\t\treturn psbt_input_type_tostr((enum psbt_input_type)type);\n \t}\n \n \treturn \"UNKNOWN_SCOPE\";\n"
+  },
+  {
+   "id": "m51",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "The one-byte tail case no longer emits the padded second sextet for a final partial block. Instead, it derives that character from the whole byte as if another 6-bit group existed, so inputs whose length leaves a remainder of one byte encode to a different final quartet.",
+   "observable_effect": "Encoding a 1-byte input or any input whose length mod 3 is 1 produces a different trailing base64/base62 string than the standard padded form.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -62,7 +62,7 @@\n \t\t*pos++ = base_table[in[0] >> 2];\n \t\tif (end - in == 1) {\n \t\t\t*pos++ = base_table[(in[0] & 0x03) << 4];\n-\t\t\t*pos++ = '=';\n+\t\t\t*pos++ = base_table[in[0] & 0x3f];\n \t\t} else {\n \t\t\t*pos++ = base_table[((in[0] & 0x03) << 4) |\n \t\t\t\t\t      (in[1] >> 4)];\n"
+  },
+  {
+   "id": "m52",
+   "function": "base64_decode",
+   "reachable_via": "base64_decode",
+   "fault_class": "boundary",
+   "semantic_change": "The decoder now only rejects inputs whose valid-character count leaves remainder 1, instead of rejecting every non-multiple of four. That means truncated base64 text with two or three useful characters at the end is treated as decodable rather than invalid.",
+   "observable_effect": "Some malformed base64 strings that should fail now return success with a shorter or empty decoded output.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -120,7 +120,7 @@\n \t\t\tcount++;\n \t}\n \n-\tif (count == 0 || count % 4)\n+\tif (count == 0 || count % 4 == 1)\n \t\treturn NULL;\n \n \tolen = count / 4 * 3;\n"
+  },
+  {
+   "id": "m53",
+   "function": "base62_encode",
+   "reachable_via": "base62_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "Base62 encoding now uses the Base64 alphabet instead of the alphanumeric Base62 alphabet. The byte grouping is unchanged, but the emitted characters come from the wrong codebook.",
+   "observable_effect": "Any nontrivial Base62 encoding result differs from the expected Base62 text and will not round-trip as Base62.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -86,7 +86,7 @@\n unsigned char *\n base62_encode(const unsigned char *src, size_t len, unsigned char *out,\n \t      size_t out_capacity, size_t *out_len) {\n-\treturn base_encode(src, len, out, out_capacity, out_len, base62_table);\n+\treturn base_encode(src, len, out, out_capacity, out_len, base64_table);\n }\n \n \n"
+  },
+  {
+   "id": "m54",
+   "function": "compactsize_length",
+   "reachable_via": "compactsize_length",
+   "fault_class": "boundary",
+   "semantic_change": "The 32-bit compact-size form is extended one value too far. The first value that actually requires the 64-bit form is still reported as fitting in the 32-bit encoding.",
+   "observable_effect": "For the boundary value just above the 32-bit range, callers get a length of 5 bytes instead of 9 bytes and may under-allocate or serialize the wrong form.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -23,7 +23,7 @@\n \t\treturn sizeof(u8);\n \telse if (data <= USHRT_MAX)\n \t\treturn sizeof(u8) + sizeof(u16);\n-\telse if (data <= UINT_MAX)\n+\telse if (data <= (u64)UINT_MAX + 1)\n \t\treturn sizeof(u8) + sizeof(u32);\n \telse\n \t\treturn sizeof(u8) + sizeof(u64);\n"
+  },
+  {
+   "id": "m55",
+   "function": "compactsize_peek_length",
+   "reachable_via": "compactsize_peek_length",
+   "fault_class": "boundary",
+   "semantic_change": "A leading 0xff compact-size marker is treated as if it started the 32-bit form rather than the 64-bit form. The caller advances by the wrong number of bytes whenever the 8-byte encoding is present.",
+   "observable_effect": "Parsing data that begins with the 64-bit compact-size marker will mis-skip the field and decode the following bytes incorrectly.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -13,6 +13,8 @@\n \telse if (chsize == 253)\n \t\treturn sizeof(u8) + sizeof(u16);\n \telse if (chsize == 254)\n+\t\treturn sizeof(u8) + sizeof(u32);\n+\telse if (chsize == 255)\n \t\treturn sizeof(u8) + sizeof(u32);\n \telse\n \t\treturn sizeof(u8) + sizeof(u64);\n"
+  },
+  {
+   "id": "m56",
+   "function": "compactsize_read",
+   "reachable_via": "compactsize_read",
+   "fault_class": "boundary",
+   "semantic_change": "The canonicality check for the 64-bit compact-size form now rejects the first value that truly needs 64 bits. A value equal to 2^32 is treated as non-canonical instead of valid.",
+   "observable_effect": "Decoding a compact-size field with the smallest 64-bit value fails even though it should be accepted.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -120,7 +120,7 @@\n \t}\n \telse {\n \t\tret_size = deserialize_u64(p);\n-\t\tif (ret_size < 0x100000000ULL)\n+\t\tif (ret_size <= 0x100000000ULL)\n \t\t\tREADERR(\"non-canonical compactsize_read()\");\n \t}\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "compactsize_write",
+   "reachable_via": "compactsize_write",
+   "fault_class": "boundary",
+   "semantic_change": "The writer keeps using the 32-bit compact-size form one value too far, so the first size that needs 64 bits is serialized as though it fit in 32 bits.",
+   "observable_effect": "Writing the boundary value just above the 32-bit range produces a truncated 5-byte encoding instead of the 9-byte form.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -79,7 +79,7 @@\n \t\tserialize_u8(dest, 253);\n \t\tserialize_u16(dest, size);\n \t}\n-\telse if (size <= UINT_MAX) {\n+\telse if (size <= (u64)UINT_MAX + 1) {\n \t\tserialize_u8(dest, 254);\n \t\tserialize_u32(dest, size);\n \t}\n"
+  },
+  {
+   "id": "m58",
+   "function": "psbt_init",
+   "reachable_via": "psbt_init",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly initialized object starts in the global-record state instead of the uninitialized state. Code that expects the first write to emit the PSBT header now sees the object as already inside a transaction.",
+   "observable_effect": "A caller that initializes a PSBT and then writes records can skip the header path and produce a differently structured byte stream.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -59,7 +59,7 @@\n \ttx->write_pos = dest;\n \ttx->data = dest;\n \ttx->data_capacity = dest_size;\n-\ttx->state = PSBT_ST_INIT;\n+\ttx->state = PSBT_ST_GLOBAL;\n \treturn PSBT_OK;\n }\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "psbt_finalize",
+   "reachable_via": "psbt_finalize",
+   "fault_class": "condition",
+   "semantic_change": "Finalization now also accepts the state reached immediately after opening the input section. A transaction can be marked finished even though no output records were ever written.",
+   "observable_effect": "A PSBT with inputs but no outputs can now be finalized successfully instead of being rejected for missing outputs.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -84,7 +84,7 @@\n psbt_finalize(struct psbt *tx) {\n \tenum psbt_result res;\n \n-\tif (tx->state != PSBT_ST_OUTPUTS_NEW && tx->state != PSBT_ST_OUTPUTS) {\n+\tif (tx->state != PSBT_ST_OUTPUTS_NEW && tx->state != PSBT_ST_OUTPUTS && tx->state != PSBT_ST_INPUTS_NEW) {\n \t\tpsbt_errmsg = \"psbt_finalize: no output records found\";\n \t\treturn PSBT_INVALID_STATE;\n \t}\n"
+  },
+  {
+   "id": "m60",
+   "function": "psbt_print",
+   "reachable_via": "psbt_print",
+   "fault_class": "boundary",
+   "semantic_change": "The printer treats the serialized transaction as ending one byte earlier than it really does, so the trailing separator byte is omitted from the hexadecimal dump.",
+   "observable_effect": "Printing a valid finalized PSBT produces output that is missing the final zero byte and therefore differs from the actual serialized data.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -589,7 +589,7 @@\n \t\treturn PSBT_INVALID_STATE;\n \t}\n \n-\tsize_t size = psbt_size(tx);\n+\tsize_t size = psbt_size(tx) - 1;\n \tfor (size_t i = 0; i < size; ++i)\n \t\tfprintf(stream, \"%02x\", tx->data[i]);\n \tprintf(\"\\n\");\n"
+  },
+  {
+   "id": "m61",
+   "function": "psbt_geterr",
+   "reachable_via": "psbt_geterr",
+   "fault_class": "return_value",
+   "semantic_change": "A missing error message is reported as an empty string instead of a null pointer. Callers can no longer distinguish 'no error recorded' from 'an empty error message'.",
+   "observable_effect": "After a successful call that leaves no error set, the getter returns a non-null empty string where it previously returned null.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -791,5 +791,5 @@\n \n const char *\n psbt_geterr() {\n-\treturn psbt_errmsg;\n-}\n+\treturn psbt_errmsg ? psbt_errmsg : \"\";\n+}\n"
+  },
+  {
+   "id": "m62",
+   "function": "psbt_global_type_tostr",
+   "reachable_via": "psbt_global_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Unknown global type values no longer map to a placeholder string and instead produce a null result.",
+   "observable_effect": "Calling the lookup with an unrecognized global type now yields no string instead of the documented fallback label.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -227,7 +227,7 @@\n \tcase PSBT_GLOBAL_UNSIGNED_TX: return \"GLOBAL_UNSIGNED_TX\";\n \t}\n \n-\treturn \"UNKNOWN_GLOBAL_TYPE\";\n+\treturn NULL;\n }\n \n const char *\n"
+  },
+  {
+   "id": "m63",
+   "function": "psbt_input_type_tostr",
+   "reachable_via": "psbt_input_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Unknown input type values no longer produce the generic fallback label and instead return null.",
+   "observable_effect": "Callers that ask for an unrecognized input type get no string back where they previously got a stable placeholder.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -182,7 +182,7 @@\n \t\treturn \"IN_FINAL_SCRIPTWITNESS\";\n \t}\n \n-\treturn \"UNKNOWN_INPUT_TYPE\";\n+\treturn NULL;\n }\n \n const char *\n"
+  },
+  {
+   "id": "m64",
+   "function": "psbt_output_type_tostr",
+   "reachable_via": "psbt_output_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Unknown output types no longer map to the generic placeholder label and instead return null.",
+   "observable_effect": "An unrecognized output type no longer produces a printable fallback string.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -218,7 +218,7 @@\n \t\treturn \"OUT_BIP32_DERIVATION\";\n \t}\n \n-\treturn \"UNKNOWN_OUTPUT_TYPE\";\n+\treturn NULL;\n }\n \n const char *\n"
+  },
+  {
+   "id": "m65",
+   "function": "psbt_state_tostr",
+   "reachable_via": "psbt_state_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Unknown state values no longer produce the fallback name and instead yield a null pointer.",
+   "observable_effect": "Passing an out-of-range state no longer returns a string the caller can display or compare.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -204,7 +204,7 @@\n \t\treturn \"FINALIZED\";\n \t}\n \n-\treturn \"UNKNOWN_STATE\";\n+\treturn NULL;\n }\n \n const char *\n"
+  },
+  {
+   "id": "m66",
+   "function": "psbt_txelem_type_tostr",
+   "reachable_via": "psbt_txelem_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Witness-item callbacks are reported using the transaction-input label instead of the dedicated witness-item label.",
+   "observable_effect": "Callers that inspect callback element types will misclassify witness events as input events.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -240,7 +240,7 @@\n \tcase PSBT_TXELEM_TXOUT:\n \t\treturn \"TXOUT\";\n \tcase PSBT_TXELEM_WITNESS_ITEM:\n-\t\treturn \"WITNESS_ITEM\";\n+\t\treturn \"TXIN\";\n \t}\n \n \treturn \"UNKNOWN_TXELEM\";\n"
+  },
+  {
+   "id": "m67",
+   "function": "psbt_type_tostr",
+   "reachable_via": "psbt_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The dispatcher consults the output-type table even when the caller asks for a global type. Only the global scope is misrouted; input and output scopes remain unchanged.",
+   "observable_effect": "Global record types are reported with the wrong label even though input and output types still stringify normally.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -250,7 +250,7 @@\n psbt_type_tostr(unsigned char type, enum psbt_scope scope) {\n \tswitch (scope) {\n \tcase PSBT_SCOPE_GLOBAL:\n-\t\treturn psbt_global_type_tostr((enum psbt_global_type)type);\n+\t\treturn psbt_output_type_tostr((enum psbt_output_type)type);\n \tcase PSBT_SCOPE_INPUTS:\n \t\treturn psbt_input_type_tostr((enum psbt_input_type)type);\n \tcase PSBT_SCOPE_OUTPUTS:\n"
+  },
+  {
+   "id": "m69",
+   "function": "psbt_encode",
+   "reachable_via": "psbt_encode",
+   "fault_class": "condition",
+   "semantic_change": "Encoding is now rejected only for the freshly initialized state instead of for every non-finalized state. Partially written PSBTs can be encoded as if they were complete.",
+   "observable_effect": "A caller can obtain serialized output from an object that has not yet been finalized.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -776,7 +776,7 @@\n psbt_encode(struct psbt *psbt, enum psbt_encoding encoding, unsigned char *dest,\n \t    size_t dest_size, size_t *out_len)\n {\n-\tif (psbt->state != PSBT_ST_FINALIZED) {\n+\tif (psbt->state == PSBT_ST_INIT) {\n \t\tpsbt_errmsg = \"psbt_encode: psbt not in finalized state. \"\n \t\t\t\"use psbt_read to parse an existing psbt, or the \"\n \t\t\t\"psbt_write functions to create one.\";\n"
+  },
+  {
+   "id": "m70",
+   "function": "psbt_encode_raw",
+   "reachable_via": "psbt_encode_raw",
+   "fault_class": "return_value",
+   "semantic_change": "Requests for Base62 output are routed through the Base64 encoder instead of the Base62 encoder. The caller still gets a successful return value, but the characters are produced from the wrong alphabet.",
+   "observable_effect": "Encoding the same PSBT as Base62 now yields Base64 text rather than Base62 text.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -758,7 +758,7 @@\n \t\t}\n \t\treturn PSBT_OK;\n \tcase PSBT_ENCODING_BASE62:\n-\t\tc = base62_encode(psbt_data, psbt_len, dest, dest_size, out_len);\n+\t\tc = base64_encode(psbt_data, psbt_len, dest, dest_size, out_len);\n \t\tif (c == NULL) {\n \t\t\tpsbt_errmsg = \"psbt_encode: base62 encode failure\";\n \t\t\treturn PSBT_WRITE_ERROR;\n"
+  },
+  {
+   "id": "m71",
+   "function": "psbt_new_input_record_set",
+   "reachable_via": "psbt_new_input_record_set",
+   "fault_class": "state_update",
+   "semantic_change": "Opening a fresh input-record set leaves the writer in the active input state instead of the transitional 'new input set' state. The boundary between input maps is no longer preserved explicitly.",
+   "observable_effect": "Subsequent input records are written as though the input section had never been closed and reopened.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -543,7 +543,7 @@\n \t\tres = psbt_close_records(tx);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_INPUTS_NEW;\n+\t\ttx->state = PSBT_ST_INPUTS;\n \t\treturn PSBT_OK;\n \t}\n \telse if (tx->state != PSBT_ST_INPUTS) {\n"
+  },
+  {
+   "id": "m72",
+   "function": "psbt_new_output_record_set",
+   "reachable_via": "psbt_new_output_record_set",
+   "fault_class": "state_update",
+   "semantic_change": "Opening a fresh output-record set leaves the writer in the active output state instead of the transitional state that should separate record groups.",
+   "observable_effect": "The next output record is appended as if the section had not been reopened, so the serialized map boundary changes.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -569,7 +569,7 @@\n \t\tres = psbt_close_records(tx);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n-\t\ttx->state = PSBT_ST_OUTPUTS_NEW;\n+\t\ttx->state = PSBT_ST_OUTPUTS;\n \t\treturn PSBT_OK;\n \t}\n \telse if (tx->state != PSBT_ST_OUTPUTS) {\n"
+  },
+  {
+   "id": "m73",
+   "function": "parse_txin",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "The parsed input script length is reported as one byte shorter than the serialized length, while the cursor still advances over the full script. The callback view and the byte stream no longer agree on the script size.",
+   "observable_effect": "Input callbacks observe a script that is missing its last byte even though the parser consumed the complete script from the transaction.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -61,7 +61,7 @@\n \n \tp += size_len;\n \n-\ttxin->script_len = script_len;\n+\ttxin->script_len = script_len ? script_len - 1 : 0;\n \ttxin->script = script_len ? p : NULL;\n \n \tp += script_len;\n"
+  },
+  {
+   "id": "m74",
+   "function": "parse_txout",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "The output script length reported to callbacks is one byte larger than the serialized script. The parser still advances by the real length, so the callback sees a phantom trailing byte.",
+   "observable_effect": "Parsed outputs advertise scripts longer than the data that was actually present in the transaction.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -99,7 +99,7 @@\n \tp += size_len;\n \n \ttxout->script = p;\n-\ttxout->script_len = script_len;\n+\ttxout->script_len = script_len + 1;\n \n \tASSERT_SPACE(script_len);\n \tp += script_len;\n"
+  },
+  {
+   "id": "m75",
+   "function": "parse_witness_item",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The witness-item length handed to the callback is one byte longer than the bytes actually present in the serialized witness stack item.",
+   "observable_effect": "Witness callbacks observe an item length that reaches one byte past the end of the parsed item.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -128,7 +128,7 @@\n \tp += size_len;\n \n \twitness_item->item = p;\n-\twitness_item->item_len = item_len;\n+\twitness_item->item_len = item_len + 1;\n \n \tp += item_len;\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "psbt_btc_tx_parse",
+   "reachable_via": "psbt_btc_tx_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The parser attempts one more input than the transaction count declares. The declared number of inputs is treated as an inclusive upper bound instead of a count.",
+   "observable_effect": "A valid transaction with N inputs now causes the parser to try to read N+1 inputs, which can fail or walk past the serialized input list.",
+   "diff": "--- a/tx.c\n+++ b/tx.c\n@@ -175,7 +175,7 @@\n \tdebug(\"parsing %zu inputs\\n\", count);\n \n \t// parse inputs\n-\tfor (i = 0; i < count; i++) {\n+\tfor (i = 0; i <= count; i++) {\n \t\tres = parse_txin(&p, data, data_size, &txin);\n \t\tif (res != PSBT_OK)\n \t\t\treturn res;\n"
+  },
+  {
+   "id": "m77",
+   "function": "psbt_read_record",
+   "reachable_via": "psbt_read",
+   "fault_class": "boundary",
+   "semantic_change": "The parsed key length now includes the one-byte type field instead of excluding it. Callers receive a key length that is one byte too large for every record.",
+   "observable_effect": "Record callbacks report key sizes that overrun the actual key by one byte, so round-tripping the record data changes the parsed length.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -287,7 +287,7 @@\n \n \tASSERT_SPACE(size);\n \n-\trec->key_size = size - 1; // don't include type in key size\n+\trec->key_size = size;\n \trec->type = *tx->write_pos;\n \trec->key = tx->write_pos + 1;\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "psbt_write_record",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "ordering",
+   "semantic_change": "The key bytes are written before the record type byte instead of after the compact-size prefix. This swaps the on-wire order of the type and key fields.",
+   "observable_effect": "Records written by the library no longer parse correctly because the reader sees the first key byte where the type byte should be.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -109,14 +109,14 @@\n \tcompactsize_write((u8*)tx->write_pos, key_size_with_type);\n \ttx->write_pos += size;\n \n-\t// write type\n-\tASSERT_SPACE(1);\n-\t*tx->write_pos++ = rec->type;\n-\n \t// write key\n \tASSERT_SPACE(rec->key_size);\n \tmemcpy(tx->write_pos, rec->key, rec->key_size);\n \ttx->write_pos += rec->key_size;\n+\n+\t// write type\n+\tASSERT_SPACE(1);\n+\t*tx->write_pos++ = rec->type;\n \n \t// write value length\n \tsize = compactsize_length(rec->val_size);\n"
+  },
+  {
+   "id": "m79",
+   "function": "psbt_close_records",
+   "reachable_via": "psbt_new_input_record_set",
+   "fault_class": "invariant",
+   "semantic_change": "Writing a section terminator no longer advances the write cursor past the terminator. The zero byte is stored, but the object state still points at the same location as if nothing had been consumed.",
+   "observable_effect": "Later writes overwrite the terminator instead of appending after it, so section boundaries disappear from the serialized output.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -75,7 +75,6 @@\n psbt_close_records(struct psbt *tx) {\n \tASSERT_SPACE(1);\n \t*tx->write_pos = '\\0';\n-\ttx->write_pos++;\n \treturn PSBT_OK;\n }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "psbt_write_header",
+   "reachable_via": "psbt_write_global_record",
+   "fault_class": "ordering",
+   "semantic_change": "The separator byte is written before the PSBT magic instead of after it. The header bytes are still emitted, but in the wrong order.",
+   "observable_effect": "A serialized PSBT begins with the separator value followed by the magic bytes rather than the required magic-then-separator sequence.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -40,13 +40,13 @@\n \n static enum psbt_result\n psbt_write_header(struct psbt *tx) {\n+\tASSERT_SPACE(1);\n+\t*tx->write_pos = 0xff;\n+\ttx->write_pos++;\n+\n \tASSERT_SPACE(sizeof(PSBT_MAGIC));\n \tmemcpy(tx->write_pos, PSBT_MAGIC, sizeof(PSBT_MAGIC));\n \ttx->write_pos += sizeof(PSBT_MAGIC);\n-\n-\tASSERT_SPACE(1);\n-\t*tx->write_pos = 0xff;\n-\ttx->write_pos++;\n \n \ttx->state = PSBT_ST_GLOBAL;\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "base64_decode",
+   "reachable_via": "base64_decode",
+   "fault_class": "control_flow",
+   "semantic_change": "Once padding is seen, decoding no longer stops at the end of that quartet. The decoder keeps scanning later input and may treat concatenated or trailing data as part of the same stream.",
+   "observable_effect": "A padded Base64 string followed by more valid Base64 characters now produces extra decoded bytes instead of stopping at the first padded block.",
+   "diff": "--- a/base64.c\n+++ b/base64.c\n@@ -159,7 +159,6 @@\n \t\t\t\t\t/* Invalid padding */\n \t\t\t\t\treturn NULL;\n \t\t\t\t}\n-\t\t\t\tbreak;\n \t\t\t}\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m83",
+   "function": "compactsize_length",
+   "reachable_via": "compactsize_length",
+   "fault_class": "boundary",
+   "semantic_change": "The upper bound of the 32-bit CompactSize form is treated as exclusive instead of inclusive. The largest 32-bit value is pushed into the 64-bit encoding class.",
+   "observable_effect": "Calling the length calculator with exactly UINT_MAX returns the 9-byte form instead of the 5-byte form, and the writer will follow that mistaken size classification.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -23,7 +23,7 @@\n \t\treturn sizeof(u8);\n \telse if (data <= USHRT_MAX)\n \t\treturn sizeof(u8) + sizeof(u16);\n-\telse if (data <= UINT_MAX)\n+\telse if (data < UINT_MAX)\n \t\treturn sizeof(u8) + sizeof(u32);\n \telse\n \t\treturn sizeof(u8) + sizeof(u64);\n"
+  },
+  {
+   "id": "m84",
+   "function": "compactsize_peek_length",
+   "reachable_via": "compactsize_peek_length",
+   "fault_class": "boundary",
+   "semantic_change": "The 0xfe CompactSize marker is mistaken for the 0xff form. Callers now skip nine bytes when they see a 32-bit-sized value instead of five.",
+   "observable_effect": "Any buffer starting with 0xfe is advanced past the wrong number of bytes, so the next field is read from the wrong offset.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -13,7 +13,7 @@\n \telse if (chsize == 253)\n \t\treturn sizeof(u8) + sizeof(u16);\n \telse if (chsize == 254)\n-\t\treturn sizeof(u8) + sizeof(u32);\n+\t\treturn sizeof(u8) + sizeof(u64);\n \telse\n \t\treturn sizeof(u8) + sizeof(u64);\n }\n"
+  },
+  {
+   "id": "m85",
+   "function": "compactsize_read",
+   "reachable_via": "compactsize_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The canonical form for the 253 marker now excludes 253 itself. A value that should be valid in the 16-bit encoding is rejected as non-canonical.",
+   "observable_effect": "Decoding the bytes for exactly 253 through the 0xfd form now returns an error instead of the size 253.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -108,7 +108,7 @@\n \n \telse if (chsize == 253) {\n \t\tret_size = deserialize_u16(p);\n-\t\tif (ret_size < 253)\n+\t\tif (ret_size <= 253)\n \t\t\tREADERR(\"non-canonical compactsize_read()\");\n \n \t}\n"
+  },
+  {
+   "id": "m86",
+   "function": "compactsize_write",
+   "reachable_via": "compactsize_write",
+   "fault_class": "type_width",
+   "semantic_change": "Values that fit in 16 bits are serialized using the 32-bit CompactSize form instead of the 16-bit form. The writer now emits a wider-than-necessary encoding for mid-range values.",
+   "observable_effect": "Writing a size such as 300 produces a 5-byte CompactSize field instead of a 3-byte field, and readers expecting the canonical form will reject it.",
+   "diff": "--- a/compactsize.c\n+++ b/compactsize.c\n@@ -76,8 +76,8 @@\n \t\tserialize_u8(dest, size);\n \t}\n \telse if (size <= USHRT_MAX) {\n-\t\tserialize_u8(dest, 253);\n-\t\tserialize_u16(dest, size);\n+\t\tserialize_u8(dest, 254);\n+\t\tserialize_u32(dest, size);\n \t}\n \telse if (size <= UINT_MAX) {\n \t\tserialize_u8(dest, 254);\n"
+  },
+  {
+   "id": "m87",
+   "function": "psbt_size",
+   "reachable_via": "psbt_size",
+   "fault_class": "return_value",
+   "semantic_change": "The reported serialized length drops the final separator byte once the object is finalized. The same buffer is measured differently before and after completion.",
+   "observable_effect": "A finalized PSBT appears one byte shorter than the bytes actually written, so callers that size an output buffer from psbt_size miss the trailing separator.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -28,6 +28,8 @@\n \t}\n \n size_t psbt_size(struct psbt *tx) {\n+\tif (tx->state == PSBT_ST_FINALIZED && tx->write_pos > tx->data)\n+\t\treturn tx->write_pos - tx->data - 1;\n \treturn tx->write_pos - tx->data;\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "psbt_geterr",
+   "reachable_via": "psbt_geterr",
+   "fault_class": "return_value",
+   "semantic_change": "A missing error message is converted into a non-null placeholder string instead of being reported as no message at all.",
+   "observable_effect": "After a successful call sequence, psbt_geterr() returns \"no error\" rather than a null pointer.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -791,5 +791,5 @@\n \n const char *\n psbt_geterr() {\n-\treturn psbt_errmsg;\n-}\n+\treturn psbt_errmsg ? psbt_errmsg : \"no error\";\n+}\n"
+  },
+  {
+   "id": "m89",
+   "function": "psbt_global_type_tostr",
+   "reachable_via": "psbt_global_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The one recognized global type is now labeled as unknown. Known global records lose their descriptive name and collapse into the fallback text.",
+   "observable_effect": "Looking up the name of the unsigned-transaction global type now returns the generic unknown label instead of its documented name.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -224,7 +224,7 @@\n const char *\n psbt_global_type_tostr(enum psbt_global_type type) {\n \tswitch (type) {\n-\tcase PSBT_GLOBAL_UNSIGNED_TX: return \"GLOBAL_UNSIGNED_TX\";\n+\tcase PSBT_GLOBAL_UNSIGNED_TX: return \"UNKNOWN_GLOBAL_TYPE\";\n \t}\n \n \treturn \"UNKNOWN_GLOBAL_TYPE\";\n"
+  },
+  {
+   "id": "m90",
+   "function": "psbt_input_type_tostr",
+   "reachable_via": "psbt_input_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The redeem-script input type is mislabeled as a witness-script type. A caller asking for the name of one record kind gets the label for a different kind.",
+   "observable_effect": "The string returned for PSBT_IN_REDEEM_SCRIPT changes from its real name to the witness-script label.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -171,7 +171,7 @@\n \tcase PSBT_IN_SIGHASH_TYPE:\n \t\treturn \"IN_SIGHASH_TYPE\";\n \tcase PSBT_IN_REDEEM_SCRIPT:\n-\t\treturn \"IN_REDEEM_SCRIPT\";\n+\t\treturn \"IN_WITNESS_SCRIPT\";\n \tcase PSBT_IN_WITNESS_SCRIPT:\n \t\treturn \"IN_WITNESS_SCRIPT\";\n \tcase PSBT_IN_BIP32_DERIVATION:\n"
+  },
+  {
+   "id": "m91",
+   "function": "psbt_output_type_tostr",
+   "reachable_via": "psbt_output_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The BIP32 derivation output type is labeled as a redeem-script field instead of its actual derivation name.",
+   "observable_effect": "A lookup of the output type string now returns the wrong record label for PSBT_OUT_BIP32_DERIVATION.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -215,7 +215,7 @@\n \tcase PSBT_OUT_WITNESS_SCRIPT:\n \t\treturn \"OUT_WITNESS_SCRIPT\";\n \tcase PSBT_OUT_BIP32_DERIVATION:\n-\t\treturn \"OUT_BIP32_DERIVATION\";\n+\t\treturn \"OUT_REDEEM_SCRIPT\";\n \t}\n \n \treturn \"UNKNOWN_OUTPUT_TYPE\";\n"
+  },
+  {
+   "id": "m92",
+   "function": "psbt_state_tostr",
+   "reachable_via": "psbt_state_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The transitional output-start state is collapsed into the ordinary output state name. Callers can no longer distinguish the moment just after opening a new output set.",
+   "observable_effect": "psbt_state_tostr(PSBT_ST_OUTPUTS_NEW) returns \"OUTPUTS\" instead of the distinct transitional label.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -199,7 +199,7 @@\n \tcase PSBT_ST_OUTPUTS:\n \t\treturn \"OUTPUTS\";\n \tcase PSBT_ST_OUTPUTS_NEW:\n-\t\treturn \"OUTPUTS_NEW\";\n+\t\treturn \"OUTPUTS\";\n \tcase PSBT_ST_FINALIZED:\n \t\treturn \"FINALIZED\";\n \t}\n"
+  },
+  {
+   "id": "m93",
+   "function": "psbt_txelem_type_tostr",
+   "reachable_via": "psbt_txelem_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "Whole-transaction callbacks are mislabeled as output callbacks. The transaction-level event is reported under the wrong type name.",
+   "observable_effect": "The string returned for PSBT_TXELEM_TX changes from \"TX\" to \"TXOUT\".",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -234,7 +234,7 @@\n psbt_txelem_type_tostr(enum psbt_txelem_type txelem_type) {\n \tswitch (txelem_type) {\n \tcase PSBT_TXELEM_TX:\n-\t\treturn \"TX\";\n+\t\treturn \"TXOUT\";\n \tcase PSBT_TXELEM_TXIN:\n \t\treturn \"TXIN\";\n \tcase PSBT_TXELEM_TXOUT:\n"
+  },
+  {
+   "id": "m94",
+   "function": "psbt_type_tostr",
+   "reachable_via": "psbt_type_tostr",
+   "fault_class": "return_value",
+   "semantic_change": "The dispatcher uses the global-type name table for input-scope values. Input record types are reported as if they belonged to the global namespace.",
+   "observable_effect": "Looking up an input-scoped type string now returns the global-type lookup result instead of the input-type name.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -252,7 +252,7 @@\n \tcase PSBT_SCOPE_GLOBAL:\n \t\treturn psbt_global_type_tostr((enum psbt_global_type)type);\n \tcase PSBT_SCOPE_INPUTS:\n-\t\treturn psbt_input_type_tostr((enum psbt_input_type)type);\n+\t\treturn psbt_global_type_tostr((enum psbt_global_type)type);\n \tcase PSBT_SCOPE_OUTPUTS:\n \t\treturn psbt_output_type_tostr((enum psbt_output_type)type);\n \t}\n"
+  },
+  {
+   "id": "m95",
+   "function": "psbt_init",
+   "reachable_via": "psbt_init",
+   "fault_class": "memory_bound",
+   "semantic_change": "The object is initialized with one byte less writable capacity than the caller provided. Writes that should exactly fit are now treated as out-of-bounds.",
+   "observable_effect": "A caller that allocates precisely the documented capacity sees an early write failure one byte before the buffer is actually full.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -58,7 +58,7 @@\n psbt_init(struct psbt *tx, unsigned char *dest, size_t dest_size) {\n \ttx->write_pos = dest;\n \ttx->data = dest;\n-\ttx->data_capacity = dest_size;\n+\ttx->data_capacity = dest_size - 1;\n \ttx->state = PSBT_ST_INIT;\n \treturn PSBT_OK;\n }\n"
+  },
+  {
+   "id": "m96",
+   "function": "psbt_finalize",
+   "reachable_via": "psbt_finalize",
+   "fault_class": "state_update",
+   "semantic_change": "Finalization no longer writes the terminating zero-length record separator before marking the transaction complete. The object becomes finalized even though the serialized form is still open-ended.",
+   "observable_effect": "A finalized PSBT is missing its closing separator byte, so readers that expect a terminated final map reject or misparse it.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -89,7 +89,7 @@\n \t\treturn PSBT_INVALID_STATE;\n \t}\n \n-\tres = psbt_close_records(tx);\n+\tres = PSBT_OK;\n \tif (res != PSBT_OK)\n \t\treturn res;\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "psbt_encode",
+   "reachable_via": "psbt_encode",
+   "fault_class": "return_value",
+   "semantic_change": "The encoder hands one byte less data to the output formatter than the PSBT actually contains. The final serialized byte is silently dropped from every encoded form.",
+   "observable_effect": "Encoding a finalized PSBT produces output that is missing the last byte of the serialized transaction, so the encoded text no longer round-trips.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -784,7 +784,7 @@\n \t\treturn PSBT_WRITE_ERROR;\n \t}\n \n-\treturn psbt_encode_raw(psbt->data, psbt_size(psbt), encoding, dest,\n+\treturn psbt_encode_raw(psbt->data, psbt_size(psbt) - 1, encoding, dest,\n \t\t\t       dest_size, out_len);\n }\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "psbt_encode_raw",
+   "reachable_via": "psbt_encode_raw",
+   "fault_class": "return_value",
+   "semantic_change": "Requests for Base64 output are routed through the Base62 encoder instead of the Base64 encoder. The API still reports success, but the characters are encoded with the wrong alphabet.",
+   "observable_effect": "The Base64 branch produces a Base62-style string that does not round-trip through a Base64 decoder.",
+   "diff": "--- a/psbt.c\n+++ b/psbt.c\n@@ -751,7 +751,7 @@\n \t\t*out_len = psbt_len * 2 + 1;\n \t\treturn res;\n \tcase PSBT_ENCODING_BASE64:\n-\t\tc = base64_encode(psbt_data, psbt_len, dest, dest_size, out_len);\n+\t\tc = base62_encode(psbt_data, psbt_len, dest, dest_size, out_len);\n \t\tif (c == NULL) {\n \t\t\tpsbt_errmsg = \"psbt_encode: base64 encode failure\";\n \t\t\treturn PSBT_WRITE_ERROR;\n"
+  }
+ ]
+}

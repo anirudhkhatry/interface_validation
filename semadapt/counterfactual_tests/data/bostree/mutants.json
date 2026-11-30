@@ -1,0 +1,943 @@
+{
+ "project": "bostree",
+ "baseline": "bostree",
+ "cbench": "bostree",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "bostree_select",
+   "reachable_via": "bostree_select",
+   "fault_class": "arithmetic",
+   "semantic_change": "Selecting the i-th smallest element walks down from the root, subtracting the size of each left subtree from the requested index. When it descends into a right subtree it no longer subtracts the one extra position occupied by the node it just passed through, so from that point on the search is asking for an index one too large. The difference shows up for any index whose search path turns right at least once: the returned element is the one immediately after the requested one, and the largest valid index yields nothing at all.",
+   "observable_effect": "For a tree with more than two elements, selecting an index that lies in a right subtree returns the successor of the expected element, and selecting the last index (count-1) returns no node instead of the maximum. Selecting index 0 and elements found by turning only left still behave correctly.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -519,7 +519,6 @@\n \t\t\tif(index == 0) {\n \t\t\t\treturn node;\n \t\t\t}\n-\t\t\tindex--;\n \t\t\tnode = node->right_child_node;\n \t\t}\n \t\telse {\n"
+  },
+  {
+   "id": "m02",
+   "function": "bostree_rank",
+   "reachable_via": "bostree_rank",
+   "fault_class": "spec_misread",
+   "semantic_change": "The rank of a node is reported using a 1-based ordinal instead of the 0-based index used by the selection operation: the smallest element now has rank 1 rather than 0, and the largest has rank equal to the element count rather than count-1. The producer (rank) and the consumer (select) therefore disagree by one for every node in the tree.",
+   "observable_effect": "rank() of any node returns one more than its position; feeding the returned rank back into select() yields the next larger element or nothing for the maximum. rank(first node) is 1 instead of 0.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -564,7 +564,7 @@\n }\n \n unsigned int bostree_rank(BOSNode *node) {\n-\tunsigned int counter = node->left_child_count;\n+\tunsigned int counter = node->left_child_count + 1;\n \twhile(node) {\n \t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n \t\tnode = node->parent_node;\n"
+  },
+  {
+   "id": "m03",
+   "function": "bostree_insert",
+   "reachable_via": "bostree_insert",
+   "fault_class": "invariant",
+   "semantic_change": "Insertion is treated as a unique-key map update: if the comparison function reports the key as equal to an existing node's key, no new node is created \u2014 the existing node's value is overwritten and that node is returned. Crucially, the subtree-size counters of all ancestors already visited on the way down were incremented before the equal key was found, and they are not rolled back. The tree therefore claims to hold one more element than it does, for every duplicate insert that finds its match below the root.",
+   "observable_effect": "Inserting a key equal to one already in the tree does not add a node (the returned node is the pre-existing one with its value replaced), yet the reported node count grows by one whenever the matching node was not the root; selecting the highest indices then returns nothing or the wrong element, and ranks past the duplicate are shifted.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -182,6 +182,11 @@\n \twhile(*node) {\n \t\tparent_node = *node;\n \t\tint cmp = tree->cmp_function(key, (*node)->key);\n+\t\tif(cmp == 0) {\n+\t\t\t// Key already present: update the value in place\n+\t\t\t(*node)->data = data;\n+\t\t\treturn *node;\n+\t\t}\n \t\tif(cmp < 0) {\n \t\t\t(*node)->left_child_count++;\n \t\t\tnode = &(*node)->left_child_node;\n"
+  },
+  {
+   "id": "m04",
+   "function": "bostree_remove",
+   "reachable_via": "bostree_remove",
+   "fault_class": "stale_state",
+   "semantic_change": "When removing a node that has children on both sides, the replacement node (the in-order predecessor or successor) is located by walking down one side of the subtree. The nodes passed through on that walk lose one descendant \u2014 the replacement is lifted out of their subtree \u2014 but their cached subtree-size counters are no longer decremented; only the counter of the removed node's own side is adjusted. The stale counters survive the removal and are inherited by every later query. The difference is visible only when the replacement is not an immediate child of the removed node, i.e. when the walk takes at least one step.",
+   "observable_effect": "After removing an interior node whose replacement lies two or more levels down, order-statistic queries become inconsistent: selecting some indices returns the wrong element or nothing, and the ranks reported for nodes below the affected path are one too large, even though lookup and in-order traversal still work.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -273,7 +273,6 @@\n \t\t\tnode->left_child_count--;\n \t\t\tcandidate = node->left_child_node;\n \t\t\twhile(candidate->right_child_node) {\n-\t\t\t\tcandidate->right_child_count--;\n \t\t\t\tcandidate = candidate->right_child_node;\n \t\t\t}\n \t\t\tlost_child = candidate->left_child_node;\n@@ -282,7 +281,6 @@\n \t\t\tnode->right_child_count--;\n \t\t\tcandidate = node->right_child_node;\n \t\t\twhile(candidate->left_child_node) {\n-\t\t\t\tcandidate->left_child_count--;\n \t\t\t\tcandidate = candidate->left_child_node;\n \t\t\t}\n \t\t\tlost_child = candidate->right_child_node;\n"
+  },
+  {
+   "id": "m05",
+   "function": "_bostree_rotate_right",
+   "reachable_via": "bostree_insert",
+   "fault_class": "invariant",
+   "semantic_change": "After a rebalancing rotation, the new parent recomputes the size of the subtree that now hangs below it. That size is computed as the sum of the demoted node's two child counts but omits the demoted node itself, so the recorded subtree size is one too small every time a rotation happens. The same omission is made in both the left and the right rotation.",
+   "observable_effect": "As soon as an insertion or removal triggers a rebalance (e.g. inserting three keys in ascending order), the reported total element count is one lower than the number of elements actually stored, selecting the highest index returns nothing, and ranks of elements in the rotated subtree are shifted downwards.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -83,7 +83,7 @@\n \n \tL->right_child_node = P;\n \tP->parent_node = L;\n-\tL->right_child_count = P->left_child_count + P->right_child_count + 1;\n+\tL->right_child_count = P->left_child_count + P->right_child_count;\n \tL->depth = _imax(L->left_child_node ? 1 + L->left_child_node->depth : 0, L->right_child_node ? 1 + L->right_child_node->depth : 0);\n \n \treturn L;\n@@ -122,7 +122,7 @@\n \n \tR->left_child_node = P;\n \tP->parent_node = R;\n-\tR->left_child_count = P->left_child_count + P->right_child_count + 1;\n+\tR->left_child_count = P->left_child_count + P->right_child_count;\n \tR->depth = _imax(R->left_child_node ? 1 + R->left_child_node->depth : 0, R->right_child_node ? 1 + R->right_child_node->depth : 0);\n \n \treturn R;\n"
+  },
+  {
+   "id": "m06",
+   "function": "bostree_node_weak_unref",
+   "reachable_via": "bostree_node_weak_unref",
+   "fault_class": "return_value",
+   "semantic_change": "Dropping a weak reference reports back whether the node is still usable. The check that the node is still a member of the tree is dropped: now the operation reports the node as still available whenever it was not destroyed by this very call, ignoring the fact that the node may already have been removed from the tree and only kept alive by the remaining references. Only the 'was it freed' condition is signalled, not the 'is it still in the tree' condition.",
+   "observable_effect": "After a node has been removed from the tree while an extra weak reference is held, releasing one of the surviving references reports the node as still valid instead of reporting that it is gone; a caller using that result to decide whether the node is still in the tree keeps treating a detached node as live.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -488,7 +488,7 @@\n \t\t}\n \t\tfree(node);\n \t}\n-\telse if(node->weak_ref_node_valid) {\n+\telse {\n \t\treturn node;\n \t}\n \treturn NULL;\n"
+  },
+  {
+   "id": "m07",
+   "function": "bostree_next_node",
+   "reachable_via": "bostree_next_node",
+   "fault_class": "control_flow",
+   "semantic_change": "Finding the in-order successor of a node that has no right subtree now simply returns that node's parent, instead of climbing past all the ancestors whose subtree the node terminates. For a node that is a left child the answer happens to be the same, but for a node that is a right child the parent is a *smaller* element that was already visited, and for the largest element of the tree the operation returns that ancestor instead of signalling the end of the sequence.",
+   "observable_effect": "Iterating forward from the smallest element no longer produces a strictly increasing sequence: whenever the walk reaches a node that is a right child with no right subtree, it steps backwards to that node's parent, so the iteration cycles instead of terminating, and the successor of the maximum element is a node rather than 'no more elements'.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -538,9 +538,6 @@\n \t\treturn node;\n \t}\n \telse if(node->parent_node) {\n-\t\twhile(node->parent_node && node->parent_node->right_child_node == node) {\n-\t\t\tnode = node->parent_node;\n-\t\t}\n \t\treturn node->parent_node;\n \t}\n \treturn NULL;\n"
+  },
+  {
+   "id": "m08",
+   "function": "bostree_print",
+   "reachable_via": "bostree_print",
+   "fault_class": "edge_case",
+   "semantic_change": "The debug dump of an empty tree changes from producing no output at all to producing an empty graph document (the opening header line, the ordering directive and the closing brace). The graph wrapper is emitted unconditionally and only the node listing is skipped when there is no root.",
+   "observable_effect": "Printing a tree with zero elements emits the graph skeleton text instead of nothing; callers that capture the output see a non-empty dump for an empty tree.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -598,12 +598,10 @@\n }\n \n void bostree_print(BOSTree *tree) {\n-\tif(tree->root_node == NULL) {\n-\t\treturn;\n-\t}\n-\n \tprintf(\"digraph {\\n  ordering = out;\\n\");\n-\t_bostree_print_helper(tree->root_node);\n+\tif(tree->root_node != NULL) {\n+\t\t_bostree_print_helper(tree->root_node);\n+\t}\n \tprintf(\"}\\n\");\n \tfsync(0);\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "bostree_lookup",
+   "reachable_via": "bostree_lookup",
+   "fault_class": "condition",
+   "semantic_change": "The search by key descends in the wrong direction: when the sought key compares as greater than the current node's key it goes to the left (smaller) subtree, and otherwise to the right one. Only keys that happen to sit on the mirrored path are still found.",
+   "observable_effect": "Looking up keys that are present in a tree of more than one element mostly reports 'not found'; only the root and coincidentally placed keys are still located.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -501,7 +501,7 @@\n \t\tif(cmp == 0) {\n \t\t\tbreak;\n \t\t}\n-\t\telse if(cmp < 0) {\n+\t\telse if(cmp > 0) {\n \t\t\tnode = node->left_child_node;\n \t\t}\n \t\telse {\n"
+  },
+  {
+   "id": "m10",
+   "function": "bostree_previous_node",
+   "reachable_via": "bostree_previous_node",
+   "fault_class": "condition",
+   "semantic_change": "When walking to the in-order predecessor of a node that has no left subtree, the upward climb now skips ancestors on the wrong side: it ascends while the current node is a right child instead of while it is a left child. The ancestor finally reported is therefore on the wrong side of the node.",
+   "observable_effect": "Iterating backwards from the largest element no longer yields a strictly decreasing sequence: for nodes that are left children with no left subtree, the predecessor reported is the (larger) parent, so the backwards walk turns around, and for the smallest element a node is reported instead of 'no more elements'.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -555,7 +555,7 @@\n \t\treturn node;\n \t}\n \telse if(node->parent_node) {\n-\t\twhile(node->parent_node && node->parent_node->left_child_node == node) {\n+\t\twhile(node->parent_node && node->parent_node->right_child_node == node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n \t\treturn node->parent_node;\n"
+  },
+  {
+   "id": "m100",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "memory_bound",
+   "semantic_change": "After a two-child removal, the replacement node's cached subtree sizes are both one too large.",
+   "observable_effect": "Later selection and ranking on the affected branch act as though one extra element remains below the replacement.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -316,9 +316,9 @@\n \t\tcandidate->parent_node = node->parent_node;\n \n \t\tcandidate->left_child_node = node->left_child_node;\n-\t\tcandidate->left_child_count = node->left_child_count;\n+\t\tcandidate->left_child_count = node->left_child_count + 1;\n \t\tcandidate->right_child_node = node->right_child_node;\n-\t\tcandidate->right_child_count = node->right_child_count;\n+\t\tcandidate->right_child_count = node->right_child_count + 1;\n \n \t\tif(candidate->left_child_node) {\n \t\t\tcandidate->left_child_node->parent_node = candidate;\n"
+  },
+  {
+   "id": "m101",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "control_flow",
+   "semantic_change": "The rebalance walk starts at the replacement node itself instead of at the point where the candidate was cut out.",
+   "observable_effect": "The cut location above the replacement is never repaired, so rotations and cached sizes can remain stale along that path.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -288,7 +288,7 @@\n \t\t\tlost_child = candidate->right_child_node;\n \t\t}\n \n-\t\tBOSNode *bubble_start = candidate->parent_node;\n+\t\tBOSNode *bubble_start = candidate;\n \t\tif(bubble_start->left_child_node == candidate) {\n \t\t\tbubble_start->left_child_node = lost_child;\n \t\t}\n"
+  },
+  {
+   "id": "m103",
+   "function": "bostree_new",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor now allocates storage sized like a pointer instead of storage sized like the full tree object. Initializing the tree's fields therefore writes past the end of the allocation.",
+   "observable_effect": "Creating a tree can corrupt the heap immediately, so a caller may see a crash or later allocator failure before any inserts or lookups happen.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -131,7 +131,7 @@\n \n /* API implementation */\n BOSTree *bostree_new(BOSTree_cmp_function cmp_function, BOSTree_free_function free_function) {\n-\tBOSTree *new_tree = malloc(sizeof(BOSTree));\n+\tBOSTree *new_tree = malloc(sizeof(BOSTree *));\n \tnew_tree->root_node = NULL;\n \tnew_tree->cmp_function = cmp_function;\n \tnew_tree->free_function = free_function;\n"
+  },
+  {
+   "id": "m104",
+   "function": "_imax",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "The helper that is supposed to keep the taller of two subtree heights now adds them together instead. Any imbalance is therefore exaggerated instead of measured.",
+   "observable_effect": "After skewed insertions or removals, the tree believes it is much deeper than it really is and can rotate at the wrong time, producing a different shape for later lookups and traversals.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -41,7 +41,7 @@\n \n /* Local helper functions */\n static int _imax(const int i1, const int i2) {\n-\treturn i1 > i2 ? i1 : i2;\n+\treturn i1 + i2;\n }\n \n static int _bostree_balance(BOSNode *node) {\n"
+  },
+  {
+   "id": "m105",
+   "function": "bostree_lookup",
+   "reachable_via": "lookup",
+   "fault_class": "spec_misread",
+   "semantic_change": "A failed exact search now behaves like a lower-bound search: when the key would go left but there is no left child to continue into, the current node is returned instead of reporting that the key is absent.",
+   "observable_effect": "Looking up a key that is not stored but falls below some existing key returns that next larger node instead of NULL.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -502,6 +502,9 @@\n \t\t\tbreak;\n \t\t}\n \t\telse if(cmp < 0) {\n+\t\t\tif(!node->left_child_node) {\n+\t\t\t\tbreak;\n+\t\t\t}\n \t\t\tnode = node->left_child_node;\n \t\t}\n \t\telse {\n"
+  },
+  {
+   "id": "m106",
+   "function": "bostree_next_node",
+   "reachable_via": "next_node",
+   "fault_class": "condition",
+   "semantic_change": "When a node has no right subtree, the climb toward its successor now uses the predecessor-side test and walks upward while the current node is a left child instead of while it is a right child.",
+   "observable_effect": "Successor queries for nodes on the left side of the tree stop too early or skip past the true successor, so iteration with repeated next-node calls no longer visits keys in sorted order.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -538,7 +538,7 @@\n \t\treturn node;\n \t}\n \telse if(node->parent_node) {\n-\t\twhile(node->parent_node && node->parent_node->right_child_node == node) {\n+\t\twhile(node->parent_node && node->parent_node->left_child_node == node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n \t\treturn node->parent_node;\n"
+  },
+  {
+   "id": "m107",
+   "function": "bostree_previous_node",
+   "reachable_via": "previous_node",
+   "fault_class": "condition",
+   "semantic_change": "The ancestor climb for a predecessor now keeps walking until the current node becomes a left child, rather than stopping when a left-child chain ends. That makes left-child nodes return their parent too early and lets right-child nodes climb past the real predecessor.",
+   "observable_effect": "Predecessor queries can return the wrong ancestor or NULL even when a valid predecessor exists, so walking backward through the tree no longer mirrors the forward order.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -555,7 +555,7 @@\n \t\treturn node;\n \t}\n \telse if(node->parent_node) {\n-\t\twhile(node->parent_node && node->parent_node->left_child_node == node) {\n+\t\twhile(node->parent_node && node->parent_node->left_child_node != node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n \t\treturn node->parent_node;\n"
+  },
+  {
+   "id": "m108",
+   "function": "bostree_print",
+   "reachable_via": "print",
+   "fault_class": "control_flow",
+   "semantic_change": "The debug printer still emits an edge for each right child, but it no longer recurses into that child, so the traversal stops at the first right branch instead of expanding the whole tree.",
+   "observable_effect": "Any tree with a non-leaf right subtree is printed incompletely: nodes below the first right edge never appear in the DOT output.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -593,7 +593,6 @@\n \t}\n \tif(node->right_child_node != NULL) {\n \t\tprintf(\"  %s -> %s\\n\", (char *)node->key, (char *)node->right_child_node->key);\n-\t\t_bostree_print_helper(node->right_child_node);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "When the walk climbs from a left child, it now adds the ancestor's right-side population instead of the left-side population that was actually skipped over. Nodes reached through left turns are therefore counted as if the opposite side lay before them.",
+   "observable_effect": "Ranks for nodes beneath a left turn are inflated by the size of the sibling subtree, so rank and select disagree on those positions.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -566,7 +566,7 @@\n unsigned int bostree_rank(BOSNode *node) {\n \tunsigned int counter = node->left_child_count;\n \twhile(node) {\n-\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n+\t\tif(node->parent_node && node->parent_node->left_child_node == node) counter += 1 + node->parent_node->right_child_count;\n \t\tnode = node->parent_node;\n \t}\n \treturn counter;\n"
+  },
+  {
+   "id": "m11",
+   "function": "_bostree_rotate_left",
+   "reachable_via": "insert, rank, next_node, previous_node, remove",
+   "fault_class": "invariant",
+   "semantic_change": "During a rebalancing rotation, the rising child's inner subtree is moved to become a child of the demoted node. The downward link is retargeted correctly, but the moved subtree's recorded parent is set to the node that rose to the top of the rotation instead of to the demoted node that now actually owns it. In other words, the reverse link is left pointing at the old owner (which is now the grandparent), so after any rotation that moves a non-empty inner subtree, that subtree's root claims a parent one level too high. Both rotation directions share the same mistake. The tree's key ordering, subtree sizes and downward links stay correct; only the upward links are wrong, and only for subtrees actually transplanted by a rotation.",
+   "observable_effect": "After enough insertions or removals to trigger a rotation that moves a non-empty inner subtree, operations that walk upwards through parent links give wrong answers: asking for the successor (or predecessor) of a node in that subtree that has no right (resp. left) child skips the demoted node entirely and returns the node above it, so a full in-order walk omits an element; the rank reported for nodes inside that subtree is too small because the skipped ancestor's left-subtree size is never added, so rank and select no longer agree with each other or with the sorted key order.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -76,7 +76,7 @@\n \tP->left_child_node = L->right_child_node;\n \tP->left_child_count = L->right_child_count;\n \tif(P->left_child_node) {\n-\t\tP->left_child_node->parent_node = P;\n+\t\tP->left_child_node->parent_node = L;\n \t}\n \tP->depth = _imax(P->left_child_node ? 1 + P->left_child_node->depth : 0, P->right_child_node ? 1 + P->right_child_node->depth : 0);\n \tP->parent_node = L;\n@@ -115,7 +115,7 @@\n \tP->right_child_node = R->left_child_node;\n \tP->right_child_count = R->left_child_count;\n \tif(P->right_child_node) {\n-\t\tP->right_child_node->parent_node = P;\n+\t\tP->right_child_node->parent_node = R;\n \t}\n \tP->depth = _imax(P->left_child_node ? 1 + P->left_child_node->depth : 0, P->right_child_node ? 1 + P->right_child_node->depth : 0);\n \tP->parent_node = R;\n"
+  },
+  {
+   "id": "m110",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "memory_bound",
+   "semantic_change": "The search now decrements the remaining rank before checking whether the current node is the answer. That turns the exact boundary case into an off-by-one and can also wrap the index when the left subtree exactly matches the requested rank.",
+   "observable_effect": "Selecting the first element of a subtree returns the next larger node instead, and some boundary indices can run off into a long rightward walk instead of stopping at the correct position.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -516,10 +516,10 @@\n \twhile(node) {\n \t\tif(node->left_child_count <= index) {\n \t\t\tindex -= node->left_child_count;\n+\t\t\tindex--;\n \t\t\tif(index == 0) {\n \t\t\t\treturn node;\n \t\t\t}\n-\t\t\tindex--;\n \t\t\tnode = node->right_child_node;\n \t\t}\n \t\telse {\n"
+  },
+  {
+   "id": "m111",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "stale_state",
+   "semantic_change": "After a two-child deletion lifts a replacement node into the deleted node's position, the replacement keeps the deleted node's old depth instead of recomputing its height from its new children.",
+   "observable_effect": "The tree may look correct immediately after the deletion, but later insertions or removals make balancing decisions from stale height data and can rotate in the wrong place.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -355,8 +355,7 @@\n \t\t}\n \n \t\t// Fixup candidate's depth\n-\t\tcandidate->depth = _imax((candidate->left_child_node ? candidate->left_child_node->depth + 1 : 0),\n-\t\t\t(candidate->right_child_node ? candidate->right_child_node->depth + 1 : 0));\n+\t\tcandidate->depth = node->depth;\n \n \t\t// We'll have to fixup child counts and depths up to the root, do that\n \t\t// later.\n"
+  },
+  {
+   "id": "m12",
+   "function": "bostree_remove",
+   "reachable_via": "remove, lookup, next_node, previous_node, select, rank",
+   "fault_class": "spec_misread",
+   "semantic_change": "When removing a node that has children on both sides, a replacement node is lifted out of one of its subtrees and put in its place. The implementation picks the side to harvest from by comparing subtree depths: from the right subtree it takes the smallest element (correct), but from the left subtree it now also takes the smallest element \u2014 the leftmost node of the left subtree \u2014 instead of the largest (the rightmost node, i.e. the in-order predecessor). The bookkeeping along the descent is adjusted consistently for the new direction (the left-side counters are decremented along the leftward walk, and the replacement's orphaned child is its right child). The result is that when the left subtree is at least as deep as the right one, the node promoted into the removed node's position has a key smaller than every other key in the left subtree, yet it is given that whole subtree as its left child, so the search-tree ordering invariant is violated from that point on.",
+   "observable_effect": "After removing an interior node whose left subtree is at least as deep as its right subtree (needs a tree of at least three or four levels), the tree is no longer sorted: an in-order walk using successor/predecessor returns keys out of ascending order, looking up a key that lived in the left subtree can fail because the search descends the wrong way, and the element returned by selecting index i no longer matches the i-th key in sorted order (nor does rank round-trip with select). Node count stays correct.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -272,11 +272,11 @@\n \t\t\t// likelihood.\n \t\t\tnode->left_child_count--;\n \t\t\tcandidate = node->left_child_node;\n-\t\t\twhile(candidate->right_child_node) {\n-\t\t\t\tcandidate->right_child_count--;\n-\t\t\t\tcandidate = candidate->right_child_node;\n-\t\t\t}\n-\t\t\tlost_child = candidate->left_child_node;\n+\t\t\twhile(candidate->left_child_node) {\n+\t\t\t\tcandidate->left_child_count--;\n+\t\t\t\tcandidate = candidate->left_child_node;\n+\t\t\t}\n+\t\t\tlost_child = candidate->right_child_node;\n \t\t}\n \t\telse {\n \t\t\tnode->right_child_count--;\n"
+  },
+  {
+   "id": "m13",
+   "function": "bostree_node_count",
+   "reachable_via": "node_count",
+   "fault_class": "memory_bound",
+   "semantic_change": "The count query now treats the root's left subtree as the whole tree size, so any nodes stored on the right side are ignored.",
+   "observable_effect": "On any asymmetric tree with a non-empty right branch, node_count reports too small a value even though all inserted nodes are still present.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -171,7 +171,7 @@\n }\n \n unsigned int bostree_node_count(BOSTree *tree) {\n-\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 1 : 0;\n+\treturn tree->root_node ? tree->root_node->left_child_count + 1 : 0;\n }\n \n BOSNode *bostree_insert(BOSTree *tree, void *key, void *data) {\n"
+  },
+  {
+   "id": "m14",
+   "function": "bostree_node_count",
+   "reachable_via": "node_count",
+   "fault_class": "memory_bound",
+   "semantic_change": "The count query now uses only the root's right subtree size, so nodes on the left side disappear from the reported total.",
+   "observable_effect": "Any tree with a non-empty left branch is undercounted by node_count.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -171,7 +171,7 @@\n }\n \n unsigned int bostree_node_count(BOSTree *tree) {\n-\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 1 : 0;\n+\treturn tree->root_node ? tree->root_node->right_child_count + 1 : 0;\n }\n \n BOSNode *bostree_insert(BOSTree *tree, void *key, void *data) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "spec_misread",
+   "semantic_change": "Selection is reinterpreted as a 1-based operation: index 0 is rejected before traversal, and every other index is shifted down by one.",
+   "observable_effect": "select(0) now returns no node, and every later selection is off by one position.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -513,6 +513,10 @@\n \n BOSNode *bostree_select(BOSTree *tree, unsigned int index) {\n \tBOSNode *node = tree->root_node;\n+\tif(index == 0) {\n+\t\treturn NULL;\n+\t}\n+\tindex--;\n \twhile(node) {\n \t\tif(node->left_child_count <= index) {\n \t\t\tindex -= node->left_child_count;\n"
+  },
+  {
+   "id": "m16",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "boundary",
+   "semantic_change": "The exact boundary where the requested rank matches the size of the left subtree is now treated as if it were still inside the left subtree.",
+   "observable_effect": "When the requested index lands exactly on a node's rank, select walks left instead of returning that node.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -514,7 +514,7 @@\n BOSNode *bostree_select(BOSTree *tree, unsigned int index) {\n \tBOSNode *node = tree->root_node;\n \twhile(node) {\n-\t\tif(node->left_child_count <= index) {\n+\t\tif(node->left_child_count < index) {\n \t\t\tindex -= node->left_child_count;\n \t\t\tif(index == 0) {\n \t\t\t\treturn node;\n"
+  },
+  {
+   "id": "m17",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "boundary",
+   "semantic_change": "The node at the exact requested rank is no longer returned immediately; the search skips past it into the right subtree instead.",
+   "observable_effect": "Selecting an index that exactly matches a node's rank yields the next larger element or NULL rather than that node.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -517,7 +517,8 @@\n \t\tif(node->left_child_count <= index) {\n \t\t\tindex -= node->left_child_count;\n \t\t\tif(index == 0) {\n-\t\t\t\treturn node;\n+\t\t\t\tnode = node->right_child_node;\n+\t\t\t\tcontinue;\n \t\t\t}\n \t\t\tindex--;\n \t\t\tnode = node->right_child_node;\n"
+  },
+  {
+   "id": "m18",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "spec_misread",
+   "semantic_change": "Rank is computed from the right side of the tree instead of the left, so it reports an element's distance from the largest element rather than from the smallest.",
+   "observable_effect": "For any non-symmetric tree, rank returns a different ordering number from the one that select expects.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -564,9 +564,9 @@\n }\n \n unsigned int bostree_rank(BOSNode *node) {\n-\tunsigned int counter = node->left_child_count;\n+\tunsigned int counter = node->right_child_count;\n \twhile(node) {\n-\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n+\t\tif(node->parent_node && node->parent_node->left_child_node == node) counter += 1 + node->parent_node->right_child_count;\n \t\tnode = node->parent_node;\n \t}\n \treturn counter;\n"
+  },
+  {
+   "id": "m19",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "The node's own left subtree is no longer included in the reported position, so every node with descendants on its left is ranked too low.",
+   "observable_effect": "rank() undercounts any node that has elements smaller than it in its own subtree.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -564,7 +564,7 @@\n }\n \n unsigned int bostree_rank(BOSNode *node) {\n-\tunsigned int counter = node->left_child_count;\n+\tunsigned int counter = 0;\n \twhile(node) {\n \t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n \t\tnode = node->parent_node;\n"
+  },
+  {
+   "id": "m20",
+   "function": "bostree_lookup",
+   "reachable_via": "lookup",
+   "fault_class": "condition",
+   "semantic_change": "An exact key match is treated as if the key were smaller than the current node, so the search keeps descending instead of stopping at the matching node.",
+   "observable_effect": "Existing keys are no longer found reliably; lookup can miss a node even when the key is present.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -499,7 +499,7 @@\n \twhile(node) {\n \t\tint cmp = tree->cmp_function(key, node->key);\n \t\tif(cmp == 0) {\n-\t\t\tbreak;\n+\t\t\tnode = node->left_child_node;\n \t\t}\n \t\telse if(cmp < 0) {\n \t\t\tnode = node->left_child_node;\n"
+  },
+  {
+   "id": "m22",
+   "function": "bostree_lookup",
+   "reachable_via": "lookup",
+   "fault_class": "condition",
+   "semantic_change": "An exact match is treated as if the key belonged in the right subtree, so the matched node is skipped and the search continues.",
+   "observable_effect": "Lookup fails for keys that are actually present, especially in trees with no equal-key chain to continue through.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -499,7 +499,7 @@\n \twhile(node) {\n \t\tint cmp = tree->cmp_function(key, node->key);\n \t\tif(cmp == 0) {\n-\t\t\tbreak;\n+\t\t\tnode = node->right_child_node;\n \t\t}\n \t\telse if(cmp < 0) {\n \t\t\tnode = node->left_child_node;\n"
+  },
+  {
+   "id": "m23",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "The inserted node is linked to its grandparent rather than to its actual parent, so upward navigation skips a level in the tree.",
+   "observable_effect": "After inserting below the root, next_node/previous_node and later removals no longer see a correct parent chain.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -199,7 +199,7 @@\n \tnew_node->data = data;\n \tnew_node->weak_ref_count = 1;\n \tnew_node->weak_ref_node_valid = 1;\n-\tnew_node->parent_node = parent_node;\n+\tnew_node->parent_node = parent_node ? parent_node->parent_node : NULL;\n \n \t*node = new_node;\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "condition",
+   "semantic_change": "Equal keys are now routed into the left subtree instead of the right subtree, so duplicates are ordered on the opposite side of each matching node.",
+   "observable_effect": "With a comparison function that can report equality for distinct nodes, the relative placement of duplicates changes and select/next traversal over them changes too.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -182,7 +182,7 @@\n \twhile(*node) {\n \t\tparent_node = *node;\n \t\tint cmp = tree->cmp_function(key, (*node)->key);\n-\t\tif(cmp < 0) {\n+\t\tif(cmp <= 0) {\n \t\t\t(*node)->left_child_count++;\n \t\t\tnode = &(*node)->left_child_node;\n \t\t}\n"
+  },
+  {
+   "id": "m25",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "spec_misread",
+   "semantic_change": "The insertion order is mirrored: larger keys are sent left and smaller-or-equal keys are sent right.",
+   "observable_effect": "After a few inserts, lookup and in-order traversal no longer agree on the key ordering.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -182,7 +182,7 @@\n \twhile(*node) {\n \t\tparent_node = *node;\n \t\tint cmp = tree->cmp_function(key, (*node)->key);\n-\t\tif(cmp < 0) {\n+\t\tif(cmp > 0) {\n \t\t\t(*node)->left_child_count++;\n \t\t\tnode = &(*node)->left_child_node;\n \t\t}\n"
+  },
+  {
+   "id": "m26",
+   "function": "_bostree_rotate_left",
+   "reachable_via": "insert/remove",
+   "fault_class": "invariant",
+   "semantic_change": "A left rotation now always reconnects the promoted node through the parent's left link, even when the rotated subtree used to hang off the right side.",
+   "observable_effect": "When a rebalance happens in a right subtree, the rotated subtree is attached on the wrong side and later traversals lose part of the tree.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -103,7 +103,7 @@\n \t\t\tP->parent_node->left_child_node = R;\n \t\t}\n \t\telse {\n-\t\t\tP->parent_node->right_child_node = R;\n+\t\t\tP->parent_node->left_child_node = R;\n \t\t}\n \t}\n \telse {\n"
+  },
+  {
+   "id": "m27",
+   "function": "_bostree_rotate_left",
+   "reachable_via": "insert/remove",
+   "fault_class": "stale_state",
+   "semantic_change": "After the rotation, the demoted node records the wrong subtree size for the side that was moved across.",
+   "observable_effect": "Select and rank start to return wrong results after a rotation whenever the promoted node had a non-empty left subtree.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -113,7 +113,7 @@\n \tR->parent_node = P->parent_node;\n \n \tP->right_child_node = R->left_child_node;\n-\tP->right_child_count = R->left_child_count;\n+\tP->right_child_count = R->right_child_count;\n \tif(P->right_child_node) {\n \t\tP->right_child_node->parent_node = P;\n \t}\n"
+  },
+  {
+   "id": "m28",
+   "function": "_bostree_rotate_right",
+   "reachable_via": "insert/remove",
+   "fault_class": "invariant",
+   "semantic_change": "A right rotation now always rewires the promoted node through the parent's right link, even when the rotated subtree was the left child.",
+   "observable_effect": "After a rebalance in a left subtree, the tree shape is broken and subsequent searches follow the wrong branch.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -61,7 +61,7 @@\n \n \tif(P->parent_node) {\n \t\tif(P->parent_node->left_child_node == P) {\n-\t\t\tP->parent_node->left_child_node = L;\n+\t\t\tP->parent_node->right_child_node = L;\n \t\t}\n \t\telse {\n \t\t\tP->parent_node->right_child_node = L;\n"
+  },
+  {
+   "id": "m29",
+   "function": "_bostree_rotate_right",
+   "reachable_via": "insert/remove",
+   "fault_class": "stale_state",
+   "semantic_change": "The rotated node now records the size of the wrong child subtree after a right rotation.",
+   "observable_effect": "Any later rank/select that depends on the repaired subtree sizes becomes wrong after a rotation involving a non-empty right side of the promoted node.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -74,7 +74,7 @@\n \tL->parent_node = P->parent_node;\n \n \tP->left_child_node = L->right_child_node;\n-\tP->left_child_count = L->right_child_count;\n+\tP->left_child_count = L->left_child_count;\n \tif(P->left_child_node) {\n \t\tP->left_child_node->parent_node = P;\n \t}\n"
+  },
+  {
+   "id": "m30",
+   "function": "bostree_next_node",
+   "reachable_via": "next_node",
+   "fault_class": "control_flow",
+   "semantic_change": "The successor of a node with a right subtree is now taken to be that right child itself instead of the leftmost node inside that subtree.",
+   "observable_effect": "For any node whose right subtree has a left branch, next_node returns a node that is too large.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -532,9 +532,6 @@\n BOSNode *bostree_next_node(BOSNode *node) {\n \tif(node->right_child_node) {\n \t\tnode = node->right_child_node;\n-\t\twhile(node->left_child_node) {\n-\t\t\tnode = node->left_child_node;\n-\t\t}\n \t\treturn node;\n \t}\n \telse if(node->parent_node) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "bostree_next_node",
+   "reachable_via": "next_node",
+   "fault_class": "control_flow",
+   "semantic_change": "When climbing toward an ancestor successor, the code now returns the ancestor's left child instead of the ancestor itself.",
+   "observable_effect": "Successor queries for nodes without a right subtree can jump to a sibling subtree instead of the correct in-order successor.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -541,7 +541,7 @@\n \t\twhile(node->parent_node && node->parent_node->right_child_node == node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n-\t\treturn node->parent_node;\n+\t\treturn node->parent_node ? node->parent_node->left_child_node : NULL;\n \t}\n \treturn NULL;\n }\n"
+  },
+  {
+   "id": "m32",
+   "function": "bostree_previous_node",
+   "reachable_via": "previous_node",
+   "fault_class": "control_flow",
+   "semantic_change": "The predecessor of a node with a left subtree is now taken to be that left child itself instead of the rightmost node inside that subtree.",
+   "observable_effect": "For any node whose left subtree has a right branch, previous_node returns a node that is too small.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -549,9 +549,6 @@\n BOSNode *bostree_previous_node(BOSNode *node) {\n \tif(node->left_child_node) {\n \t\tnode = node->left_child_node;\n-\t\twhile(node->right_child_node) {\n-\t\t\tnode = node->right_child_node;\n-\t\t}\n \t\treturn node;\n \t}\n \telse if(node->parent_node) {\n"
+  },
+  {
+   "id": "m33",
+   "function": "bostree_previous_node",
+   "reachable_via": "previous_node",
+   "fault_class": "control_flow",
+   "semantic_change": "When climbing toward a predecessor ancestor, the code now returns the ancestor's right child instead of the ancestor itself.",
+   "observable_effect": "Predecessor queries for nodes without a left subtree can jump to a sibling subtree instead of the correct in-order predecessor.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -558,7 +558,7 @@\n \t\twhile(node->parent_node && node->parent_node->left_child_node == node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n-\t\treturn node->parent_node;\n+\t\treturn node->parent_node ? node->parent_node->right_child_node : NULL;\n \t}\n \treturn NULL;\n }\n"
+  },
+  {
+   "id": "m34",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "edge_case",
+   "semantic_change": "Removing the root no longer promotes its only child; instead, the whole tree is discarded and the tree becomes empty.",
+   "observable_effect": "Deleting a root that has one child leaves node_count at zero and makes the surviving child unreachable.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -377,13 +377,13 @@\n \t\tif(!node->parent_node) {\n \t\t\t// Simple case: Node _was_ the old root.\n \t\t\tif(node->left_child_node) {\n-\t\t\t\ttree->root_node = node->left_child_node;\n+\t\t\t\ttree->root_node = NULL;\n \t\t\t\tif(node->left_child_node) {\n \t\t\t\t\tnode->left_child_node->parent_node = NULL;\n \t\t\t\t}\n \t\t\t}\n \t\t\telse {\n-\t\t\t\ttree->root_node = node->right_child_node;\n+\t\t\t\ttree->root_node = NULL;\n \t\t\t\tif(node->right_child_node) {\n \t\t\t\t\tnode->right_child_node->parent_node = NULL;\n \t\t\t\t}\n"
+  },
+  {
+   "id": "m35",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "state_update",
+   "semantic_change": "A one-child deletion now unlinks the node from its parent but never hooks the replacement child into the tree.",
+   "observable_effect": "After removing a non-root node with one child, that child disappears from lookup/select even though the parent's cached count still suggests it exists.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -401,11 +401,11 @@\n \t\t\t}\n \n \t\t\tif(node->parent_node->left_child_node == node) {\n-\t\t\t\tnode->parent_node->left_child_node = candidate;\n+\t\t\t\tnode->parent_node->left_child_node = NULL;\n \t\t\t\tnode->parent_node->left_child_count = candidate_count;\n \t\t\t}\n \t\t\telse {\n-\t\t\t\tnode->parent_node->right_child_node = candidate;\n+\t\t\t\tnode->parent_node->right_child_node = NULL;\n \t\t\t\tnode->parent_node->right_child_count = candidate_count;\n \t\t\t}\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "invariant",
+   "semantic_change": "The subtree that gets lifted out during a two-child removal is reparented to the replacement node instead of to the node where it was cut from.",
+   "observable_effect": "After removing a node with two children, traversal through the affected subtree can walk upward through the wrong parent chain.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -296,7 +296,7 @@\n \t\t\tbubble_start->right_child_node = lost_child;\n \t\t}\n \t\tif(lost_child) {\n-\t\t\tlost_child->parent_node = bubble_start;\n+\t\t\tlost_child->parent_node = candidate;\n \t\t}\n \n \t\t// We will later rebalance upwards from bubble_start up to candidate.\n"
+  },
+  {
+   "id": "m37",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "When harvesting a replacement from the left subtree, the walk now goes to the leftmost node instead of the rightmost one.",
+   "observable_effect": "Removing a node with two children can violate the in-order ordering because the wrong extremal node is promoted.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -272,9 +272,9 @@\n \t\t\t// likelihood.\n \t\t\tnode->left_child_count--;\n \t\t\tcandidate = node->left_child_node;\n-\t\t\twhile(candidate->right_child_node) {\n+\t\t\twhile(candidate->left_child_node) {\n \t\t\t\tcandidate->right_child_count--;\n-\t\t\t\tcandidate = candidate->right_child_node;\n+\t\t\t\tcandidate = candidate->left_child_node;\n \t\t\t}\n \t\t\tlost_child = candidate->left_child_node;\n \t\t}\n"
+  },
+  {
+   "id": "m38",
+   "function": "bostree_node_weak_ref",
+   "reachable_via": "weak_ref",
+   "fault_class": "error_path",
+   "semantic_change": "Taking a weak reference now fails once the node has been removed from the tree, instead of still allowing the caller to hold a stale weak handle.",
+   "observable_effect": "Calling weak_ref on a node after it has been removed returns NULL instead of another reference.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -476,6 +476,9 @@\n BOSNode *bostree_node_weak_ref(BOSNode *node) {\n \tassert(node->weak_ref_count < 127);\n \tassert(node->weak_ref_count > 0);\n+\tif(!node->weak_ref_node_valid) {\n+\t\treturn NULL;\n+\t}\n \tnode->weak_ref_count++;\n \treturn node;\n }\n"
+  },
+  {
+   "id": "m39",
+   "function": "bostree_node_weak_ref",
+   "reachable_via": "weak_ref",
+   "fault_class": "condition",
+   "semantic_change": "The API now allows only one weak reference to exist at a time; any attempt to create a second one is rejected.",
+   "observable_effect": "A caller that duplicates a weak reference receives NULL on the second weak_ref call even though the node is still alive.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -476,6 +476,9 @@\n BOSNode *bostree_node_weak_ref(BOSNode *node) {\n \tassert(node->weak_ref_count < 127);\n \tassert(node->weak_ref_count > 0);\n+\tif(node->weak_ref_count > 1) {\n+\t\treturn NULL;\n+\t}\n \tnode->weak_ref_count++;\n \treturn node;\n }\n"
+  },
+  {
+   "id": "m40",
+   "function": "bostree_node_weak_unref",
+   "reachable_via": "weak_unref",
+   "fault_class": "state_update",
+   "semantic_change": "Dropping a weak reference now frees the node when one reference still remains, instead of waiting for the count to reach zero.",
+   "observable_effect": "If a caller holds two weak references and releases one, the other becomes dangling too early.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -482,7 +482,7 @@\n \n BOSNode *bostree_node_weak_unref(BOSTree *tree, BOSNode *node) {\n \tnode->weak_ref_count--;\n-\tif(node->weak_ref_count == 0) {\n+\tif(node->weak_ref_count <= 1) {\n \t\tif(tree->free_function) {\n \t\t\ttree->free_function(node);\n \t\t}\n"
+  },
+  {
+   "id": "m41",
+   "function": "bostree_node_weak_unref",
+   "reachable_via": "weak_unref",
+   "fault_class": "return_value",
+   "semantic_change": "A normal weak-reference release now reports failure even when the node is still alive.",
+   "observable_effect": "After a non-final weak_unref, callers stop getting back a usable pointer even though the node has not been destroyed.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -489,7 +489,7 @@\n \t\tfree(node);\n \t}\n \telse if(node->weak_ref_node_valid) {\n-\t\treturn node;\n+\t\treturn NULL;\n \t}\n \treturn NULL;\n }\n"
+  },
+  {
+   "id": "m42",
+   "function": "bostree_node_count",
+   "reachable_via": "node_count",
+   "fault_class": "memory_bound",
+   "semantic_change": "The count query now reports only whether the tree is empty or not, collapsing every non-empty tree to size one.",
+   "observable_effect": "After inserting two or more elements, node_count never rises above 1.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -171,7 +171,7 @@\n }\n \n unsigned int bostree_node_count(BOSTree *tree) {\n-\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 1 : 0;\n+\treturn tree->root_node ? 1 : 0;\n }\n \n BOSNode *bostree_insert(BOSTree *tree, void *key, void *data) {\n"
+  },
+  {
+   "id": "m43",
+   "function": "bostree_new",
+   "reachable_via": "new",
+   "fault_class": "stale_state",
+   "semantic_change": "The constructor forgets the cleanup callback, so the tree no longer remembers how to release stored nodes when their last weak reference is dropped.",
+   "observable_effect": "A caller that supplies a cleanup function will never see it invoked when the last node reference is released.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -134,7 +134,7 @@\n \tBOSTree *new_tree = malloc(sizeof(BOSTree));\n \tnew_tree->root_node = NULL;\n \tnew_tree->cmp_function = cmp_function;\n-\tnew_tree->free_function = free_function;\n+\tnew_tree->free_function = NULL;\n \treturn new_tree;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "bostree_new",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The constructor stores the two callbacks in the wrong slots: the ordering callback is used as the cleanup callback and the cleanup callback is used for ordering comparisons.",
+   "observable_effect": "Lookups and inserts will invoke the wrong function, and a final weak release may call the comparison routine instead of the intended destructor.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -133,8 +133,8 @@\n BOSTree *bostree_new(BOSTree_cmp_function cmp_function, BOSTree_free_function free_function) {\n \tBOSTree *new_tree = malloc(sizeof(BOSTree));\n \tnew_tree->root_node = NULL;\n-\tnew_tree->cmp_function = cmp_function;\n-\tnew_tree->free_function = free_function;\n+\tnew_tree->cmp_function = free_function;\n+\tnew_tree->free_function = cmp_function;\n \treturn new_tree;\n }\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "bostree_new",
+   "reachable_via": "new",
+   "fault_class": "error_path",
+   "semantic_change": "The tree records the cleanup callback as if it were the ordering function, and it discards the real cleanup callback entirely.",
+   "observable_effect": "Any later operation that needs key ordering will run the wrong callback, and node destruction will silently skip the caller's cleanup routine.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -133,8 +133,8 @@\n BOSTree *bostree_new(BOSTree_cmp_function cmp_function, BOSTree_free_function free_function) {\n \tBOSTree *new_tree = malloc(sizeof(BOSTree));\n \tnew_tree->root_node = NULL;\n-\tnew_tree->cmp_function = cmp_function;\n-\tnew_tree->free_function = free_function;\n+\tnew_tree->cmp_function = free_function;\n+\tnew_tree->free_function = NULL;\n \treturn new_tree;\n }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "_imax",
+   "reachable_via": "insert",
+   "fault_class": "arithmetic",
+   "semantic_change": "The depth helper tracks the shorter branch instead of the taller one, so subtree heights are underestimated whenever the tree is uneven.",
+   "observable_effect": "After enough inserts or deletes, the rebalancing code will believe an unbalanced tree is shallower than it really is and will miss rotations it should have performed.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -41,7 +41,7 @@\n \n /* Local helper functions */\n static int _imax(const int i1, const int i2) {\n-\treturn i1 > i2 ? i1 : i2;\n+\treturn i1 < i2 ? i1 : i2;\n }\n \n static int _bostree_balance(BOSNode *node) {\n"
+  },
+  {
+   "id": "m47",
+   "function": "_bostree_balance",
+   "reachable_via": "insert",
+   "fault_class": "condition",
+   "semantic_change": "The balance sign is interpreted backwards, so left-heavy nodes look right-heavy and right-heavy nodes look left-heavy.",
+   "observable_effect": "Double-rotation decisions during insertions and removals are taken on the wrong side, which can leave the tree in a different shape than intended.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -47,7 +47,7 @@\n static int _bostree_balance(BOSNode *node) {\n \tconst int left_depth = node->left_child_node ? node->left_child_node->depth + 1 : 0;\n \tconst int right_depth = node->right_child_node ? node->right_child_node->depth + 1 : 0;\n-\treturn right_depth - left_depth;\n+\treturn left_depth - right_depth;\n }\n \n static BOSNode *_bostree_rotate_right(BOSTree *tree, BOSNode *P) {\n"
+  },
+  {
+   "id": "m48",
+   "function": "bostree_node_count",
+   "reachable_via": "node_count",
+   "fault_class": "memory_bound",
+   "semantic_change": "The count query reports the number of descendants rather than the number of nodes, so every non-empty tree is underreported by one.",
+   "observable_effect": "Any caller counting elements will see a total that is one too small once the tree contains at least one node.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -171,7 +171,7 @@\n }\n \n unsigned int bostree_node_count(BOSTree *tree) {\n-\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 1 : 0;\n+\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count : 0;\n }\n \n BOSNode *bostree_insert(BOSTree *tree, void *key, void *data) {\n"
+  },
+  {
+   "id": "m49",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "When a key goes into the left subtree, the cached size of the right subtree is updated instead of the left subtree.",
+   "observable_effect": "Order-statistic queries drift after insertions because the tree counts growth on the wrong side of each ancestor.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -183,7 +183,7 @@\n \t\tparent_node = *node;\n \t\tint cmp = tree->cmp_function(key, (*node)->key);\n \t\tif(cmp < 0) {\n-\t\t\t(*node)->left_child_count++;\n+\t\t\t(*node)->right_child_count++;\n \t\t\tnode = &(*node)->left_child_node;\n \t\t}\n \t\telse {\n"
+  },
+  {
+   "id": "m50",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "state_update",
+   "semantic_change": "Newly inserted nodes start with an extra hidden weak reference, so their first release does not actually destroy them.",
+   "observable_effect": "A caller that inserts a node and then drops the only visible reference will need one extra unref before the node is freed.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -197,7 +197,7 @@\n \tmemset(new_node, 0, sizeof(BOSNode));\n \tnew_node->key = key;\n \tnew_node->data = data;\n-\tnew_node->weak_ref_count = 1;\n+\tnew_node->weak_ref_count = 2;\n \tnew_node->weak_ref_node_valid = 1;\n \tnew_node->parent_node = parent_node;\n \n"
+  },
+  {
+   "id": "m51",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "Inserted nodes forget their real parent and behave as if they were roots for upward navigation.",
+   "observable_effect": "Successor, predecessor, and rank computations that rely on climbing to ancestors will stop too early for non-root inserts.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -199,7 +199,7 @@\n \tnew_node->data = data;\n \tnew_node->weak_ref_count = 1;\n \tnew_node->weak_ref_node_valid = 1;\n-\tnew_node->parent_node = parent_node;\n+\tnew_node->parent_node = NULL;\n \n \t*node = new_node;\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "bostree_lookup",
+   "reachable_via": "lookup",
+   "fault_class": "spec_misread",
+   "semantic_change": "Search compares the requested key against each node's stored value instead of against its key.",
+   "observable_effect": "Lookups succeed only when the comparator also happens to treat the value as the key, otherwise even present keys are missed.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -497,7 +497,7 @@\n BOSNode *bostree_lookup(BOSTree *tree, const void *key) {\n \tBOSNode *node = tree->root_node;\n \twhile(node) {\n-\t\tint cmp = tree->cmp_function(key, node->key);\n+\t\tint cmp = tree->cmp_function(key, node->data);\n \t\tif(cmp == 0) {\n \t\t\tbreak;\n \t\t}\n"
+  },
+  {
+   "id": "m53",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "arithmetic",
+   "semantic_change": "The branch decision is made from the size of the wrong side of the tree, so the traversal boundary is based on the right subtree instead of the left subtree.",
+   "observable_effect": "On asymmetric trees, selecting a rank lands in the wrong branch and returns the wrong element.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -514,7 +514,7 @@\n BOSNode *bostree_select(BOSTree *tree, unsigned int index) {\n \tBOSNode *node = tree->root_node;\n \twhile(node) {\n-\t\tif(node->left_child_count <= index) {\n+\t\tif(node->right_child_count <= index) {\n \t\t\tindex -= node->left_child_count;\n \t\t\tif(index == 0) {\n \t\t\t\treturn node;\n"
+  },
+  {
+   "id": "m54",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "arithmetic",
+   "semantic_change": "After passing over a node, the remaining rank is reduced by the wrong subtree size, so the search advances by the wrong amount.",
+   "observable_effect": "The selected element is shifted whenever the right subtree and left subtree have different sizes.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -515,7 +515,7 @@\n \tBOSNode *node = tree->root_node;\n \twhile(node) {\n \t\tif(node->left_child_count <= index) {\n-\t\t\tindex -= node->left_child_count;\n+\t\t\tindex -= node->right_child_count;\n \t\t\tif(index == 0) {\n \t\t\t\treturn node;\n \t\t\t}\n"
+  },
+  {
+   "id": "m55",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "condition",
+   "semantic_change": "Every ancestor contributes as if the current node were in that ancestor's right subtree, even when it is actually on the left.",
+   "observable_effect": "Ranks are inflated for nodes that have any ancestor where they are a left child.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -566,7 +566,7 @@\n unsigned int bostree_rank(BOSNode *node) {\n \tunsigned int counter = node->left_child_count;\n \twhile(node) {\n-\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n+\t\tif(node->parent_node) counter += 1 + node->parent_node->left_child_count;\n \t\tnode = node->parent_node;\n \t}\n \treturn counter;\n"
+  },
+  {
+   "id": "m56",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "When the node comes from a right child, the rank calculation adds the ancestor's right-side size instead of the left-side size that was actually skipped.",
+   "observable_effect": "Ranks become too large or too small depending on the shape of the ancestor's right subtree.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -566,7 +566,7 @@\n unsigned int bostree_rank(BOSNode *node) {\n \tunsigned int counter = node->left_child_count;\n \twhile(node) {\n-\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n+\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->right_child_count;\n \t\tnode = node->parent_node;\n \t}\n \treturn counter;\n"
+  },
+  {
+   "id": "m57",
+   "function": "bostree_next_node",
+   "reachable_via": "next_node",
+   "fault_class": "control_flow",
+   "semantic_change": "The successor is taken as the maximum element of the right subtree instead of its minimum.",
+   "observable_effect": "For nodes with a right subtree, the next node returned is too large and skips over intervening elements.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -532,8 +532,8 @@\n BOSNode *bostree_next_node(BOSNode *node) {\n \tif(node->right_child_node) {\n \t\tnode = node->right_child_node;\n-\t\twhile(node->left_child_node) {\n-\t\t\tnode = node->left_child_node;\n+\t\twhile(node->right_child_node) {\n+\t\t\tnode = node->right_child_node;\n \t\t}\n \t\treturn node;\n \t}\n"
+  },
+  {
+   "id": "m58",
+   "function": "bostree_previous_node",
+   "reachable_via": "previous_node",
+   "fault_class": "control_flow",
+   "semantic_change": "The predecessor is taken as the minimum element of the left subtree instead of its maximum.",
+   "observable_effect": "For nodes with a left subtree, the previous node returned is too small and skips the immediate predecessor.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -549,8 +549,8 @@\n BOSNode *bostree_previous_node(BOSNode *node) {\n \tif(node->left_child_node) {\n \t\tnode = node->left_child_node;\n-\t\twhile(node->right_child_node) {\n-\t\t\tnode = node->right_child_node;\n+\t\twhile(node->left_child_node) {\n+\t\t\tnode = node->left_child_node;\n \t\t}\n \t\treturn node;\n \t}\n"
+  },
+  {
+   "id": "m59",
+   "function": "bostree_node_weak_ref",
+   "reachable_via": "node_weak_ref",
+   "fault_class": "return_value",
+   "semantic_change": "Taking a weak reference returns the parent node instead of the node that was actually referenced.",
+   "observable_effect": "Callers that keep the returned handle will later operate on the wrong node, and root nodes produce a null handle instead.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -477,7 +477,7 @@\n \tassert(node->weak_ref_count < 127);\n \tassert(node->weak_ref_count > 0);\n \tnode->weak_ref_count++;\n-\treturn node;\n+\treturn node->parent_node;\n }\n \n BOSNode *bostree_node_weak_unref(BOSTree *tree, BOSNode *node) {\n"
+  },
+  {
+   "id": "m60",
+   "function": "bostree_node_weak_ref",
+   "reachable_via": "node_weak_ref",
+   "fault_class": "return_value",
+   "semantic_change": "Acquiring a weak reference updates the count but does not hand back a usable handle.",
+   "observable_effect": "A caller that expects to chain the returned node into later operations receives a null pointer instead.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -477,7 +477,7 @@\n \tassert(node->weak_ref_count < 127);\n \tassert(node->weak_ref_count > 0);\n \tnode->weak_ref_count++;\n-\treturn node;\n+\treturn NULL;\n }\n \n BOSNode *bostree_node_weak_unref(BOSTree *tree, BOSNode *node) {\n"
+  },
+  {
+   "id": "m62",
+   "function": "bostree_node_weak_unref",
+   "reachable_via": "node_weak_unref",
+   "fault_class": "return_value",
+   "semantic_change": "Releasing a still-live node returns its parent instead of the node that remains alive.",
+   "observable_effect": "Any caller that uses the returned handle after a successful release will operate on the wrong node or get null at the root.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -489,7 +489,7 @@\n \t\tfree(node);\n \t}\n \telse if(node->weak_ref_node_valid) {\n-\t\treturn node;\n+\t\treturn node->parent_node;\n \t}\n \treturn NULL;\n }\n"
+  },
+  {
+   "id": "m64",
+   "function": "bostree_print",
+   "reachable_via": "print",
+   "fault_class": "ordering",
+   "semantic_change": "The parent-pointer annotation is drawn in the opposite direction.",
+   "observable_effect": "The debug output claims each node points to its parent instead of the parent pointing to the node.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -584,7 +584,7 @@\n static void _bostree_print_helper(BOSNode *node) {\n \tprintf(\"  %s [label=\\\"\\\\N (%d,%d,%d)\\\"];\\n\", (char *)node->key, node->left_child_count, node->right_child_count, node->depth);\n \tif(node->parent_node) {\n-\t\tprintf(\"  %s -> %s [color=green];\\n\", (char *)node->key, (char *)node->parent_node->key);\n+\t\tprintf(\"  %s -> %s [color=green];\\n\", (char *)node->parent_node->key, (char *)node->key);\n \t}\n \n \tif(node->left_child_node != NULL) {\n"
+  },
+  {
+   "id": "m65",
+   "function": "_bostree_rotate_left",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The rotation moves the wrong inner subtree across the pivot, attaching the promoted node's far-right branch where the middle subtree should have gone.",
+   "observable_effect": "After a left rotation, the in-order structure is corrupted and later traversals no longer visit the same elements in sorted order.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -112,7 +112,7 @@\n \n \tR->parent_node = P->parent_node;\n \n-\tP->right_child_node = R->left_child_node;\n+\tP->right_child_node = R->right_child_node;\n \tP->right_child_count = R->left_child_count;\n \tif(P->right_child_node) {\n \t\tP->right_child_node->parent_node = P;\n"
+  },
+  {
+   "id": "m66",
+   "function": "_bostree_rotate_right",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The rotation lifts the wrong inner subtree across the pivot, so the demoted node keeps the wrong branch and the tree order is corrupted.",
+   "observable_effect": "After a right rotation, later traversals and order-statistic queries can no longer reflect the original sorted sequence correctly.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -73,7 +73,7 @@\n \n \tL->parent_node = P->parent_node;\n \n-\tP->left_child_node = L->right_child_node;\n+\tP->left_child_node = L->left_child_node;\n \tP->left_child_count = L->right_child_count;\n \tif(P->left_child_node) {\n \t\tP->left_child_node->parent_node = P;\n"
+  },
+  {
+   "id": "m67",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two-child deletion chooses the replacement side using the shallower branch instead of the deeper one.",
+   "observable_effect": "Deletions that should keep the tree relatively balanced can instead pick the less suitable side and produce a different shape.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -266,7 +266,7 @@\n \tif(node->left_child_node && node->right_child_node) {\n \t\tBOSNode *candidate = NULL;\n \t\tBOSNode *lost_child = NULL;\n-\t\tif(node->left_child_node->depth >= node->right_child_node->depth) {\n+\t\tif(node->left_child_node->depth <= node->right_child_node->depth) {\n \t\t\t// Left branch is deeper than right branch, might be a good idea to\n \t\t\t// bubble from this side to maintain the AVL property with increased\n \t\t\t// likelihood.\n"
+  },
+  {
+   "id": "m68",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "stale_state",
+   "semantic_change": "While extracting the replacement node from the left subtree, the code decrements the wrong cached child-size field along the path.",
+   "observable_effect": "After a two-child removal, later rank and select calls see stale subtree sizes on the path that was walked.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -273,7 +273,7 @@\n \t\t\tnode->left_child_count--;\n \t\t\tcandidate = node->left_child_node;\n \t\t\twhile(candidate->right_child_node) {\n-\t\t\t\tcandidate->right_child_count--;\n+\t\t\t\tcandidate->left_child_count--;\n \t\t\t\tcandidate = candidate->right_child_node;\n \t\t\t}\n \t\t\tlost_child = candidate->left_child_node;\n"
+  },
+  {
+   "id": "m69",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "boundary",
+   "semantic_change": "When a one-child node is spliced out, the ancestor is told the promoted subtree is one element smaller than it really is.",
+   "observable_effect": "The last element in that branch becomes unreachable to order-statistic queries because the cached size stops one short.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -402,7 +402,7 @@\n \n \t\t\tif(node->parent_node->left_child_node == node) {\n \t\t\t\tnode->parent_node->left_child_node = candidate;\n-\t\t\t\tnode->parent_node->left_child_count = candidate_count;\n+\t\t\t\tnode->parent_node->left_child_count = candidate_count - 1;\n \t\t\t}\n \t\t\telse {\n \t\t\t\tnode->parent_node->right_child_node = candidate;\n"
+  },
+  {
+   "id": "m70",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "stale_state",
+   "semantic_change": "During upward fixup, the code decrements the count cached in the node being visited instead of the count cached in its parent.",
+   "observable_effect": "Ancestor summaries stop shrinking on the left-child path, so later count-based operations continue to see a node that was already removed.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -460,7 +460,7 @@\n \n \t\tif(bubble_up->parent_node) {\n \t\t\tif(bubble_up->parent_node->left_child_node == bubble_up) {\n-\t\t\t\tbubble_up->parent_node->left_child_count--;\n+\t\t\t\tbubble_up->left_child_count--;\n \t\t\t}\n \t\t\telse {\n \t\t\t\tbubble_up->parent_node->right_child_count--;\n"
+  },
+  {
+   "id": "m71",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "control_flow",
+   "semantic_change": "The two-child deletion chooses the replacement from the opposite side of the depth heuristic, preferring the shallower side instead of the deeper side.",
+   "observable_effect": "Two-child removals build a different replacement chain and can leave the tree less balanced than intended.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -266,7 +266,7 @@\n \tif(node->left_child_node && node->right_child_node) {\n \t\tBOSNode *candidate = NULL;\n \t\tBOSNode *lost_child = NULL;\n-\t\tif(node->left_child_node->depth >= node->right_child_node->depth) {\n+\t\tif(node->left_child_node->depth <= node->right_child_node->depth) {\n \t\t\t// Left branch is deeper than right branch, might be a good idea to\n \t\t\t// bubble from this side to maintain the AVL property with increased\n \t\t\t// likelihood.\n"
+  },
+  {
+   "id": "m72",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "state_update",
+   "semantic_change": "The upward fixup stops precisely when a subtree height actually changed, instead of stopping when the height stayed the same.",
+   "observable_effect": "After a deletion that changes height, higher ancestors keep stale depth and count information.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -449,7 +449,7 @@\n \t\t\t\tbubble_up = _bostree_rotate_left(tree, bubble_up);\n \t\t\t}\n \t\t\telse {\n-\t\t\t\tif(!depth_changed) {\n+\t\t\t\tif(depth_changed) {\n \t\t\t\t\t// If we neither had to rotate nor to change the depth,\n \t\t\t\t\t// then we are obviously finished.  Only update child\n \t\t\t\t\t// counts from here on.\n"
+  },
+  {
+   "id": "m73",
+   "function": "_imax",
+   "reachable_via": "insert/remove",
+   "fault_class": "arithmetic",
+   "semantic_change": "The height helper now reports one level more than the taller branch instead of the branch height itself.",
+   "observable_effect": "Any operation that relies on cached depths will rebalance too early or too late, changing tree shape and the answers from order-statistic queries after insertions or removals.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -41,7 +41,7 @@\n \n /* Local helper functions */\n static int _imax(const int i1, const int i2) {\n-\treturn i1 > i2 ? i1 : i2;\n+\treturn (i1 > i2 ? i1 : i2) + 1;\n }\n \n static int _bostree_balance(BOSNode *node) {\n"
+  },
+  {
+   "id": "m74",
+   "function": "_bostree_balance",
+   "reachable_via": "insert/remove",
+   "fault_class": "arithmetic",
+   "semantic_change": "The balance helper now reports only the size of the imbalance and loses the sign that says which side is heavier.",
+   "observable_effect": "Callers can no longer distinguish left-heavy from right-heavy nodes, so rotations are chosen in the wrong direction.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -47,7 +47,7 @@\n static int _bostree_balance(BOSNode *node) {\n \tconst int left_depth = node->left_child_node ? node->left_child_node->depth + 1 : 0;\n \tconst int right_depth = node->right_child_node ? node->right_child_node->depth + 1 : 0;\n-\treturn right_depth - left_depth;\n+\treturn right_depth > left_depth ? right_depth - left_depth : left_depth - right_depth;\n }\n \n static BOSNode *_bostree_rotate_right(BOSTree *tree, BOSNode *P) {\n"
+  },
+  {
+   "id": "m75",
+   "function": "_bostree_rotate_left",
+   "reachable_via": "insert/remove",
+   "fault_class": "stale_state",
+   "semantic_change": "After a left rotation, the promoted node no longer records the full size of the subtree that moved under it; it keeps only the old left-side size.",
+   "observable_effect": "Rank and select become wrong on subtrees that have rotated, because the cached subtree size is too small.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -122,7 +122,7 @@\n \n \tR->left_child_node = P;\n \tP->parent_node = R;\n-\tR->left_child_count = P->left_child_count + P->right_child_count + 1;\n+\tR->left_child_count = P->left_child_count;\n \tR->depth = _imax(R->left_child_node ? 1 + R->left_child_node->depth : 0, R->right_child_node ? 1 + R->right_child_node->depth : 0);\n \n \treturn R;\n"
+  },
+  {
+   "id": "m76",
+   "function": "_bostree_rotate_right",
+   "reachable_via": "insert/remove",
+   "fault_class": "stale_state",
+   "semantic_change": "After a right rotation, the promoted node no longer records the full size of the subtree that moved under it; it keeps only the old right-side size.",
+   "observable_effect": "Order-statistic queries on rotated trees undercount the elements on the rotated branch.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -83,7 +83,7 @@\n \n \tL->right_child_node = P;\n \tP->parent_node = L;\n-\tL->right_child_count = P->left_child_count + P->right_child_count + 1;\n+\tL->right_child_count = P->right_child_count;\n \tL->depth = _imax(L->left_child_node ? 1 + L->left_child_node->depth : 0, L->right_child_node ? 1 + L->right_child_node->depth : 0);\n \n \treturn L;\n"
+  },
+  {
+   "id": "m77",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "condition",
+   "semantic_change": "Height bubbling now runs for any non-root insertion instead of only when the parent gained its first child.",
+   "observable_effect": "Insertions that should leave ancestor heights unchanged now trigger unnecessary rebalancing and can reshuffle the tree shape.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -211,7 +211,7 @@\n \n \t// Check if the depth changed with the new node:\n \t// It does only change if this is the first child of the parent\n-\tif(!!parent_node->left_child_node ^ !!parent_node->right_child_node) {\n+\tif(parent_node->left_child_node || parent_node->right_child_node) {\n \t\t// Bubble the information up the tree\n \t\tparent_node->depth++;\n \t\twhile(parent_node->parent_node) {\n"
+  },
+  {
+   "id": "m79",
+   "function": "bostree_insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The left-heavy rotation case now triggers when the two sides differ by one level instead of two.",
+   "observable_effect": "Balanced or only slightly unbalanced nodes are rotated prematurely, producing a different tree shape for ordinary insertion sequences.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -234,7 +234,7 @@\n \n \t\t\t// Check if this node violates the AVL property, that is, that the\n \t\t\t// depths differ by no more than 1.\n-\t\t\tif(new_left_depth - 2 == new_right_depth) {\n+\t\t\tif(new_left_depth - 1 == new_right_depth) {\n \t\t\t\t// Handle left-right case\n \t\t\t\tif(_bostree_balance(parent_node->left_child_node) > 0) {\n \t\t\t\t\t_bostree_rotate_left(tree, parent_node->left_child_node);\n"
+  },
+  {
+   "id": "m80",
+   "function": "bostree_lookup",
+   "reachable_via": "lookup",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the target key is smaller than the current node's key, the search now returns the current node instead of continuing into the left subtree.",
+   "observable_effect": "Searching for a missing key below an existing one returns that larger node rather than NULL, so lookup behaves like a lower-bound query.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -502,7 +502,7 @@\n \t\t\tbreak;\n \t\t}\n \t\telse if(cmp < 0) {\n-\t\t\tnode = node->left_child_node;\n+\t\t\treturn node;\n \t\t}\n \t\telse {\n \t\t\tnode = node->right_child_node;\n"
+  },
+  {
+   "id": "m81",
+   "function": "bostree_lookup",
+   "reachable_via": "lookup",
+   "fault_class": "condition",
+   "semantic_change": "An exact key match is no longer accepted; the search keeps moving into the left subtree as if the equal node were only a hint.",
+   "observable_effect": "Present keys can be reported missing, especially when the matching node has no left child or duplicates are involved.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -499,7 +499,7 @@\n \twhile(node) {\n \t\tint cmp = tree->cmp_function(key, node->key);\n \t\tif(cmp == 0) {\n-\t\t\tbreak;\n+\t\t\tnode = node->left_child_node;\n \t\t}\n \t\telse if(cmp < 0) {\n \t\t\tnode = node->left_child_node;\n"
+  },
+  {
+   "id": "m83",
+   "function": "bostree_select",
+   "reachable_via": "select",
+   "fault_class": "spec_misread",
+   "semantic_change": "Selection now counts from the largest element downward instead of from the smallest element upward.",
+   "observable_effect": "Index 0 returns the maximum element rather than the minimum, and the rest of the order is reversed.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -514,16 +514,16 @@\n BOSNode *bostree_select(BOSTree *tree, unsigned int index) {\n \tBOSNode *node = tree->root_node;\n \twhile(node) {\n-\t\tif(node->left_child_count <= index) {\n-\t\t\tindex -= node->left_child_count;\n+\t\tif(node->right_child_count <= index) {\n+\t\t\tindex -= node->right_child_count;\n \t\t\tif(index == 0) {\n \t\t\t\treturn node;\n \t\t\t}\n \t\t\tindex--;\n+\t\t\tnode = node->left_child_node;\n+\t\t}\n+\t\telse {\n \t\t\tnode = node->right_child_node;\n-\t\t}\n-\t\telse {\n-\t\t\tnode = node->left_child_node;\n \t\t}\n \t}\n \treturn node;\n"
+  },
+  {
+   "id": "m84",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "spec_misread",
+   "semantic_change": "Rank is now measured from the high end of the ordering rather than from the low end.",
+   "observable_effect": "The smallest element reports a rank near the end of the tree, and larger elements get smaller ranks.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -564,9 +564,9 @@\n }\n \n unsigned int bostree_rank(BOSNode *node) {\n-\tunsigned int counter = node->left_child_count;\n+\tunsigned int counter = node->right_child_count;\n \twhile(node) {\n-\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n+\t\tif(node->parent_node && node->parent_node->left_child_node == node) counter += 1 + node->parent_node->right_child_count;\n \t\tnode = node->parent_node;\n \t}\n \treturn counter;\n"
+  },
+  {
+   "id": "m85",
+   "function": "bostree_rank",
+   "reachable_via": "rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "Every time the rank walk comes up from a right child, it counts one extra node beyond the parent and its left subtree.",
+   "observable_effect": "Nodes with any right-side ancestors are ranked too high by exactly the number of such right turns.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -566,7 +566,7 @@\n unsigned int bostree_rank(BOSNode *node) {\n \tunsigned int counter = node->left_child_count;\n \twhile(node) {\n-\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 1 + node->parent_node->left_child_count;\n+\t\tif(node->parent_node && node->parent_node->right_child_node == node) counter += 2 + node->parent_node->left_child_count;\n \t\tnode = node->parent_node;\n \t}\n \treturn counter;\n"
+  },
+  {
+   "id": "m86",
+   "function": "bostree_node_count",
+   "reachable_via": "node_count",
+   "fault_class": "memory_bound",
+   "semantic_change": "The count query now counts only the root and its immediate children, not the full transitive tree.",
+   "observable_effect": "Any tree deeper than one level is underreported, and adding grandchildren does not change the reported size.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -171,7 +171,7 @@\n }\n \n unsigned int bostree_node_count(BOSTree *tree) {\n-\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 1 : 0;\n+\treturn tree->root_node ? (tree->root_node->left_child_node ? 1 : 0) + (tree->root_node->right_child_node ? 1 : 0) + 1 : 0;\n }\n \n BOSNode *bostree_insert(BOSTree *tree, void *key, void *data) {\n"
+  },
+  {
+   "id": "m87",
+   "function": "bostree_node_count",
+   "reachable_via": "node_count",
+   "fault_class": "memory_bound",
+   "semantic_change": "Every non-empty tree is reported as one element larger than it really is.",
+   "observable_effect": "Size-based callers believe one extra element remains after a deletion or that one more insertion fits than actually does.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -171,7 +171,7 @@\n }\n \n unsigned int bostree_node_count(BOSTree *tree) {\n-\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 1 : 0;\n+\treturn tree->root_node ? tree->root_node->left_child_count + tree->root_node->right_child_count + 2 : 0;\n }\n \n BOSNode *bostree_insert(BOSTree *tree, void *key, void *data) {\n"
+  },
+  {
+   "id": "m88",
+   "function": "bostree_node_weak_ref",
+   "reachable_via": "node_weak_ref",
+   "fault_class": "state_update",
+   "semantic_change": "Taking a weak reference no longer prolongs the node's lifetime.",
+   "observable_effect": "A caller can obtain a weak handle and then lose the node as soon as the original reference is dropped, even though the weak handle still exists.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -476,7 +476,6 @@\n BOSNode *bostree_node_weak_ref(BOSNode *node) {\n \tassert(node->weak_ref_count < 127);\n \tassert(node->weak_ref_count > 0);\n-\tnode->weak_ref_count++;\n \treturn node;\n }\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "bostree_node_weak_unref",
+   "reachable_via": "node_weak_unref",
+   "fault_class": "error_path",
+   "semantic_change": "The final release of a node no longer runs the user-supplied cleanup hook before freeing it.",
+   "observable_effect": "Any payload cleanup or external bookkeeping that lives in the free callback is skipped when the last weak reference disappears.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -483,9 +483,6 @@\n BOSNode *bostree_node_weak_unref(BOSTree *tree, BOSNode *node) {\n \tnode->weak_ref_count--;\n \tif(node->weak_ref_count == 0) {\n-\t\tif(tree->free_function) {\n-\t\t\ttree->free_function(node);\n-\t\t}\n \t\tfree(node);\n \t}\n \telse if(node->weak_ref_node_valid) {\n"
+  },
+  {
+   "id": "m90",
+   "function": "bostree_next_node",
+   "reachable_via": "next_node",
+   "fault_class": "control_flow",
+   "semantic_change": "When a node has a right subtree, the successor is taken to be the successor's parent rather than the successor itself.",
+   "observable_effect": "Nodes with a right child return an element that is too early in the ordering, often the right subtree root instead of its leftmost descendant.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -535,7 +535,7 @@\n \t\twhile(node->left_child_node) {\n \t\t\tnode = node->left_child_node;\n \t\t}\n-\t\treturn node;\n+\t\treturn node->parent_node;\n \t}\n \telse if(node->parent_node) {\n \t\twhile(node->parent_node && node->parent_node->right_child_node == node) {\n"
+  },
+  {
+   "id": "m91",
+   "function": "bostree_next_node",
+   "reachable_via": "next_node",
+   "fault_class": "control_flow",
+   "semantic_change": "After climbing out of a right spine, the successor skips the first ancestor that should have been returned.",
+   "observable_effect": "Nodes that need an ancestor successor jump one key too far forward or fall off the end of the tree.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -541,7 +541,7 @@\n \t\twhile(node->parent_node && node->parent_node->right_child_node == node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n-\t\treturn node->parent_node;\n+\t\treturn node->parent_node ? node->parent_node->parent_node : NULL;\n \t}\n \treturn NULL;\n }\n"
+  },
+  {
+   "id": "m92",
+   "function": "bostree_previous_node",
+   "reachable_via": "previous_node",
+   "fault_class": "control_flow",
+   "semantic_change": "When a node has a left subtree, the predecessor is taken one step above the true predecessor.",
+   "observable_effect": "Predecessor queries on nodes with a left child return a value that is too large.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -552,7 +552,7 @@\n \t\twhile(node->right_child_node) {\n \t\t\tnode = node->right_child_node;\n \t\t}\n-\t\treturn node;\n+\t\treturn node->parent_node;\n \t}\n \telse if(node->parent_node) {\n \t\twhile(node->parent_node && node->parent_node->left_child_node == node) {\n"
+  },
+  {
+   "id": "m93",
+   "function": "bostree_previous_node",
+   "reachable_via": "previous_node",
+   "fault_class": "control_flow",
+   "semantic_change": "The ancestor search for a predecessor skips the nearest ancestor that should terminate the climb.",
+   "observable_effect": "Predecessor queries on nodes without a left subtree jump too far left or return NULL too early.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -558,7 +558,7 @@\n \t\twhile(node->parent_node && node->parent_node->left_child_node == node) {\n \t\t\tnode = node->parent_node;\n \t\t}\n-\t\treturn node->parent_node;\n+\t\treturn node->parent_node ? node->parent_node->parent_node : NULL;\n \t}\n \treturn NULL;\n }\n"
+  },
+  {
+   "id": "m94",
+   "function": "bostree_print",
+   "reachable_via": "print",
+   "fault_class": "ordering",
+   "semantic_change": "The debug dump now visits the right subtree before the left subtree.",
+   "observable_effect": "The emitted graph is still the same shape, but the node listing order is mirrored, which is visible in the textual output.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -587,13 +587,13 @@\n \t\tprintf(\"  %s -> %s [color=green];\\n\", (char *)node->key, (char *)node->parent_node->key);\n \t}\n \n+\tif(node->right_child_node != NULL) {\n+\t\tprintf(\"  %s -> %s\\n\", (char *)node->key, (char *)node->right_child_node->key);\n+\t\t_bostree_print_helper(node->right_child_node);\n+\t}\n \tif(node->left_child_node != NULL) {\n \t\tprintf(\"  %s -> %s\\n\", (char *)node->key, (char *)node->left_child_node->key);\n \t\t_bostree_print_helper(node->left_child_node);\n-\t}\n-\tif(node->right_child_node != NULL) {\n-\t\tprintf(\"  %s -> %s\\n\", (char *)node->key, (char *)node->right_child_node->key);\n-\t\t_bostree_print_helper(node->right_child_node);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two-child deletion now chooses the replacement side by subtree population rather than subtree height.",
+   "observable_effect": "Removals can pick the wrong replacement on unevenly populated but shallow subtrees, leaving the tree less balanced.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -266,7 +266,7 @@\n \tif(node->left_child_node && node->right_child_node) {\n \t\tBOSNode *candidate = NULL;\n \t\tBOSNode *lost_child = NULL;\n-\t\tif(node->left_child_node->depth >= node->right_child_node->depth) {\n+\t\tif(node->left_child_count >= node->right_child_count) {\n \t\t\t// Left branch is deeper than right branch, might be a good idea to\n \t\t\t// bubble from this side to maintain the AVL property with increased\n \t\t\t// likelihood.\n"
+  },
+  {
+   "id": "m97",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "invariant",
+   "semantic_change": "After removing the root, the promoted child still thinks it has a parent, even though it is now the tree root.",
+   "observable_effect": "Upward traversals from the root see a phantom ancestor, which can corrupt successor/predecessor queries after a root deletion.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -379,7 +379,7 @@\n \t\t\tif(node->left_child_node) {\n \t\t\t\ttree->root_node = node->left_child_node;\n \t\t\t\tif(node->left_child_node) {\n-\t\t\t\t\tnode->left_child_node->parent_node = NULL;\n+\t\t\t\t\tnode->left_child_node->parent_node = node;\n \t\t\t\t}\n \t\t\t}\n \t\t\telse {\n"
+  },
+  {
+   "id": "m98",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a node with one child is spliced out, the promoted subtree is reported as one element larger than it really is on either side.",
+   "observable_effect": "Node counts, selection, and ranking drift by one after deleting a one-child node.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -402,11 +402,11 @@\n \n \t\t\tif(node->parent_node->left_child_node == node) {\n \t\t\t\tnode->parent_node->left_child_node = candidate;\n-\t\t\t\tnode->parent_node->left_child_count = candidate_count;\n+\t\t\t\tnode->parent_node->left_child_count = candidate_count + 1;\n \t\t\t}\n \t\t\telse {\n \t\t\t\tnode->parent_node->right_child_node = candidate;\n-\t\t\t\tnode->parent_node->right_child_count = candidate_count;\n+\t\t\t\tnode->parent_node->right_child_count = candidate_count + 1;\n \t\t\t}\n \n \t\t\tif(candidate) {\n"
+  },
+  {
+   "id": "m99",
+   "function": "bostree_remove",
+   "reachable_via": "remove",
+   "fault_class": "invariant",
+   "semantic_change": "The replacement node inherits the removed node's two subtrees on the wrong sides, mirroring the local in-order structure around the deletion point.",
+   "observable_effect": "Lookup and traversal around the deleted key will visit keys in the wrong order because the left and right subtrees have been swapped.",
+   "diff": "--- a/bostree.c\n+++ b/bostree.c\n@@ -315,9 +315,9 @@\n \t\t}\n \t\tcandidate->parent_node = node->parent_node;\n \n-\t\tcandidate->left_child_node = node->left_child_node;\n+\t\tcandidate->left_child_node = node->right_child_node;\n \t\tcandidate->left_child_count = node->left_child_count;\n-\t\tcandidate->right_child_node = node->right_child_node;\n+\t\tcandidate->right_child_node = node->left_child_node;\n \t\tcandidate->right_child_count = node->right_child_count;\n \n \t\tif(candidate->left_child_node) {\n"
+  }
+ ]
+}

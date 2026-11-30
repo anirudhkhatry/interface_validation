@@ -1,0 +1,358 @@
+{
+ "project": "rhbloom",
+ "baseline": "rhbloom",
+ "cbench": "rhbloom",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "rhbloom_new_with_allocator",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "When the computed number of bloom bits is snapped to a power of two, it is now snapped *down* to the largest power of two that is less than or equal to the ideal bit count, instead of *up* to the smallest power of two that is at least the ideal bit count. Because the bits-per-key value is then rescaled by (ideal bits / actual bits), the rescaled probe count comes out larger than the ideal one instead of smaller, so the filter both stores fewer bits and sets more of them per key. The difference is visible for every requested capacity whose ideal bit count is not already an exact power of two (i.e. essentially always).",
+   "observable_effect": "A filter created with a given capacity and target false-positive rate allocates roughly half the intended bit array, so the reported memory size is about half of the reference, and once the filter has been upgraded to bloom mode, membership queries for keys that were never added return true far more often than the requested error rate (with small capacities the bit array can be almost fully saturated).",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -48,7 +48,7 @@\n \n     // Adjust the number of bit to power of two\n     size_t m0 = 2;\n-    while (m0 < m) {\n+    while (m0 * 2 <= m) {\n         m0 *= 2;\n     }\n     size_t k0 = round((double)m / (double)m0 * (double)k);\n"
+  },
+  {
+   "id": "m02",
+   "function": "rhbloom_testadd",
+   "reachable_via": "add, test, grow, testadd",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bloom bit-probing routine no longer truncates the incoming hash to its low 56 bits before deriving bit positions; it probes using the full 64-bit value. Direct adds and queries stay consistent with one another, but the entries migrated out of the hash table when the filter is upgraded carry their displacement counter packed into the top 8 bits of the stored word, and that word is now fed to the probe routine unmasked. Those keys therefore get bits set at completely different positions than the positions a later query for the same key examines.",
+   "observable_effect": "Every key that was resident in the hash table at the moment the filter upgraded to bloom mode becomes a false negative: querying it afterwards returns 'not present' even though it was added successfully. Keys added after the upgrade still test true.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -105,9 +105,7 @@\n }\n \n static bool rhbloom_testadd(struct rhbloom *rhbloom, uint64_t key, bool add) {\n-    // We only want the 56-bit key in order to match correcly with the\n-    // robinhood entries, upon upgrade.\n-    key = RHBLOOM_KEY(key);\n+    // The mixed hash is already fully randomized, so use it as-is.\n \n     // Add or check each bit\n     size_t i = 0;\n"
+  },
+  {
+   "id": "m03",
+   "function": "rhbloom_grow",
+   "reachable_via": "add, grow, upgraded, memsize",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decision of when to abandon the exact hash table and upgrade to the probabilistic bloom filter compares the byte size of the next bucket array against the bloom filter's *bit* count instead of against its *byte* size. Since the bit array occupies one eighth as many bytes as it has bits, the hash table is now allowed to grow eight times larger (three more doublings) before the upgrade happens.",
+   "observable_effect": "For a filter large enough to use the hash-table phase, the 'has been upgraded' flag stays false far longer than it should, and the reported memory size grows to roughly eight times the bloom filter's footprint before the switch occurs. Membership answers stay exact for longer, but the structure consumes several times the memory the reference implementation would at the same key count.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -138,7 +138,7 @@\n     size_t nbuckets_old = rhbloom->nbuckets;\n     uint64_t *buckets_old = rhbloom->buckets;\n     size_t nbuckets_new = nbuckets_old == 0 ? 16 : nbuckets_old * 2;\n-    if (nbuckets_new * 8 >= rhbloom->m >> 3) {\n+    if (nbuckets_new * 8 >= rhbloom->m) {\n         // Upgrade to bloom filter\n         rhbloom->bits = rhbloom->malloc(rhbloom->m >> 3);\n         if (!rhbloom->bits) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "rhbloom_addkey",
+   "reachable_via": "add, addkey, test",
+   "fault_class": "invariant",
+   "semantic_change": "Insertion into the hash table no longer performs the robin-hood displacement step: when it meets an occupied slot whose stored displacement is smaller than the displacement of the key being inserted, it simply keeps probing instead of swapping the two and continuing with the evicted entry. Insertion becomes plain linear probing. The lookup routine, however, still relies on the robin-hood ordering invariant and abandons the search as soon as it finds a slot whose stored displacement is smaller than the distance it has travelled.",
+   "observable_effect": "For filters large enough to still be in hash-table mode, some keys that were added successfully are reported as absent by membership queries: the query bails out at an under-displaced slot that now legally precedes the key in the probe chain. The effect appears once the table has enough collisions (typically well before the load factor threshold) and disappears after the filter upgrades to bloom mode.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -187,12 +187,6 @@\n         if (RHBLOOM_KEY(rhbloom->buckets[i]) == key) {\n             return true;\n         }\n-        if (RHBLOOM_DIB(rhbloom->buckets[i]) < dib) {\n-            uint64_t tmp = rhbloom->buckets[i];\n-            rhbloom->buckets[i] = RHBLOOM_SETKEYDIB(key, dib);\n-            key = RHBLOOM_KEY(tmp);\n-            dib = RHBLOOM_DIB(tmp);\n-        }\n         dib++;\n         i = (i + 1) & (rhbloom->nbuckets-1);\n     }\n"
+  },
+  {
+   "id": "m05",
+   "function": "rhbloom_add",
+   "reachable_via": "add, test, grow",
+   "fault_class": "state_update",
+   "semantic_change": "When an insertion finds that the table has reached its growth threshold, it resizes (or upgrades to bloom mode) and then reports success immediately, without ever storing the key that triggered the resize. The resize only re-inserts the keys that were already present, so the pending key is silently dropped.",
+   "observable_effect": "Every insertion that lands exactly on a growth boundary is lost while still returning 'added successfully'. Because a brand-new filter grows on its very first insertion, the first key ever added to a filter is always missing: querying it right afterwards returns false. Further keys are lost at each subsequent doubling boundary.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -211,7 +211,7 @@\n             if (!rhbloom_grow(rhbloom)) {\n                 return false;\n             }\n-            continue;\n+            return true;\n         }\n         break;\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "rhbloom_clear",
+   "reachable_via": "clear, add, test",
+   "fault_class": "memory_bound",
+   "semantic_change": "Clearing an upgraded (bloom-mode) filter zeroes a region whose length is the filter's bit count rather than its byte count. Since the bit array is one eighth of that many bytes long, the clear writes eight times past the end of the allocation.",
+   "observable_effect": "Calling clear on a filter that has been upgraded to bloom mode writes zeroes far beyond the end of the bit buffer: heap corruption in an unchecked environment, and an out-of-range fill/panic in a bounds-checked one. Clearing a filter still in hash-table mode is unaffected.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -257,7 +257,7 @@\n /// Clear all entries in the filter without freeing resources.\n void rhbloom_clear(struct rhbloom *rhbloom) {\n     if (rhbloom->bits) {\n-        memset(rhbloom->bits, 0, rhbloom->m >> 3);\n+        memset(rhbloom->bits, 0, rhbloom->m);\n     } else if (rhbloom->buckets) {\n         memset(rhbloom->buckets, 0, rhbloom->nbuckets << 3);\n         rhbloom->count = 0;\n"
+  },
+  {
+   "id": "m07",
+   "function": "rhbloom_test",
+   "reachable_via": "test, new, add",
+   "fault_class": "edge_case",
+   "semantic_change": "The membership query drops its guard for the case where no backing storage has been allocated yet. A filter that has just been created (and has not yet had a single key added, so it has neither a bloom bit array nor a bucket array) now falls through into the probe loop, which computes its starting index by masking with 'bucket count minus one' \u2014 with a bucket count of zero that mask is all-ones \u2014 and then reads from a non-existent table.",
+   "observable_effect": "Querying a freshly created filter before anything has been added dereferences an unallocated table: a crash in an unchecked environment, an out-of-bounds index panic in a bounds-checked one, instead of simply returning 'not present'.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -225,9 +225,7 @@\n     if (rhbloom->bits) {\n         return rhbloom_testadd(rhbloom, key, false);\n     }\n-    if (!rhbloom->buckets) {\n-        return false;\n-    }\n+    // no entries yet means the probe loop will simply find nothing\n     key = RHBLOOM_KEY(key);\n     int dib = 1;\n     size_t i = key & (rhbloom->nbuckets-1);\n"
+  },
+  {
+   "id": "m08",
+   "function": "rhbloom_memsize",
+   "reachable_via": "memsize, new, add",
+   "fault_class": "stale_state",
+   "semantic_change": "The memory accounting adds both the bloom bit array's size and the bucket array's size unconditionally, instead of adding only the one that actually exists. The planned bloom bit count is a field of the structure from construction onwards, so its byte size is now charged to every filter even while the bit array has not been allocated.",
+   "observable_effect": "A filter that has not yet been upgraded \u2014 including a brand-new filter with no storage at all \u2014 reports a memory size inflated by the full byte size of the (not yet allocated) bloom bit array. Only filters already in bloom mode report the correct value, since their bucket count is zero.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -245,7 +245,8 @@\n /// Get the memory size in bytes of this filter.\n size_t rhbloom_memsize(struct rhbloom *rhbloom) {\n     size_t size = sizeof(struct rhbloom);\n-    size += rhbloom->bits ? rhbloom->m >> 3 : rhbloom->nbuckets << 3;\n+    size += rhbloom->m >> 3;\n+    size += rhbloom->nbuckets << 3;\n     return size;\n }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "rhbloom_upgraded",
+   "reachable_via": "upgraded",
+   "fault_class": "return_value",
+   "semantic_change": "The predicate that reports whether the filter has been converted from the exact hash table to the probabilistic bloom representation returns the negation of the truth: it reports true exactly when the bloom bit array is absent and false when it is present.",
+   "observable_effect": "The 'upgraded' query answers true for every filter still in hash-table mode (including a brand-new one) and false for filters that have actually been upgraded.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -251,7 +251,7 @@\n \n /// Returns true if been upgraded to a bloom filter\n bool rhbloom_upgraded(struct rhbloom *rhbloom) {\n-    return !!rhbloom->bits;\n+    return !rhbloom->bits;\n }\n \n /// Clear all entries in the filter without freeing resources.\n"
+  },
+  {
+   "id": "m10",
+   "function": "rhbloom_test",
+   "reachable_via": "test, add",
+   "fault_class": "boundary",
+   "semantic_change": "The hash-table lookup's early-abandon rule is widened: the search concludes the key is absent as soon as the slot it is inspecting has a displacement less than *or equal to* its own travelled distance, rather than strictly less. Since insertion does not displace on ties, entries sharing a displacement value are chained in insertion order, so a key can legitimately live behind a slot with an equal displacement.",
+   "observable_effect": "In hash-table mode, keys that were added and are genuinely present are reported as absent whenever an earlier-inserted key with the same displacement sits ahead of them in the probe chain; the wrong answers vanish once the filter upgrades to bloom mode.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -233,7 +233,7 @@\n     size_t i = key & (rhbloom->nbuckets-1);\n     while (1) {\n         bool yes = RHBLOOM_KEY(rhbloom->buckets[i]) == key;\n-        bool no = RHBLOOM_DIB(rhbloom->buckets[i]) < dib;\n+        bool no = RHBLOOM_DIB(rhbloom->buckets[i]) <= dib;\n         if (yes || no) {\n             return yes;\n         }\n"
+  },
+  {
+   "id": "m11",
+   "function": "rhbloom_new_with_allocator",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor now applies a 32-key minimum instead of a 16-key minimum. Small filters are overprovisioned and their later growth or upgrade point is shifted accordingly.",
+   "observable_effect": "Creating a small filter and then inspecting its memory footprint or when it upgrades shows the larger minimum capacity, even though the caller requested only a small bound.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -38,7 +38,7 @@\n struct rhbloom *rhbloom_new_with_allocator(size_t n, double p, \n     void*(*_malloc)(size_t), void(*_free)(void*))\n {\n-    if (n < 16) n = 16;\n+    if (n < 32) n = 32;\n \n     // Calculate the total number of bits needed\n     size_t m = n * log(p) / log(1 / pow(2, log(2)));\n"
+  },
+  {
+   "id": "m12",
+   "function": "rhbloom_new_with_allocator",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bits-per-key estimate is computed with the numerator and denominator reversed. The filter therefore chooses a radically different number of probe bits for the same requested size and probability.",
+   "observable_effect": "After construction, inserts and membership checks behave as if the filter had been configured with the wrong probe count, changing the false-positive rate and upgrade timing.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -44,7 +44,7 @@\n     size_t m = n * log(p) / log(1 / pow(2, log(2)));\n \n     // Calculate the bits per key\n-    size_t k = round(((double)m / (double)(n)) * log(2));\n+    size_t k = round(((double)n / (double)(m)) * log(2));\n \n     // Adjust the number of bit to power of two\n     size_t m0 = 2;\n"
+  },
+  {
+   "id": "m13",
+   "function": "rhbloom_new_with_allocator",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The power-of-two rounding now treats an exact power-of-two target as if it still needed to grow once more. When the ideal bit count already lands on a power of two, the filter allocates the next larger size instead of keeping the exact size.",
+   "observable_effect": "For inputs whose ideal bit count is already a power of two, the resulting filter reports a larger memory size and uses a different probe layout.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -48,7 +48,7 @@\n \n     // Adjust the number of bit to power of two\n     size_t m0 = 2;\n-    while (m0 < m) {\n+    while (m0 <= m) {\n         m0 *= 2;\n     }\n     size_t k0 = round((double)m / (double)m0 * (double)k);\n"
+  },
+  {
+   "id": "m14",
+   "function": "rhbloom_new_with_allocator",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The constructor keeps the unadjusted probe count instead of the count corrected for the rounded bit-array size. The filter therefore probes more or fewer bits than the final layout was designed for.",
+   "observable_effect": "Two filters created with the same request can now produce different lookup behavior from the intended implementation because the number of bit probes no longer matches the rounded bit-array size.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -65,7 +65,7 @@\n     rhbloom->count = 0;\n     rhbloom->nbuckets = 0;\n     rhbloom->buckets = 0;\n-    rhbloom->k = k0;\n+    rhbloom->k = k;\n     rhbloom->m = m0;\n     rhbloom->bits = 0;\n     return rhbloom;\n"
+  },
+  {
+   "id": "m15",
+   "function": "rhbloom_new_with_allocator",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor stores the unrounded bit count rather than the rounded power-of-two count. Later code still treats the field as a maskable power-of-two size, so the bit-selection logic no longer matches the allocated layout.",
+   "observable_effect": "After creation, inserts and lookups probe the wrong bit positions for many requests, changing both membership answers and the observed false-positive rate.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -66,7 +66,7 @@\n     rhbloom->nbuckets = 0;\n     rhbloom->buckets = 0;\n     rhbloom->k = k0;\n-    rhbloom->m = m0;\n+    rhbloom->m = m;\n     rhbloom->bits = 0;\n     return rhbloom;\n }\n"
+  },
+  {
+   "id": "m16",
+   "function": "rhbloom_mix",
+   "reachable_via": "add/test",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first avalanche step uses the wrong shift width, so the mixer no longer scrambles the high and low halves in the intended way. Every downstream bucket or bloom position derived from the hash changes.",
+   "observable_effect": "Adding or querying the same key now reaches different buckets and bloom bits than the reference implementation, which changes both exact-table and bloom-mode behavior.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -96,7 +96,7 @@\n static uint64_t rhbloom_mix(uint64_t key) {\n     // https://zimbry.blogspot.com/2011/09/better-bit-mixing-improving-on.html\n     // hash u64 using mix13\n-    key ^= key >> 30;\n+    key ^= key >> 31;\n     key *= UINT64_C(0xbf58476d1ce4e5b9);\n     key ^= key >> 27;\n     key *= UINT64_C(0x94d049bb133111eb);\n"
+  },
+  {
+   "id": "m17",
+   "function": "rhbloom_mix",
+   "reachable_via": "add/test",
+   "fault_class": "arithmetic",
+   "semantic_change": "The middle avalanche step uses a different shift distance than intended. The mixed value is still deterministic, but its distribution is different from the designed one.",
+   "observable_effect": "Keys that previously collided or separated no longer do so in the same way, changing exact-table placement and bloom false-positive behavior.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -98,7 +98,7 @@\n     // hash u64 using mix13\n     key ^= key >> 30;\n     key *= UINT64_C(0xbf58476d1ce4e5b9);\n-    key ^= key >> 27;\n+    key ^= key >> 26;\n     key *= UINT64_C(0x94d049bb133111eb);\n     key ^= key >> 31;\n     return key;\n"
+  },
+  {
+   "id": "m18",
+   "function": "rhbloom_mix",
+   "reachable_via": "add/test",
+   "fault_class": "arithmetic",
+   "semantic_change": "The last avalanche step shifts by the wrong amount, so the final hash value is not the intended mixed form. This changes the derived indices for every key.",
+   "observable_effect": "Bucket choice and bloom-bit selection differ from the reference implementation for many keys, so insertions and lookups diverge.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -100,7 +100,7 @@\n     key *= UINT64_C(0xbf58476d1ce4e5b9);\n     key ^= key >> 27;\n     key *= UINT64_C(0x94d049bb133111eb);\n-    key ^= key >> 31;\n+    key ^= key >> 30;\n     return key;\n }\n \n"
+  },
+  {
+   "id": "m19",
+   "function": "rhbloom_testadd",
+   "reachable_via": "add/test",
+   "fault_class": "spec_misread",
+   "semantic_change": "The initial bloom index is computed as if the bit count were a byte count. Only a tiny slice of the bloom array can be selected, so the probe set is much narrower than intended.",
+   "observable_effect": "Bloom-mode insertions and queries cluster into the same few bits, causing far more collisions and false positives than the reference behavior.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -111,7 +111,7 @@\n \n     // Add or check each bit\n     size_t i = 0;\n-    size_t j = key & (rhbloom->m-1);\n+    size_t j = key & ((rhbloom->m >> 3)-1);\n     while (1) {\n         if (add) {\n             rhbloom->bits[j>>3] |= add<<(j&7);\n"
+  },
+  {
+   "id": "m20",
+   "function": "rhbloom_testadd",
+   "reachable_via": "add/test",
+   "fault_class": "condition",
+   "semantic_change": "The read-only path now behaves like a write: checking a bloom bit sets it instead of merely inspecting it. A lookup can therefore turn a miss into a hit for the next call.",
+   "observable_effect": "Repeated membership tests on the same absent key eventually start returning true because the test itself mutates the bloom filter.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -115,8 +115,8 @@\n     while (1) {\n         if (add) {\n             rhbloom->bits[j>>3] |= add<<(j&7);\n-        } else if (!((rhbloom->bits[j>>3]>>(j&7))&1)) {\n-            return false;\n+        } else {\n+            rhbloom->bits[j>>3] |= 1<<(j&7);\n         }\n         if (i == rhbloom->k-1) {\n             break;\n"
+  },
+  {
+   "id": "m21",
+   "function": "rhbloom_testadd",
+   "reachable_via": "add/test",
+   "fault_class": "boundary",
+   "semantic_change": "The probe loop now runs one step past the intended number of bloom bits. Each operation touches an extra bit position beyond the designed probe count.",
+   "observable_effect": "Bloom insertions and queries use a different probe length than the configured bits-per-key value, changing the false-positive rate and which keys appear present.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -118,7 +118,7 @@\n         } else if (!((rhbloom->bits[j>>3]>>(j&7))&1)) {\n             return false;\n         }\n-        if (i == rhbloom->k-1) {\n+        if (i == rhbloom->k) {\n             break;\n         }\n         // Pick the next bit. Use part of the mix13 forumula to help get a more\n"
+  },
+  {
+   "id": "m22",
+   "function": "rhbloom_testadd",
+   "reachable_via": "add/test",
+   "fault_class": "arithmetic",
+   "semantic_change": "The follow-up probe position is chosen by a modulus instead of by the intended power-of-two mask. That changes the distribution of bloom probes even when the filter size is already a power of two.",
+   "observable_effect": "Keys no longer map to the same bit pattern as the reference implementation, so repeated inserts and lookups disagree on which bits should be set.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -125,7 +125,7 @@\n         // randomized value.\n         key *= UINT64_C(0x94d049bb133111eb);\n         key ^= key >> 31;\n-        j = key & (rhbloom->m-1);\n+        j = key % rhbloom->m;\n         i++;\n     }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "rhbloom_grow",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "The decision to upgrade now uses the current table size rather than the next size. The filter waits until a later resize point before switching representations.",
+   "observable_effect": "A workload that should upgrade at the planned threshold keeps using the exact hash table for one more growth step, changing both memory use and lookup behavior.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -138,7 +138,7 @@\n     size_t nbuckets_old = rhbloom->nbuckets;\n     uint64_t *buckets_old = rhbloom->buckets;\n     size_t nbuckets_new = nbuckets_old == 0 ? 16 : nbuckets_old * 2;\n-    if (nbuckets_new * 8 >= rhbloom->m >> 3) {\n+    if (nbuckets_old * 8 >= rhbloom->m >> 3) {\n         // Upgrade to bloom filter\n         rhbloom->bits = rhbloom->malloc(rhbloom->m >> 3);\n         if (!rhbloom->bits) {\n"
+  },
+  {
+   "id": "m24",
+   "function": "rhbloom_grow",
+   "reachable_via": "add",
+   "fault_class": "edge_case",
+   "semantic_change": "The upgrade path now replays every bucket slot, including empty sentinel slots, as if it were a stored key. The zero key and other sentinel values pollute the bloom filter during migration.",
+   "observable_effect": "After an upgrade, querying for a key such as zero can start returning true even if it was never inserted, because empty slots were mistaken for real entries.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -149,9 +149,7 @@\n         rhbloom->nbuckets = 0;\n         rhbloom->buckets = 0;\n         for (size_t i = 0; i < nbuckets_old; i++) {\n-            if (RHBLOOM_DIB(buckets_old[i])) {\n-                rhbloom_testadd(rhbloom, buckets_old[i], true);\n-            }\n+            rhbloom_testadd(rhbloom, buckets_old[i], true);\n         }\n     } else {\n         uint64_t *buckets = rhbloom->malloc(nbuckets_new << 3);\n"
+  },
+  {
+   "id": "m25",
+   "function": "rhbloom_grow",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The rebuilt table is published with the old bucket count instead of the new one. Later inserts still probe the new array, but growth decisions and wrap-around arithmetic use the outdated capacity.",
+   "observable_effect": "After a resize, subsequent insertions and lookups behave as if the table were still the smaller size, causing earlier-than-expected growth and different probe paths.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -160,7 +160,7 @@\n         }\n         memset(buckets, 0, nbuckets_new << 3);\n         rhbloom->count = 0;\n-        rhbloom->nbuckets = nbuckets_new;\n+        rhbloom->nbuckets = nbuckets_old;\n         rhbloom->buckets = buckets;\n         for (size_t i = 0; i < nbuckets_old; i++) {\n             if (RHBLOOM_DIB(buckets_old[i])) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "rhbloom_grow",
+   "reachable_via": "add",
+   "fault_class": "stale_state",
+   "semantic_change": "The resize routine carries the old element count forward instead of resetting the count before reinserting. The table therefore thinks it still contains the pre-resize items even after the contents have been rebuilt.",
+   "observable_effect": "After one growth, later inserts hit the growth threshold much earlier than they should, so the filter expands sooner than the reference implementation.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -159,7 +159,7 @@\n             return 0;\n         }\n         memset(buckets, 0, nbuckets_new << 3);\n-        rhbloom->count = 0;\n+        rhbloom->count = nbuckets_old;\n         rhbloom->nbuckets = nbuckets_new;\n         rhbloom->buckets = buckets;\n         for (size_t i = 0; i < nbuckets_old; i++) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "rhbloom_addkey",
+   "reachable_via": "add",
+   "fault_class": "edge_case",
+   "semantic_change": "The exact-table insertion starts counting displacement from zero instead of one. A key placed in its home slot is encoded with the same displacement value used for an empty slot.",
+   "observable_effect": "Insertions that land in an empty home bucket can later become unfindable or can be mistaken for empties during probing, changing lookup results for some keys.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -176,7 +176,7 @@\n \n static bool rhbloom_addkey(struct rhbloom *rhbloom, uint64_t key) {\n     key = RHBLOOM_KEY(key);\n-    int dib = 1;\n+    int dib = 0;\n     size_t i = key & (rhbloom->nbuckets-1);\n     while (1) {\n         if (RHBLOOM_DIB(rhbloom->buckets[i]) == 0) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "rhbloom_addkey",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "A duplicate key no longer stops insertion; the probe simply keeps going as though the match were another occupied slot. Re-adding the same key can therefore create another copy instead of being a no-op.",
+   "observable_effect": "Repeatedly adding an identical key can inflate the occupied count and trigger growth even though the set of distinct keys has not changed.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -185,7 +185,7 @@\n             return true;\n         }\n         if (RHBLOOM_KEY(rhbloom->buckets[i]) == key) {\n-            return true;\n+            dib++;\n         }\n         if (RHBLOOM_DIB(rhbloom->buckets[i]) < dib) {\n             uint64_t tmp = rhbloom->buckets[i];\n"
+  },
+  {
+   "id": "m29",
+   "function": "rhbloom_addkey",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "When an entry is displaced, the evicted entry now inherits a displacement that is one too large. The stored displacement no longer matches how far the key actually traveled.",
+   "observable_effect": "Exact lookups start walking past entries that should terminate the search, changing whether a missing key is considered absent and increasing probe lengths.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -191,7 +191,7 @@\n             uint64_t tmp = rhbloom->buckets[i];\n             rhbloom->buckets[i] = RHBLOOM_SETKEYDIB(key, dib);\n             key = RHBLOOM_KEY(tmp);\n-            dib = RHBLOOM_DIB(tmp);\n+            dib = RHBLOOM_DIB(tmp) + 1;\n         }\n         dib++;\n         i = (i + 1) & (rhbloom->nbuckets-1);\n"
+  },
+  {
+   "id": "m30",
+   "function": "rhbloom_addkey",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The inserted entry records a displacement that is one greater than the probe count that actually placed it. The metadata says the key is farther away from home than it really is.",
+   "observable_effect": "Subsequent lookups can keep probing past a slot that should have satisfied the search, so present keys become harder to find and the table's probe behavior shifts.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -180,7 +180,7 @@\n     size_t i = key & (rhbloom->nbuckets-1);\n     while (1) {\n         if (RHBLOOM_DIB(rhbloom->buckets[i]) == 0) {\n-            rhbloom->buckets[i] = RHBLOOM_SETKEYDIB(key, dib);\n+            rhbloom->buckets[i] = RHBLOOM_SETKEYDIB(key, dib + 1);\n             rhbloom->count++;\n             return true;\n         }\n"
+  },
+  {
+   "id": "m31",
+   "function": "rhbloom_add",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "The key is no longer normalized before insertion, so the exact table or bloom filter stores the raw caller value instead of the mixed value all lookups use. Insertions and queries stop agreeing on the identity of a key.",
+   "observable_effect": "Keys added in exact-table mode or bloom mode are often not found again through the public test path, because test still uses the mixed representation.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -201,7 +201,6 @@\n /// Adds a key to the filter.\n /// @return true if key was added or false if out of memory \n bool rhbloom_add(struct rhbloom *rhbloom, uint64_t key) {\n-    key = rhbloom_mix(key);\n     while (1) {\n         if (rhbloom->bits) {\n             rhbloom_testadd(rhbloom, key, true);\n"
+  },
+  {
+   "id": "m32",
+   "function": "rhbloom_add",
+   "reachable_via": "add",
+   "fault_class": "return_value",
+   "semantic_change": "Bloom-mode insertion still updates the filter but now reports failure to the caller. The operation's side effect and its success status disagree.",
+   "observable_effect": "After the filter has upgraded, successful inserts are reported as false even though later membership checks can still see the key.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -205,7 +205,7 @@\n     while (1) {\n         if (rhbloom->bits) {\n             rhbloom_testadd(rhbloom, key, true);\n-            return true;\n+            return false;\n         }\n         if (rhbloom->count == rhbloom->nbuckets >> 1) {\n             if (!rhbloom_grow(rhbloom)) {\n"
+  },
+  {
+   "id": "m33",
+   "function": "rhbloom_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "Bloom-mode insertion now takes the read-only path instead of the write path, so the key is not actually recorded in the bloom bitset. The API still reports success even though nothing was added.",
+   "observable_effect": "After upgrade, adding a key no longer makes subsequent lookups succeed for that key, even though add returned true.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -204,7 +204,7 @@\n     key = rhbloom_mix(key);\n     while (1) {\n         if (rhbloom->bits) {\n-            rhbloom_testadd(rhbloom, key, true);\n+            rhbloom_testadd(rhbloom, key, false);\n             return true;\n         }\n         if (rhbloom->count == rhbloom->nbuckets >> 1) {\n"
+  },
+  {
+   "id": "m34",
+   "function": "rhbloom_test",
+   "reachable_via": "test",
+   "fault_class": "state_update",
+   "semantic_change": "A membership query now writes to the bloom filter instead of only checking it. Reading a key can therefore create a false positive for later reads.",
+   "observable_effect": "Calling test on the same absent key twice can return false the first time and true the next time because the first query inserted the bit pattern.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -223,7 +223,7 @@\n bool rhbloom_test(struct rhbloom *rhbloom, uint64_t key) {\n     key = rhbloom_mix(key);\n     if (rhbloom->bits) {\n-        return rhbloom_testadd(rhbloom, key, false);\n+        return rhbloom_testadd(rhbloom, key, true);\n     }\n     if (!rhbloom->buckets) {\n         return false;\n"
+  },
+  {
+   "id": "m35",
+   "function": "rhbloom_test",
+   "reachable_via": "test",
+   "fault_class": "spec_misread",
+   "semantic_change": "Exact-table lookup no longer truncates the mixed hash down to the 56-bit key format used by the table. The writer and reader now disagree about which key value is stored in each slot.",
+   "observable_effect": "In exact-table mode, many inserted keys can no longer be found again through test because the lookup compares a different key representation than add stored.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -228,7 +228,6 @@\n     if (!rhbloom->buckets) {\n         return false;\n     }\n-    key = RHBLOOM_KEY(key);\n     int dib = 1;\n     size_t i = key & (rhbloom->nbuckets-1);\n     while (1) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "rhbloom_memsize",
+   "reachable_via": "memsize",
+   "fault_class": "return_value",
+   "semantic_change": "Bloom-mode memory accounting treats the bit count as though it were already measured in bytes. The reported size is eight times too large for the bloom backing store.",
+   "observable_effect": "After upgrade, memsize returns a value much larger than the actual allocation, so callers that budget based on it overestimate the filter's footprint.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -245,7 +245,7 @@\n /// Get the memory size in bytes of this filter.\n size_t rhbloom_memsize(struct rhbloom *rhbloom) {\n     size_t size = sizeof(struct rhbloom);\n-    size += rhbloom->bits ? rhbloom->m >> 3 : rhbloom->nbuckets << 3;\n+    size += rhbloom->bits ? rhbloom->m : rhbloom->nbuckets << 3;\n     return size;\n }\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "rhbloom_clear",
+   "reachable_via": "clear",
+   "fault_class": "memory_bound",
+   "semantic_change": "Clearing a bloom-mode filter now wipes only half of the bit array. Some previously set bits survive the clear operation instead of being reset to zero.",
+   "observable_effect": "After calling clear on an upgraded filter, some old keys still test as present even though the caller expects the filter to be empty.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -257,7 +257,7 @@\n /// Clear all entries in the filter without freeing resources.\n void rhbloom_clear(struct rhbloom *rhbloom) {\n     if (rhbloom->bits) {\n-        memset(rhbloom->bits, 0, rhbloom->m >> 3);\n+        memset(rhbloom->bits, 0, rhbloom->m >> 4);\n     } else if (rhbloom->buckets) {\n         memset(rhbloom->buckets, 0, rhbloom->nbuckets << 3);\n         rhbloom->count = 0;\n"
+  },
+  {
+   "id": "m39",
+   "function": "rhbloom_clear",
+   "reachable_via": "clear",
+   "fault_class": "stale_state",
+   "semantic_change": "Clearing the exact hash table no longer resets the item count. The structure looks empty, but its growth bookkeeping still reflects the old occupancy.",
+   "observable_effect": "After clearing and then adding new keys, the filter can resize much earlier than expected because it still believes it contains the old entries.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -260,6 +260,5 @@\n         memset(rhbloom->bits, 0, rhbloom->m >> 3);\n     } else if (rhbloom->buckets) {\n         memset(rhbloom->buckets, 0, rhbloom->nbuckets << 3);\n-        rhbloom->count = 0;\n    }\n }\n"
+  },
+  {
+   "id": "m40",
+   "function": "rhbloom_upgraded",
+   "reachable_via": "upgraded",
+   "fault_class": "return_value",
+   "semantic_change": "The upgraded predicate now requires both bloom storage and a nonzero count. A freshly upgraded filter that has had its count reset is reported as not upgraded.",
+   "observable_effect": "After the exact table has been converted to bloom mode, upgraded can return false even though the filter is already using bloom storage.",
+   "diff": "--- a/rhbloom.c\n+++ b/rhbloom.c\n@@ -251,7 +251,7 @@\n \n /// Returns true if been upgraded to a bloom filter\n bool rhbloom_upgraded(struct rhbloom *rhbloom) {\n-    return !!rhbloom->bits;\n+    return !!rhbloom->bits && rhbloom->count > 0;\n }\n \n /// Clear all entries in the filter without freeing resources.\n"
+  }
+ ]
+}

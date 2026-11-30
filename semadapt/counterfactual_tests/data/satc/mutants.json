@@ -1,0 +1,1132 @@
+{
+ "project": "satc",
+ "baseline": "satc",
+ "cbench": "satc",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "_satc_polygon_recalc",
+   "reachable_via": "satc_polygon_create",
+   "fault_class": "edge_case",
+   "semantic_change": "When a polygon's derived edges and normals are recomputed, each edge is the vector from vertex i to vertex i+1, and the final edge must wrap around from the last vertex back to the first one to close the polygon. The mutant treats the vertex list as an open polyline: for the last index it uses the last vertex as both endpoints, so the closing edge becomes the zero vector and its normal, after normalisation, stays (0,0) instead of the outward unit normal of the closing side.",
+   "observable_effect": "For any polygon (including every box-derived polygon), the last entry of the computed edge list is (0,0) and the last normal is (0,0) instead of a unit vector. Separating-axis tests that iterate the polygon's normals then evaluate a degenerate axis, which can never separate: two clearly disjoint shapes can still be reported as colliding along the missing axis, and when a collision is reported the recorded overlap length collapses to 0 with a (0,0) overlap direction.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -913,7 +913,7 @@\n   i = 0;\n   for (; i < num_points; i++) {\n     double *p1 = calc_points[i];\n-    double *p2 = (i < num_points - 1) ? calc_points[i + 1] : calc_points[0];\n+    double *p2 = (i < num_points - 1) ? calc_points[i + 1] : calc_points[i];\n     double *edge = edges[i];\n     satc_point_copy(edge, p2);\n     satc_point_sub(edge, p1);\n"
+  },
+  {
+   "id": "m02",
+   "function": "satc_flatten_points_on",
+   "reachable_via": "satc_flatten_points_on",
+   "fault_class": "edge_case",
+   "semantic_change": "Projecting a set of points onto an axis should return the true minimum and maximum of the dot products, so the running extremes must start at values that any real projection beats (positive and negative infinity respectively). The mutant seeds both extremes with zero, i.e. it assumes the projected interval always straddles the origin. Whenever every projected point is strictly positive the reported minimum is 0 instead of the smallest projection, and whenever every projected point is strictly negative the reported maximum is 0 instead of the largest.",
+   "observable_effect": "The projected interval of a point set that lies entirely on one side of the origin along the axis is inflated to include 0, so the reported range is wider than the shape. Downstream separating-axis checks then see overlaps where there is a real gap, and computed overlap depths are too large. For an empty point set the result is (0,0) rather than the empty/inverted sentinel range.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1101,8 +1101,8 @@\n  * @param result the arary of doubles (a point) representing the result.\n  */\n void satc_flatten_points_on (size_t len, double **points, double *normal, double *result) {\n-  double min = DBL_MAX;\n-  double max = -DBL_MAX;\n+  double min = 0.0;\n+  double max = 0.0;\n \n   size_t i = 0;\n   for (; i < len; i++) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "satc_is_separating_axis",
+   "reachable_via": "satc_is_separating_axis",
+   "fault_class": "spec_misread",
+   "semantic_change": "The response carries two containment flags: one meaning 'the first shape is entirely inside the second' and one meaning 'the second shape is entirely inside the first'. Each axis test clears the appropriate flag when the projected interval of one shape sticks out beyond the other. The mutant has the two flags' meanings exchanged, so every clear is applied to the opposite flag: when A's projection extends past B's the flag for 'B inside A' is cleared instead of 'A inside B', and vice versa, at all four places where containment is refuted.",
+   "observable_effect": "After a collision test the two containment booleans are reported swapped: a small shape fully contained in a large one reports 'the big one is inside the small one' and denies the true containment. Point-in-polygon queries, which decide membership from the 'first shape inside second' flag, invert: interior points are reported outside and points that merely touch/overlap the boundary can be reported inside.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1157,11 +1157,11 @@\n     double overlap = 0;\n     // A starts further left than B.\n     if (range_a[0] < range_b[0]) {\n-      response->a_in_b = false;\n+      response->b_in_a = false;\n       // A ends before B does. We have to pull A out of B.\n       if (range_a[1] < range_b[1]) {\n         overlap = range_a[1] - range_b[1];\n-        response->b_in_a = false;\n+        response->a_in_b = false;\n       // B is fully inside A. Pick the shortest way out.\n       } else {\n         double option_1 = range_a[1] - range_b[0];\n@@ -1170,11 +1170,11 @@\n       }\n     // B starts further left than A.\n     } else {\n-      response->b_in_a = false;\n+      response->a_in_b = false;\n       // B ends before A ends. We have to push A out of B.\n       if (range_a[1] > range_b[1]) {\n         overlap = range_a[0] - range_b[1];\n-        response->a_in_b = false;\n+        response->b_in_a = false;\n       // A is fully inside B.  Pick the shortest way out.\n       } else {\n         double option_1 = range_a[1] - range_b[0];\n"
+  },
+  {
+   "id": "m04",
+   "function": "satc_voronoi_region",
+   "reachable_via": "satc_voronoi_region",
+   "fault_class": "boundary",
+   "semantic_change": "Classifying a point against a line segment splits the plane into three regions using the projection parameter: strictly before the start is 'left', strictly past the end is 'right', and the closed span in between (including both endpoints) is 'middle'. The mutant treats the middle span as an open interval, so a point whose projection falls exactly on the segment's start is classified 'left' and one falling exactly on the segment's end is classified 'right'.",
+   "observable_effect": "Points that project exactly onto either endpoint of the edge \u2014 including the common case of a point lying perpendicular to the edge start, where the projection is exactly zero \u2014 return the left or right region code instead of the middle code. In polygon-versus-circle tests this routes the vertex-touching cases through the corner branch instead of the edge branch, changing the reported overlap direction and depth for shapes that touch exactly at a vertex.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1209,9 +1209,9 @@\n   double len_2 = satc_point_len2(line);\n   double dp = satc_point_dot(point, line);\n   // If the point is beyond the start of the line, it is in the left voronoi region.\n-  if (dp < 0) return SATC_LEFT_VORONOI_REGION;\n+  if (dp <= 0) return SATC_LEFT_VORONOI_REGION;\n   // If the point is beyond the end of the line, it is in the right voronoi region.\n-  if (dp > len_2) return SATC_RIGHT_VORONOI_REGION;\n+  if (dp >= len_2) return SATC_RIGHT_VORONOI_REGION;\n   return SATC_MIDDLE_VORONOI_REGION;\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "satc_test_circle_circle",
+   "reachable_via": "satc_test_circle_circle",
+   "fault_class": "spec_misread",
+   "semantic_change": "Containment of one circle inside another requires the whole disc to fit: the centre distance must not exceed the difference of the radii. The mutant tests only that one circle's centre lies inside the other circle (distance no greater than the containing radius), ignoring the contained circle's own radius.",
+   "observable_effect": "For two overlapping circles where the smaller circle's centre is inside the larger one but part of the smaller circle pokes outside \u2014 for example radii 10 and 5 with centres 7 apart \u2014 the response now claims the smaller circle is entirely contained in the larger one, when in truth neither containment flag should be set. Full containment and complete separation are still reported correctly, so only the partially-overlapping middle range differs.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1295,8 +1295,8 @@\n     satc_point_copy(response->overlap_n, difference_v);\n     satc_point_scale_x(difference_v, response->overlap);\n     satc_point_copy(response->overlap_v, difference_v);\n-    response->a_in_b = (a->r <= b->r) && (distance <= b->r - a->r);\n-    response->b_in_a = (b->r <= a->r) && (distance <= a->r - b->r);\n+    response->a_in_b = (a->r <= b->r) && (distance <= b->r);\n+    response->b_in_a = (b->r <= a->r) && (distance <= a->r);\n   }\n \n   return true;\n"
+  },
+  {
+   "id": "m06",
+   "function": "satc_polygon_get_centroid",
+   "reachable_via": "satc_polygon_get_centroid",
+   "fault_class": "ordering",
+   "semantic_change": "The centroid is obtained by accumulating the shoelace cross terms and then dividing the weighted coordinate sums by three times the accumulated signed area. The mutant performs the final scaling of the area accumulator after the division instead of before, so the coordinate sums are divided by the unscaled accumulator and the scaling is applied to a value nobody reads afterwards.",
+   "observable_effect": "Every centroid returned is three times further from the origin than the true centroid along both axes; for example a unit square with corners (0,0),(1,0),(1,1),(0,1) reports (1.5,1.5) instead of (0.5,0.5). Only a polygon whose true centroid is the origin is unaffected.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -982,9 +982,9 @@\n     ar += a;\n   }\n \n-  ar = ar * 3.0;\n   cx = cx / ar;\n   cy = cy / ar;\n+  ar = ar * 3.0;\n \n   return satc_point_create(cx, cy);\n }\n"
+  },
+  {
+   "id": "m07",
+   "function": "satc_box_to_polygon",
+   "reachable_via": "satc_box_to_polygon",
+   "fault_class": "invariant",
+   "semantic_change": "Converting a box to a polygon must emit its four corners in the winding order the rest of the library assumes when it derives edge normals (top-left, top-right, bottom-right, bottom-left). The mutant emits the same four corners in the opposite winding (top-left, bottom-left, bottom-right, top-right), so every derived edge runs backwards and every derived normal points into the box instead of out of it.",
+   "observable_effect": "The polygon returned for a box lists its vertices in reversed order, and its computed normals are negated relative to the correct outward normals. Collision responses involving box-derived polygons \u2014 including bounding boxes produced for circles and polygons, and the tiny probe polygon used for point-in-polygon queries \u2014 come back with the overlap direction pointing the wrong way and with the two containment flags decided from inward-facing axes, so point-in-polygon answers and push-out vectors are wrong.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1044,9 +1044,9 @@\n   satc_point_set_xy(se, w, h);\n   satc_point_set_xy(sw, 0.0, h);\n   points[0] = nw;\n-  points[1] = ne;\n+  points[1] = sw;\n   points[2] = se;\n-  points[3] = sw;\n+  points[3] = ne;\n   return satc_polygon_create(pos, 4, points);\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "satc_polygon_set_points",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "memory_bound",
+   "semantic_change": "Replacing a polygon's vertex list must resize the three parallel derived buffers (transformed points, edges, normals) whenever the vertex count differs from the previous one. The mutant only resizes when the new count is larger, treating the buffers as capacity that merely needs to be big enough. When the vertex count shrinks, the derived buffers keep their old, longer length and their old recorded counts, while only the first N entries are recomputed from the new vertices.",
+   "observable_effect": "After replacing a polygon's points with a shorter list, the polygon reports more transformed points / edges / normals than it has vertices, and the trailing entries still hold values derived from the discarded vertices. Anything that iterates the derived arrays by their own recorded count \u2014 the centroid computation and polygon-versus-circle tests \u2014 includes those stale entries, so a polygon shrunk from four vertices to three yields a centroid and collision results computed as if a fourth, deleted vertex were still present.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -816,7 +816,7 @@\n  * @return the polygon passed in.\n  */\n satc_polygon_t *satc_polygon_set_points (satc_polygon_t *polygon, size_t num_points, double **points) {\n-  bool length_changed = num_points != polygon->num_points;\n+  bool length_changed = num_points > polygon->num_points;\n   if (length_changed) {\n     _satc_polygon_reset_calc_points(polygon, num_points);\n     _satc_polygon_reset_edges(polygon, num_points);\n"
+  },
+  {
+   "id": "m09",
+   "function": "satc_point_in_circle",
+   "reachable_via": "satc_point_in_circle",
+   "fault_class": "boundary",
+   "semantic_change": "The point-in-circle test treats the circle as a closed disc, so a point exactly on the circumference counts as inside. The mutant makes the disc open: a point whose distance from the centre equals the radius exactly is now reported as outside.",
+   "observable_effect": "Only points exactly on the boundary change answer \u2014 e.g. the point (3,0) against a circle of radius 3 centred at the origin now reports false instead of true.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1228,7 +1228,7 @@\n   satc_point_sub(difference_v, circle->pos);\n   double radius_sq = circle->r * circle->r;\n   double distance_sq = satc_point_len2(difference_v);\n-  return distance_sq <= radius_sq;\n+  return distance_sq < radius_sq;\n }\n \n /**\n"
+  },
+  {
+   "id": "m10",
+   "function": "satc_point_normalize",
+   "reachable_via": "satc_point_normalize",
+   "fault_class": "condition",
+   "semantic_change": "Normalising a vector divides its components by its length, guarded so that a zero-length vector is left untouched. The mutant admits length zero into the division path, so the zero vector is divided by zero instead of being returned unchanged.",
+   "observable_effect": "Normalising the zero vector produces not-a-number components instead of leaving it as (0,0); any downstream use of that normal (degenerate edges of collapsed polygons) then propagates not-a-number values through overlap computations.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -484,7 +484,7 @@\n  */\n double *satc_point_normalize (double *p) {\n   double d = satc_point_len(p);\n-  if (d > 0) satc_point_set_xy(p, satc_point_get_x(p) / d, satc_point_get_y(p) / d);\n+  if (d >= 0) satc_point_set_xy(p, satc_point_get_x(p) / d, satc_point_get_y(p) / d);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m100",
+   "function": "satc_test_polygon_polygon",
+   "reachable_via": "satc_test_polygon_polygon",
+   "fault_class": "return_value",
+   "semantic_change": "The collision response keeps the overlap direction normalized instead of scaling it by the overlap distance.",
+   "observable_effect": "Polygon-polygon collisions still report as overlaps, but the returned overlap vector has the wrong magnitude.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1460,7 +1460,6 @@\n     response->a = a;\n     response->b = b;\n     satc_point_copy(response->overlap_v, response->overlap_n);\n-    satc_point_scale_x(response->overlap_v, response->overlap);\n   }\n \n   return true;\n"
+  },
+  {
+   "id": "m101",
+   "function": "satc_response_create",
+   "reachable_via": "satc_response_create",
+   "fault_class": "state_update",
+   "semantic_change": "Fresh collision responses start with a non-neutral overlap direction instead of a zero vector.",
+   "observable_effect": "Creating a response directly now yields different initial vector fields, and any caller that inspects a fresh response sees a nonzero direction.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1063,8 +1063,8 @@\n   response = (satc_response_t *) malloc(sizeof(satc_response_t));\n   response->a = NULL;\n   response->b = NULL;\n-  response->overlap_n = satc_point_create(0.0, 0.0);\n-  response->overlap_v = satc_point_create(0.0, 0.0);\n+  response->overlap_n = satc_point_create(1.0, 0.0);\n+  response->overlap_v = satc_point_create(1.0, 0.0);\n   response->overlap = DBL_MAX;\n   response->a_in_b = true;\n   response->b_in_a = true;\n"
+  },
+  {
+   "id": "m102",
+   "function": "satc_point_reflect",
+   "reachable_via": "satc_point_reflect",
+   "fault_class": "ordering",
+   "semantic_change": "The reflection step uses the unnormalized projection path, so the axis length now influences the reflected point instead of only its direction.",
+   "observable_effect": "Reflecting the same point across a non-unit axis now produces a different result than reflecting across the corresponding geometric line.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -531,7 +531,7 @@\n double *satc_point_reflect (double *p, double *axis) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_project(p, axis);\n+  satc_point_project_n(p, axis);\n   satc_point_scale_x(p, 2.0);\n   satc_point_set_xy(p, satc_point_get_x(p) - x, satc_point_get_y(p) - y);\n   return p;\n"
+  },
+  {
+   "id": "m103",
+   "function": "satc_polygon_translate",
+   "reachable_via": "satc_polygon_translate",
+   "fault_class": "state_update",
+   "semantic_change": "Translating a polygon now shifts vertices horizontally relative to where they already are, but it treats the supplied y value as an absolute coordinate. Repeating a translation with a new y value overwrites vertical position instead of offsetting it.",
+   "observable_effect": "A caller that moves the same polygon twice can see the y coordinate snap to the last requested value rather than accumulate, so the bounding box and collisions differ from a true translation.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -881,7 +881,7 @@\n  */\n satc_polygon_t *satc_polygon_translate (satc_polygon_t *polygon, double x, double y) {\n   size_t i = 0;\n-  for (; i < polygon->num_points; i++) satc_point_set_xy(polygon->points[i], x, y);\n+  for (; i < polygon->num_points; i++) satc_point_set_xy(polygon->points[i], satc_point_get_x(polygon->points[i]) + x, y);\n   _satc_polygon_recalc(polygon);\n   return polygon;\n }\n"
+  },
+  {
+   "id": "m104",
+   "function": "_satc_polygon_recalc",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "ordering",
+   "semantic_change": "The polygon now applies rotation before translation when rebuilding derived points. Any nonzero offset and nonzero angle are combined around the origin instead of around the polygon's local position.",
+   "observable_effect": "After setting both an offset and a rotation, the polygon's transformed vertices, bounding box, and collision results shift to a different place than before.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -906,8 +906,8 @@\n   size_t i = 0;\n   for (; i < num_points; i++) {\n     double *calc_point = satc_point_copy(calc_points[i], points[i]);\n+    if (angle != 0.0) satc_point_rotate(calc_point, angle);\n     satc_point_add(calc_point, offset);\n-    if (angle != 0.0) satc_point_rotate(calc_point, angle);\n   }\n \n   i = 0;\n"
+  },
+  {
+   "id": "m105",
+   "function": "satc_polygon_get_aabb",
+   "reachable_via": "satc_polygon_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The bounding box is anchored at the polygon's maximum x and y values instead of its minimum x and y values. The box keeps the right size but is shifted to the opposite corner.",
+   "observable_effect": "A caller asking for a polygon's AABB gets a rectangle in the wrong place, so subsequent overlap checks and returned corner coordinates are displaced.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -950,7 +950,7 @@\n   }\n \n   satc_point_alloca(pos);\n-  satc_point_set_xy(pos, satc_point_get_x(pos) + x_min, satc_point_get_y(pos) + y_min);\n+  satc_point_set_xy(pos, satc_point_get_x(pos) + x_max, satc_point_get_y(pos) + y_max);\n   satc_box_t *box = satc_box_create(pos, x_max - x_min, y_max - y_min);\n   satc_polygon_t *new_polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n"
+  },
+  {
+   "id": "m106",
+   "function": "satc_polygon_get_centroid",
+   "reachable_via": "satc_polygon_get_centroid",
+   "fault_class": "return_value",
+   "semantic_change": "The centroid coordinates are returned in the wrong order. The computed x value is delivered as y, and the computed y value is delivered as x.",
+   "observable_effect": "A caller reads back a centroid with swapped coordinates, so asymmetric polygons report a visibly wrong center point.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -986,7 +986,7 @@\n   cx = cx / ar;\n   cy = cy / ar;\n \n-  return satc_point_create(cx, cy);\n+  return satc_point_create(cy, cx);\n }\n \n /**\n"
+  },
+  {
+   "id": "m107",
+   "function": "satc_point_project",
+   "reachable_via": "satc_point_project",
+   "fault_class": "spec_misread",
+   "semantic_change": "The projection now divides by the length of the point being overwritten and writes the result along the other point's direction. The function no longer behaves like projection onto q.",
+   "observable_effect": "Projecting the same vector onto different axes returns the wrong direction and the wrong scale whenever p is not unit length.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -498,8 +498,8 @@\n  * @return the projected point point.\n  */\n double *satc_point_project (double *p, double *q) {\n-  double amt = satc_point_dot(p, q) / satc_point_len2(q);\n-  satc_point_set_xy(p, amt * satc_point_get_x(p), amt * satc_point_get_y(p));\n+  double amt = satc_point_dot(p, q) / satc_point_len2(p);\n+  satc_point_set_xy(p, amt * satc_point_get_x(q), amt * satc_point_get_y(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "satc_point_reflect",
+   "reachable_via": "satc_point_reflect",
+   "fault_class": "ordering",
+   "semantic_change": "The reflection result is combined with the original vector by addition instead of subtraction. The point is pushed farther along the mirrored direction rather than mirrored across the axis.",
+   "observable_effect": "Reflecting a point no longer lands on the opposite side of the axis; the returned coordinates overshoot the mirror image.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -533,7 +533,7 @@\n   double y = satc_point_get_y(p);\n   satc_point_project(p, axis);\n   satc_point_scale_x(p, 2.0);\n-  satc_point_set_xy(p, satc_point_get_x(p) - x, satc_point_get_y(p) - y);\n+  satc_point_set_xy(p, satc_point_get_x(p) + x, satc_point_get_y(p) + y);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "satc_point_reflect_n",
+   "reachable_via": "satc_point_reflect_n",
+   "fault_class": "ordering",
+   "semantic_change": "The unnormalised reflection path now adds the original point back instead of subtracting it. The axis length still affects the result, but the final vector is on the wrong side of the mirror line.",
+   "observable_effect": "A caller gets a vector that is displaced in the wrong direction after reflection, and the error is visible directly in the returned coordinates.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -552,7 +552,7 @@\n   double y = satc_point_get_y(p);\n   satc_point_project_n(p, axis);\n   satc_point_scale_x(p, 2.0);\n-  satc_point_set_xy(p, satc_point_get_x(p) - x, satc_point_get_y(p) - y);\n+  satc_point_set_xy(p, satc_point_get_x(p) + x, satc_point_get_y(p) + y);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "satc_polygon_get_aabb",
+   "reachable_via": "satc_polygon_get_aabb",
+   "fault_class": "memory_bound",
+   "semantic_change": "When computing a polygon's axis-aligned bounding box, the running minimum/maximum of the vertex coordinates is seeded from the first vertex and then updated by scanning the remaining vertices. The mutant treats the vertex count as the index of the last valid vertex rather than as a count, so the scan stops one vertex early and the final vertex of the polygon is never considered. The difference is visible whenever the last vertex in the list holds an extreme coordinate (the smallest or largest x or y) that no other vertex matches: the resulting bounding box is too small on that side. For a polygon with exactly one vertex the loop body now runs zero times either way, but for two-vertex input the second vertex is ignored entirely.",
+   "observable_effect": "The bounding-box polygon returned for a polygon whose extreme coordinate occurs only at its last vertex has a wrong position and/or wrong width/height \u2014 the box is clipped so that the last vertex lies outside it \u2014 instead of tightly enclosing all vertices.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -940,7 +940,7 @@\n   double x_max = x_min;\n   double y_max = x_max;\n   size_t i = 1;\n-  for (; i < polygon->num_points; i++) {\n+  for (; i < polygon->num_points - 1; i++) {\n     double x = satc_point_get_x(polygon->points[i]);\n     double y = satc_point_get_y(polygon->points[i]);\n     if (x < x_min) x_min = x;\n"
+  },
+  {
+   "id": "m110",
+   "function": "satc_circle_get_aabb",
+   "reachable_via": "satc_circle_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The circle's bounding box is computed with a full diameter horizontally but only a single radius vertically. The returned shape is no longer square.",
+   "observable_effect": "A caller asking for a circle's AABB gets a rectangle that is too short, so its polygon corners and overlap results differ from a true square bounds box.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -601,7 +601,7 @@\n   satc_point_alloca(corner);\n   satc_point_copy(corner, circle->pos);\n   satc_point_set_xy(corner, satc_point_get_x(corner) - r, satc_point_get_y(corner) - r);\n-  satc_box_t *box = satc_box_create(corner, r * 2.0, r * 2.0);\n+  satc_box_t *box = satc_box_create(corner, r * 2.0, r);\n   satc_polygon_t *polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n   return polygon;\n"
+  },
+  {
+   "id": "m111",
+   "function": "satc_circle_create",
+   "reachable_via": "satc_circle_create",
+   "fault_class": "state_update",
+   "semantic_change": "The circle constructor now shifts the stored centre horizontally by one radius after cloning the input position. The object is no longer placed exactly where the caller requested.",
+   "observable_effect": "Any later collision or bounding-box query sees the circle displaced on the x axis, so the created circle behaves as if it were already moved.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -570,6 +570,7 @@\n   circle = (satc_circle_t *) malloc(sizeof(satc_circle_t));\n   circle->type = satc_type_circle;\n   circle->pos = satc_point_clone(pos);\n+  satc_point_set_x(circle->pos, satc_point_get_x(circle->pos) + r);\n   circle->r = r;\n   return circle;\n }\n"
+  },
+  {
+   "id": "m112",
+   "function": "satc_box_create",
+   "reachable_via": "satc_box_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The box constructor now interprets the provided position as the lower-right corner and shifts it up and left by the full width and height. The stored origin no longer matches the caller's position.",
+   "observable_effect": "A box created at a given point appears displaced by its own dimensions, and any later conversion to a polygon or collision test uses the wrong origin.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1002,6 +1002,7 @@\n   box = (satc_box_t *) malloc(sizeof(satc_box_t));\n   box->type = satc_type_box;\n   box->pos = satc_point_clone(pos);\n+  satc_point_set_xy(box->pos, satc_point_get_x(box->pos) - w, satc_point_get_y(box->pos) - h);\n   box->w = w;\n   box->h = h;\n   return box;\n"
+  },
+  {
+   "id": "m113",
+   "function": "satc_box_to_polygon",
+   "reachable_via": "satc_box_to_polygon",
+   "fault_class": "spec_misread",
+   "semantic_change": "The box is converted into a polygon centered on its position instead of being emitted from its top-left corner. The four corners are still present, but they are shifted by half the box size in every direction.",
+   "observable_effect": "A caller converting a box to a polygon gets a shape in the wrong place, so the polygon no longer matches the box's original coordinates.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1039,10 +1039,10 @@\n   satc_point_alloca(ne);\n   satc_point_alloca(se);\n   satc_point_alloca(sw);\n-  satc_point_set_xy(nw, 0.0, 0.0);\n-  satc_point_set_xy(ne, w, 0.0);\n-  satc_point_set_xy(se, w, h);\n-  satc_point_set_xy(sw, 0.0, h);\n+  satc_point_set_xy(nw, -w / 2.0, -h / 2.0);\n+  satc_point_set_xy(ne, w / 2.0, -h / 2.0);\n+  satc_point_set_xy(se, w / 2.0, h / 2.0);\n+  satc_point_set_xy(sw, -w / 2.0, h / 2.0);\n   points[0] = nw;\n   points[1] = ne;\n   points[2] = se;\n"
+  },
+  {
+   "id": "m114",
+   "function": "satc_flatten_points_on",
+   "reachable_via": "satc_flatten_points_on",
+   "fault_class": "return_value",
+   "semantic_change": "The projected interval endpoints are written back in reverse order. The minimum projection is returned as the upper bound and the maximum projection as the lower bound.",
+   "observable_effect": "Any caller that reads the flattened range gets an inverted interval, which can flip overlap tests that consume the result.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1111,8 +1111,8 @@\n     if (dot > max) max = dot;\n   }\n \n-  result[0] = min;\n-  result[1] = max;\n+  result[0] = max;\n+  result[1] = min;\n }\n \n /**\n"
+  },
+  {
+   "id": "m115",
+   "function": "satc_is_separating_axis",
+   "reachable_via": "satc_test_polygon_polygon",
+   "fault_class": "boundary",
+   "semantic_change": "Intervals that merely touch at an endpoint are now treated as separated. A zero-width gap is no longer required before the axis is called separating.",
+   "observable_effect": "Shapes that just touch along an axis are reported as non-overlapping, so edge-to-edge contact stops counting as a collision.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1148,7 +1148,7 @@\n   range_b[0] += projected_offset;\n   range_b[1] += projected_offset;\n   // Check if there is a gap. If there is, this is a separating axis and we can stop.\n-  if (range_a[0] > range_b[1] || range_b[0] > range_a[1]) {\n+  if (range_a[0] >= range_b[1] || range_b[0] >= range_a[1]) {\n     return true;\n   }\n \n"
+  },
+  {
+   "id": "m116",
+   "function": "satc_voronoi_region",
+   "reachable_via": "satc_voronoi_region",
+   "fault_class": "boundary",
+   "semantic_change": "The line is now split at its midpoint instead of at its endpoints. Points near either end are classified into the outer regions far too early.",
+   "observable_effect": "Calls on non-unit segments return the wrong region for many points that should have been middle, left, or right under the original definition.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1209,9 +1209,9 @@\n   double len_2 = satc_point_len2(line);\n   double dp = satc_point_dot(point, line);\n   // If the point is beyond the start of the line, it is in the left voronoi region.\n-  if (dp < 0) return SATC_LEFT_VORONOI_REGION;\n+  if (dp < len_2 / 2.0) return SATC_LEFT_VORONOI_REGION;\n   // If the point is beyond the end of the line, it is in the right voronoi region.\n-  if (dp > len_2) return SATC_RIGHT_VORONOI_REGION;\n+  if (dp > len_2 / 2.0) return SATC_RIGHT_VORONOI_REGION;\n   return SATC_MIDDLE_VORONOI_REGION;\n }\n \n"
+  },
+  {
+   "id": "m117",
+   "function": "satc_point_in_circle",
+   "reachable_via": "satc_point_in_circle",
+   "fault_class": "boundary",
+   "semantic_change": "Circle membership is now measured with a Manhattan distance against the radius. The accepted shape becomes a diamond instead of a disc.",
+   "observable_effect": "Points can be reported inside or outside the circle differently from before, especially along diagonals and near the corners of the diamond-shaped acceptance region.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1226,9 +1226,8 @@\n   satc_point_alloca(difference_v);\n   satc_point_copy(difference_v, point);\n   satc_point_sub(difference_v, circle->pos);\n-  double radius_sq = circle->r * circle->r;\n-  double distance_sq = satc_point_len2(difference_v);\n-  return distance_sq <= radius_sq;\n+  double distance = fabs(satc_point_get_x(difference_v)) + fabs(satc_point_get_y(difference_v));\n+  return distance <= circle->r;\n }\n \n /**\n"
+  },
+  {
+   "id": "m118",
+   "function": "satc_point_in_polygon",
+   "reachable_via": "satc_point_in_polygon",
+   "fault_class": "return_value",
+   "semantic_change": "The point-in-polygon query now returns the raw collision result instead of requiring the tiny test polygon to be fully inside the target polygon. Any overlap is enough to count as inside.",
+   "observable_effect": "A caller can get true for points near the boundary where the test polygon merely touches or overlaps the edge instead of being completely contained.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1262,7 +1262,6 @@\n   satc_response_t *response = satc_response_create();\n \n   bool result = satc_test_polygon_polygon(test_point, polygon, response);\n-  if (result) result = response->a_in_b;\n \n   satc_response_destroy(response);\n   satc_polygon_destroy(test_point);\n"
+  },
+  {
+   "id": "m119",
+   "function": "satc_point_normalize",
+   "reachable_via": "satc_point_normalize",
+   "fault_class": "arithmetic",
+   "semantic_change": "Normalization now divides by the largest component instead of the vector length. The result preserves component ratios poorly and does not generally have unit length.",
+   "observable_effect": "A non-axis-aligned vector comes back with the wrong magnitude, so callers that rely on unit vectors get stretched or shrunken directions.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -483,8 +483,9 @@\n  * @return the normalized point.\n  */\n double *satc_point_normalize (double *p) {\n-  double d = satc_point_len(p);\n-  if (d > 0) satc_point_set_xy(p, satc_point_get_x(p) / d, satc_point_get_y(p) / d);\n+  double scale = fabs(satc_point_get_x(p));\n+  if (fabs(satc_point_get_y(p)) > scale) scale = fabs(satc_point_get_y(p));\n+  if (scale > 0) satc_point_set_xy(p, satc_point_get_x(p) / scale, satc_point_get_y(p) / scale);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "satc_test_polygon_circle",
+   "reachable_via": "satc_test_polygon_circle",
+   "fault_class": "edge_case",
+   "semantic_change": "The polygon-versus-circle test walks the polygon's vertices/edges as a closed ring: when it needs the neighbour of the current edge it wraps around, so the successor of the last edge is the first edge and the predecessor of the first edge is the last edge. The mutant treats the vertex list as an open sequence and clamps instead of wrapping: at the first index the 'previous' neighbour is the first index itself, and at the last index the 'next' neighbour is the last index itself. As a result, when the circle falls in the corner (voronoi) region adjacent to the polygon's first or last vertex, the neighbouring-edge classification is performed against the current edge instead of the true adjacent edge, so the corner case is never recognised: the vertex-distance check that would reject a circle sitting just outside that corner is skipped, and no overlap is recorded for it.",
+   "observable_effect": "A circle placed just outside the polygon near the corner formed by the first and last vertices is reported as colliding (the test returns true) instead of not colliding; when a genuine collision does occur near that corner, the reported overlap amount and overlap direction come out different from the correct corner-based values.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1322,8 +1322,8 @@\n \n   size_t i = 0;\n   for (; i < len; i++) {\n-    size_t next = (i == len - 1) ? 0 : i + 1;\n-    size_t prev = (i == 0) ? len - 1 : i - 1;\n+    size_t next = (i == len - 1) ? len - 1 : i + 1;\n+    size_t prev = (i == 0) ? 0 : i - 1;\n     double overlap = 0.0;\n     double *overlap_n = NULL;\n \n"
+  },
+  {
+   "id": "m120",
+   "function": "satc_point_rotate",
+   "reachable_via": "satc_point_rotate",
+   "fault_class": "ordering",
+   "semantic_change": "The sine terms are added instead of subtracting one another, so the operation behaves like a mirrored shear rather than a rotation. Angles no longer preserve the expected circular motion.",
+   "observable_effect": "Rotating a point returns coordinates that are visibly wrong even for simple angles such as a quarter turn.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -470,7 +470,7 @@\n double *satc_point_rotate (double *p, double angle) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_set_xy(p, x * cos(angle) - y * sin(angle), x * sin(angle) - y * cos(angle));\n+  satc_point_set_xy(p, x * cos(angle) + y * sin(angle), x * sin(angle) + y * cos(angle));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m121",
+   "function": "satc_point_scale_xy",
+   "reachable_via": "satc_point_scale_xy",
+   "fault_class": "arithmetic",
+   "semantic_change": "The vertical factor is treated as a divisor instead of a multiplier. Horizontal scaling still multiplies, but vertical scaling now inverts the requested change.",
+   "observable_effect": "Scaling a point with a y factor other than 1 produces the wrong vertical coordinate, and a zero factor becomes especially problematic.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -419,7 +419,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_xy (double *p, double x, double y) {\n-  satc_point_set_xy(p, satc_point_get_x(p) * x, satc_point_get_y(p) * y);\n+  satc_point_set_xy(p, satc_point_get_x(p) * x, satc_point_get_y(p) / y);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m122",
+   "function": "satc_point_scale_x",
+   "reachable_via": "satc_point_scale_x",
+   "fault_class": "spec_misread",
+   "semantic_change": "Scaling along the x axis is misread as scaling only the y coordinate. The x component is left unchanged while the y component is stretched.",
+   "observable_effect": "Callers asking for a horizontal scale see the vertical coordinate change instead, so the point moves in the wrong direction.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -433,7 +433,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_x (double *p, double x) {\n-  return satc_point_scale_xy(p, x, x);\n+  return satc_point_scale_xy(p, 1.0, x);\n }\n \n /**\n"
+  },
+  {
+   "id": "m123",
+   "function": "satc_point_add",
+   "reachable_via": "satc_point_add",
+   "fault_class": "arithmetic",
+   "semantic_change": "The other point's coordinates are crossed before being added. The x coordinate absorbs q's y value and the y coordinate absorbs q's x value.",
+   "observable_effect": "Adding two points produces a rotated-looking result instead of a true component-wise sum.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -388,7 +388,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_add (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_x(q), satc_point_get_y(p) + satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_y(q), satc_point_get_y(p) + satc_point_get_x(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m124",
+   "function": "satc_point_sub",
+   "reachable_via": "satc_point_sub",
+   "fault_class": "arithmetic",
+   "semantic_change": "Subtraction is now mixed-sign arithmetic: the x coordinate is subtracted, but the y coordinate is added. The result is no longer a true vector difference.",
+   "observable_effect": "Callers that depend on subtraction to measure a displacement get the wrong vertical component.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -403,7 +403,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_sub (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) - satc_point_get_x(q), satc_point_get_y(p) - satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(p) - satc_point_get_x(q), satc_point_get_y(p) + satc_point_get_y(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m125",
+   "function": "satc_test_circle_circle",
+   "reachable_via": "satc_test_circle_circle",
+   "fault_class": "condition",
+   "semantic_change": "The collision threshold now uses the smaller radius instead of the sum of the radii. Two circles only count as overlapping when one centre enters the smaller disc.",
+   "observable_effect": "Many genuine circle overlaps are rejected, while the returned response is computed from the wrong overlap distance whenever the reduced threshold happens to pass.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1282,7 +1282,7 @@\n   satc_point_alloca(difference_v);\n   satc_point_copy(difference_v, b->pos);\n   satc_point_sub(difference_v, a->pos);\n-  double total_radius = a->r + b->r;\n+  double total_radius = a->r < b->r ? a->r : b->r;\n   double total_radius_sq = total_radius * total_radius;\n   double distance_sq = satc_point_len2(difference_v);\n   if (distance_sq > total_radius_sq) return false;\n"
+  },
+  {
+   "id": "m126",
+   "function": "satc_test_polygon_polygon",
+   "reachable_via": "satc_test_polygon_polygon",
+   "fault_class": "control_flow",
+   "semantic_change": "The polygon collision test now assumes every second normal is enough and skips the intervening axes. Separating axes that live on the omitted normals are never checked.",
+   "observable_effect": "Some polygon pairs that should be separated are reported as colliding whenever the missed normal is the only one that exposes the gap.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1443,14 +1443,14 @@\n   size_t b_len = b->num_points;\n \n   size_t i = 0;\n-  for (; i < a_len; i++) {\n+  for (; i < a_len; i += 2) {\n     if (satc_is_separating_axis(a->pos, b->pos, a_len, a_points, b_len, b_points, a->normals[i], response)) {\n       return false;\n     }\n   }\n \n   i = 0;\n-  for (; i < b_len; i++) {\n+  for (; i < b_len; i += 2) {\n     if (satc_is_separating_axis(a->pos, b->pos, a_len, a_points, b_len, b_points, b->normals[i], response)) {\n       return false;\n     }\n"
+  },
+  {
+   "id": "m127",
+   "function": "_satc_polygon_reset_edges",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "memory_bound",
+   "semantic_change": "The edge buffer is allocated one slot too short whenever there is at least one edge. Rebuilding a polygon's derived edges now writes past the end of the allocation on the last edge.",
+   "observable_effect": "Creating or resizing a polygon can corrupt memory or crash when the edge cache is rebuilt, and any later geometry read from that polygon may be wrong.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -757,7 +757,7 @@\n   }\n \n   double **new_edges = NULL;\n-  new_edges = (double **) malloc(sizeof(double *) * num_edges);\n+  new_edges = (double **) malloc(sizeof(double *) * (num_edges > 0 ? num_edges - 1 : 0));\n \n   size_t i = 0;\n   for (; i < num_edges; i++) {\n"
+  },
+  {
+   "id": "m128",
+   "function": "_satc_polygon_reset_normals",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "memory_bound",
+   "semantic_change": "The normal buffer is also sized one entry too short. When the polygon recomputes its normals, the final write runs off the end of the allocated array.",
+   "observable_effect": "Polygon creation or point replacement can corrupt the normals cache, which then changes separation-axis tests and may crash in the recalculation path.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -789,7 +789,7 @@\n   }\n \n   double **new_normals = NULL;\n-  new_normals = (double **) malloc(sizeof(double *) * num_normals);\n+  new_normals = (double **) malloc(sizeof(double *) * (num_normals > 0 ? num_normals - 1 : 0));\n \n   size_t i = 0;\n   for (; i < num_normals; i++) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "satc_point_copy",
+   "reachable_via": "satc_point_copy",
+   "fault_class": "spec_misread",
+   "semantic_change": "Copying a point now swaps its coordinates instead of preserving them. Any caller that expects an exact duplicate gets a transposed point.",
+   "observable_effect": "Reading back the destination after copying a non-symmetric point returns the wrong x and y values.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -319,7 +319,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_copy (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(q), satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_y(q), satc_point_get_x(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "satc_point_perp",
+   "reachable_via": "satc_point_perp",
+   "fault_class": "spec_misread",
+   "semantic_change": "The perpendicular is now taken in the opposite rotational direction. A caller asking for a perpendicular vector gets the mirrored orientation instead.",
+   "observable_effect": "For any non-axis-aligned vector, the returned perpendicular points to the other side of the original vector.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -333,8 +333,8 @@\n  * @return the mutated point.\n  */\n double *satc_point_perp (double *p) {\n-  double x = satc_point_get_y(p);\n-  double y = -satc_point_get_x(p);\n+  double x = -satc_point_get_y(p);\n+  double y = satc_point_get_x(p);\n   satc_point_set_xy(p, x, y);\n   return p;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "satc_point_reverse",
+   "reachable_via": "satc_point_reverse",
+   "fault_class": "arithmetic",
+   "semantic_change": "Reversing a point now negates only the x component and leaves y unchanged. The operation becomes a horizontal mirror instead of a full inversion.",
+   "observable_effect": "Points with a nonzero y value no longer map to their true opposite; only the x coordinate flips sign.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -349,7 +349,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_reverse (double *p) {\n-  satc_point_set_xy(p, -satc_point_get_x(p), -satc_point_get_y(p));\n+  satc_point_set_xy(p, -satc_point_get_x(p), satc_point_get_y(p));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "satc_point_add",
+   "reachable_via": "satc_point_add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Adding two points now computes their midpoint instead of their sum. The result is scaled down by half on both axes.",
+   "observable_effect": "Any caller that expects vector addition gets a point halfway between the inputs, not the algebraic sum.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -388,7 +388,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_add (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_x(q), satc_point_get_y(p) + satc_point_get_y(q));\n+  satc_point_set_xy(p, (satc_point_get_x(p) + satc_point_get_x(q)) / 2.0, (satc_point_get_y(p) + satc_point_get_y(q)) / 2.0);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "satc_point_sub",
+   "reachable_via": "satc_point_sub",
+   "fault_class": "arithmetic",
+   "semantic_change": "Subtracting points now returns nonnegative coordinate differences. Direction is lost, so the result behaves like per-axis distance rather than a vector difference.",
+   "observable_effect": "Whenever q lies beyond p on an axis, the sign of that axis is wrong in the result.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -403,7 +403,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_sub (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) - satc_point_get_x(q), satc_point_get_y(p) - satc_point_get_y(q));\n+  satc_point_set_xy(p, fabs(satc_point_get_x(p) - satc_point_get_x(q)), fabs(satc_point_get_y(p) - satc_point_get_y(q)));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "satc_point_scale_xy",
+   "reachable_via": "satc_point_scale_xy",
+   "fault_class": "arithmetic",
+   "semantic_change": "The horizontal and vertical scale factors are applied to the wrong axes. The point is stretched, but in the swapped directions.",
+   "observable_effect": "When x and y differ, the transformed point's coordinates are scaled by the opposite factor from what the caller passed.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -419,7 +419,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_xy (double *p, double x, double y) {\n-  satc_point_set_xy(p, satc_point_get_x(p) * x, satc_point_get_y(p) * y);\n+  satc_point_set_xy(p, satc_point_get_x(p) * y, satc_point_get_y(p) * x);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m19",
+   "function": "satc_point_scale_x",
+   "reachable_via": "satc_point_scale_x",
+   "fault_class": "condition",
+   "semantic_change": "Scaling along both axes is misread as scaling only the x direction. The y coordinate is now left unchanged.",
+   "observable_effect": "A caller that expects uniform scaling gets a point whose x value changes but whose y value does not.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -433,7 +433,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_x (double *p, double x) {\n-  return satc_point_scale_xy(p, x, x);\n+  return satc_point_scale_xy(p, x, 1.0);\n }\n \n /**\n"
+  },
+  {
+   "id": "m20",
+   "function": "satc_point_create",
+   "reachable_via": "satc_point_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "Creating a point now stores the arguments in reverse order. The constructor produces a valid point, but its coordinates are transposed.",
+   "observable_effect": "Any created point comes back with x and y swapped from the caller's inputs.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -446,7 +446,7 @@\n double *satc_point_create (double x, double y) {\n   double *point = NULL;\n   point = (double *) malloc(sizeof(double) * 2);\n-  satc_point_set_xy(point, x, y);\n+  satc_point_set_xy(point, y, x);\n   return point;\n }\n \n"
+  },
+  {
+   "id": "m21",
+   "function": "satc_point_rotate",
+   "reachable_via": "satc_point_rotate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Rotation angles are now interpreted as degrees instead of radians. Small angles no longer produce the same geometric turn as before.",
+   "observable_effect": "Passing a value that was meant to be radians yields a dramatically different rotated point.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -470,7 +470,7 @@\n double *satc_point_rotate (double *p, double angle) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_set_xy(p, x * cos(angle) - y * sin(angle), x * sin(angle) - y * cos(angle));\n+  satc_point_set_xy(p, x * cos(angle * 3.14159265358979323846 / 180.0) - y * sin(angle * 3.14159265358979323846 / 180.0), x * sin(angle * 3.14159265358979323846 / 180.0) - y * cos(angle * 3.14159265358979323846 / 180.0));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "satc_point_project",
+   "reachable_via": "satc_point_project",
+   "fault_class": "spec_misread",
+   "semantic_change": "Projection is now computed against the wrong denominator and applied along the other vector. The result follows q's direction but is scaled using p's length instead of q's.",
+   "observable_effect": "For unequal-length vectors, the returned projection has the wrong magnitude and can point to a different location than expected.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -498,8 +498,8 @@\n  * @return the projected point point.\n  */\n double *satc_point_project (double *p, double *q) {\n-  double amt = satc_point_dot(p, q) / satc_point_len2(q);\n-  satc_point_set_xy(p, amt * satc_point_get_x(p), amt * satc_point_get_y(p));\n+  double amt = satc_point_dot(p, q) / satc_point_len2(p);\n+  satc_point_set_xy(p, amt * satc_point_get_x(q), amt * satc_point_get_y(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "satc_point_project_n",
+   "reachable_via": "satc_point_project_n",
+   "fault_class": "spec_misread",
+   "semantic_change": "The unnormalised projection now writes along the axis vector instead of along the point being overwritten. It behaves like a different projection convention.",
+   "observable_effect": "The result changes direction whenever q is not parallel to p, instead of merely changing scale.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -515,7 +515,7 @@\n  */\n double *satc_point_project_n (double *p, double *q) {\n   double amt = satc_point_dot(p, q);\n-  satc_point_set_xy(p, amt * satc_point_get_x(p), amt * satc_point_get_y(p));\n+  satc_point_set_xy(p, amt * satc_point_get_x(q), amt * satc_point_get_y(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "satc_point_reflect",
+   "reachable_via": "satc_point_reflect",
+   "fault_class": "ordering",
+   "semantic_change": "Reflection now assumes the axis was already normalised and uses the unnormalised projection path. On non-unit axes, the reflected point is stretched incorrectly.",
+   "observable_effect": "Reflecting across the same geometric line gives a different answer depending on the axis vector's length.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -531,7 +531,7 @@\n double *satc_point_reflect (double *p, double *axis) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_project(p, axis);\n+  satc_point_project_n(p, axis);\n   satc_point_scale_x(p, 2.0);\n   satc_point_set_xy(p, satc_point_get_x(p) - x, satc_point_get_y(p) - y);\n   return p;\n"
+  },
+  {
+   "id": "m25",
+   "function": "satc_point_reflect_n",
+   "reachable_via": "satc_point_reflect_n",
+   "fault_class": "ordering",
+   "semantic_change": "The variant that should skip normalisation now performs it anyway. The reflection is therefore scaled as if the axis length mattered less than intended.",
+   "observable_effect": "When the axis is not unit length, the reflected point differs from the unnormalised variant's result.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -550,7 +550,7 @@\n double *satc_point_reflect_n (double *p, double *axis) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_project_n(p, axis);\n+  satc_point_project(p, axis);\n   satc_point_scale_x(p, 2.0);\n   satc_point_set_xy(p, satc_point_get_x(p) - x, satc_point_get_y(p) - y);\n   return p;\n"
+  },
+  {
+   "id": "m26",
+   "function": "satc_circle_create",
+   "reachable_via": "satc_circle_create",
+   "fault_class": "memory_bound",
+   "semantic_change": "The circle now keeps the caller's position object instead of making its own copy. Later changes to the original position leak into the circle.",
+   "observable_effect": "If the caller reuses or mutates the input point after construction, the circle's centre changes with it.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -569,7 +569,7 @@\n   satc_circle_t *circle = NULL;\n   circle = (satc_circle_t *) malloc(sizeof(satc_circle_t));\n   circle->type = satc_type_circle;\n-  circle->pos = satc_point_clone(pos);\n+  circle->pos = pos;\n   circle->r = r;\n   return circle;\n }\n"
+  },
+  {
+   "id": "m27",
+   "function": "satc_circle_get_aabb",
+   "reachable_via": "satc_circle_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The bounding box is anchored at the circle centre instead of at the top-left corner of the square around it. The radius is no longer subtracted from the position.",
+   "observable_effect": "The returned box is shifted down and right by one radius in each direction.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -600,7 +600,7 @@\n   double r = circle->r;\n   satc_point_alloca(corner);\n   satc_point_copy(corner, circle->pos);\n-  satc_point_set_xy(corner, satc_point_get_x(corner) - r, satc_point_get_y(corner) - r);\n+  satc_point_set_xy(corner, satc_point_get_x(corner), satc_point_get_y(corner));\n   satc_box_t *box = satc_box_create(corner, r * 2.0, r * 2.0);\n   satc_polygon_t *polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n"
+  },
+  {
+   "id": "m28",
+   "function": "satc_polygon_create",
+   "reachable_via": "satc_polygon_create",
+   "fault_class": "state_update",
+   "semantic_change": "New polygons start with their offset set to their position instead of to zero. The position is effectively applied twice when the polygon is recalculated.",
+   "observable_effect": "A polygon constructed at a nonzero position is shifted away from the coordinates the caller supplied.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -626,7 +626,7 @@\n   polygon->type = satc_type_polygon;\n   polygon->pos = satc_point_clone(pos);\n   polygon->angle = 0.0;\n-  polygon->offset = satc_point_create(0.0, 0.0);\n+  polygon->offset = satc_point_clone(pos);\n \n   polygon->num_points = 0;\n   polygon->points = NULL;\n"
+  },
+  {
+   "id": "m29",
+   "function": "_satc_polygon_copy_points",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "memory_bound",
+   "semantic_change": "Polygon point replacement stops cloning the input points and instead stores the caller's pointers directly. The polygon now shares vertex storage with its caller.",
+   "observable_effect": "If the caller later mutates the original point arrays, the polygon's vertices change too; destruction can also double-free shared points.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -696,7 +696,7 @@\n   double **new_points = NULL;\n   new_points = (double **) malloc(sizeof(double *) * num_points);\n   size_t i = 0;\n-  for (; i < num_points; i++) new_points[i] = satc_point_clone(points[i]);\n+  for (; i < num_points; i++) new_points[i] = points[i];\n   polygon->num_points = num_points;\n   polygon->points = new_points;\n   _satc_polygon_recalc(polygon);\n"
+  },
+  {
+   "id": "m30",
+   "function": "satc_polygon_set_angle",
+   "reachable_via": "satc_polygon_set_angle",
+   "fault_class": "state_update",
+   "semantic_change": "Setting the angle now accumulates rotations instead of replacing the stored angle. Repeated calls compound the previous rotation.",
+   "observable_effect": "Calling the setter twice with the same angle rotates the polygon twice instead of leaving it at that exact angle.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -836,7 +836,7 @@\n  * @return the passed-in polygon.\n  */\n satc_polygon_t *satc_polygon_set_angle (satc_polygon_t *polygon, double angle) {\n-  polygon->angle = angle;\n+  polygon->angle += angle;\n   _satc_polygon_recalc(polygon);\n   return polygon;\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "satc_polygon_set_offset",
+   "reachable_via": "satc_polygon_set_offset",
+   "fault_class": "state_update",
+   "semantic_change": "The offset setter now adds a delta to the existing offset instead of replacing it. Each call stacks on top of the prior translation.",
+   "observable_effect": "Repeatedly setting an offset drifts the polygon farther and farther away from the intended position.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -849,7 +849,7 @@\n  * @return the passed-in polygon.\n  */\n satc_polygon_t *satc_polygon_set_offset (satc_polygon_t *polygon, double *offset) {\n-  satc_point_copy(polygon->offset, offset);\n+  satc_point_add(polygon->offset, offset);\n   _satc_polygon_recalc(polygon);\n   return polygon;\n }\n"
+  },
+  {
+   "id": "m32",
+   "function": "satc_polygon_rotate",
+   "reachable_via": "satc_polygon_rotate",
+   "fault_class": "ordering",
+   "semantic_change": "Polygon rotation now turns in the opposite direction. The same angle produces a mirror-image rotation around the origin.",
+   "observable_effect": "A positive rotation angle yields the clockwise result instead of the expected counterclockwise one, or vice versa.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -864,7 +864,7 @@\n  */\n satc_polygon_t *satc_polygon_rotate (satc_polygon_t *polygon, double angle) {\n   size_t i = 0;\n-  for (; i < polygon->num_points; i++) satc_point_rotate(polygon->points[i], angle);\n+  for (; i < polygon->num_points; i++) satc_point_rotate(polygon->points[i], -angle);\n   _satc_polygon_recalc(polygon);\n   return polygon;\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "satc_polygon_set_points",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "stale_state",
+   "semantic_change": "Replacing a polygon's points becomes a no-op when the new vertex count matches the old one. Same-sized updates leave the old geometry in place.",
+   "observable_effect": "Calling the setter with different coordinates but the same number of points does not change the polygon's shape.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -817,6 +817,9 @@\n  */\n satc_polygon_t *satc_polygon_set_points (satc_polygon_t *polygon, size_t num_points, double **points) {\n   bool length_changed = num_points != polygon->num_points;\n+  if (!length_changed) {\n+    return polygon;\n+  }\n   if (length_changed) {\n     _satc_polygon_reset_calc_points(polygon, num_points);\n     _satc_polygon_reset_edges(polygon, num_points);\n"
+  },
+  {
+   "id": "m34",
+   "function": "satc_polygon_get_aabb",
+   "reachable_via": "satc_polygon_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The axis-aligned bounding box is anchored at the polygon's own position instead of at the minimum vertex coordinates. The box keeps the right size but is shifted to the wrong origin.",
+   "observable_effect": "For polygons whose position differs from their minimum vertex, the returned AABB is translated away from the true bounds.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -950,7 +950,7 @@\n   }\n \n   satc_point_alloca(pos);\n-  satc_point_set_xy(pos, satc_point_get_x(pos) + x_min, satc_point_get_y(pos) + y_min);\n+  satc_point_set_xy(pos, satc_point_get_x(polygon->pos), satc_point_get_y(polygon->pos));\n   satc_box_t *box = satc_box_create(pos, x_max - x_min, y_max - y_min);\n   satc_polygon_t *new_polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n"
+  },
+  {
+   "id": "m35",
+   "function": "satc_polygon_get_centroid",
+   "reachable_via": "satc_polygon_get_centroid",
+   "fault_class": "arithmetic",
+   "semantic_change": "The centroid calculation now treats every triangle contribution as positive area. Clockwise polygons are no longer distinguished from counterclockwise ones.",
+   "observable_effect": "A polygon traced in the opposite winding can produce a different centroid than before, especially for asymmetric shapes.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -976,7 +976,7 @@\n   for (; i < len; i++) {\n     double *p1 = points[i];\n     double *p2 = (i == len - 1) ? points[0] : points[i + 1];\n-    double a = satc_point_get_x(p1) * satc_point_get_y(p2) - satc_point_get_x(p2) * satc_point_get_y(p1);\n+    double a = fabs(satc_point_get_x(p1) * satc_point_get_y(p2) - satc_point_get_x(p2) * satc_point_get_y(p1));\n     cx += (satc_point_get_x(p1) + satc_point_get_x(p2)) * a;\n     cy += (satc_point_get_y(p1) + satc_point_get_y(p2)) * a;\n     ar += a;\n"
+  },
+  {
+   "id": "m36",
+   "function": "satc_box_create",
+   "reachable_via": "satc_box_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The box constructor now treats the supplied position as the box centre rather than as its top-left corner. The stored origin is shifted by half the dimensions.",
+   "observable_effect": "Converting the box to a polygon yields corners that are displaced by half the width and height from the caller's intended origin.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1001,7 +1001,7 @@\n   satc_box_t *box = NULL;\n   box = (satc_box_t *) malloc(sizeof(satc_box_t));\n   box->type = satc_type_box;\n-  box->pos = satc_point_clone(pos);\n+  box->pos = satc_point_create(satc_point_get_x(pos) - w / 2.0, satc_point_get_y(pos) - h / 2.0);\n   box->w = w;\n   box->h = h;\n   return box;\n"
+  },
+  {
+   "id": "m37",
+   "function": "satc_box_to_polygon",
+   "reachable_via": "satc_box_to_polygon",
+   "fault_class": "spec_misread",
+   "semantic_change": "The box's width and height are applied to the wrong axes when building its corner points. The rectangle is stretched using swapped dimensions.",
+   "observable_effect": "A non-square box becomes the wrong shape after conversion, with its horizontal and vertical extents interchanged.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1040,9 +1040,9 @@\n   satc_point_alloca(se);\n   satc_point_alloca(sw);\n   satc_point_set_xy(nw, 0.0, 0.0);\n-  satc_point_set_xy(ne, w, 0.0);\n-  satc_point_set_xy(se, w, h);\n-  satc_point_set_xy(sw, 0.0, h);\n+  satc_point_set_xy(ne, h, 0.0);\n+  satc_point_set_xy(se, h, w);\n+  satc_point_set_xy(sw, 0.0, w);\n   points[0] = nw;\n   points[1] = ne;\n   points[2] = se;\n"
+  },
+  {
+   "id": "m39",
+   "function": "satc_point_in_polygon",
+   "reachable_via": "satc_point_in_polygon",
+   "fault_class": "condition",
+   "semantic_change": "The point-in-polygon query now checks the wrong containment flag from the collision response. It asks whether the polygon lies inside the tiny test point instead of whether the point lies inside the polygon.",
+   "observable_effect": "Points that are clearly inside a polygon are reported as outside, except in degenerate cases where the polygon fits inside the test point.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1262,7 +1262,7 @@\n   satc_response_t *response = satc_response_create();\n \n   bool result = satc_test_polygon_polygon(test_point, polygon, response);\n-  if (result) result = response->a_in_b;\n+  if (result) result = response->b_in_a;\n \n   satc_response_destroy(response);\n   satc_polygon_destroy(test_point);\n"
+  },
+  {
+   "id": "m40",
+   "function": "satc_test_polygon_polygon",
+   "reachable_via": "satc_test_polygon_polygon",
+   "fault_class": "boundary",
+   "semantic_change": "The second separating-axis pass now reuses the first polygon's normals and stops at the shorter vertex count. Axes that belong only to the second polygon are no longer checked.",
+   "observable_effect": "Some polygon pairs that should be reported as non-overlapping are now reported as colliding because one polygon's unique axes are skipped.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1450,8 +1450,8 @@\n   }\n \n   i = 0;\n-  for (; i < b_len; i++) {\n-    if (satc_is_separating_axis(a->pos, b->pos, a_len, a_points, b_len, b_points, b->normals[i], response)) {\n+  for (; i < b_len && i < a_len; i++) {\n+    if (satc_is_separating_axis(a->pos, b->pos, a_len, a_points, b_len, b_points, a->normals[i], response)) {\n       return false;\n     }\n   }\n"
+  },
+  {
+   "id": "m41",
+   "function": "satc_test_circle_polygon",
+   "reachable_via": "satc_test_circle_polygon",
+   "fault_class": "ordering",
+   "semantic_change": "The circle-versus-polygon wrapper swaps the response sides but forgets to flip the overlap direction vectors. The collision is still detected, but its normal and overlap vector now point the wrong way for the reversed argument order.",
+   "observable_effect": "Callers reading the collision response get an overlap vector oriented as if the arguments had not been swapped.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1418,8 +1418,6 @@\n   if (result && response != NULL) {\n     void *a = response->a;\n     bool a_in_b = response->a_in_b;\n-    satc_point_reverse(response->overlap_n);\n-    satc_point_reverse(response->overlap_v);\n     response->a = response->b;\n     response->b = a;\n     response->a_in_b = response->b_in_a;\n"
+  },
+  {
+   "id": "m42",
+   "function": "satc_voronoi_region",
+   "reachable_via": "satc_voronoi_region",
+   "fault_class": "boundary",
+   "semantic_change": "The left and right Voronoi regions are swapped. Points before the segment start are classified as right, and points past the end are classified as left.",
+   "observable_effect": "Any caller that classifies points relative to a segment sees the outer regions reversed.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1209,9 +1209,9 @@\n   double len_2 = satc_point_len2(line);\n   double dp = satc_point_dot(point, line);\n   // If the point is beyond the start of the line, it is in the left voronoi region.\n-  if (dp < 0) return SATC_LEFT_VORONOI_REGION;\n+  if (dp < 0) return SATC_RIGHT_VORONOI_REGION;\n   // If the point is beyond the end of the line, it is in the right voronoi region.\n-  if (dp > len_2) return SATC_RIGHT_VORONOI_REGION;\n+  if (dp > len_2) return SATC_LEFT_VORONOI_REGION;\n   return SATC_MIDDLE_VORONOI_REGION;\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "satc_point_add",
+   "reachable_via": "satc_point_add",
+   "fault_class": "arithmetic",
+   "semantic_change": "The operation now only accumulates the x coordinate and leaves y unchanged instead of adding both coordinates.",
+   "observable_effect": "Adding two points no longer changes the second component, so results with different y values come back with the old y from the first point.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -388,7 +388,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_add (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_x(q), satc_point_get_y(p) + satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_x(q), satc_point_get_y(p));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "satc_point_copy",
+   "reachable_via": "satc_point_copy",
+   "fault_class": "spec_misread",
+   "semantic_change": "Copying a point now preserves only the x coordinate and discards the y coordinate.",
+   "observable_effect": "Any caller that copies a point with a nonzero y value gets a flattened result with y forced to zero.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -319,7 +319,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_copy (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(q), satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(q), 0.0);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "satc_point_create",
+   "reachable_via": "satc_point_create",
+   "fault_class": "alloc_size",
+   "semantic_change": "The point constructor now allocates space for only one coordinate even though it still writes two.",
+   "observable_effect": "Creating a point can corrupt adjacent memory or crash when the y coordinate is written into the undersized allocation.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -445,7 +445,7 @@\n  */\n double *satc_point_create (double x, double y) {\n   double *point = NULL;\n-  point = (double *) malloc(sizeof(double) * 2);\n+  point = (double *) malloc(sizeof(double));\n   satc_point_set_xy(point, x, y);\n   return point;\n }\n"
+  },
+  {
+   "id": "m46",
+   "function": "satc_point_in_circle",
+   "reachable_via": "satc_point_in_circle",
+   "fault_class": "spec_misread",
+   "semantic_change": "The circle test now treats the radius as if it were a diameter, so the accepted area is doubled in every direction.",
+   "observable_effect": "Points that are outside the true circle but still within twice the radius are now reported as inside.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1226,7 +1226,7 @@\n   satc_point_alloca(difference_v);\n   satc_point_copy(difference_v, point);\n   satc_point_sub(difference_v, circle->pos);\n-  double radius_sq = circle->r * circle->r;\n+  double radius_sq = (circle->r + circle->r) * (circle->r + circle->r);\n   double distance_sq = satc_point_len2(difference_v);\n   return distance_sq <= radius_sq;\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "satc_point_normalize",
+   "reachable_via": "satc_point_normalize",
+   "fault_class": "arithmetic",
+   "semantic_change": "Normalization now divides by the squared length instead of the length itself.",
+   "observable_effect": "Non-unit vectors come back much shorter than a unit vector, so callers that expect unit length will observe the wrong magnitude.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -484,7 +484,7 @@\n  */\n double *satc_point_normalize (double *p) {\n   double d = satc_point_len(p);\n-  if (d > 0) satc_point_set_xy(p, satc_point_get_x(p) / d, satc_point_get_y(p) / d);\n+  if (d > 0) satc_point_set_xy(p, satc_point_get_x(p) / satc_point_len2(p), satc_point_get_y(p) / satc_point_len2(p));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "satc_point_perp",
+   "reachable_via": "satc_point_perp",
+   "fault_class": "spec_misread",
+   "semantic_change": "The perpendicular operation is now treated as a plain coordinate swap instead of a 90-degree rotation.",
+   "observable_effect": "Vectors that should become orthogonal come back with the same axis values in reversed order, not a true perpendicular.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -333,9 +333,9 @@\n  * @return the mutated point.\n  */\n double *satc_point_perp (double *p) {\n-  double x = satc_point_get_y(p);\n-  double y = -satc_point_get_x(p);\n-  satc_point_set_xy(p, x, y);\n+  double x = satc_point_get_x(p);\n+  double y = satc_point_get_y(p);\n+  satc_point_set_xy(p, y, x);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "satc_point_reverse",
+   "reachable_via": "satc_point_reverse",
+   "fault_class": "arithmetic",
+   "semantic_change": "Reversing a point now flips only the vertical component and leaves the horizontal component untouched.",
+   "observable_effect": "Calling reverse on a point with a nonzero x value no longer produces a full inversion.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -349,7 +349,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_reverse (double *p) {\n-  satc_point_set_xy(p, -satc_point_get_x(p), -satc_point_get_y(p));\n+  satc_point_set_xy(p, satc_point_get_x(p), -satc_point_get_y(p));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "satc_point_rotate",
+   "reachable_via": "satc_point_rotate",
+   "fault_class": "ordering",
+   "semantic_change": "Rotation now uses the clockwise matrix instead of the counterclockwise one.",
+   "observable_effect": "Any nontrivial rotation turns the point the opposite way from what callers expect.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -470,7 +470,7 @@\n double *satc_point_rotate (double *p, double angle) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_set_xy(p, x * cos(angle) - y * sin(angle), x * sin(angle) - y * cos(angle));\n+  satc_point_set_xy(p, x * cos(angle) + y * sin(angle), -x * sin(angle) + y * cos(angle));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m51",
+   "function": "satc_point_scale_x",
+   "reachable_via": "satc_point_scale_x",
+   "fault_class": "spec_misread",
+   "semantic_change": "Scaling along the x axis is misread as scaling the y axis instead.",
+   "observable_effect": "The x coordinate stays fixed while y is multiplied by the supplied factor.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -433,7 +433,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_x (double *p, double x) {\n-  return satc_point_scale_xy(p, x, x);\n+  return satc_point_scale_xy(p, 1.0, x);\n }\n \n /**\n"
+  },
+  {
+   "id": "m52",
+   "function": "satc_point_scale_xy",
+   "reachable_via": "satc_point_scale_xy",
+   "fault_class": "arithmetic",
+   "semantic_change": "The vertical scale factor is ignored and the horizontal factor is applied to both axes.",
+   "observable_effect": "Callers that pass different x and y scale factors see the y component scaled incorrectly.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -419,7 +419,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_xy (double *p, double x, double y) {\n-  satc_point_set_xy(p, satc_point_get_x(p) * x, satc_point_get_y(p) * y);\n+  satc_point_set_xy(p, satc_point_get_x(p) * x, satc_point_get_y(p) * x);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "satc_point_project",
+   "reachable_via": "satc_point_project",
+   "fault_class": "spec_misread",
+   "semantic_change": "The projected result is written into the axis argument instead of the destination point, and that axis is returned.",
+   "observable_effect": "The original point remains unchanged while the second argument is corrupted into the projected vector.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -499,8 +499,8 @@\n  */\n double *satc_point_project (double *p, double *q) {\n   double amt = satc_point_dot(p, q) / satc_point_len2(q);\n-  satc_point_set_xy(p, amt * satc_point_get_x(p), amt * satc_point_get_y(p));\n-  return p;\n+  satc_point_set_xy(q, amt * satc_point_get_x(p), amt * satc_point_get_y(p));\n+  return q;\n }\n \n /**\n"
+  },
+  {
+   "id": "m54",
+   "function": "satc_point_reflect",
+   "reachable_via": "satc_point_reflect",
+   "fault_class": "ordering",
+   "semantic_change": "Reflection is taken on the opposite side of the axis, so the translated result points the wrong way from the mirror line.",
+   "observable_effect": "Reflecting a point across an axis returns the inverted displacement instead of the expected reflected point.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -533,7 +533,7 @@\n   double y = satc_point_get_y(p);\n   satc_point_project(p, axis);\n   satc_point_scale_x(p, 2.0);\n-  satc_point_set_xy(p, satc_point_get_x(p) - x, satc_point_get_y(p) - y);\n+  satc_point_set_xy(p, x - satc_point_get_x(p), y - satc_point_get_y(p));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "satc_circle_create",
+   "reachable_via": "satc_circle_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor stores the supplied radius as a diameter-sized value instead of keeping it as the radius.",
+   "observable_effect": "Circles created with a given radius are twice as large in every later collision and bounding-box query.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -570,7 +570,7 @@\n   circle = (satc_circle_t *) malloc(sizeof(satc_circle_t));\n   circle->type = satc_type_circle;\n   circle->pos = satc_point_clone(pos);\n-  circle->r = r;\n+  circle->r = r * 2.0;\n   return circle;\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "satc_circle_get_aabb",
+   "reachable_via": "satc_circle_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The circle's bounding square now uses the radius as its side length instead of the diameter.",
+   "observable_effect": "The returned box is only half as wide and high as it should be for a given circle.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -601,7 +601,7 @@\n   satc_point_alloca(corner);\n   satc_point_copy(corner, circle->pos);\n   satc_point_set_xy(corner, satc_point_get_x(corner) - r, satc_point_get_y(corner) - r);\n-  satc_box_t *box = satc_box_create(corner, r * 2.0, r * 2.0);\n+  satc_box_t *box = satc_box_create(corner, r, r);\n   satc_polygon_t *polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n   return polygon;\n"
+  },
+  {
+   "id": "m57",
+   "function": "satc_box_create",
+   "reachable_via": "satc_box_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The box constructor stores half-extents instead of the full width and height it was given.",
+   "observable_effect": "Any polygon or collision built from the box comes out at half the requested size.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1002,8 +1002,8 @@\n   box = (satc_box_t *) malloc(sizeof(satc_box_t));\n   box->type = satc_type_box;\n   box->pos = satc_point_clone(pos);\n-  box->w = w;\n-  box->h = h;\n+  box->w = w / 2.0;\n+  box->h = h / 2.0;\n   return box;\n }\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "satc_box_to_polygon",
+   "reachable_via": "satc_box_to_polygon",
+   "fault_class": "ordering",
+   "semantic_change": "The box corners now extend upward from the origin instead of downward.",
+   "observable_effect": "A box converted to a polygon is vertically flipped, so later geometry queries see the wrong placement.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1041,8 +1041,8 @@\n   satc_point_alloca(sw);\n   satc_point_set_xy(nw, 0.0, 0.0);\n   satc_point_set_xy(ne, w, 0.0);\n-  satc_point_set_xy(se, w, h);\n-  satc_point_set_xy(sw, 0.0, h);\n+  satc_point_set_xy(se, w, -h);\n+  satc_point_set_xy(sw, 0.0, -h);\n   points[0] = nw;\n   points[1] = ne;\n   points[2] = se;\n"
+  },
+  {
+   "id": "m59",
+   "function": "satc_polygon_create",
+   "reachable_via": "satc_polygon_create",
+   "fault_class": "state_update",
+   "semantic_change": "New polygons start with a nonzero stored rotation, so their first recalculation applies an unexpected turn.",
+   "observable_effect": "A polygon created from the same points as before comes back already rotated instead of unrotated.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -625,7 +625,7 @@\n   polygon = (satc_polygon_t *) malloc(sizeof(satc_polygon_t));\n   polygon->type = satc_type_polygon;\n   polygon->pos = satc_point_clone(pos);\n-  polygon->angle = 0.0;\n+  polygon->angle = 1.0;\n   polygon->offset = satc_point_create(0.0, 0.0);\n \n   polygon->num_points = 0;\n"
+  },
+  {
+   "id": "m60",
+   "function": "_satc_polygon_copy_points",
+   "reachable_via": "satc_polygon_create and satc_polygon_set_points",
+   "fault_class": "memory_bound",
+   "semantic_change": "Copying the vertex list now runs one element past the end of the source and destination arrays.",
+   "observable_effect": "Polygons with any points can read or write past the allocated vertex storage, leading to corruption or a crash.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -696,7 +696,7 @@\n   double **new_points = NULL;\n   new_points = (double **) malloc(sizeof(double *) * num_points);\n   size_t i = 0;\n-  for (; i < num_points; i++) new_points[i] = satc_point_clone(points[i]);\n+  for (; i <= num_points; i++) new_points[i] = satc_point_clone(points[i]);\n   polygon->num_points = num_points;\n   polygon->points = new_points;\n   _satc_polygon_recalc(polygon);\n"
+  },
+  {
+   "id": "m61",
+   "function": "satc_polygon_get_aabb",
+   "reachable_via": "satc_polygon_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The vertical minimum and maximum are tracked with the wrong comparisons, so the computed box can end up inverted or collapsed.",
+   "observable_effect": "For polygons whose y coordinates are not all equal, the returned bounding box can have the wrong height or a negative height.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -945,8 +945,8 @@\n     double y = satc_point_get_y(polygon->points[i]);\n     if (x < x_min) x_min = x;\n     if (x > x_max) x_max = x;\n-    if (y < y_min) y_min = y;\n-    if (y > y_max) y_max = y;\n+    if (y > y_min) y_min = y;\n+    if (y < y_max) y_max = y;\n   }\n \n   satc_point_alloca(pos);\n"
+  },
+  {
+   "id": "m62",
+   "function": "satc_polygon_get_centroid",
+   "reachable_via": "satc_polygon_get_centroid",
+   "fault_class": "arithmetic",
+   "semantic_change": "The centroid formula now divides by twice the correct area factor.",
+   "observable_effect": "The reported centroid is systematically pulled toward the origin for every nondegenerate polygon.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -982,7 +982,7 @@\n     ar += a;\n   }\n \n-  ar = ar * 3.0;\n+  ar = ar * 6.0;\n   cx = cx / ar;\n   cy = cy / ar;\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "satc_test_circle_circle",
+   "reachable_via": "satc_test_circle_circle",
+   "fault_class": "boundary",
+   "semantic_change": "Two circles that only touch are now treated as non-overlapping.",
+   "observable_effect": "A tangent pair of circles that previously counted as a collision now returns false.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1285,7 +1285,7 @@\n   double total_radius = a->r + b->r;\n   double total_radius_sq = total_radius * total_radius;\n   double distance_sq = satc_point_len2(difference_v);\n-  if (distance_sq > total_radius_sq) return false;\n+  if (distance_sq >= total_radius_sq) return false;\n   if (response != NULL) {\n     double distance = sqrt(distance_sq);\n     response->a = a;\n"
+  },
+  {
+   "id": "m65",
+   "function": "satc_test_circle_polygon",
+   "reachable_via": "satc_test_circle_polygon",
+   "fault_class": "ordering",
+   "semantic_change": "The wrapper no longer rewrites the collision response into circle-first order.",
+   "observable_effect": "Callers see the polygon/circle pair in the underlying order instead of the documented circle/polygon order.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1416,14 +1416,8 @@\n bool satc_test_circle_polygon (satc_circle_t *circle, satc_polygon_t *polygon, satc_response_t *response) {\n   bool result = satc_test_polygon_circle(polygon, circle, response);\n   if (result && response != NULL) {\n-    void *a = response->a;\n-    bool a_in_b = response->a_in_b;\n     satc_point_reverse(response->overlap_n);\n     satc_point_reverse(response->overlap_v);\n-    response->a = response->b;\n-    response->b = a;\n-    response->a_in_b = response->b_in_a;\n-    response->b_in_a = a_in_b;\n   }\n \n   return result;\n"
+  },
+  {
+   "id": "m66",
+   "function": "satc_test_polygon_circle",
+   "reachable_via": "satc_test_polygon_circle",
+   "fault_class": "stale_state",
+   "semantic_change": "The polygon-circle test now keeps only the first overlap candidate it sees and never replaces it with a smaller translation.",
+   "observable_effect": "When more than one axis produces overlap, the reported penetration depth and normal can come from the wrong axis.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1387,7 +1387,7 @@\n       }\n     }\n \n-    if (overlap_n != NULL && response != NULL && fabs(overlap) < fabs(response->overlap)) {\n+    if (overlap_n != NULL && response != NULL && response->overlap == DBL_MAX) {\n       response->overlap = overlap;\n       satc_point_copy(response->overlap_n, overlap_n);\n     }\n"
+  },
+  {
+   "id": "m67",
+   "function": "satc_test_polygon_polygon",
+   "reachable_via": "satc_test_polygon_polygon",
+   "fault_class": "control_flow",
+   "semantic_change": "A single non-separating axis is now treated as sufficient to declare a collision, instead of requiring every axis to be checked.",
+   "observable_effect": "Some disjoint polygons are reported as overlapping if the first axis examined happens not to separate them.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1444,8 +1444,8 @@\n \n   size_t i = 0;\n   for (; i < a_len; i++) {\n-    if (satc_is_separating_axis(a->pos, b->pos, a_len, a_points, b_len, b_points, a->normals[i], response)) {\n-      return false;\n+    if (!satc_is_separating_axis(a->pos, b->pos, a_len, a_points, b_len, b_points, a->normals[i], response)) {\n+      return true;\n     }\n   }\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "satc_voronoi_region",
+   "reachable_via": "satc_voronoi_region",
+   "fault_class": "boundary",
+   "semantic_change": "Points exactly at either endpoint are now classified into the outer regions instead of the middle region.",
+   "observable_effect": "A point whose projection lands exactly on the start or end of the segment no longer counts as middle.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1209,9 +1209,9 @@\n   double len_2 = satc_point_len2(line);\n   double dp = satc_point_dot(point, line);\n   // If the point is beyond the start of the line, it is in the left voronoi region.\n-  if (dp < 0) return SATC_LEFT_VORONOI_REGION;\n+  if (dp <= 0) return SATC_LEFT_VORONOI_REGION;\n   // If the point is beyond the end of the line, it is in the right voronoi region.\n-  if (dp > len_2) return SATC_RIGHT_VORONOI_REGION;\n+  if (dp >= len_2) return SATC_RIGHT_VORONOI_REGION;\n   return SATC_MIDDLE_VORONOI_REGION;\n }\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "satc_point_in_polygon",
+   "reachable_via": "satc_point_in_polygon",
+   "fault_class": "stale_state",
+   "semantic_change": "The tiny test polygon is no longer moved to the queried point, so the query always checks the origin.",
+   "observable_effect": "Point-in-polygon results depend on whether the origin lies inside the target polygon rather than on the supplied point.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1258,7 +1258,6 @@\n  */\n bool satc_point_in_polygon (double *point, satc_polygon_t *polygon) {\n   satc_polygon_t *test_point = _satc_test_point_create();\n-  satc_point_copy(test_point->pos, point);\n   satc_response_t *response = satc_response_create();\n \n   bool result = satc_test_polygon_polygon(test_point, polygon, response);\n"
+  },
+  {
+   "id": "m70",
+   "function": "satc_polygon_set_points",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "stale_state",
+   "semantic_change": "A polygon's vertex list is only copied when the size stays the same; size changes leave the old vertices in place.",
+   "observable_effect": "Calling set_points with a different-sized list does not replace the geometry, so later queries still see the old shape.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -823,7 +823,7 @@\n     _satc_polygon_reset_normals(polygon, num_points);\n   }\n \n-  _satc_polygon_copy_points(polygon, num_points, points);\n+  if (!length_changed) _satc_polygon_copy_points(polygon, num_points, points);\n   return polygon;\n }\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "satc_polygon_get_aabb",
+   "reachable_via": "satc_polygon_get_aabb",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bounding box is treated as a square by reusing the horizontal span for both dimensions.",
+   "observable_effect": "Rectangles that are taller or shorter than they are wide now come back with the wrong height.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -951,7 +951,7 @@\n \n   satc_point_alloca(pos);\n   satc_point_set_xy(pos, satc_point_get_x(pos) + x_min, satc_point_get_y(pos) + y_min);\n-  satc_box_t *box = satc_box_create(pos, x_max - x_min, y_max - y_min);\n+  satc_box_t *box = satc_box_create(pos, x_max - x_min, x_max - x_min);\n   satc_polygon_t *new_polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n   return new_polygon;\n"
+  },
+  {
+   "id": "m72",
+   "function": "satc_circle_create",
+   "reachable_via": "satc_circle_create",
+   "fault_class": "state_update",
+   "semantic_change": "The circle's stored center is shifted by one radius in both axes after construction.",
+   "observable_effect": "A circle created at a given position behaves as if it were created at a different location.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -570,6 +570,7 @@\n   circle = (satc_circle_t *) malloc(sizeof(satc_circle_t));\n   circle->type = satc_type_circle;\n   circle->pos = satc_point_clone(pos);\n+  satc_point_set_xy(circle->pos, satc_point_get_x(circle->pos) + r, satc_point_get_y(circle->pos) + r);\n   circle->r = r;\n   return circle;\n }\n"
+  },
+  {
+   "id": "m73",
+   "function": "satc_point_project",
+   "reachable_via": "satc_point_project",
+   "fault_class": "arithmetic",
+   "semantic_change": "The projection magnitude is scaled by the axis length instead of the axis length squared, so non-unit axes produce a projected vector that is too large.",
+   "observable_effect": "Calling the projection on the same vector with a long or short axis now returns a different point than the correct projection; only unit axes behave the same.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -498,7 +498,7 @@\n  * @return the projected point point.\n  */\n double *satc_point_project (double *p, double *q) {\n-  double amt = satc_point_dot(p, q) / satc_point_len2(q);\n+  double amt = satc_point_dot(p, q) / satc_point_len(q);\n   satc_point_set_xy(p, amt * satc_point_get_x(p), amt * satc_point_get_y(p));\n   return p;\n }\n"
+  },
+  {
+   "id": "m74",
+   "function": "satc_point_in_circle",
+   "reachable_via": "satc_point_in_circle",
+   "fault_class": "boundary",
+   "semantic_change": "The circle membership test treats the radius itself as if it were already squared, so the accepted region is far too small for radii greater than 1.",
+   "observable_effect": "Points that are clearly inside a circle with radius greater than 1 can now be reported outside, while the exact boundary is wrong as well.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1228,7 +1228,7 @@\n   satc_point_sub(difference_v, circle->pos);\n   double radius_sq = circle->r * circle->r;\n   double distance_sq = satc_point_len2(difference_v);\n-  return distance_sq <= radius_sq;\n+  return distance_sq <= circle->r;\n }\n \n /**\n"
+  },
+  {
+   "id": "m75",
+   "function": "satc_point_create",
+   "reachable_via": "satc_point_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor stores the x coordinate in both slots instead of preserving the requested y coordinate.",
+   "observable_effect": "Creating a point with distinct x and y values now returns a point whose y coordinate equals x.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -446,7 +446,7 @@\n double *satc_point_create (double x, double y) {\n   double *point = NULL;\n   point = (double *) malloc(sizeof(double) * 2);\n-  satc_point_set_xy(point, x, y);\n+  satc_point_set_xy(point, x, x);\n   return point;\n }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "satc_point_add",
+   "reachable_via": "satc_point_add",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second coordinate is treated as a subtraction instead of part of the sum, so point addition becomes asymmetric.",
+   "observable_effect": "Adding two points now preserves the x sum but produces a y value that moves in the opposite direction from the input.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -388,7 +388,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_add (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_x(q), satc_point_get_y(p) + satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(p) + satc_point_get_x(q), satc_point_get_y(p) - satc_point_get_y(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "satc_point_sub",
+   "reachable_via": "satc_point_sub",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second coordinate is added instead of subtracted, so subtraction no longer computes a true vector difference.",
+   "observable_effect": "Subtracting one point from another now gives the wrong y displacement even when x is correct.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -403,7 +403,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_sub (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(p) - satc_point_get_x(q), satc_point_get_y(p) - satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(p) - satc_point_get_x(q), satc_point_get_y(p) + satc_point_get_y(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "satc_point_reverse",
+   "reachable_via": "satc_point_reverse",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reverse operation swaps the coordinates while negating them, so it no longer acts as a simple 180-degree inversion.",
+   "observable_effect": "Reversing a point with different x and y values now returns a different point than a full sign flip would.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -349,7 +349,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_reverse (double *p) {\n-  satc_point_set_xy(p, -satc_point_get_x(p), -satc_point_get_y(p));\n+  satc_point_set_xy(p, -satc_point_get_y(p), -satc_point_get_x(p));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m79",
+   "function": "satc_point_perp",
+   "reachable_via": "satc_point_perp",
+   "fault_class": "spec_misread",
+   "semantic_change": "The perpendicular calculation is turned into a rotated-and-reversed vector instead of a true 90-degree perpendicular.",
+   "observable_effect": "Calling the perpendicular helper on a vector now yields a different direction and sign pattern than a quarter-turn should.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -335,7 +335,7 @@\n double *satc_point_perp (double *p) {\n   double x = satc_point_get_y(p);\n   double y = -satc_point_get_x(p);\n-  satc_point_set_xy(p, x, y);\n+  satc_point_set_xy(p, -x, -y);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "satc_point_scale_x",
+   "reachable_via": "satc_point_scale_x",
+   "fault_class": "arithmetic",
+   "semantic_change": "The scale factor is treated as an additive offset instead of a multiplier, so the helper translates the point rather than stretching it.",
+   "observable_effect": "Scaling a point by a nonzero factor now changes both coordinates by a constant amount instead of multiplying them.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -433,7 +433,8 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_x (double *p, double x) {\n-  return satc_point_scale_xy(p, x, x);\n+  satc_point_set_xy(p, satc_point_get_x(p) + x, satc_point_get_y(p) + x);\n+  return p;\n }\n \n /**\n"
+  },
+  {
+   "id": "m81",
+   "function": "satc_point_scale_xy",
+   "reachable_via": "satc_point_scale_xy",
+   "fault_class": "arithmetic",
+   "semantic_change": "The per-axis scale factors are interpreted as translations, so the function adds them to the coordinates instead of multiplying by them.",
+   "observable_effect": "Calling the helper with any nonzero scale factors now shifts the point rather than stretching it.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -419,7 +419,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_scale_xy (double *p, double x, double y) {\n-  satc_point_set_xy(p, satc_point_get_x(p) * x, satc_point_get_y(p) * y);\n+  satc_point_set_xy(p, satc_point_get_x(p) + x, satc_point_get_y(p) + y);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "satc_point_rotate",
+   "reachable_via": "satc_point_rotate",
+   "fault_class": "spec_misread",
+   "semantic_change": "The rotation matrix is misapplied so that one component is reflected instead of being subtracted, which changes the geometric transform even for small angles.",
+   "observable_effect": "Rotating a non-axis-aligned point no longer produces the same result as a true planar rotation.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -470,7 +470,7 @@\n double *satc_point_rotate (double *p, double angle) {\n   double x = satc_point_get_x(p);\n   double y = satc_point_get_y(p);\n-  satc_point_set_xy(p, x * cos(angle) - y * sin(angle), x * sin(angle) - y * cos(angle));\n+  satc_point_set_xy(p, x * cos(angle) + y * sin(angle), x * sin(angle) - y * cos(angle));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "satc_point_normalize",
+   "reachable_via": "satc_point_normalize",
+   "fault_class": "boundary",
+   "semantic_change": "Only vectors longer than one unit are normalized, so short nonzero vectors are now left unchanged.",
+   "observable_effect": "Normalizing a small vector no longer produces a unit vector; it comes back with its original length.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -484,7 +484,7 @@\n  */\n double *satc_point_normalize (double *p) {\n   double d = satc_point_len(p);\n-  if (d > 0) satc_point_set_xy(p, satc_point_get_x(p) / d, satc_point_get_y(p) / d);\n+  if (d > 1.0) satc_point_set_xy(p, satc_point_get_x(p) / d, satc_point_get_y(p) / d);\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "satc_point_copy",
+   "reachable_via": "satc_point_copy",
+   "fault_class": "spec_misread",
+   "semantic_change": "The y coordinate is copied from the source x coordinate, so copies collapse onto the diagonal instead of preserving the original point.",
+   "observable_effect": "Copying a point with different coordinates now returns a point whose two coordinates are equal.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -319,7 +319,7 @@\n  * @return the mutated point.\n  */\n double *satc_point_copy (double *p, double *q) {\n-  satc_point_set_xy(p, satc_point_get_x(q), satc_point_get_y(q));\n+  satc_point_set_xy(p, satc_point_get_x(q), satc_point_get_x(q));\n   return p;\n }\n \n"
+  },
+  {
+   "id": "m85",
+   "function": "satc_circle_create",
+   "reachable_via": "satc_circle_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor silently forces the radius to be nonnegative instead of preserving the caller's exact value.",
+   "observable_effect": "Creating a circle with a negative radius now yields a different stored radius than requested.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -570,7 +570,7 @@\n   circle = (satc_circle_t *) malloc(sizeof(satc_circle_t));\n   circle->type = satc_type_circle;\n   circle->pos = satc_point_clone(pos);\n-  circle->r = r;\n+  circle->r = fabs(r);\n   return circle;\n }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "satc_circle_get_aabb",
+   "reachable_via": "satc_circle_get_aabb",
+   "fault_class": "boundary",
+   "semantic_change": "The circle's bounding square is anchored at the lower-right corner instead of the upper-left corner around the center.",
+   "observable_effect": "The returned box is shifted away from the circle center by one radius in both directions.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -600,7 +600,7 @@\n   double r = circle->r;\n   satc_point_alloca(corner);\n   satc_point_copy(corner, circle->pos);\n-  satc_point_set_xy(corner, satc_point_get_x(corner) - r, satc_point_get_y(corner) - r);\n+  satc_point_set_xy(corner, satc_point_get_x(corner) + r, satc_point_get_y(corner) + r);\n   satc_box_t *box = satc_box_create(corner, r * 2.0, r * 2.0);\n   satc_polygon_t *polygon = satc_box_to_polygon(box);\n   satc_box_destroy(box);\n"
+  },
+  {
+   "id": "m87",
+   "function": "satc_box_create",
+   "reachable_via": "satc_box_create",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor swaps the supplied width and height before storing them.",
+   "observable_effect": "A box built with different width and height will later behave as if those dimensions were exchanged.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1002,8 +1002,8 @@\n   box = (satc_box_t *) malloc(sizeof(satc_box_t));\n   box->type = satc_type_box;\n   box->pos = satc_point_clone(pos);\n-  box->w = w;\n-  box->h = h;\n+  box->w = h;\n+  box->h = w;\n   return box;\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "satc_box_to_polygon",
+   "reachable_via": "satc_box_to_polygon",
+   "fault_class": "memory_bound",
+   "semantic_change": "Converting a box to a polygon drops the final corner and creates a three-vertex shape instead of a four-vertex rectangle.",
+   "observable_effect": "The returned polygon no longer behaves like the full box because one corner is silently omitted from its geometry.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1047,7 +1047,7 @@\n   points[1] = ne;\n   points[2] = se;\n   points[3] = sw;\n-  return satc_polygon_create(pos, 4, points);\n+  return satc_polygon_create(pos, 3, points);\n }\n \n /**\n"
+  },
+  {
+   "id": "m89",
+   "function": "satc_polygon_create",
+   "reachable_via": "satc_polygon_create",
+   "fault_class": "state_update",
+   "semantic_change": "New polygons start with a built-in offset of one unit in both directions instead of starting at the origin.",
+   "observable_effect": "Every newly created polygon is shifted before any later offset is applied, so its position is wrong from the beginning.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -626,7 +626,7 @@\n   polygon->type = satc_type_polygon;\n   polygon->pos = satc_point_clone(pos);\n   polygon->angle = 0.0;\n-  polygon->offset = satc_point_create(0.0, 0.0);\n+  polygon->offset = satc_point_create(1.0, 1.0);\n \n   polygon->num_points = 0;\n   polygon->points = NULL;\n"
+  },
+  {
+   "id": "m90",
+   "function": "satc_polygon_set_points",
+   "reachable_via": "satc_polygon_set_points",
+   "fault_class": "memory_bound",
+   "semantic_change": "Whenever the vertex count changes, the derived buffers are resized one slot short, so the last vertex is never represented in the cached geometry.",
+   "observable_effect": "Updating a polygon with a different number of points makes later collision and bounding calculations ignore the final vertex.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -818,9 +818,9 @@\n satc_polygon_t *satc_polygon_set_points (satc_polygon_t *polygon, size_t num_points, double **points) {\n   bool length_changed = num_points != polygon->num_points;\n   if (length_changed) {\n-    _satc_polygon_reset_calc_points(polygon, num_points);\n-    _satc_polygon_reset_edges(polygon, num_points);\n-    _satc_polygon_reset_normals(polygon, num_points);\n+    _satc_polygon_reset_calc_points(polygon, num_points > 0 ? num_points - 1 : 0);\n+    _satc_polygon_reset_edges(polygon, num_points > 0 ? num_points - 1 : 0);\n+    _satc_polygon_reset_normals(polygon, num_points > 0 ? num_points - 1 : 0);\n   }\n \n   _satc_polygon_copy_points(polygon, num_points, points);\n"
+  },
+  {
+   "id": "m91",
+   "function": "satc_polygon_get_aabb",
+   "reachable_via": "satc_polygon_get_aabb",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bounding box is computed from the transformed points cache instead of the polygon's raw vertex list, so translation and rotation now affect the result.",
+   "observable_effect": "A polygon that has been offset or rotated now produces a different bounding box than before, because the returned box follows the transformed shape.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -935,14 +935,14 @@\n  * @return a polygon representing the bounding box.\n  */\n satc_polygon_t *satc_polygon_get_aabb (satc_polygon_t *polygon) {\n-  double x_min = satc_point_get_x(polygon->points[0]);\n-  double y_min = satc_point_get_y(polygon->points[0]);\n+  double x_min = satc_point_get_x(polygon->calc_points[0]);\n+  double y_min = satc_point_get_y(polygon->calc_points[0]);\n   double x_max = x_min;\n   double y_max = x_max;\n   size_t i = 1;\n-  for (; i < polygon->num_points; i++) {\n-    double x = satc_point_get_x(polygon->points[i]);\n-    double y = satc_point_get_y(polygon->points[i]);\n+  for (; i < polygon->num_calc_points; i++) {\n+    double x = satc_point_get_x(polygon->calc_points[i]);\n+    double y = satc_point_get_y(polygon->calc_points[i]);\n     if (x < x_min) x_min = x;\n     if (x > x_max) x_max = x;\n     if (y < y_min) y_min = y;\n"
+  },
+  {
+   "id": "m92",
+   "function": "satc_polygon_get_centroid",
+   "reachable_via": "satc_polygon_get_centroid",
+   "fault_class": "spec_misread",
+   "semantic_change": "The centroid is computed from the original vertex list instead of the transformed points cache, so offsets and rotations are ignored.",
+   "observable_effect": "A polygon that has been moved or rotated now reports the centroid of its untransformed shape rather than the centroid of its current position.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -967,8 +967,8 @@\n  * @return an array of doubles (a point) representing the centroid.\n  */\n double *satc_polygon_get_centroid (satc_polygon_t *polygon) {\n-  double **points = polygon->calc_points;\n-  size_t len = polygon->num_calc_points;\n+  double **points = polygon->points;\n+  size_t len = polygon->num_points;\n   double cx = 0.0;\n   double cy = 0.0;\n   double ar = 0.0;\n"
+  },
+  {
+   "id": "m93",
+   "function": "satc_point_in_polygon",
+   "reachable_via": "satc_point_in_polygon",
+   "fault_class": "return_value",
+   "semantic_change": "A successful collision test is inverted, so the function returns false for points that are inside the polygon and true for the opposite case.",
+   "observable_effect": "Points that should be reported inside now come back as outside, while some non-inside cases may be reported as inside instead.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1262,7 +1262,7 @@\n   satc_response_t *response = satc_response_create();\n \n   bool result = satc_test_polygon_polygon(test_point, polygon, response);\n-  if (result) result = response->a_in_b;\n+  if (result) result = !response->a_in_b;\n \n   satc_response_destroy(response);\n   satc_polygon_destroy(test_point);\n"
+  },
+  {
+   "id": "m94",
+   "function": "satc_flatten_points_on",
+   "reachable_via": "satc_flatten_points_on",
+   "fault_class": "arithmetic",
+   "semantic_change": "The projected coordinates are divided by the axis length, so the interval no longer matches the raw dot-product projection on non-unit axes.",
+   "observable_effect": "Flattening the same points onto a longer or shorter axis now yields a different min/max pair than before.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1106,7 +1106,7 @@\n \n   size_t i = 0;\n   for (; i < len; i++) {\n-    double dot = satc_point_dot(points[i], normal);\n+    double dot = satc_point_dot(points[i], normal) / satc_point_len(normal);\n     if (dot < min) min = dot;\n     if (dot > max) max = dot;\n   }\n"
+  },
+  {
+   "id": "m95",
+   "function": "satc_is_separating_axis",
+   "reachable_via": "satc_is_separating_axis",
+   "fault_class": "ordering",
+   "semantic_change": "The projected interval for the second shape is shifted in the opposite direction, so the relative position of the shapes is applied backwards.",
+   "observable_effect": "Two polygons that overlap along an axis can now be misclassified as separated, or vice versa, because the translation between them is inverted.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1145,8 +1145,8 @@\n   satc_flatten_points_on(a_len, a_points, axis, range_a);\n   satc_flatten_points_on(b_len, b_points, axis, range_b);\n   // Move B's range to its position relative to A.\n-  range_b[0] += projected_offset;\n-  range_b[1] += projected_offset;\n+  range_b[0] -= projected_offset;\n+  range_b[1] -= projected_offset;\n   // Check if there is a gap. If there is, this is a separating axis and we can stop.\n   if (range_a[0] > range_b[1] || range_b[0] > range_a[1]) {\n     return true;\n"
+  },
+  {
+   "id": "m96",
+   "function": "satc_voronoi_region",
+   "reachable_via": "satc_voronoi_region",
+   "fault_class": "boundary",
+   "semantic_change": "The end-region threshold is measured with the line's length instead of its squared length, so non-unit segments use the wrong boundary.",
+   "observable_effect": "Classifying a point against a non-unit segment can now return a different region than the correct Voronoi partition.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1206,7 +1206,7 @@\n  * @return an integer (-1, 0, or 1) representing which voronoi region was found.\n  */\n int satc_voronoi_region (double *line, double *point) {\n-  double len_2 = satc_point_len2(line);\n+  double len_2 = satc_point_len(line);\n   double dp = satc_point_dot(point, line);\n   // If the point is beyond the start of the line, it is in the left voronoi region.\n   if (dp < 0) return SATC_LEFT_VORONOI_REGION;\n"
+  },
+  {
+   "id": "m97",
+   "function": "satc_test_circle_circle",
+   "reachable_via": "satc_test_circle_circle",
+   "fault_class": "spec_misread",
+   "semantic_change": "The containment flags are computed using the overlap threshold instead of the difference between radii, so any intersecting pair can be marked as one circle containing the other.",
+   "observable_effect": "Circles that merely overlap can now be reported as fully contained even when neither circle actually encloses the other.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1295,8 +1295,8 @@\n     satc_point_copy(response->overlap_n, difference_v);\n     satc_point_scale_x(difference_v, response->overlap);\n     satc_point_copy(response->overlap_v, difference_v);\n-    response->a_in_b = (a->r <= b->r) && (distance <= b->r - a->r);\n-    response->b_in_a = (b->r <= a->r) && (distance <= a->r - b->r);\n+    response->a_in_b = (a->r <= b->r) && (distance <= b->r + a->r);\n+    response->b_in_a = (b->r <= a->r) && (distance <= a->r + b->r);\n   }\n \n   return true;\n"
+  },
+  {
+   "id": "m99",
+   "function": "satc_test_circle_polygon",
+   "reachable_via": "satc_test_circle_polygon",
+   "fault_class": "ordering",
+   "semantic_change": "The wrapper swaps the participating shapes but leaves the containment flags in the original order, so the response no longer matches the argument order.",
+   "observable_effect": "A circle-versus-polygon collision still reports a hit, but the returned response misstates which shape is inside the other.",
+   "diff": "--- a/satc.h\n+++ b/satc.h\n@@ -1422,8 +1422,6 @@\n     satc_point_reverse(response->overlap_v);\n     response->a = response->b;\n     response->b = a;\n-    response->a_in_b = response->b_in_a;\n-    response->b_in_a = a_in_b;\n   }\n \n   return result;\n"
+  }
+ ]
+}

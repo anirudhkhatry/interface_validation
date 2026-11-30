@@ -1,0 +1,979 @@
+{
+ "project": "razz_simulation",
+ "baseline": "razz_simulation",
+ "cbench": "razz_simulation",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "deal_from_deck",
+   "reachable_via": "deal_from_deck",
+   "fault_class": "memory_bound",
+   "semantic_change": "Dealing a card picks a random ordinal and then walks the 52 deck slots counting only the slots that are still undealt, stopping when the ordinal is reached. The random ordinal is now drawn over the full deck size (52) instead of over the number of cards still remaining. Whenever the deck is not completely full (i.e. after any card has been stripped or dealt), an ordinal greater than or equal to the number of remaining cards matches no slot: the scan runs off the end of the deck and the function returns the very last deck slot without marking it as dealt and without decrementing the remaining-card counter.",
+   "observable_effect": "After even one card has been removed from the deck, some deals return a card that is already out of the deck (possibly one just dealt, or one explicitly stripped), the same card can be produced twice, and the deck's remaining-card count stops decreasing for those deals, so the deck never empties correctly.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -899,7 +899,7 @@\n       return NULL;\n     }\n \n-  selected_card_idx = lrand48 () % d->card_count;\n+  selected_card_idx = lrand48 () % CARD_COUNT;\n \n   valid_card_idx = 0;\n   for (i = 0; i < CARD_COUNT; i++)\n"
+  },
+  {
+   "id": "m02",
+   "function": "strtocard",
+   "reachable_via": "strtocard, strtorank",
+   "fault_class": "arithmetic",
+   "semantic_change": "Both text-parsing routines convert a numeric rank character ('2' through '9') into a rank offset relative to the ace. The offset is now computed as the digit's numeric value rather than the digit's numeric value minus one, so every parsed numeric rank comes out exactly one rank too high: \"S2\" yields the three of spades, \"S9\" yields the ten of spades, and the standalone rank string \"7\" yields rank eight. The ace, ten, jack, queen and king spellings are unaffected.",
+   "observable_effect": "Parsing any two-character card whose rank is a single digit 2-9 returns the card of the next higher rank in the same suit, and parsing a bare digit rank string returns the next higher rank; parsing \"A\", \"10\", \"J\", \"Q\", \"K\" still works, so round-tripping a card through text and back changes only the numeric ranks.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -580,7 +580,7 @@\n \n   if (str[1] >= '2' && str[1] <= '9')\n     {\n-      return create_card (csr + str[1] - '1');\n+      return create_card (csr + str[1] - '0');\n     }\n \n   switch (toupper (str[1]))\n@@ -659,7 +659,7 @@\n \n   if (str[0] >= '2' && str[0] <= '9')\n     {\n-      cr += str[0] - '1';\n+      cr += str[0] - '0';\n     }\n   else\n     {\n"
+  },
+  {
+   "id": "m03",
+   "function": "sort_card_by_rank",
+   "reachable_via": "sort_card_by_rank, insert_into_hand, iterate_hand, simulate_razz_game",
+   "fault_class": "edge_case",
+   "semantic_change": "The rank-ordering placement predicate decides whether a new card belongs between a given predecessor and successor. It required the new card's rank to be strictly greater than the predecessor's and less than *or equal to* the successor's; it now requires strictly less than the successor's. A card whose rank equals a rank already present therefore never finds a legal slot in the middle of the sequence and falls through to the end-of-sequence case, being appended after the highest card.",
+   "observable_effect": "A hand built by rank-sorted insertion is no longer sorted when duplicate ranks occur: the second card of a pair is placed at the very end of the hand instead of next to its twin. Iterating the hand shows an out-of-order card, and any logic that detects paired ranks by comparing neighbouring cards misses those pairs \u2014 in the Razz simulation, hands containing a pair are scored as if all five kept cards had distinct ranks.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -712,7 +712,7 @@\n \n   if (after == NULL\n       || ((before == NULL || r > get_card_rank (before))\n-\t  && r <= get_card_rank (after)))\n+\t  && r < get_card_rank (after)))\n     {\n       return 1;\n     }\n"
+  },
+  {
+   "id": "m04",
+   "function": "insert_into_hand",
+   "reachable_via": "insert_into_hand, count_cards_in_hand, get_max_of_hand, iterate_hand",
+   "fault_class": "boundary",
+   "semantic_change": "The hand's capacity field is now treated as the highest valid card index rather than as the number of cards the hand can hold: the full-hand guard rejects an insertion only once the stored count already exceeds the capacity. A hand created with capacity N therefore accepts N+1 cards before refusing further insertions.",
+   "observable_effect": "Filling a hand to its stated capacity and then inserting one more card succeeds instead of being ignored: the reported card count becomes capacity+1, iterating the hand yields one card more than the capacity, and the extra card participates in rank computations.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -754,7 +754,7 @@\n void\n insert_into_hand (card_hand *h, const card *c)\n {\n-  if (h->max == h->len)\n+  if (h->max < h->len)\n     {\n       return;\n     }\n"
+  },
+  {
+   "id": "m05",
+   "function": "remove_from_collection_under_itr",
+   "reachable_via": "remove_from_hand_under_iter, iterate_hand, remove_from_hand, simulate_razz_game",
+   "fault_class": "control_flow",
+   "semantic_change": "When an element is deleted while an iteration is in progress, the iterator cursor must be left on the deleted element's predecessor so that the next advance lands on the element that followed it. The cursor is now left on the deleted element's successor instead (and the list head, if it was the deleted element, is repointed to that successor). Consequently the element immediately after a removed one is never visited by the ongoing traversal.",
+   "observable_effect": "Any traversal that removes elements silently skips the element directly following each removal. Removing every card of a given rank while walking a hand leaves the card right after a removed one unexamined; in the Razz simulation, three cards of the same rank in a row lose only one duplicate instead of two, so hands are scored with a repeated rank still present and reported card counts are one higher than they should be.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -397,7 +397,7 @@\n \n   detach_from_collection (*entry);\n   entry_to_remove = *entry;\n-  *entry = (*entry)->prev;\n+  *entry = (*entry)->next;\n   if (*entry == entry_to_remove)\n     {\n       *entry = NULL;\n@@ -406,7 +406,7 @@\n \n   if (is_entry_head && *head != *entry) // the head gets deleted;\n     {\n-      *head = ((*entry == NULL) ? NULL : (*entry)->next);\n+      *head = *entry;\n     }\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "insert_into_collection",
+   "reachable_via": "insert_into_collection, insert_into_hand, iterate_hand, get_max_rank_of_hand, simulate_razz_game",
+   "fault_class": "invariant",
+   "semantic_change": "The ordered insertion asks the placement callback whether the new element belongs before the current first element. Because the collection is stored as a ring, the code now passes the ring's last element as the 'predecessor' argument for that first test instead of passing 'no predecessor'. The callback therefore believes the new element must also come after the largest element already present, which is impossible for a new minimum, so a new smallest element is never placed at the front; it falls through the whole scan and is appended at the very end.",
+   "observable_effect": "With rank-ordered insertion, inserting a card lower than every card already in the hand puts it last instead of first, so the hand is no longer in ascending order. Iteration returns the sequence rotated/scrambled, and neighbour-based duplicate-rank detection can no longer see a pair whose members ended up separated. Insertion into an empty hand and insertions that are not new minima behave normally.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -212,7 +212,7 @@\n     }\n \n   itr = *head;\n-  if (sorter (NULL, c, itr->c))\n+  if (sorter (itr->prev->c, c, itr->c))\n     {\n       col->prev = itr->prev;\n       col->next = itr;\n"
+  },
+  {
+   "id": "m07",
+   "function": "strip_deck",
+   "reachable_via": "strip_deck, simulate_razz_game, is_card_in_deck, deal_from_deck",
+   "fault_class": "boundary",
+   "semantic_change": "Removing the known cards from the deck iterates over all of the player's own cards but only over the opponents' cards except the last one: the final entry of the opponents' known-card list is left in the deck. (When the opponents have no known cards the loop still does nothing.)",
+   "observable_effect": "After stripping, querying the deck shows the last opponent card as still present, and the deck's remaining-card count is one too high. In a simulation the player can be dealt the very card an opponent is already holding, biasing the distribution of resulting hand ranks.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -165,7 +165,7 @@\n \t\t\t    deck);\n     }\n \n-  end = decided_cards->opponent_card_count;\n+  end = decided_cards->opponent_card_count - 1;\n   for (i = 0; i < end; i++)\n     {\n       strip_card_from_deck (get_card_suit_rank (decided_cards->opponent_cards[i]),\n"
+  },
+  {
+   "id": "m08",
+   "function": "strip_card_from_deck",
+   "reachable_via": "strip_card_from_deck, strip_deck, deal_from_deck, simulate_razz_game",
+   "fault_class": "state_update",
+   "semantic_change": "Removing a named card from the deck marks its slot as taken only if it was still available, but the deck's remaining-card counter is now decremented on every call, including calls that find the card already gone. The counter therefore stops agreeing with the number of slots actually still available whenever the same card is stripped twice (or a card that was already dealt is stripped).",
+   "observable_effect": "Stripping a duplicate card lowers the reported remaining count without removing anything, so subsequent deals draw from a smaller ordinal range than the true population \u2014 some available cards become unreachable \u2014 and the deck reports itself empty (refusing to deal) while cards are still available.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -929,8 +929,8 @@\n   if (get_card_suit_rank (card) == INVALID_CARD)\n     {\n       write_card (c, card);\n-      d->card_count--;\n-    }\n+    }\n+  d->card_count--;\n }\n \n card_deck *\n"
+  },
+  {
+   "id": "m09",
+   "function": "length_trimmer",
+   "reachable_via": "simulate_razz_game, iterate_hand",
+   "fault_class": "boundary",
+   "semantic_change": "The trimming step that reduces a hand to its best five cards now keeps the first six cards instead of the first five; only cards from the seventh position onward are discarded.",
+   "observable_effect": "When a hand still has more than five distinct-rank cards after duplicate removal, the scored hand retains a sixth, higher-ranked card, so the reported hand rank is that of the sixth card rather than the fifth \u2014 the simulation reports worse (higher) ranks than it should.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -77,7 +77,7 @@\n static enum itr_action\n length_trimmer (unsigned long len, unsigned long pos, const card *c)\n {\n-  if (pos >= 5)\n+  if (pos > 5)\n     {\n       return REMOVE_AND_CONTINUE;\n     }\n"
+  },
+  {
+   "id": "m10",
+   "function": "is_card_in_deck",
+   "reachable_via": "is_card_in_deck",
+   "fault_class": "condition",
+   "semantic_change": "The membership query is inverted: it now reports that a card is in the deck exactly when the card has already been dealt or stripped, and reports absence for cards that are still available.",
+   "observable_effect": "Immediately after creating a fresh deck, every card is reported as not being in the deck; after stripping a card, that card alone is reported as present.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -883,7 +883,7 @@\n int\n is_card_in_deck (enum card_suit_rank c, const card_deck *d)\n {\n-  return get_card_suit_rank (&d->cards[c]) == INVALID_CARD;\n+  return get_card_suit_rank (&d->cards[c]) != INVALID_CARD;\n }\n \n const card *\n"
+  },
+  {
+   "id": "m100",
+   "function": "strip_card_from_deck",
+   "reachable_via": "strip_card_from_deck",
+   "fault_class": "memory_bound",
+   "semantic_change": "Removing one named card also removes the next slot if it is still available. A single strip request can therefore make two cards unavailable instead of one.",
+   "observable_effect": "Deck membership and dealing change for a neighboring card that was never explicitly stripped.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -929,6 +929,10 @@\n   if (get_card_suit_rank (card) == INVALID_CARD)\n     {\n       write_card (c, card);\n+      if (c + 1 < CARD_COUNT && get_card_suit_rank (card + 1) == INVALID_CARD)\n+\t{\n+\t  write_card (c + 1, card + 1);\n+\t}\n       d->card_count--;\n     }\n }\n"
+  },
+  {
+   "id": "m101",
+   "function": "create_shuffled_deck",
+   "reachable_via": "create_shuffled_deck",
+   "fault_class": "state_update",
+   "semantic_change": "The deck is initialized with fewer remaining cards than it actually contains. The backing slots are all available, but the counter says four cards are already gone.",
+   "observable_effect": "Repeated dealing exhausts the deck early and leaves several undealt cards that can no longer be reached through the random draw path.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -946,7 +946,7 @@\n \n   memset (deck, 0, sizeof (*deck));\n \n-  deck->card_count = CARD_COUNT;\n+  deck->card_count = CARD_COUNT - SUIT_COUNT;\n \n   return deck;\n }\n"
+  },
+  {
+   "id": "m102",
+   "function": "complete_hand",
+   "reachable_via": "complete_hand",
+   "fault_class": "boundary",
+   "semantic_change": "The fill count is reduced by one, so a hand is completed one card short of the intended seven cards whenever it is not already full from predetermined cards.",
+   "observable_effect": "Hands built by the simulation finish with only six cards instead of seven, changing duplicate removal and the final Razz rank.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -43,7 +43,7 @@\n       insert_into_hand (my_hand, decided_cards->my_cards[i]);\n     }\n \n-  end = RAZZ_CARD_IN_HAND_COUNT - end;\n+  end = RAZZ_CARD_IN_HAND_COUNT - end - 1;\n   for (i = 0; i < end; i++)\n     {\n       insert_into_hand (my_hand, deal_from_deck (deck));\n"
+  },
+  {
+   "id": "m103",
+   "function": "duplicated_rank_remover",
+   "reachable_via": "duplicated_rank_remover",
+   "fault_class": "condition",
+   "semantic_change": "Duplicate removal only works when repeated ranks appear in the same suit. Equal ranks in different suits are no longer recognized as duplicates and are left in the hand.",
+   "observable_effect": "Hands that contain the same rank in multiple suits keep extra cards that should have been removed before scoring.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -55,15 +55,18 @@\n duplicated_rank_remover (unsigned long len, unsigned long pos, const card *c)\n {\n   static enum card_rank prev_rank;\n+  static enum card_suit prev_suit;\n   enum card_rank curr_rank = get_card_rank (c);\n+  enum card_suit curr_suit = get_card_suit (c);\n \n   if (pos == 0)\n     {\n       prev_rank = curr_rank;\n+      prev_suit = curr_suit;\n       return CONTINUE;\n     }\n \n-  if (prev_rank == curr_rank)\n+  if (prev_suit == curr_suit && prev_rank == curr_rank)\n     {\n       return REMOVE_AND_CONTINUE;\n     }\n"
+  },
+  {
+   "id": "m104",
+   "function": "length_trimmer",
+   "reachable_via": "length_trimmer",
+   "fault_class": "boundary",
+   "semantic_change": "The trimming decision is based on the hand's total length rather than the current position in the walk. Any hand that starts with more than five cards is trimmed all the way down instead of keeping only the first five.",
+   "observable_effect": "A post-duplicate-removal hand with more than five cards can be reduced too aggressively, changing the resulting best-five-card evaluation.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -77,7 +77,7 @@\n static enum itr_action\n length_trimmer (unsigned long len, unsigned long pos, const card *c)\n {\n-  if (pos >= 5)\n+  if (len > 5)\n     {\n       return REMOVE_AND_CONTINUE;\n     }\n"
+  },
+  {
+   "id": "m105",
+   "function": "strip_deck",
+   "reachable_via": "strip_deck",
+   "fault_class": "boundary",
+   "semantic_change": "The opponent-card stripping loop starts at the second entry instead of the first, so the first opponent-known card is left in the deck.",
+   "observable_effect": "The deck still contains one card that was supposed to be excluded, and that card can later be dealt or reported as present.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -166,7 +166,7 @@\n     }\n \n   end = decided_cards->opponent_card_count;\n-  for (i = 0; i < end; i++)\n+  for (i = 1; i < end; i++)\n     {\n       strip_card_from_deck (get_card_suit_rank (decided_cards->opponent_cards[i]),\n \t\t\t    deck);\n"
+  },
+  {
+   "id": "m106",
+   "function": "simulate_razz_game",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "control_flow",
+   "semantic_change": "The requested number of simulated games is now treated as an exclusive upper bound instead of an exact count, so one fewer round is played whenever at least one game was requested.",
+   "observable_effect": "A caller that counts listener callbacks sees game_count - 1 results instead of game_count, so the simulation under-runs by one round.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -190,7 +190,7 @@\n       return 1;\n     }\n \n-  for (i = 0; i < game_count; i++)\n+  for (i = 0; i + 1 < game_count; i++)\n     {\n       deck = create_shuffled_deck ();\n       if (deck == NULL)\n"
+  },
+  {
+   "id": "m107",
+   "function": "get_razz_rank",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "edge_case",
+   "semantic_change": "Hands that collapse below five cards after duplicate elimination are no longer rejected as invalid; they are scored from whatever cards remain instead.",
+   "observable_effect": "When a dealt hand contains enough repeated ranks to shrink below five distinct cards, the simulation now reports a normal rank instead of an invalid one.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -122,7 +122,7 @@\n #ifndef NDEBUG\n       printf (\"\\n\");\n #endif\n-      return INVALID_RANK;\n+      return get_max_rank_of_hand (hand);\n     }\n \n   iterate_hand (hand, length_trimmer);\n"
+  },
+  {
+   "id": "m109",
+   "function": "create_card",
+   "reachable_via": "create_card",
+   "fault_class": "boundary",
+   "semantic_change": "Card identifiers are normalized into the deck range instead of being preserved as requested, so the produced card can differ from the caller's requested suit-rank and invalid inputs no longer fail cleanly.",
+   "observable_effect": "Calling the constructor with a given card code no longer yields that exact card; out-of-range codes are turned into apparently valid cards instead of returning no card.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -538,13 +538,8 @@\n       return NULL;\n     }\n \n+  csr = (enum card_suit_rank) (SPADE_ACE + ((unsigned long) csr % CARD_COUNT));\n   write_card (csr, c);\n-\n-  if (c->card == INVALID_CARD_BITS)\n-    {\n-      free (c);\n-      return NULL;\n-    }\n \n   return c;\n }\n"
+  },
+  {
+   "id": "m11",
+   "function": "cardtostr",
+   "reachable_via": "cardtostr",
+   "fault_class": "spec_misread",
+   "semantic_change": "The routine that turns a card identifier (an ordinal in 0..51 laid out as thirteen consecutive ranks per suit) into its two- or three-character name looks the name up in a 4-by-13 table indexed [suit][rank]. It now derives the suit index as the ordinal modulo the number of suits (4) and the rank index as the ordinal divided by the number of suits, i.e. it treats the ordinal as being laid out rank-major (four consecutive suits per rank) instead of suit-major. The ordinal-to-name mapping therefore becomes a different permutation of the 52 names: the spade ace and a handful of coincidental fixed points still come out right, but almost every other card is named with the wrong suit and/or wrong rank (for example the second spade comes back as the first heart).",
+   "observable_effect": "Converting a card to its printable name returns the name of a different card for most of the 52 cards; e.g. the card that should print as \"S2\" prints as \"HA\", and the card that should print as \"S5\" prints as \"S2\". Round-tripping name -> card -> name no longer yields the original name.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -622,7 +622,7 @@\n       return NULL;\n     }\n \n-  return s[c / RANK_COUNT][c % RANK_COUNT];\n+  return s[c % SUIT_COUNT][c / SUIT_COUNT];\n }\n \n const char *\n"
+  },
+  {
+   "id": "m111",
+   "function": "cardtostr",
+   "reachable_via": "cardtostr",
+   "fault_class": "arithmetic",
+   "semantic_change": "The textual rank lookup is rotated forward by one position within each suit, so every card prints as the next rank and the highest rank wraps back to ace.",
+   "observable_effect": "Formatting a card yields the wrong rank name for every valid card, with kings appearing as aces.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -622,7 +622,7 @@\n       return NULL;\n     }\n \n-  return s[c / RANK_COUNT][c % RANK_COUNT];\n+  return s[c / RANK_COUNT][(c % RANK_COUNT + 1) % RANK_COUNT];\n }\n \n const char *\n"
+  },
+  {
+   "id": "m112",
+   "function": "ranktostr",
+   "reachable_via": "ranktostr",
+   "fault_class": "spec_misread",
+   "semantic_change": "The face-card labels for jack and queen are swapped, so the textual rank name is wrong only for those two ranks.",
+   "observable_effect": "Formatting a jack now yields queen and formatting a queen yields jack, while the other ranks remain unchanged.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -629,7 +629,7 @@\n ranktostr (enum card_rank r)\n {\n   static const char *s[RANK_COUNT] = {\n-    \"A\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"10\", \"J\", \"Q\", \"K\"\n+    \"A\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"10\", \"Q\", \"J\", \"K\"\n   };\n \n   if (r < ACE || r > K)\n"
+  },
+  {
+   "id": "m113",
+   "function": "sort_card_by_rank",
+   "reachable_via": "sort_card_by_rank",
+   "fault_class": "ordering",
+   "semantic_change": "Cards of the same rank are no longer interchangeable: ties are broken by suit, so equal-ranked cards are ordered by suit instead of being treated as equivalent.",
+   "observable_effect": "In a hand sorted by rank, cards with the same rank can appear in a different order depending on suit, which changes iteration order and later duplicate-removal behavior.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -712,7 +712,9 @@\n \n   if (after == NULL\n       || ((before == NULL || r > get_card_rank (before))\n-\t  && r <= get_card_rank (after)))\n+\t  && (r < get_card_rank (after)\n+\t      || (r == get_card_rank (after)\n+\t\t  && get_card_suit (new) < get_card_suit (after)))))\n     {\n       return 1;\n     }\n"
+  },
+  {
+   "id": "m114",
+   "function": "remove_from_hand",
+   "reachable_via": "remove_from_hand",
+   "fault_class": "condition",
+   "semantic_change": "When a matching card is found, removal now acts on the following card in the iteration order instead of the matched card itself.",
+   "observable_effect": "Requesting removal of a specific card deletes a different card when the target is not the tail of the collection, leaving the requested card behind.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -861,6 +861,7 @@\n     {\n       if (get_card_suit_rank (itr->c) == c)\n \t{\n+\t  itr = itr->next;\n \t  remove_from_hand_under_itr (h, &itr, NULL);\n \t}\n     }\n"
+  },
+  {
+   "id": "m115",
+   "function": "get_card_rank",
+   "reachable_via": "get_card_rank",
+   "fault_class": "boundary",
+   "semantic_change": "The upper bound check now rejects kings as invalid while leaving lower ranks unchanged.",
+   "observable_effect": "Any king passed through the rank accessor comes back as invalid instead of as the highest valid rank.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -505,7 +505,7 @@\n {\n   uint8_t r = (c->card & RANK_BITS);\n \n-  if (r < ACE_BITS || r > K_BITS)\n+  if (r < ACE_BITS || r >= K_BITS)\n     {\n       return INVALID_RANK;\n     }\n"
+  },
+  {
+   "id": "m116",
+   "function": "get_card_suit",
+   "reachable_via": "get_card_suit",
+   "fault_class": "boundary",
+   "semantic_change": "The suit decoder now treats clubs as out of range, so the highest suit is no longer recognized as valid.",
+   "observable_effect": "Any club card is reported as having an invalid suit, which also makes combined card decoding fail for clubs.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -518,7 +518,7 @@\n {\n   uint8_t s = c->card & SUIT_BITS;\n \n-  if (s < SPADE_BITS || s > CLUB_BITS)\n+  if (s < SPADE_BITS || s >= CLUB_BITS)\n     {\n       return INVALID_SUIT;\n     }\n"
+  },
+  {
+   "id": "m12",
+   "function": "write_card",
+   "reachable_via": "write_card, create_card, strtocard, get_card_suit, get_card_suit_rank",
+   "fault_class": "boundary",
+   "semantic_change": "When a card identifier is materialised into a card value, the suit is determined by testing which of the four contiguous identifier ranges the identifier falls into. Each range is now treated as half-open at the top (ace up to but excluding the king) instead of closed, so the king of every suit falls into no range at all and is built with its rank recorded but no suit recorded. The rank part is still written correctly, so the resulting value is not rejected as wholly invalid; it is a card whose suit is unset.",
+   "observable_effect": "Creating any king (by identifier or by parsing a string such as \"SK\"/\"HK\"/\"DK\"/\"CK\") yields a card object that is accepted, but querying its suit reports 'invalid suit' and querying its combined suit-and-rank reports 'invalid card', while querying its rank still reports King. Non-king cards behave normally. Deck operations that identify a slot as still available by seeing an invalid suit-and-rank therefore keep treating dealt kings as undealt.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -64,19 +64,19 @@\n {\n   c->card = INVALID_CARD_BITS;\n \n-  if (csr >= SPADE_ACE && csr <= SPADE_K)\n+  if (csr >= SPADE_ACE && csr < SPADE_K)\n     {\n       c->card |= SPADE_BITS;\n     }\n-  else if (csr >= HEART_ACE && csr <= HEART_K)\n+  else if (csr >= HEART_ACE && csr < HEART_K)\n     {\n       c->card |= HEART_BITS;\n     }\n-  else if (csr >= DIAMOND_ACE && csr <= DIAMOND_K)\n+  else if (csr >= DIAMOND_ACE && csr < DIAMOND_K)\n     {\n       c->card |= DIAMOND_BITS;\n     }\n-  else if (csr >= CLUB_ACE && csr <= CLUB_K)\n+  else if (csr >= CLUB_ACE && csr < CLUB_K)\n     {\n       c->card |= CLUB_BITS;\n     }\n"
+  },
+  {
+   "id": "m13",
+   "function": "get_max_rank_of_hand",
+   "reachable_via": "get_max_rank_of_hand, create_hand, insert_into_hand, sort_card_after, simulate_razz_game",
+   "fault_class": "stale_state",
+   "semantic_change": "The query for a hand's highest rank used to scan every card and keep the largest rank seen. It now simply keeps overwriting the result with each card's rank as it walks the hand, so it returns the rank of the *last* card in the hand's current order rather than the maximum. For hands that are kept ordered by ascending rank the two agree, but for a hand built with the plain append ordering (or any ordering that is not ascending by rank) the answer is whatever card happens to sit at the end of the hand. The empty-hand case still reports an invalid rank.",
+   "observable_effect": "For a hand whose cards were simply appended in insertion order, the reported maximum rank equals the rank of the most recently inserted card, not the true highest rank: inserting King then Three reports Three instead of King. Hands kept sorted ascending by rank are unaffected.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -790,14 +790,9 @@\n     {\n       enum card_rank this_cr = get_card_rank (itr->c);\n \n-      if (cr == INVALID_RANK)\n-\t{\n-\t  cr = this_cr;\n-\t}\n-      else if (this_cr > cr)\n-\t{\n-\t  cr = this_cr;\n-\t}\n+      /* the hand is kept ordered by rank, so the last card seen is the\n+\t highest one */\n+      cr = this_cr;\n     }\n \n   return cr;\n"
+  },
+  {
+   "id": "m14",
+   "function": "remove_from_hand",
+   "reachable_via": "remove_from_hand, count_cards_in_hand, iterate_hand",
+   "fault_class": "condition",
+   "semantic_change": "Removing a named card from a hand used to match on the full identity of the card (suit together with rank). It now matches only on the rank derived from the requested card, ignoring the suit, so the call removes every card of that rank from the hand instead of the single specified card.",
+   "observable_effect": "With a hand holding, say, the five of spades and the five of hearts, asking to remove the five of spades leaves the hand empty (reported card count drops by two) instead of leaving the five of hearts behind; iterating the hand afterwards shows the wrong card gone.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -859,7 +859,7 @@\n \n   while (iterate_collection (h->cards, &itr))\n     {\n-      if (get_card_suit_rank (itr->c) == c)\n+      if (get_card_rank (itr->c) == (enum card_rank) (c % RANK_COUNT))\n \t{\n \t  remove_from_hand_under_itr (h, &itr, NULL);\n \t}\n"
+  },
+  {
+   "id": "m15",
+   "function": "iterate_hand",
+   "reachable_via": "iterate_hand, simulate_razz_game",
+   "fault_class": "boundary",
+   "semantic_change": "When walking a hand and handing each card to a callback, the running position counter is now advanced before the callback is invoked rather than after it. The callback therefore receives 1-based positions (the first card is reported as position 1, the last of n cards as position n) instead of 0-based positions (0 .. n-1). The compensating adjustment made when a card is removed mid-walk still keeps the numbering contiguous, so the only change is the constant one-position shift applied to every card.",
+   "observable_effect": "Any callback that depends on the position index sees every card one higher than its true index: a callback that treats position 0 as 'the first card' never fires its first-card branch, and a callback that keeps only the cards at positions below five now keeps four cards instead of five. In the simulated game this means hands are trimmed to four cards before the hand's top rank is taken, so reported hand ranks are systematically better (lower) than they should be.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -833,6 +833,7 @@\n \n   while (!is_stopped && iterate_collection (h->cards, &itr))\n     {\n+      pos++;\n       switch (itr_fn (h->len, pos, itr->c))\n \t{\n \tcase CONTINUE:\n@@ -848,7 +849,7 @@\n \t  is_stopped = 1;\n \t  break;\n \t}\n-      pos++;\n+\t\n     }\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "write_card",
+   "reachable_via": "create_card",
+   "fault_class": "arithmetic",
+   "semantic_change": "An ace is encoded with the bit pattern for a two instead of its own rank, so every created ace later decodes as the next higher rank.",
+   "observable_effect": "Creating an ace now yields a card that reads back and prints as a two rather than an ace.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -87,7 +87,7 @@\n     case HEART_ACE:\n     case DIAMOND_ACE:\n     case CLUB_ACE:\n-      c->card |= ACE_BITS;\n+      c->card |= R2_BITS;\n       break;\n     case SPADE_2:\n     case HEART_2:\n"
+  },
+  {
+   "id": "m17",
+   "function": "create_card",
+   "reachable_via": "create_card",
+   "fault_class": "return_value",
+   "semantic_change": "An out-of-range card code no longer fails; it returns an allocated card object carrying the invalid sentinel instead of returning no card at all.",
+   "observable_effect": "Calling create_card with an invalid enum value now yields a non-NULL card where callers previously got NULL.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -542,8 +542,7 @@\n \n   if (c->card == INVALID_CARD_BITS)\n     {\n-      free (c);\n-      return NULL;\n+      return c;\n     }\n \n   return c;\n"
+  },
+  {
+   "id": "m18",
+   "function": "get_card_rank",
+   "reachable_via": "get_card_rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "The rank bits are treated as already zero-based, so every valid card reports a rank one higher than it should.",
+   "observable_effect": "A real ace is reported as rank 1, a two as rank 2, and so on through king becoming 13.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -510,7 +510,7 @@\n       return INVALID_RANK;\n     }\n \n-  return r - 1;\n+  return r;\n }\n \n enum card_suit\n"
+  },
+  {
+   "id": "m19",
+   "function": "get_card_suit",
+   "reachable_via": "get_card_suit",
+   "fault_class": "arithmetic",
+   "semantic_change": "The suit bits are treated as one-based instead of zero-based, so every valid card reports the next suit number.",
+   "observable_effect": "A spade no longer reports as suit 0; it reports as suit 1, and the later suits are shifted accordingly.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -523,7 +523,7 @@\n       return INVALID_SUIT;\n     }\n \n-  return (s >> 5) - 1;\n+  return (s >> 5);\n }\n \n const card *\n"
+  },
+  {
+   "id": "m20",
+   "function": "get_card_suit_rank",
+   "reachable_via": "get_card_suit_rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "The combined suit/rank identifier is treated as one-based instead of zero-based, so every valid card maps to the next identifier.",
+   "observable_effect": "A card that used to round-trip to itself now comes back as the following card in the suit-major ordering.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -497,7 +497,7 @@\n       break;\n     }\n \n-  return csr + cr;\n+  return csr + cr + 1;\n }\n \n enum card_rank\n"
+  },
+  {
+   "id": "m21",
+   "function": "cardtostr",
+   "reachable_via": "cardtostr",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lookup is performed as if suits and ranks were interleaved every four cards instead of grouped by suit in blocks of thirteen.",
+   "observable_effect": "Most card identifiers stringify to the wrong suit or rank, even though they are still accepted as valid identifiers.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -622,7 +622,7 @@\n       return NULL;\n     }\n \n-  return s[c / RANK_COUNT][c % RANK_COUNT];\n+  return s[c % SUIT_COUNT][c / SUIT_COUNT];\n }\n \n const char *\n"
+  },
+  {
+   "id": "m22",
+   "function": "ranktostr",
+   "reachable_via": "ranktostr",
+   "fault_class": "boundary",
+   "semantic_change": "The rank table is treated as one-based, so each valid rank prints as the next higher textual rank and king is rejected outright.",
+   "observable_effect": "Ace prints as `2`, queen prints as `K`, and king no longer has a string representation.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -632,12 +632,12 @@\n     \"A\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"10\", \"J\", \"Q\", \"K\"\n   };\n \n-  if (r < ACE || r > K)\n+  if (r < ACE || r >= K)\n     {\n       return NULL;\n     }\n \n-  return s[r];\n+  return s[r + 1];\n }\n \n void\n"
+  },
+  {
+   "id": "m25",
+   "function": "create_hand",
+   "reachable_via": "create_hand",
+   "fault_class": "spec_misread",
+   "semantic_change": "A hand created without an explicit sorter now defaults to rank ordering instead of simple append order.",
+   "observable_effect": "A caller that passes no sorter gets cards inserted in rank order rather than in the order they were added.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -732,7 +732,7 @@\n \n   if (sorter == NULL)\n     {\n-      sorter = sort_card_after;\n+      sorter = sort_card_by_rank;\n     }\n \n   h->max = max;\n"
+  },
+  {
+   "id": "m26",
+   "function": "count_cards_in_hand",
+   "reachable_via": "count_cards_in_hand",
+   "fault_class": "boundary",
+   "semantic_change": "The function reports the highest occupied index instead of the number of cards, so every non-empty hand is counted one low.",
+   "observable_effect": "A one-card hand reports zero cards, a two-card hand reports one, and so on.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -766,7 +766,7 @@\n unsigned long\n count_cards_in_hand (const card_hand *h)\n {\n-  return h->len;\n+  return (h->len == 0) ? 0 : h->len - 1;\n }\n \n unsigned long\n"
+  },
+  {
+   "id": "m27",
+   "function": "get_max_of_hand",
+   "reachable_via": "get_max_of_hand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The current number of cards is returned where the hand's capacity should be returned.",
+   "observable_effect": "A fresh hand reports zero as its maximum size, and the reported maximum changes as cards are inserted.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -772,7 +772,7 @@\n unsigned long\n get_max_of_hand (const card_hand *h)\n {\n-  return h->max;\n+  return h->len;\n }\n \n enum card_rank\n"
+  },
+  {
+   "id": "m28",
+   "function": "get_max_rank_of_hand",
+   "reachable_via": "get_max_rank_of_hand",
+   "fault_class": "ordering",
+   "semantic_change": "The scan keeps the lowest rank it sees instead of the highest rank.",
+   "observable_effect": "A hand containing both low and high cards reports the low card's rank as the maximum.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -794,7 +794,7 @@\n \t{\n \t  cr = this_cr;\n \t}\n-      else if (this_cr > cr)\n+      else if (this_cr < cr)\n \t{\n \t  cr = this_cr;\n \t}\n"
+  },
+  {
+   "id": "m29",
+   "function": "reset_hand",
+   "reachable_via": "reset_hand",
+   "fault_class": "state_update",
+   "semantic_change": "Resetting a hand now marks it as full instead of empty, even though the card storage is cleared.",
+   "observable_effect": "After reset, the hand reports its maximum count and rejects further inserts as if it were already full.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -746,7 +746,7 @@\n void\n reset_hand (card_hand *h)\n {\n-  h->len = 0;\n+  h->len = h->max;\n \n   destroy_collection (&h->cards, NULL);\n }\n"
+  },
+  {
+   "id": "m30",
+   "function": "remove_from_hand",
+   "reachable_via": "remove_from_hand",
+   "fault_class": "control_flow",
+   "semantic_change": "Removing a named card stops after the first match instead of continuing to remove every matching card.",
+   "observable_effect": "If a hand contains duplicate copies of the same card, only one copy is removed and the rest remain.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -862,6 +862,7 @@\n       if (get_card_suit_rank (itr->c) == c)\n \t{\n \t  remove_from_hand_under_itr (h, &itr, NULL);\n+\t  break;\n \t}\n     }\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "remove_from_hand_under_itr",
+   "reachable_via": "iterate_hand",
+   "fault_class": "arithmetic",
+   "semantic_change": "After a removal during iteration, the saved position is advanced instead of backed up, so the next callback sees a position jump.",
+   "observable_effect": "A callback that removes cards while iterating receives position numbers that skip forward rather than staying aligned with the surviving cards.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -820,7 +820,7 @@\n   h->len--;\n   if (pos != NULL)\n     {\n-      *pos -= 1;\n+      *pos += 1;\n     }\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "iterate_collection",
+   "reachable_via": "iterate_collection",
+   "fault_class": "boundary",
+   "semantic_change": "A fresh traversal starts from the second node instead of the head node.",
+   "observable_effect": "Every non-empty collection walk skips the first element on its first pass.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -278,7 +278,7 @@\n \n   if (*itr == NULL)\n     {\n-      *itr = head;\n+      *itr = head->next;\n     }\n   else\n     {\n"
+  },
+  {
+   "id": "m34",
+   "function": "append_into_collection",
+   "reachable_via": "append_into_collection",
+   "fault_class": "ordering",
+   "semantic_change": "Appending a new node inserts it immediately after the head instead of at the tail of the ring.",
+   "observable_effect": "Repeated appends produce the wrong iteration order, with each new entry appearing near the front instead of at the end.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -311,8 +311,8 @@\n       return;\n     }\n \n-  new->prev = (*head)->prev;\n-  new->next = *head;\n+  new->prev = *head;\n+  new->next = (*head)->next;\n   new->prev->next = new;\n   new->next->prev = new;\n }\n"
+  },
+  {
+   "id": "m35",
+   "function": "insert_into_collection",
+   "reachable_via": "insert_into_collection",
+   "fault_class": "invariant",
+   "semantic_change": "When a new element belongs before the current head, the head pointer is left unchanged even though a new first element was linked into the ring.",
+   "observable_effect": "Iteration still starts at the old head, so a newly inserted smallest element is no longer seen first and the sorted order becomes wrong.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -219,8 +219,6 @@\n \n       itr->prev = col;\n       col->prev->next = col;\n-\n-      *head = col;\n \n       return 0;\n     }\n"
+  },
+  {
+   "id": "m36",
+   "function": "sort_card_after",
+   "reachable_via": "create_hand",
+   "fault_class": "condition",
+   "semantic_change": "The end-of-list case is no longer accepted as a valid insertion point, so the append-style sorter refuses to place cards at the tail.",
+   "observable_effect": "Hands created with the default sorter stop accepting new cards once insertion reaches the end of the collection.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -699,7 +699,7 @@\n {\n   if (after == NULL)\n     {\n-      return 1;\n+      return 0;\n     }\n \n   return 0;\n"
+  },
+  {
+   "id": "m37",
+   "function": "sort_card_by_rank",
+   "reachable_via": "create_hand",
+   "fault_class": "ordering",
+   "semantic_change": "The rank-ordering predicate is flipped to descending order instead of ascending order.",
+   "observable_effect": "A hand built with rank sorting is traversed from high cards to low cards instead of low cards to high cards.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -711,8 +711,8 @@\n   enum card_rank r = get_card_rank (new);\n \n   if (after == NULL\n-      || ((before == NULL || r > get_card_rank (before))\n-\t  && r <= get_card_rank (after)))\n+      || ((before == NULL || r < get_card_rank (before))\n+\t  && r >= get_card_rank (after)))\n     {\n       return 1;\n     }\n"
+  },
+  {
+   "id": "m38",
+   "function": "is_card_in_deck",
+   "reachable_via": "is_card_in_deck",
+   "fault_class": "boundary",
+   "semantic_change": "Membership is inferred from the remaining-count threshold instead of from the actual slot state for the named card.",
+   "observable_effect": "Cards at low indices keep being reported present even after they were stripped, as long as the deck still has enough cards left overall.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -883,7 +883,7 @@\n int\n is_card_in_deck (enum card_suit_rank c, const card_deck *d)\n {\n-  return get_card_suit_rank (&d->cards[c]) == INVALID_CARD;\n+  return c < d->card_count;\n }\n \n const card *\n"
+  },
+  {
+   "id": "m39",
+   "function": "deal_from_deck",
+   "reachable_via": "deal_from_deck",
+   "fault_class": "memory_bound",
+   "semantic_change": "The random choice excludes the last remaining undealt slot, and a one-card deck is treated as already empty.",
+   "observable_effect": "A deck can get stuck with one undealt card left, and repeated deal attempts eventually return NULL even though a card remains.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -894,12 +894,12 @@\n   unsigned long selected_card_idx;\n   card *c;\n \n-  if (d->card_count <= 0)\n+  if (d->card_count <= 1)\n     {\n       return NULL;\n     }\n \n-  selected_card_idx = lrand48 () % d->card_count;\n+  selected_card_idx = lrand48 () % (d->card_count - 1);\n \n   valid_card_idx = 0;\n   for (i = 0; i < CARD_COUNT; i++)\n"
+  },
+  {
+   "id": "m40",
+   "function": "strip_card_from_deck",
+   "reachable_via": "strip_card_from_deck",
+   "fault_class": "condition",
+   "semantic_change": "The availability test is reversed, so the function only changes the deck when the card was already marked absent and does nothing for a fresh card.",
+   "observable_effect": "Stripping a card from a fresh deck becomes a no-op, so the same card still reports as available afterward.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -926,7 +926,7 @@\n {\n   card *card = &d->cards[c];\n \n-  if (get_card_suit_rank (card) == INVALID_CARD)\n+  if (get_card_suit_rank (card) != INVALID_CARD)\n     {\n       write_card (c, card);\n       d->card_count--;\n"
+  },
+  {
+   "id": "m41",
+   "function": "create_shuffled_deck",
+   "reachable_via": "create_shuffled_deck",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created deck is initialized as already exhausted instead of as a full deck.",
+   "observable_effect": "The first deal from a new deck immediately returns NULL even though all cards are still unused.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -946,7 +946,7 @@\n \n   memset (deck, 0, sizeof (*deck));\n \n-  deck->card_count = CARD_COUNT;\n+  deck->card_count = 0;\n \n   return deck;\n }\n"
+  },
+  {
+   "id": "m42",
+   "function": "complete_hand",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "spec_misread",
+   "semantic_change": "The number of dealt filler cards is taken from the opponent's known-card count instead of from the number of empty slots remaining in my hand.",
+   "observable_effect": "Hands are completed to the wrong size, so the simulation can run with too few or too many cards before ranking them.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -43,7 +43,7 @@\n       insert_into_hand (my_hand, decided_cards->my_cards[i]);\n     }\n \n-  end = RAZZ_CARD_IN_HAND_COUNT - end;\n+  end = decided_cards->opponent_card_count;\n   for (i = 0; i < end; i++)\n     {\n       insert_into_hand (my_hand, deal_from_deck (deck));\n"
+  },
+  {
+   "id": "m43",
+   "function": "duplicated_rank_remover",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "condition",
+   "semantic_change": "Cards of the same rank are no longer collapsed out of the hand, so duplicate ranks survive the duplicate-removal pass.",
+   "observable_effect": "A hand containing pairs keeps those pairs, which changes the later trimming and rank evaluation results.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -65,7 +65,7 @@\n \n   if (prev_rank == curr_rank)\n     {\n-      return REMOVE_AND_CONTINUE;\n+      return CONTINUE;\n     }\n \n   prev_rank = curr_rank;\n"
+  },
+  {
+   "id": "m44",
+   "function": "length_trimmer",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "boundary",
+   "semantic_change": "The trimming pass keeps the last five cards instead of the first five cards after duplicate removal.",
+   "observable_effect": "The cards that survive into the final rank calculation come from the wrong end of the sorted hand, changing the reported Razz rank.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -77,7 +77,7 @@\n static enum itr_action\n length_trimmer (unsigned long len, unsigned long pos, const card *c)\n {\n-  if (pos >= 5)\n+  if (len - pos > 5)\n     {\n       return REMOVE_AND_CONTINUE;\n     }\n"
+  },
+  {
+   "id": "m46",
+   "function": "create_card",
+   "reachable_via": "create_card",
+   "fault_class": "return_value",
+   "semantic_change": "An out-of-range card code is coerced to a default valid card instead of being rejected. The difference is visible when callers pass an invalid enum value: they now get a real card back rather than no card.",
+   "observable_effect": "Invalid card creation no longer fails; it returns the spade ace.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -543,7 +543,7 @@\n   if (c->card == INVALID_CARD_BITS)\n     {\n       free (c);\n-      return NULL;\n+      return create_card (SPADE_ACE);\n     }\n \n   return c;\n"
+  },
+  {
+   "id": "m47",
+   "function": "cardtostr",
+   "reachable_via": "cardtostr",
+   "fault_class": "boundary",
+   "semantic_change": "The out-of-range check now clamps invalid card ordinals to the first table entry instead of returning no string. Any caller that formats an invalid ordinal sees a concrete card name rather than a null result.",
+   "observable_effect": "Invalid card ordinals stringify as \"SA\" instead of failing.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -619,7 +619,7 @@\n \n   if (c < SPADE_ACE || c > CLUB_K)\n     {\n-      return NULL;\n+      return s[0][0];\n     }\n \n   return s[c / RANK_COUNT][c % RANK_COUNT];\n"
+  },
+  {
+   "id": "m48",
+   "function": "ranktostr",
+   "reachable_via": "ranktostr",
+   "fault_class": "boundary",
+   "semantic_change": "Out-of-range ranks are mapped to a default printable rank instead of being rejected. A caller formatting an invalid rank now gets a string back, which can hide the fact that the input was invalid.",
+   "observable_effect": "Invalid ranks stringify as \"A\" instead of returning NULL.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -634,7 +634,7 @@\n \n   if (r < ACE || r > K)\n     {\n-      return NULL;\n+      return s[ACE];\n     }\n \n   return s[r];\n"
+  },
+  {
+   "id": "m49",
+   "function": "strtorank",
+   "reachable_via": "strtorank",
+   "fault_class": "arithmetic",
+   "semantic_change": "Numeric rank characters are interpreted as if the sequence started one step earlier. Every digit from 2 through 9 now maps to the next lower rank, so a textual 2 becomes ace and the rest all shift down by one.",
+   "observable_effect": "Parsing digit ranks produces the wrong rank for every card from 2 to 9.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -659,7 +659,7 @@\n \n   if (str[0] >= '2' && str[0] <= '9')\n     {\n-      cr += str[0] - '1';\n+      cr += str[0] - '2';\n     }\n   else\n     {\n"
+  },
+  {
+   "id": "m50",
+   "function": "strtocard",
+   "reachable_via": "strtocard",
+   "fault_class": "boundary",
+   "semantic_change": "The parser now accepts the three-character ten notation instead of rejecting every string longer than two characters. A caller can finally pass a rank written as \"10\" and get a card back.",
+   "observable_effect": "Three-character card names such as \"S10\" become valid inputs instead of being rejected.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -555,7 +555,7 @@\n   enum card_suit_rank csr;\n   size_t char_count = strlen (str);\n \n-  if (char_count != 2)\n+  if (char_count < 2 || char_count > 3)\n     {\n       return NULL;\n     }\n"
+  },
+  {
+   "id": "m51",
+   "function": "count_cards_in_hand",
+   "reachable_via": "count_cards_in_hand",
+   "fault_class": "boundary",
+   "semantic_change": "The hand size is reported one too high for every hand, including the empty hand. Any caller using the count to decide whether the hand is empty or full now gets an off-by-one answer.",
+   "observable_effect": "An empty hand reports a count of 1, and every non-empty hand is also one high.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -766,7 +766,7 @@\n unsigned long\n count_cards_in_hand (const card_hand *h)\n {\n-  return h->len;\n+  return h->len + 1;\n }\n \n unsigned long\n"
+  },
+  {
+   "id": "m52",
+   "function": "get_max_of_hand",
+   "reachable_via": "get_max_of_hand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hand capacity is reported as one less than the stored maximum. Callers that read the hand limit now think the hand can hold fewer cards than it really can.",
+   "observable_effect": "Every hand reports a capacity one below the value it was created with.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -772,7 +772,7 @@\n unsigned long\n get_max_of_hand (const card_hand *h)\n {\n-  return h->max;\n+  return h->max - 1;\n }\n \n enum card_rank\n"
+  },
+  {
+   "id": "m53",
+   "function": "get_max_rank_of_hand",
+   "reachable_via": "get_max_rank_of_hand",
+   "fault_class": "ordering",
+   "semantic_change": "The scan stops after the first card instead of searching for the highest rank. A hand's reported maximum rank now depends on the current iteration order rather than on the strongest card present.",
+   "observable_effect": "Hands with mixed ranks report the first card's rank instead of the highest rank.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -793,6 +793,7 @@\n       if (cr == INVALID_RANK)\n \t{\n \t  cr = this_cr;\n+\t  return cr;\n \t}\n       else if (this_cr > cr)\n \t{\n"
+  },
+  {
+   "id": "m54",
+   "function": "create_hand",
+   "reachable_via": "create_hand",
+   "fault_class": "error_path",
+   "semantic_change": "Passing no sorter is treated as an error instead of defaulting to append order. A caller that relies on the documented default can no longer create a hand with a null sorter.",
+   "observable_effect": "create_hand(NULL sorter) fails and returns NULL rather than producing a usable hand.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -732,7 +732,7 @@\n \n   if (sorter == NULL)\n     {\n-      sorter = sort_card_after;\n+      return NULL;\n     }\n \n   h->max = max;\n"
+  },
+  {
+   "id": "m55",
+   "function": "reset_hand",
+   "reachable_via": "reset_hand",
+   "fault_class": "stale_state",
+   "semantic_change": "Resetting the hand now frees the cards but leaves the stored length unchanged. After a reset, the hand looks empty in memory but still reports its old size to callers.",
+   "observable_effect": "count_cards_in_hand keeps returning the pre-reset length even though the cards were destroyed.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -746,8 +746,6 @@\n void\n reset_hand (card_hand *h)\n {\n-  h->len = 0;\n-\n   destroy_collection (&h->cards, NULL);\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "insert_into_hand",
+   "reachable_via": "insert_into_hand",
+   "fault_class": "memory_bound",
+   "semantic_change": "Inserting a card no longer updates the hand length. The hand keeps accepting more cards because the full-hand check never sees the count rise, so capacity enforcement silently breaks.",
+   "observable_effect": "After insertions, the hand contains cards but its reported count stays stale and it can be overfilled.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -760,7 +760,6 @@\n     }\n \n   insert_into_collection (&h->cards, c, h->sorter);\n-  h->len++;\n }\n \n unsigned long\n"
+  },
+  {
+   "id": "m57",
+   "function": "insert_into_collection",
+   "reachable_via": "insert_into_hand",
+   "fault_class": "invariant",
+   "semantic_change": "When a new first element is inserted, the head pointer is moved to the old tail instead of to the new node. The ring remains linked, but the collection now starts at the wrong place.",
+   "observable_effect": "Prepending a card makes iteration start from the old tail rather than from the new head.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -220,7 +220,7 @@\n       itr->prev = col;\n       col->prev->next = col;\n \n-      *head = col;\n+      *head = col->prev;\n \n       return 0;\n     }\n"
+  },
+  {
+   "id": "m58",
+   "function": "iterate_collection",
+   "reachable_via": "iterate_collection",
+   "fault_class": "edge_case",
+   "semantic_change": "A fresh traversal starts from the tail node instead of the head node. Callers that expect a normal forward walk now see a different starting element and, for longer rings, an incomplete walk.",
+   "observable_effect": "Iteration begins at the last element instead of the first.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -278,7 +278,7 @@\n \n   if (*itr == NULL)\n     {\n-      *itr = head;\n+      *itr = head->prev;\n     }\n   else\n     {\n"
+  },
+  {
+   "id": "m59",
+   "function": "iterate_hand",
+   "reachable_via": "iterate_hand",
+   "fault_class": "arithmetic",
+   "semantic_change": "The callback now receives positions counted from the end of the hand rather than from the beginning. Any client that interprets the position as a forward index sees reversed numbering.",
+   "observable_effect": "Callbacks get descending position numbers instead of 0-based forward positions.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -833,7 +833,7 @@\n \n   while (!is_stopped && iterate_collection (h->cards, &itr))\n     {\n-      switch (itr_fn (h->len, pos, itr->c))\n+      switch (itr_fn (h->len, h->len - pos - 1, itr->c))\n \t{\n \tcase CONTINUE:\n \t  break;\n"
+  },
+  {
+   "id": "m60",
+   "function": "remove_from_hand",
+   "reachable_via": "remove_from_hand",
+   "fault_class": "condition",
+   "semantic_change": "Removal now matches the requested card and every later card in ordinal order instead of only the exact card. Asking to remove one card can wipe out a whole suffix of the hand.",
+   "observable_effect": "Removing a low card also removes higher cards that happen to follow it in card order.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -859,7 +859,7 @@\n \n   while (iterate_collection (h->cards, &itr))\n     {\n-      if (get_card_suit_rank (itr->c) == c)\n+      if (get_card_suit_rank (itr->c) >= c)\n \t{\n \t  remove_from_hand_under_itr (h, &itr, NULL);\n \t}\n"
+  },
+  {
+   "id": "m61",
+   "function": "remove_from_hand_under_itr",
+   "reachable_via": "remove_from_hand",
+   "fault_class": "stale_state",
+   "semantic_change": "Removing an entry under iteration no longer reduces the stored hand length. The cards disappear from the list, but the hand continues to report the old size.",
+   "observable_effect": "After a removal, count_cards_in_hand is one too high and the hand can appear fuller than it is.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -817,7 +817,6 @@\n {\n   remove_from_collection_under_itr (&h->cards, itr, NULL);\n \n-  h->len--;\n   if (pos != NULL)\n     {\n       *pos -= 1;\n"
+  },
+  {
+   "id": "m62",
+   "function": "create_shuffled_deck",
+   "reachable_via": "create_shuffled_deck",
+   "fault_class": "state_update",
+   "semantic_change": "A new deck starts with one card already missing. The deck still looks mostly full, but one slot is treated as unavailable from the outset.",
+   "observable_effect": "Only 51 cards can be dealt from a freshly created deck.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -946,7 +946,7 @@\n \n   memset (deck, 0, sizeof (*deck));\n \n-  deck->card_count = CARD_COUNT;\n+  deck->card_count = CARD_COUNT - 1;\n \n   return deck;\n }\n"
+  },
+  {
+   "id": "m63",
+   "function": "deal_from_deck",
+   "reachable_via": "deal_from_deck",
+   "fault_class": "memory_bound",
+   "semantic_change": "Dealing no longer chooses a random undealt card; it always picks the last remaining one. The output order becomes deterministic and heavily biased toward the highest undealt slot.",
+   "observable_effect": "Repeated deals always pull the last available card rather than a random one.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -899,7 +899,7 @@\n       return NULL;\n     }\n \n-  selected_card_idx = lrand48 () % d->card_count;\n+  selected_card_idx = d->card_count - 1;\n \n   valid_card_idx = 0;\n   for (i = 0; i < CARD_COUNT; i++)\n"
+  },
+  {
+   "id": "m64",
+   "function": "strip_card_from_deck",
+   "reachable_via": "strip_card_from_deck",
+   "fault_class": "state_update",
+   "semantic_change": "Removing a named card no longer reduces the remaining-card counter. The slot is marked occupied, but the deck's summary count stays out of sync with the actual number of available cards.",
+   "observable_effect": "The deck can look full even after cards are stripped, and later count-based behavior becomes inconsistent.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -929,7 +929,6 @@\n   if (get_card_suit_rank (card) == INVALID_CARD)\n     {\n       write_card (c, card);\n-      d->card_count--;\n     }\n }\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "is_card_in_deck",
+   "reachable_via": "is_card_in_deck",
+   "fault_class": "condition",
+   "semantic_change": "Membership is now treated as a property of whether the deck has any cards left at all, not whether the specific slot is available. As long as the deck is non-empty, every queried card appears to be present.",
+   "observable_effect": "After stripping one card from a non-empty deck, every membership query still says yes.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -883,7 +883,7 @@\n int\n is_card_in_deck (enum card_suit_rank c, const card_deck *d)\n {\n-  return get_card_suit_rank (&d->cards[c]) == INVALID_CARD;\n+  return d->card_count > 0;\n }\n \n const card *\n"
+  },
+  {
+   "id": "m66",
+   "function": "sort_card_after",
+   "reachable_via": "create_hand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The append-style sorter now treats the front of the list as the place to insert, rather than the end. Hands created with the default sorter will grow by prepending new cards instead of appending them.",
+   "observable_effect": "Cards inserted with the default sorter appear in reverse order.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -697,7 +697,7 @@\n int\n sort_card_after (const card *before, const card *new, const card *after)\n {\n-  if (after == NULL)\n+  if (before == NULL)\n     {\n       return 1;\n     }\n"
+  },
+  {
+   "id": "m67",
+   "function": "sort_card_by_rank",
+   "reachable_via": "create_hand",
+   "fault_class": "ordering",
+   "semantic_change": "Duplicate ranks are now inserted on the opposite side of equal-ranked neighbours: equal predecessors are admitted, equal successors are not. That changes the stable order of cards that share a rank.",
+   "observable_effect": "Cards of the same rank no longer keep their previous relative order in a sorted hand.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -711,8 +711,8 @@\n   enum card_rank r = get_card_rank (new);\n \n   if (after == NULL\n-      || ((before == NULL || r > get_card_rank (before))\n-\t  && r <= get_card_rank (after)))\n+      || ((before == NULL || r >= get_card_rank (before))\n+\t  && r < get_card_rank (after)))\n     {\n       return 1;\n     }\n"
+  },
+  {
+   "id": "m68",
+   "function": "simulate_razz_game",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "control_flow",
+   "semantic_change": "The simulation loop runs one extra round. Any caller counting callbacks or game results now sees game_count + 1 outcomes instead of the requested number.",
+   "observable_effect": "The listener is invoked one extra time, even when game_count is zero.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -190,7 +190,7 @@\n       return 1;\n     }\n \n-  for (i = 0; i < game_count; i++)\n+  for (i = 0; i <= game_count; i++)\n     {\n       deck = create_shuffled_deck ();\n       if (deck == NULL)\n"
+  },
+  {
+   "id": "m69",
+   "function": "complete_hand",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "ordering",
+   "semantic_change": "The hand is completed with dealt cards first and the predetermined cards second instead of the other way around. Because the hand is sorted stably, this changes the relative order of equal-rank cards and therefore changes later duplicate-removal behavior.",
+   "observable_effect": "Razz ranking can change because the fixed cards and dealt cards are merged in the wrong order.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -40,13 +40,13 @@\n \n   for (i = 0; i < end; i++)\n     {\n+      insert_into_hand (my_hand, deal_from_deck (deck));\n+    }\n+\n+  end = RAZZ_CARD_IN_HAND_COUNT - end;\n+  for (i = 0; i < end; i++)\n+    {\n       insert_into_hand (my_hand, decided_cards->my_cards[i]);\n-    }\n-\n-  end = RAZZ_CARD_IN_HAND_COUNT - end;\n-  for (i = 0; i < end; i++)\n-    {\n-      insert_into_hand (my_hand, deal_from_deck (deck));\n     }\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "duplicated_rank_remover",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "condition",
+   "semantic_change": "The duplicate-removal pass now removes the first card of each new rank instead of the repeated cards. Hands that should keep one card per rank end up losing the wrong card, often collapsing the hand much more aggressively.",
+   "observable_effect": "After duplicate removal, the wrong cards disappear and the resulting hand can shrink dramatically.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -63,7 +63,7 @@\n       return CONTINUE;\n     }\n \n-  if (prev_rank == curr_rank)\n+  if (prev_rank != curr_rank)\n     {\n       return REMOVE_AND_CONTINUE;\n     }\n"
+  },
+  {
+   "id": "m71",
+   "function": "length_trimmer",
+   "reachable_via": "simulate_razz_game",
+   "fault_class": "boundary",
+   "semantic_change": "The trimming pass now keeps only four cards instead of five. Any hand scored after trimming is judged from too few cards, which changes the resulting rank.",
+   "observable_effect": "Hands lose an extra card before scoring, so the final Razz rank can become worse than expected.",
+   "diff": "--- a/razz_simulation.c\n+++ b/razz_simulation.c\n@@ -77,7 +77,7 @@\n static enum itr_action\n length_trimmer (unsigned long len, unsigned long pos, const card *c)\n {\n-  if (pos >= 5)\n+  if (pos >= 4)\n     {\n       return REMOVE_AND_CONTINUE;\n     }\n"
+  },
+  {
+   "id": "m73",
+   "function": "get_card_rank",
+   "reachable_via": "get_card_rank",
+   "fault_class": "arithmetic",
+   "semantic_change": "Decoded ranks are shifted down by two instead of one. Every valid card now reports a rank that is one too low, and aces drop below the valid range entirely.",
+   "observable_effect": "All rank lookups on valid cards are wrong, with aces becoming invalid.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -510,7 +510,7 @@\n       return INVALID_RANK;\n     }\n \n-  return r - 1;\n+  return r - 2;\n }\n \n enum card_suit\n"
+  },
+  {
+   "id": "m74",
+   "function": "get_card_suit",
+   "reachable_via": "get_card_suit",
+   "fault_class": "arithmetic",
+   "semantic_change": "Decoded suits are shifted down by two instead of one. Every valid card now reports the wrong suit, and the lowest suit falls below the valid range.",
+   "observable_effect": "All suit lookups on valid cards are wrong, with spades becoming invalid.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -523,7 +523,7 @@\n       return INVALID_SUIT;\n     }\n \n-  return (s >> 5) - 1;\n+  return (s >> 5) - 2;\n }\n \n const card *\n"
+  },
+  {
+   "id": "m75",
+   "function": "get_card_suit_rank",
+   "reachable_via": "get_card_suit_rank",
+   "fault_class": "spec_misread",
+   "semantic_change": "Every suit is normalized to spades before the rank is added, so suit information is discarded. Cards of the same rank but different suits now collapse to the same suit-rank code.",
+   "observable_effect": "Hearts, diamonds, and clubs report the spade equivalent of the same rank.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -487,13 +487,13 @@\n       csr = SPADE_ACE;\n       break;\n     case HEART:\n-      csr = HEART_ACE;\n+      csr = SPADE_ACE;\n       break;\n     case DIAMOND:\n-      csr = DIAMOND_ACE;\n+      csr = SPADE_ACE;\n       break;\n     case CLUB:\n-      csr = CLUB_ACE;\n+      csr = SPADE_ACE;\n       break;\n     }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "append_into_collection",
+   "reachable_via": "append_into_collection",
+   "fault_class": "invariant",
+   "semantic_change": "The tail link is updated on the head side, but the old tail is never told to point forward to the new node. The collection still looks circular from the head's backward links, yet the newly appended element is no longer reachable by forward iteration.",
+   "observable_effect": "Appending to a non-empty collection can make the inserted card disappear from iteration-based APIs even though the collection length has been increased elsewhere.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -313,7 +313,7 @@\n \n   new->prev = (*head)->prev;\n   new->next = *head;\n-  new->prev->next = new;\n+  (*head)->prev = new;\n   new->next->prev = new;\n }\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "detach_from_collection",
+   "reachable_via": "detach_from_collection",
+   "fault_class": "control_flow",
+   "semantic_change": "Detaching a node only repairs the backward link from the successor. The predecessor still points to the removed node, so the removed entry remains reachable from forward walks through the collection.",
+   "observable_effect": "Removing a card from a hand can leave it visible to later iteration and duplicate-removal logic, so the hand can still appear to contain the deleted card.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -331,7 +331,6 @@\n detach_from_collection (const struct card_collection *entry)\n {\n   entry->next->prev = entry->prev;\n-  entry->prev->next = entry->next;\n }\n \n /**\n"
+  },
+  {
+   "id": "m78",
+   "function": "remove_from_collection_under_itr",
+   "reachable_via": "remove_from_collection_under_itr",
+   "fault_class": "state_update",
+   "semantic_change": "When the current head is deleted, the collection is reheaded to the deleted node's predecessor rather than its successor. The traversal cursor lands on the wrong surviving node after head removal.",
+   "observable_effect": "Deleting the first card during iteration changes which card becomes the new head, so later iteration and scoring see a different order than before.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -406,7 +406,7 @@\n \n   if (is_entry_head && *head != *entry) // the head gets deleted;\n     {\n-      *head = ((*entry == NULL) ? NULL : (*entry)->next);\n+      *head = ((*entry == NULL) ? NULL : (*entry)->prev);\n     }\n }\n \n"
+  },
+  {
+   "id": "m79",
+   "function": "insert_into_collection",
+   "reachable_via": "insert_into_collection",
+   "fault_class": "ordering",
+   "semantic_change": "An element that should become the new first item is instead linked after the current first item. Cards that belong at the front of a sorted collection are misfiled into the middle of the ring.",
+   "observable_effect": "Sorted hands no longer place the smallest card first, which changes iteration order and can alter duplicate-removal behavior in later scoring.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -214,13 +214,11 @@\n   itr = *head;\n   if (sorter (NULL, c, itr->c))\n     {\n-      col->prev = itr->prev;\n-      col->next = itr;\n-\n-      itr->prev = col;\n-      col->prev->next = col;\n-\n-      *head = col;\n+      col->prev = itr;\n+      col->next = itr->next;\n+\n+      itr->next = col;\n+      col->next->prev = col;\n \n       return 0;\n     }\n"
+  },
+  {
+   "id": "m80",
+   "function": "iterate_collection",
+   "reachable_via": "iterate_collection",
+   "fault_class": "boundary",
+   "semantic_change": "A one-element collection is treated as if it were empty, so iteration never yields its only node. The boundary case of a singleton ring is misclassified as having no traversable elements.",
+   "observable_effect": "A hand or collection containing exactly one card is skipped by iteration-based APIs, which makes single-card hands look empty to callers that walk them.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -273,6 +273,12 @@\n {\n   if (head == NULL)\n     {\n+      return 0;\n+    }\n+\n+  if (head->next == head)\n+    {\n+      *itr = NULL;\n       return 0;\n     }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "write_card",
+   "reachable_via": "write_card",
+   "fault_class": "spec_misread",
+   "semantic_change": "Club cards are encoded using the diamond suit bits instead of the club bits. Any card created as a club is later decoded and printed as a diamond card.",
+   "observable_effect": "Creating or parsing a club card yields the wrong suit when the card is read back through suit, rank, or string conversion APIs.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -78,7 +78,7 @@\n     }\n   else if (csr >= CLUB_ACE && csr <= CLUB_K)\n     {\n-      c->card |= CLUB_BITS;\n+      c->card |= DIAMOND_BITS;\n     }\n \n   switch (csr)\n"
+  },
+  {
+   "id": "m82",
+   "function": "get_card_suit_rank",
+   "reachable_via": "get_card_suit_rank",
+   "fault_class": "spec_misread",
+   "semantic_change": "Hearts are anchored at the king position instead of the ace position before the rank offset is added. Every heart card is mapped outside the normal suit-rank range and becomes indistinguishable from an invalid card.",
+   "observable_effect": "Heart cards decode as invalid through combined suit-rank queries, which then breaks string conversion and deck-membership checks for hearts.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -487,7 +487,7 @@\n       csr = SPADE_ACE;\n       break;\n     case HEART:\n-      csr = HEART_ACE;\n+      csr = HEART_K;\n       break;\n     case DIAMOND:\n       csr = DIAMOND_ACE;\n"
+  },
+  {
+   "id": "m83",
+   "function": "get_card_rank",
+   "reachable_via": "get_card_rank",
+   "fault_class": "boundary",
+   "semantic_change": "The lowest valid rank is pushed out of the valid range, so aces are treated as invalid even though they are stored with a legal bit pattern.",
+   "observable_effect": "Any API that decodes a card rank now reports aces as invalid, which changes string conversion, max-rank queries, and game scoring whenever an ace is present.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -505,7 +505,7 @@\n {\n   uint8_t r = (c->card & RANK_BITS);\n \n-  if (r < ACE_BITS || r > K_BITS)\n+  if (r <= ACE_BITS || r > K_BITS)\n     {\n       return INVALID_RANK;\n     }\n"
+  },
+  {
+   "id": "m84",
+   "function": "cardtostr",
+   "reachable_via": "cardtostr",
+   "fault_class": "ordering",
+   "semantic_change": "The suit rows are read in reverse order, so the textual name for each card comes from the wrong suit row while the rank column stays the same.",
+   "observable_effect": "Card-to-string conversion prints spades as clubs, hearts as diamonds, and vice versa, even though the rank letters remain correct.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -622,7 +622,7 @@\n       return NULL;\n     }\n \n-  return s[c / RANK_COUNT][c % RANK_COUNT];\n+  return s[SUIT_COUNT - 1 - (c / RANK_COUNT)][c % RANK_COUNT];\n }\n \n const char *\n"
+  },
+  {
+   "id": "m85",
+   "function": "ranktostr",
+   "reachable_via": "ranktostr",
+   "fault_class": "ordering",
+   "semantic_change": "The rank table is traversed in reverse, so the printed textual rank is mirrored around the middle of the scale instead of matching the actual rank value.",
+   "observable_effect": "An ace prints as king, a two as queen, and so on, which changes any caller that serializes a rank for display or comparison.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -637,7 +637,7 @@\n       return NULL;\n     }\n \n-  return s[r];\n+  return s[K - r];\n }\n \n void\n"
+  },
+  {
+   "id": "m86",
+   "function": "strtocard",
+   "reachable_via": "strtocard",
+   "fault_class": "arithmetic",
+   "semantic_change": "The three-character ten notation is interpreted as the next rank up instead of ten itself. A textual ten is parsed as a jack.",
+   "observable_effect": "Strings such as 'S10' or 'H10' round-trip back as jack cards rather than tens.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -590,7 +590,7 @@\n     case '1':\n       if (char_count == 3)\n \t{\n-\t  return create_card (csr + 9);\n+\t  return create_card (csr + 10);\n \t}\n       else\n \t{\n"
+  },
+  {
+   "id": "m88",
+   "function": "sort_card_by_rank",
+   "reachable_via": "sort_card_by_rank",
+   "fault_class": "boundary",
+   "semantic_change": "A card is no longer allowed to sit immediately before an equal-ranked successor. Equal-rank placement becomes strict on the upper boundary, so duplicate ranks are ordered differently.",
+   "observable_effect": "Hands containing repeated ranks can end up in a different order, which changes duplicate removal and the later Razz score.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -712,7 +712,7 @@\n \n   if (after == NULL\n       || ((before == NULL || r > get_card_rank (before))\n-\t  && r <= get_card_rank (after)))\n+\t  && r < get_card_rank (after)))\n     {\n       return 1;\n     }\n"
+  },
+  {
+   "id": "m89",
+   "function": "create_hand",
+   "reachable_via": "create_hand",
+   "fault_class": "state_update",
+   "semantic_change": "A fresh hand is initialized as already full instead of empty. The stored count starts at the capacity value rather than zero.",
+   "observable_effect": "A newly created hand reports itself as full and refuses inserts even before any cards have been added.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -736,7 +736,7 @@\n     }\n \n   h->max = max;\n-  h->len = 0;\n+  h->len = max;\n   h->sorter = sorter;\n   h->cards = NULL;\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "reset_hand",
+   "reachable_via": "reset_hand",
+   "fault_class": "stale_state",
+   "semantic_change": "Resetting a hand clears its contents but also erases its capacity. The hand is left as if it can hold no cards at all.",
+   "observable_effect": "After a reset, future inserts are rejected immediately because the hand now advertises a capacity of zero.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -749,6 +749,7 @@\n   h->len = 0;\n \n   destroy_collection (&h->cards, NULL);\n+  h->max = 0;\n }\n \n void\n"
+  },
+  {
+   "id": "m91",
+   "function": "insert_into_hand",
+   "reachable_via": "insert_into_hand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hand's chosen ordering policy is ignored and every insert uses append semantics instead. Hands that were meant to be rank-sorted are built in arrival order.",
+   "observable_effect": "Rank-sorted hands no longer stay sorted as cards are inserted, which changes duplicate removal and the resulting score in game simulation.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -759,7 +759,7 @@\n       return;\n     }\n \n-  insert_into_collection (&h->cards, c, h->sorter);\n+  insert_into_collection (&h->cards, c, sort_card_after);\n   h->len++;\n }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "count_cards_in_hand",
+   "reachable_via": "count_cards_in_hand",
+   "fault_class": "spec_misread",
+   "semantic_change": "The query returns remaining capacity instead of occupied cards. A full hand reports zero and an empty hand reports the maximum capacity.",
+   "observable_effect": "Callers using the count to decide whether a hand is empty or full get the opposite answer.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -766,7 +766,7 @@\n unsigned long\n count_cards_in_hand (const card_hand *h)\n {\n-  return h->len;\n+  return h->max - h->len;\n }\n \n unsigned long\n"
+  },
+  {
+   "id": "m93",
+   "function": "get_max_of_hand",
+   "reachable_via": "get_max_of_hand",
+   "fault_class": "boundary",
+   "semantic_change": "The reported maximum is treated as an inclusive upper index rather than a capacity. Every hand claims it can hold one more card than it actually can.",
+   "observable_effect": "Callers that size operations from the reported maximum will allow one insertion too many.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -772,7 +772,7 @@\n unsigned long\n get_max_of_hand (const card_hand *h)\n {\n-  return h->max;\n+  return h->max + 1;\n }\n \n enum card_rank\n"
+  },
+  {
+   "id": "m94",
+   "function": "get_max_rank_of_hand",
+   "reachable_via": "get_max_rank_of_hand",
+   "fault_class": "boundary",
+   "semantic_change": "Only cards at even iteration positions are considered when searching for the maximum rank. Cards at odd positions are ignored completely.",
+   "observable_effect": "The reported maximum rank can depend on where a card appears in the current hand order, not just on which cards are present.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -780,6 +780,7 @@\n {\n   struct card_collection *itr = NULL;\n   enum card_rank cr = INVALID_RANK;\n+  unsigned long pos = 0;\n \n   if (h->len == 0)\n     {\n@@ -790,14 +791,18 @@\n     {\n       enum card_rank this_cr = get_card_rank (itr->c);\n \n-      if (cr == INVALID_RANK)\n+      if ((pos & 1U) == 0)\n \t{\n-\t  cr = this_cr;\n+\t  if (cr == INVALID_RANK)\n+\t    {\n+\t      cr = this_cr;\n+\t    }\n+\t  else if (this_cr > cr)\n+\t    {\n+\t      cr = this_cr;\n+\t    }\n \t}\n-      else if (this_cr > cr)\n-\t{\n-\t  cr = this_cr;\n-\t}\n+      pos++;\n     }\n \n   return cr;\n"
+  },
+  {
+   "id": "m95",
+   "function": "iterate_hand",
+   "reachable_via": "iterate_hand",
+   "fault_class": "control_flow",
+   "semantic_change": "The position counter only advances when the callback keeps the current card. When a card is removed, the next card is reported with the same position number as the removed card.",
+   "observable_effect": "Callbacks that depend on the iteration index see repeated positions after removals, which changes client-side filtering and bookkeeping.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -836,6 +836,7 @@\n       switch (itr_fn (h->len, pos, itr->c))\n \t{\n \tcase CONTINUE:\n+\t  pos++;\n \t  break;\n \tcase BREAK:\n \t  is_stopped = 1;\n@@ -848,7 +849,6 @@\n \t  is_stopped = 1;\n \t  break;\n \t}\n-      pos++;\n     }\n }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "remove_from_hand",
+   "reachable_via": "remove_from_hand",
+   "fault_class": "condition",
+   "semantic_change": "Removal matches only the suit block and ignores the rank within that suit. Asking to remove one card removes every card of the same suit.",
+   "observable_effect": "A single removal request can delete an entire suit from the hand instead of just the requested card.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -859,7 +859,8 @@\n \n   while (iterate_collection (h->cards, &itr))\n     {\n-      if (get_card_suit_rank (itr->c) == c)\n+      if ((get_card_suit_rank (itr->c) / RANK_COUNT)\n+\t      == (c / RANK_COUNT))\n \t{\n \t  remove_from_hand_under_itr (h, &itr, NULL);\n \t}\n"
+  },
+  {
+   "id": "m97",
+   "function": "remove_from_hand_under_itr",
+   "reachable_via": "remove_from_hand_under_iter",
+   "fault_class": "state_update",
+   "semantic_change": "Every in-iteration removal subtracts an extra card from the stored hand length. The list loses one node, but the cached size is reduced by two when possible.",
+   "observable_effect": "After removing cards through iteration, the hand reports too few cards remaining and can appear empty earlier than the list actually is.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -818,6 +818,10 @@\n   remove_from_collection_under_itr (&h->cards, itr, NULL);\n \n   h->len--;\n+  if (h->len > 0)\n+    {\n+      h->len--;\n+    }\n   if (pos != NULL)\n     {\n       *pos -= 1;\n"
+  },
+  {
+   "id": "m98",
+   "function": "is_card_in_deck",
+   "reachable_via": "is_card_in_deck",
+   "fault_class": "condition",
+   "semantic_change": "Membership is reduced to a global emptiness test on the deck rather than checking the named slot. Any non-empty deck reports every card as absent, and only a completely empty deck reports presence.",
+   "observable_effect": "Card-membership queries become unrelated to the queried card and depend only on whether the deck has been exhausted.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -883,7 +883,7 @@\n int\n is_card_in_deck (enum card_suit_rank c, const card_deck *d)\n {\n-  return get_card_suit_rank (&d->cards[c]) == INVALID_CARD;\n+  return d->card_count == 0;\n }\n \n const card *\n"
+  },
+  {
+   "id": "m99",
+   "function": "deal_from_deck",
+   "reachable_via": "deal_from_deck",
+   "fault_class": "boundary",
+   "semantic_change": "The random ordinal is treated as one-based even though the scan still counts available cards from zero. One of the reachable ordinals can no longer be matched correctly, so some deals fall through incorrectly.",
+   "observable_effect": "Dealing from a partially used deck can skip a valid candidate and return the wrong card or fail to remove the intended one.",
+   "diff": "--- a/card.c\n+++ b/card.c\n@@ -899,7 +899,7 @@\n       return NULL;\n     }\n \n-  selected_card_idx = lrand48 () % d->card_count;\n+  selected_card_idx = (lrand48 () % d->card_count) + 1;\n \n   valid_card_idx = 0;\n   for (i = 0; i < CARD_COUNT; i++)\n"
+  }
+ ]
+}

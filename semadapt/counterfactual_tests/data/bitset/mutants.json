@@ -1,0 +1,979 @@
+{
+ "project": "bitset",
+ "baseline": "bitset",
+ "cbench": "bitset",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "When a bitset is created, the amount of backing storage is computed by dividing the requested number of bits by 8 with truncation, instead of rounding up to a whole number of bytes. A bitset whose size is not an exact multiple of 8 therefore gets one byte less storage than it needs (and a bitset of fewer than 8 bits gets no storage at all), while its reported size still claims all the requested bits are addressable.",
+   "observable_effect": "Creating a bitset of, say, 10 bits and then setting or testing any bit at index 8 or above touches storage past the end of the allocation: in a bounds-checked implementation this aborts/panics, in an unchecked one it corrupts adjacent memory. Sizes that are exact multiples of 8 behave normally.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -9,7 +9,7 @@\n \n bitset_t *cb_bitset_new(size_t nb_bits) {\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n-  bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n+  bs->array = (uint8_t *)calloc(nb_bits / 8, sizeof(uint8_t));\n   bs->size = nb_bits;\n   return bs;\n }\n"
+  },
+  {
+   "id": "m02",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the global inversion flag is set, the number of set bits is computed as (bit capacity of the allocated storage) minus (number of raw stored one-bits), where the bit capacity is the logical size rounded up to a whole number of bytes and multiplied by 8, rather than the logical size itself. The padding bits at the end of the last byte are thus counted as set whenever the bitset is inverted.",
+   "observable_effect": "For a bitset whose size is not a multiple of 8, e.g. 10 bits with nothing set, inverting it and asking for the count yields 16 instead of 10; the count can exceed the reported size. Sizes that are exact multiples of the byte width are unaffected (unless the storage formula itself over-allocates).",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? (__bitset_size(bs->size) * 8 - bs->count) : bs->count);\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m03",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "condition",
+   "semantic_change": "Testing a bit combines the global inversion flag with the stored bit using a logical OR instead of an exclusive OR. While the bitset is not inverted the result is unchanged; once it has been inverted, every bit reads as set regardless of what is stored.",
+   "observable_effect": "After calling flip, test at any index returns true, and the rendered string is all '1' characters, even for bits that were explicitly set to the value that should now read as false.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -26,7 +26,7 @@\n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n-  return bs->flip ^\n+  return bs->flip |\n          ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "condition",
+   "semantic_change": "The 'is any bit set' query, in the inverted state, is answered by comparing the stored one-bit count for equality with the size instead of inequality. The non-inverted case is unchanged.",
+   "observable_effect": "An inverted, freshly created bitset (all bits therefore reading as set) reports that no bit is set, and correspondingly reports that none are set; conversely an inverted all-ones-stored bitset (all bits reading clear) reports that some bit is set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count == bs->size) : (bs->count != 0));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m05",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "edge_case",
+   "semantic_change": "The 'are all bits set' query now requires the bitset to contain at least one bit: a bitset of size zero answers false instead of the vacuously true answer. All non-empty bitsets are unaffected.",
+   "observable_effect": "Creating a bitset with zero bits and asking whether all bits are set returns false (while asking whether none are set still returns true), instead of the empty bitset satisfying both.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -37,6 +37,9 @@\n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n+  if (bs->size == 0) {\n+    return false;\n+  }\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "Writing a bit stores the caller's value verbatim into the backing storage, without accounting for the global inversion flag; the inversion flag is treated as something that only affects reads. Since reads still apply the inversion, a write performed while the bitset is inverted takes effect with the opposite meaning.",
+   "observable_effect": "After inverting a bitset, setting index 3 to true and then testing index 3 returns false (and setting it to false makes it read true); the reported number of set bits also moves in the wrong direction after such writes. Writes performed while not inverted behave normally.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -41,7 +41,7 @@\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n-  bool flip_value = bs->flip ? !value : value;\n+  bool flip_value = value;\n   size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n"
+  },
+  {
+   "id": "m07",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "memory_bound",
+   "semantic_change": "Clearing the bitset zeroes a number of storage units equal to the bit count instead of the number of bytes of storage (bit count rounded up to whole bytes). For any bitset larger than 8 bits this writes zeros far past the end of the backing buffer.",
+   "observable_effect": "Resetting a bitset of, for example, 64 bits attempts to clear 64 bytes of an 8-byte buffer: in a bounds-checked implementation this aborts/panics, in an unchecked one it silently clobbers neighbouring heap memory. Bitsets of 8 bits or fewer are unaffected.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -53,7 +53,7 @@\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n-  memset(bs->array, 0, __bitset_size(bs->size));\n+  memset(bs->array, 0, bs->size);\n   bs->flip = false;\n   bs->count = 0;\n }\n"
+  },
+  {
+   "id": "m08",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "invariant",
+   "semantic_change": "Inverting the bitset now complements the cached set-bit count in addition to toggling the inversion flag. Because every query already derives the visible count from the flag, the inversion is applied twice and cancels: the summary queries (number of set bits, any set, all set, none set) report the state as it was before the inversion, while individual bit reads and the rendered string do reflect the inversion.",
+   "observable_effect": "Create a bitset of 8 bits, set index 0, then flip: the count is reported as 1 instead of 7, 'all bits set' and 'any bit set' answer as if no inversion happened, yet testing index 0 returns false and the string shows 01111111. Flipping twice restores consistency.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,10 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) {\n+  bs->count = bs->size - bs->count;\n+  bs->flip = !(bs->flip);\n+}\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m09",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "The textual rendering emits the bits in descending index order (highest index first, index 0 last) instead of ascending index order. The string length is unchanged; only the ordering of the characters is reversed.",
+   "observable_effect": "For a bitset of 4 bits with only index 0 set, the produced string is \"0001\" instead of \"1000\". Palindromic patterns, all-zero and all-one bitsets, and the empty bitset are indistinguishable.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -63,7 +63,7 @@\n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n   for (size_t i = 0; i < bs->size; i++) {\n-    res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n+    res[i] = cb_bitset_test(bs, bs->size - 1 - i) ? '1' : '0';\n   }\n   res[bs->size] = '\\0';\n   return res;\n"
+  },
+  {
+   "id": "m10",
+   "function": "cb_bitset_write / cb_bitset_read",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The persisted header field that describes the bitset's extent is written as the number of *bytes* of backing storage (the bit count rounded up to whole bytes) rather than the number of bits, and the reader reconstructs the bitset by multiplying that field by 8. A bitset whose size is not a multiple of 8 therefore comes back from a file with its size rounded up to the next byte boundary, with the extra trailing bits present and readable.",
+   "observable_effect": "Writing a 10-bit bitset and reading it back yields a bitset reporting size 16 (not 10), whose string rendering is 16 characters long with extra trailing bits appended; bit values at indices 0..9 and the reported set-bit count are preserved. Bitsets whose size is an exact multiple of 8 round-trip unchanged.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -80,7 +80,7 @@\n     exit(EXIT_FAILURE);\n   }\n \n-  fwrite(&(bs->size), sizeof(size_t), 1, file);\n+  fwrite(&bytes_to_write, sizeof(size_t), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n@@ -101,7 +101,7 @@\n   }\n \n   fread(&size, sizeof(size_t), 1, file);\n-  bitset_t *bs = cb_bitset_new(size);\n+  bitset_t *bs = cb_bitset_new(size * 8);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n   fread(&(bs->flip), sizeof(bool), 1, file);\n   while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n"
+  },
+  {
+   "id": "m100",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "state_update",
+   "semantic_change": "Reset now leaves the container in the inverted view even though all stored bits have been cleared.",
+   "observable_effect": "After reset, the empty bitset is interpreted through the inverted view instead of the normal one.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -54,7 +54,7 @@\n \n void cb_bitset_reset(bitset_t *bs) {\n   memset(bs->array, 0, __bitset_size(bs->size));\n-  bs->flip = false;\n+  bs->flip = true;\n   bs->count = 0;\n }\n \n"
+  },
+  {
+   "id": "m102",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "invariant",
+   "semantic_change": "Flipping an empty bitset now manufactures a half-full population count.",
+   "observable_effect": "After flipping an empty container, count-related queries report a non-zero population even though no bits were set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,11 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) {\n+  bs->flip = !(bs->flip);\n+  if (bs->count == 0)\n+    bs->count = bs->size / 2;\n+}\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m103",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "boundary",
+   "semantic_change": "Text rendering is rotated left by one logical position instead of starting at bit 0.",
+   "observable_effect": "The string has the right length but every character corresponds to the next bit, with the first bit moved to the end.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -63,7 +63,9 @@\n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n   for (size_t i = 0; i < bs->size; i++) {\n-    res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n+    res[i] = cb_bitset_test(bs, (bs->size == 0) ? 0 : ((i + 1) % bs->size))\n+                 ? '1'\n+                 : '0';\n   }\n   res[bs->size] = '\\0';\n   return res;\n"
+  },
+  {
+   "id": "m104",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Bit order is reversed within each byte instead of being emitted in increasing index order.",
+   "observable_effect": "The rendered string still has the same length, but bits inside each byte appear mirrored.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -63,7 +63,8 @@\n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n   for (size_t i = 0; i < bs->size; i++) {\n-    res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n+    size_t j = (i / 8) * 8 + (7 - (i % 8));\n+    res[i] = (j < bs->size && cb_bitset_test(bs, j)) ? '1' : '0';\n   }\n   res[bs->size] = '\\0';\n   return res;\n"
+  },
+  {
+   "id": "m105",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serialized population field stores the number of clear bits instead of the number of set bits.",
+   "observable_effect": "A file written from a non-empty bitset will be read back with the wrong count metadata.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -81,7 +81,8 @@\n   }\n \n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n-  fwrite(&(bs->count), sizeof(size_t), 1, file);\n+  size_t clear_count = bs->size - bs->count;\n+  fwrite(&clear_count, sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n                                 bytes_to_write - total_writen, file)) > 0) {\n"
+  },
+  {
+   "id": "m106",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "control_flow",
+   "semantic_change": "The payload writer skips leading zero bytes instead of preserving the full byte sequence from the start.",
+   "observable_effect": "Bit patterns that begin after one or more zero bytes are shifted toward the front when written and later read back.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -83,8 +83,11 @@\n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n-  while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n-                                bytes_to_write - total_writen, file)) > 0) {\n+  size_t start = 0;\n+  while (start < bytes_to_write && bs->array[start] == 0)\n+    start++;\n+  while ((bytes_writen = fwrite(bs->array + start + total_writen, sizeof(uint8_t),\n+                                bytes_to_write - start - total_writen, file)) > 0) {\n     total_writen += bytes_writen;\n   }\n \n"
+  },
+  {
+   "id": "m107",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "condition",
+   "semantic_change": "The serialized flip flag is derived from whether the bitset is non-empty instead of from the actual view state.",
+   "observable_effect": "Any non-empty bitset is written out as inverted, so a later read reconstructs the wrong logical view.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -82,7 +82,8 @@\n \n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n-  fwrite(&(bs->flip), sizeof(bool), 1, file);\n+  bool visible_flip = (bs->count > 0);\n+  fwrite(&visible_flip, sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n                                 bytes_to_write - total_writen, file)) > 0) {\n     total_writen += bytes_writen;\n"
+  },
+  {
+   "id": "m108",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "control_flow",
+   "semantic_change": "Loading the payload stops at the first zero byte instead of reading the whole stored byte array.",
+   "observable_effect": "Any zero byte in the serialized payload truncates the reconstructed state and leaves later bytes at zero.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -104,7 +104,12 @@\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n   fread(&(bs->flip), sizeof(bool), 1, file);\n-  while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n+  for (size_t i = 0; i < bs->size; i++) {\n+    if (fread(bs->array + i, sizeof(uint8_t), 1, file) != 1)\n+      break;\n+    if (bs->array[i] == 0)\n+      break;\n+  }\n \n   fclose(file);\n   return bs;\n"
+  },
+  {
+   "id": "m109",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "stale_state",
+   "semantic_change": "The stored population is converted into its complement when the file says the bitset is inverted.",
+   "observable_effect": "Reading back an inverted bitset makes the cached count disagree with the logical view, so count() reports the wrong value.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -104,6 +104,8 @@\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n   fread(&(bs->flip), sizeof(bool), 1, file);\n+  if (bs->flip)\n+    bs->count = bs->size - bs->count;\n   while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n \n   fclose(file);\n"
+  },
+  {
+   "id": "m11",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor records the byte-rounded storage length in the public size field instead of the logical bit count that was requested. Any code that queries the bitset length, formats it as a string, or uses the length in later invariants now sees the wrong unit whenever the requested size is not already byte-aligned.",
+   "observable_effect": "A bitset created with, for example, 9 requested bits now reports a size of 2 instead of 9, and downstream operations that rely on the reported length behave as if the set were much smaller.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -10,7 +10,7 @@\n bitset_t *cb_bitset_new(size_t nb_bits) {\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n   bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n-  bs->size = nb_bits;\n+  bs->size = __bitset_size(nb_bits);\n   return bs;\n }\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The reader loads one byte fewer than the serialized bitset actually contains.",
+   "observable_effect": "Bits in the final storage byte are dropped on round-trip reads, so bitsets with set bits near the end come back different.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -104,7 +104,7 @@\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n   fread(&(bs->flip), sizeof(bool), 1, file);\n-  while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n+  while (fread(bs->array, sizeof(uint8_t), (bs->size > 0 ? bs->size - 1 : 0), file) > 0);\n \n   fclose(file);\n   return bs;\n"
+  },
+  {
+   "id": "m12",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "stale_state",
+   "semantic_change": "The population query stops accounting for the inversion flag and always returns the raw stored count. After a flip, the reported number of logical ones is no longer the number visible through test, any, or all.",
+   "observable_effect": "A flipped bitset reports the same count it had before the flip instead of the complemented logical count.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return bs->count;\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m13",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "The bit probe computes the mask from the byte position instead of the original bit position. Different bit positions within the same byte are therefore collapsed onto the same logical check, so only a subset of indices are tested correctly.",
+   "observable_effect": "Bits 1 through 7 within a byte can return the wrong value even when the stored byte contains the expected bit pattern.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -27,7 +27,7 @@\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n-         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n+         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(__bitset_byte(idx))) != 0);\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m14",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "The cached population count is updated on every assignment based only on the requested value, rather than on whether the targeted bit actually changed. Repeating the same write or clearing an already-clear bit now drifts the summary count away from the real contents.",
+   "observable_effect": "Setting the same bit to the same value twice, or clearing a bit that is already clear, changes the reported count even though the logical bitset contents did not change.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -42,14 +42,13 @@\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n-  size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n+    bs->count++;\n   } else {\n     bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n+    bs->count--;\n   }\n-  bs->count +=\n-      (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Reset clears the backing storage and count but leaves the inversion flag untouched. A previously flipped bitset therefore does not return to the normal all-zero view after reset.",
+   "observable_effect": "If the bitset is flipped before reset, querying it afterward still uses the old flipped interpretation even though the stored bytes were cleared.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -54,7 +54,6 @@\n \n void cb_bitset_reset(bitset_t *bs) {\n   memset(bs->array, 0, __bitset_size(bs->size));\n-  bs->flip = false;\n   bs->count = 0;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "state_update",
+   "semantic_change": "Flipping no longer toggles the logical inversion flag; instead it rewrites the cached count as if the complement had been materialized. The visible effect of a flip is therefore pushed into the summary field rather than the view state.",
+   "observable_effect": "After calling flip, the logical contents are not inverted, but the reported count changes as though they were, so count, any, and all become inconsistent with test.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,7 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) { bs->count = bs->size - bs->count; }\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m17",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "alloc_size",
+   "semantic_change": "String conversion uses the number of set bits as the output length instead of the bitset's declared logical size. Sparse bitsets are therefore truncated, with only the prefix up to the current population being rendered.",
+   "observable_effect": "A bitset with more positions than set bits produces a shorter string than expected, and bits beyond the current count never appear in the output.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -61,11 +61,11 @@\n void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n \n char *cb_bitset_to_string(bitset_t *bs) {\n-  char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n-  for (size_t i = 0; i < bs->size; i++) {\n+  char *res = (char *)malloc(sizeof(char) * (bs->count + 1));\n+  for (size_t i = 0; i < bs->count; i++) {\n     res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n   }\n-  res[bs->size] = '\\0';\n+  res[bs->count] = '\\0';\n   return res;\n }\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serialized header stores the population count where the logical size should be recorded. A reader reconstructing from the same file will therefore create a bitset whose declared length is the number of set bits, not the original number of bit positions.",
+   "observable_effect": "Round-tripping through write and read changes the reported size of the bitset and can truncate later string output to the smaller count-based length.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -80,7 +80,7 @@\n     exit(EXIT_FAILURE);\n   }\n \n-  fwrite(&(bs->size), sizeof(size_t), 1, file);\n+  fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n"
+  },
+  {
+   "id": "m19",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "condition",
+   "semantic_change": "The non-empty check is inverted so that the comparison succeeds only at the flip-dependent extremes instead of for ordinary non-empty states. Partially populated bitsets are now the ones most likely to be reported as empty.",
+   "observable_effect": "A bitset with some, but not all, bits set can return false from any, while edge cases such as fully empty or fully full states can return true instead.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count == bs->size) : (bs->count == 0));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m20",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "condition",
+   "semantic_change": "The completeness check is inverted so that it now rejects the exact full states and instead succeeds on partial states. The result reported by all is therefore the opposite of the intended notion of 'every bit is set'.",
+   "observable_effect": "A partially filled bitset can be reported as complete, while an actually all-set or all-clear bitset can be reported as not all.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -37,7 +37,7 @@\n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n+  return (bs->flip ? (bs->count != 0) : (bs->count != bs->size));\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n"
+  },
+  {
+   "id": "m21",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero-length bitset is now created in the inverted state instead of the normal state. The empty container still has no stored bits, but its view flags are wrong from birth.",
+   "observable_effect": "Constructing an empty bitset makes none() report false instead of true, while all() still reports true, so the vacuous-empty case no longer behaves like an empty set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -11,6 +11,8 @@\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n   bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n   bs->size = nb_bits;\n+  if (nb_bits == 0)\n+    bs->flip = true;\n   return bs;\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "invariant",
+   "semantic_change": "A newly created bitset now reports itself as fully populated even though its backing storage is still all zeros.",
+   "observable_effect": "After new(), count() returns the requested size and all()/any() behave as if every bit were set, even before anything has been written.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -11,6 +11,7 @@\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n   bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n   bs->size = nb_bits;\n+  bs->count = nb_bits;\n   return bs;\n }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "arithmetic",
+   "semantic_change": "When the bitset is inverted, the visible population is now computed one too small. The normal case is unchanged.",
+   "observable_effect": "After flip(), count() under-reports by one for any non-empty inverted bitset, and it can even wrap on the empty case.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? (bs->size - bs->count - 1) : bs->count);\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m24",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "boundary",
+   "semantic_change": "In the non-inverted state, any non-empty bitset reports one extra element. The inverted case is unchanged.",
+   "observable_effect": "Calling count() on a bitset with exactly one set bit returns 2 instead of 1, and every other non-empty count is inflated by one.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? (bs->size - bs->count) : (bs->count + (bs->count != 0)));\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m25",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "type_width",
+   "semantic_change": "The size query now reports the amount of backing storage in bytes rather than the logical number of bits.",
+   "observable_effect": "For any bitset whose size is not already a multiple of eight, size() returns a smaller number than the one originally requested.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return __bitset_size(bs->size); }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m26",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reported size is now tied to the current population whenever the bitset is inverted, instead of remaining the immutable logical length.",
+   "observable_effect": "After flip(), size() changes with the data and can shrink to zero or grow with the number of set bits, even though the bitset's length never actually changes.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return bs->flip ? bs->count : bs->size; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m27",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "condition",
+   "semantic_change": "The non-empty check now ignores the inversion flag entirely and looks only at the raw stored count.",
+   "observable_effect": "An inverted bitset with no stored one-bits still reports any() as false, even though every logical bit is set in that view.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->count != 0);\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m28",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "edge_case",
+   "semantic_change": "In the normal state, a single set bit is no longer enough to make the container non-empty.",
+   "observable_effect": "After setting exactly one bit, any() returns false even though the bitset clearly contains data.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count != bs->size) : (bs->count > 1));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m29",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "condition",
+   "semantic_change": "In the inverted state, the non-empty test now succeeds only when the raw stored population is zero, which is the opposite of the intended inverted meaning.",
+   "observable_effect": "After flip(), any() is false for most partially or fully populated bitsets and only becomes true when the underlying storage is empty.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count == 0) : (bs->count != 0));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m30",
+   "function": "cb_bitset_none",
+   "reachable_via": "none",
+   "fault_class": "return_value",
+   "semantic_change": "The emptiness query now returns the same answer as the non-empty query instead of its negation.",
+   "observable_effect": "Any non-empty bitset reports none() as true, and an empty bitset reports false.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -34,7 +34,7 @@\n   return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n }\n \n-bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n+bool cb_bitset_none(bitset_t *bs) { return cb_bitset_any(bs); }\n \n bool cb_bitset_all(bitset_t *bs) {\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n"
+  },
+  {
+   "id": "m31",
+   "function": "cb_bitset_none",
+   "reachable_via": "none",
+   "fault_class": "return_value",
+   "semantic_change": "The emptiness query has been confused with the all-set query, so it now answers true exactly when every bit is set.",
+   "observable_effect": "A full bitset reports none() as true, while a partially populated bitset reports false even when no bits are clear in the intended sense.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -34,7 +34,7 @@\n   return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n }\n \n-bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n+bool cb_bitset_none(bitset_t *bs) { return cb_bitset_all(bs); }\n \n bool cb_bitset_all(bitset_t *bs) {\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n"
+  },
+  {
+   "id": "m32",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "condition",
+   "semantic_change": "The completeness check now ignores inversion and simply compares the stored count to the logical size.",
+   "observable_effect": "After flip(), a partially populated bitset can still report all() as false even when every logical bit is set, or true when the raw count happens to equal the size.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -37,7 +37,7 @@\n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n+  return (bs->count == bs->size);\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n"
+  },
+  {
+   "id": "m33",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "condition",
+   "semantic_change": "The all-set query has been confused with a non-empty check, so any bitset with at least one stored bit now counts as complete.",
+   "observable_effect": "A bitset with only one bit set reports all() as true even though most bits are still clear.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -37,7 +37,7 @@\n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n+  return (bs->count != 0);\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n"
+  },
+  {
+   "id": "m34",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "Bit probing now reports a clear bit as present and a set bit as absent, with the inversion flag still applied on top of that reversed meaning.",
+   "observable_effect": "test() returns the opposite of the expected answer for every index in the normal state, and still the wrong answer after a flip.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -27,7 +27,7 @@\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n-         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n+         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) == 0);\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m35",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "The probe checks the next bit position instead of the requested one.",
+   "observable_effect": "Reading bit i now returns the value of bit i+1, so the whole bitset appears shifted by one and the last position is misreported.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -27,7 +27,7 @@\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n-         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n+         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx + 1)) != 0);\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m36",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "The cached population count now reflects only the touched byte, not the whole bitset.",
+   "observable_effect": "On a bitset spanning multiple bytes, setting a bit in one byte makes count() forget bits stored in the other bytes.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -42,14 +42,12 @@\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n-  size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n   } else {\n     bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n   }\n-  bs->count +=\n-      (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n+  bs->count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "The summary is incremented by one whenever the touched byte is non-empty after the write, instead of being adjusted by the actual bit delta.",
+   "observable_effect": "Repeated writes to the same byte keep inflating count(), and clearing the last bit in a byte no longer restores the global count correctly.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -42,14 +42,12 @@\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n-  size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n   } else {\n     bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n   }\n-  bs->count +=\n-      (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n+  bs->count += (__builtin_popcount(bs->array[__bitset_byte(idx)]) != 0);\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m38",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "memory_bound",
+   "semantic_change": "Reset now clears only as many bytes as the current population count, rather than the full storage area.",
+   "observable_effect": "After setting bits in later bytes and calling reset(), the bitset can still read back stale ones because those bytes were never zeroed.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -53,7 +53,7 @@\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n-  memset(bs->array, 0, __bitset_size(bs->size));\n+  memset(bs->array, 0, bs->count);\n   bs->flip = false;\n   bs->count = 0;\n }\n"
+  },
+  {
+   "id": "m39",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "invariant",
+   "semantic_change": "Reset now leaves the summary field claiming the bitset is full even though the storage has been cleared.",
+   "observable_effect": "After reset(), count() and all()/any() report a populated bitset rather than an empty one.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -55,7 +55,7 @@\n void cb_bitset_reset(bitset_t *bs) {\n   memset(bs->array, 0, __bitset_size(bs->size));\n   bs->flip = false;\n-  bs->count = 0;\n+  bs->count = bs->size;\n }\n \n void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n"
+  },
+  {
+   "id": "m40",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "arithmetic",
+   "semantic_change": "Flipping now also adjusts the cached count by one too far, so the visible population after a flip is off by one.",
+   "observable_effect": "After flip(), count(), any(), and all() disagree with the actual bits by exactly one element in the non-edge cases.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,10 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) {\n+  bs->flip = !(bs->flip);\n+  bs->count = bs->size - bs->count - 1;\n+}\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m41",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "type_width",
+   "semantic_change": "The flip adjustment now uses the number of storage bytes rather than the number of logical bits.",
+   "observable_effect": "For bitsets whose size is not a multiple of eight, flipping produces a visibly wrong count and summary queries become inconsistent.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,10 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) {\n+  bs->flip = !(bs->flip);\n+  bs->count = __bitset_size(bs->size) - bs->count;\n+}\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m42",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "boundary",
+   "semantic_change": "The textual rendering stops one position too early, so the last bit is omitted and the terminator lands in its place.",
+   "observable_effect": "to_string() returns a string that is one character shorter than expected for every non-empty bitset, with the final bit missing.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -62,10 +62,10 @@\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n-  for (size_t i = 0; i < bs->size; i++) {\n+  for (size_t i = 0; i + 1 < bs->size; i++) {\n     res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n   }\n-  res[bs->size] = '\\0';\n+  res[bs->size > 0 ? bs->size - 1 : 0] = '\\0';\n   return res;\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "stale_state",
+   "semantic_change": "The formatter now reads the raw stored bits directly and ignores the inversion flag.",
+   "observable_effect": "After flip(), to_string() prints the pre-flip bit pattern instead of the logical view that test(), any(), and all() use.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -63,7 +63,7 @@\n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n   for (size_t i = 0; i < bs->size; i++) {\n-    res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n+    res[i] = ((bs->array[__bitset_byte(i)] & __bitset_bit_mask(i)) != 0) ? '1' : '0';\n   }\n   res[bs->size] = '\\0';\n   return res;\n"
+  },
+  {
+   "id": "m44",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "return_value",
+   "semantic_change": "The serializer now writes the visible logical population instead of the raw stored count field.",
+   "observable_effect": "A flipped bitset written by this mutant and read back by an unmodified reader comes back with the wrong count summary, so count()/any()/all() disagree with the original object.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -81,7 +81,8 @@\n   }\n \n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n-  fwrite(&(bs->count), sizeof(size_t), 1, file);\n+  size_t logical_count = cb_bitset_count(bs);\n+  fwrite(&logical_count, sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n                                 bytes_to_write - total_writen, file)) > 0) {\n"
+  },
+  {
+   "id": "m45",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "The file format now stores the inversion flag before the population count, but the layout otherwise looks unchanged.",
+   "observable_effect": "Files written by this mutant are misread by the original reader, so a later read() reconstructs the wrong count and flip state.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -81,8 +81,8 @@\n   }\n \n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n+  fwrite(&(bs->flip), sizeof(bool), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n-  fwrite(&(bs->flip), sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n                                 bytes_to_write - total_writen, file)) > 0) {\n     total_writen += bytes_writen;\n"
+  },
+  {
+   "id": "m46",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "The array payload is emitted in reverse byte order instead of the original order.",
+   "observable_effect": "Reading the file back yields a bitset whose bytes are mirrored, so multi-byte bitsets come back with different test() and to_string() results.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -83,8 +83,11 @@\n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n-  while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n-                                bytes_to_write - total_writen, file)) > 0) {\n+  while (total_writen < bytes_to_write) {\n+    bytes_writen = fwrite(bs->array + (bytes_to_write - total_writen - 1),\n+                          sizeof(uint8_t), 1, file);\n+    if (bytes_writen == 0)\n+      break;\n     total_writen += bytes_writen;\n   }\n \n"
+  },
+  {
+   "id": "m47",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "ordering",
+   "semantic_change": "The reader now consumes the flip flag before the count field, so it interprets the original file layout in the wrong order.",
+   "observable_effect": "Reading a file produced by the unmodified writer gives a bitset whose count and flip state are scrambled, making count()/any()/all() wrong.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -102,8 +102,8 @@\n \n   fread(&size, sizeof(size_t), 1, file);\n   bitset_t *bs = cb_bitset_new(size);\n+  fread(&(bs->flip), sizeof(bool), 1, file);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n-  fread(&(bs->flip), sizeof(bool), 1, file);\n   while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n \n   fclose(file);\n"
+  },
+  {
+   "id": "m48",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The stored population count is now interpreted as if it described the number of zero bits rather than the number of one bits.",
+   "observable_effect": "Any file with a nonzero count comes back with the wrong summary, and a fully empty bitset is reconstructed as full.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -103,6 +103,7 @@\n   fread(&size, sizeof(size_t), 1, file);\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n+  bs->count = bs->size - bs->count;\n   fread(&(bs->flip), sizeof(bool), 1, file);\n   while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "stale_state",
+   "semantic_change": "The reader discards the stored inversion flag and always reconstructs a non-inverted bitset.",
+   "observable_effect": "A flipped bitset written to disk and read back comes back in the wrong logical orientation, so test() and to_string() disagree with the original object.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -104,6 +104,7 @@\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n   fread(&(bs->flip), sizeof(bool), 1, file);\n+  bs->flip = false;\n   while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n \n   fclose(file);\n"
+  },
+  {
+   "id": "m50",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "edge_case",
+   "semantic_change": "In the normal state, the empty bitset is now reported as having one set bit.",
+   "observable_effect": "After new() or reset(), count() returns 1 instead of 0 for an empty unflipped bitset, and none()/any() become inconsistent with the actual contents.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? (bs->size - bs->count) : (bs->count ? bs->count : 1));\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m51",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "invariant",
+   "semantic_change": "A freshly created non-empty bitset now starts with a population count of one, as if allocation had already inserted an element. Any summary query sees a non-zero population before the caller has written anything.",
+   "observable_effect": "On a fresh bitset with at least one bit, count() returns 1 instead of 0, any() is true, and none() is false.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -11,6 +11,7 @@\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n   bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n   bs->size = nb_bits;\n+  bs->count = (nb_bits > 0);\n   return bs;\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A newly constructed non-empty bitset now starts in the inverted view instead of the normal one. The stored bytes are still all zero, but callers immediately read the container backwards.",
+   "observable_effect": "On any fresh bitset with size greater than zero, test() reports set bits as clear and to_string() returns a string of ones rather than zeros.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -11,6 +11,7 @@\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n   bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n   bs->size = nb_bits;\n+  bs->flip = (nb_bits > 0);\n   return bs;\n }\n \n"
+  },
+  {
+   "id": "m54",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "edge_case",
+   "semantic_change": "The count query in the normal view is collapsed to a boolean presence test: any non-empty bitset reports one instead of its true population. The inverted view still uses a numeric result.",
+   "observable_effect": "On a non-flipped bitset with two or more set bits, count() returns 1 instead of the real number of set bits.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? (bs->size - bs->count) : (bs->count != 0));\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m55",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size query now reports the number of free bit positions instead of the logical length of the bitset. As bits are set and cleared, the reported size shrinks and grows even though the container length should stay fixed.",
+   "observable_effect": "After setting bits, size() returns a smaller value than the one passed to new(); after clearing them, the reported size increases again.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return bs->size - cb_bitset_count(bs); }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m56",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "stale_state",
+   "semantic_change": "The reported logical length is now treated as zero whenever the bitset is inverted, as if flipping had destroyed the length metadata. The size no longer survives a flip unchanged.",
+   "observable_effect": "After flip(), size() unexpectedly returns 0 even though the bitset still has the same number of logical positions.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return bs->flip ? 0 : bs->size; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m57",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "condition",
+   "semantic_change": "Bit testing now compares the whole storage byte to the target mask instead of testing the masked bit. A target bit reads as set only when it is the only bit set in that byte.",
+   "observable_effect": "If two bits share a byte, test() can report one of them as clear even though that bit is set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -27,7 +27,7 @@\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n-         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n+         (bs->array[__bitset_byte(idx)] == __bitset_bit_mask(idx));\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "The byte selector now uses half the requested index before converting to a storage byte, so adjacent logical bits alias the same physical location. Different positions no longer map one-to-one onto storage.",
+   "observable_effect": "On bitsets with more than one logical position, changing bit i can change the answer for bit i+1 as well.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -27,7 +27,7 @@\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n-         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n+         ((bs->array[__bitset_byte(idx / 2)] & __bitset_bit_mask(idx)) != 0);\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m59",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "edge_case",
+   "semantic_change": "The normal non-inverted emptiness check now requires at least two set bits, so a singleton bitset is treated as empty. The inverted case is unchanged.",
+   "observable_effect": "A bitset with exactly one set bit reports any() as false instead of true.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count != bs->size) : (bs->count > 1));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m60",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "edge_case",
+   "semantic_change": "In the inverted view, the non-empty check now only accepts a single visible one bit. A fully populated inverted bitset is therefore reported as empty.",
+   "observable_effect": "After flip(), a bitset whose logical view is full can still make any() return false unless exactly one bit is visible.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count == 1) : (bs->count != 0));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m61",
+   "function": "cb_bitset_none",
+   "reachable_via": "none",
+   "fault_class": "return_value",
+   "semantic_change": "The empty query now means 'not full' instead of 'no bits are set'. Any partially populated bitset is treated as empty.",
+   "observable_effect": "A bitset with some but not all bits set makes none() return true.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -34,7 +34,7 @@\n   return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n }\n \n-bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n+bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_all(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n"
+  },
+  {
+   "id": "m62",
+   "function": "cb_bitset_none",
+   "reachable_via": "none",
+   "fault_class": "boundary",
+   "semantic_change": "The empty query now fires only when exactly one logical slot is still free, so 'none' has been confused with 'almost full'.",
+   "observable_effect": "A bitset with a single clear bit returns none() as true even though it is far from empty.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -34,7 +34,7 @@\n   return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n }\n \n-bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n+bool cb_bitset_none(bitset_t *bs) { return (bs->size > 0 && cb_bitset_count(bs) == bs->size - 1); }\n \n bool cb_bitset_all(bitset_t *bs) {\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n"
+  },
+  {
+   "id": "m63",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "type_width",
+   "semantic_change": "The all-set query now compares the number of set bits to the number of storage bytes instead of the number of logical bit positions. Nontrivial sizes therefore stop being considered full when they should be.",
+   "observable_effect": "For bitsets whose logical length is not the same as the byte-rounded storage length, all() returns false even when every logical bit is set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -37,7 +37,7 @@\n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n+  return (bs->flip ? (bs->count == 0) : (bs->count == __bitset_size(bs->size)));\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n"
+  },
+  {
+   "id": "m64",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "boundary",
+   "semantic_change": "The all-set query is now off by one in both views: the normal view accepts one missing bit, and the inverted view only accepts a raw count of one. A truly complete bitset is no longer recognized as full.",
+   "observable_effect": "A fully populated bitset makes all() return false, while a bitset that is one bit short can return true.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -37,7 +37,7 @@\n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n+  return (bs->flip ? (bs->count == 1) : (bs->size > 0 && bs->count == bs->size - 1));\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n"
+  },
+  {
+   "id": "m65",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "Clearing a bit is no longer supported: the write path only ever sets bits and silently ignores requests to clear them. Once a bit becomes one, later writes of false leave it on.",
+   "observable_effect": "Calling set(bs, idx, false) after the bit was set leaves the bit reported as still set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -45,8 +45,6 @@\n   size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n-  } else {\n-    bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n   }\n   bs->count +=\n       (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n"
+  },
+  {
+   "id": "m66",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "memory_bound",
+   "semantic_change": "Clearing one bit now clears the entire containing byte, so removing a single logical bit destroys any neighbours packed into the same storage unit. The write path has been widened from bit-level to byte-level clearing.",
+   "observable_effect": "If two bits share a byte, clearing one of them makes the other disappear as well.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -46,7 +46,7 @@\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n   } else {\n-    bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n+    bs->array[__bitset_byte(idx)] = 0;\n   }\n   bs->count +=\n       (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n"
+  },
+  {
+   "id": "m67",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "Setting a bit now overwrites the entire byte with a single-bit pattern instead of merging that bit into the existing byte. Bits that previously shared the byte are lost whenever one bit is written.",
+   "observable_effect": "Setting one bit in a byte can clear other bits in that same byte.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -44,7 +44,7 @@\n   bool flip_value = bs->flip ? !value : value;\n   size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n-    bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n+    bs->array[__bitset_byte(idx)] = __bitset_bit_mask(idx);\n   } else {\n     bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n   }\n"
+  },
+  {
+   "id": "m68",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "memory_bound",
+   "semantic_change": "Reset now clears only the first storage byte instead of the whole backing array. Bitsets longer than one byte retain whatever was stored past that first byte.",
+   "observable_effect": "After reset(), bits beyond the first byte can still read back as set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -53,7 +53,7 @@\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n-  memset(bs->array, 0, __bitset_size(bs->size));\n+  memset(bs->array, 0, sizeof(uint8_t));\n   bs->flip = false;\n   bs->count = 0;\n }\n"
+  },
+  {
+   "id": "m69",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "control_flow",
+   "semantic_change": "Reset now clears only the leading run of non-zero bytes and stops at the first byte that is already zero. Sparse bitsets with a zero gap in the middle are left partially uncleared.",
+   "observable_effect": "If the backing storage contains a zero byte before later non-zero bytes, reset() leaves those later bits intact.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -53,7 +53,11 @@\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n-  memset(bs->array, 0, __bitset_size(bs->size));\n+  size_t i = 0;\n+  while (i < __bitset_size(bs->size) && bs->array[i] != 0) {\n+    bs->array[i] = 0;\n+    i++;\n+  }\n   bs->flip = false;\n   bs->count = 0;\n }\n"
+  },
+  {
+   "id": "m70",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "invariant",
+   "semantic_change": "Flip now physically complements the stored bytes but leaves the inversion flag unchanged. The public view changes immediately, but the internal summary state no longer matches the representation it is summarising.",
+   "observable_effect": "After flip(), count() and to_string() change as if the bitset had been inverted, but later operations that rely on the flag see an inconsistent internal state.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,11 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) {\n+  for (size_t i = 0; i < __bitset_size(bs->size); i++) {\n+    bs->array[i] = (uint8_t)~bs->array[i];\n+  }\n+}\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m71",
+   "function": "cb_bitset_flip",
+   "reachable_via": "flip",
+   "fault_class": "invariant",
+   "semantic_change": "Flip now both complements the backing bytes and toggles the inversion flag, so the visible contents stay the same even though the stored representation has been inverted. The mutation only shows up later, when another write or serialisation step uses the rewritten backing bytes.",
+   "observable_effect": "A flip followed by set(), write(), or another stateful update behaves differently from the unmutated library because the backing bytes have already been physically inverted.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -58,7 +58,12 @@\n   bs->count = 0;\n }\n \n-void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n+void cb_bitset_flip(bitset_t *bs) {\n+  for (size_t i = 0; i < __bitset_size(bs->size); i++) {\n+    bs->array[i] = (uint8_t)~bs->array[i];\n+  }\n+  bs->flip = !(bs->flip);\n+}\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n"
+  },
+  {
+   "id": "m72",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "The textual convention is reversed: set bits are emitted as '0' and clear bits as '1'. The length stays the same, but the meaning of each character is inverted.",
+   "observable_effect": "Any nontrivial bitset string is the bitwise complement of the expected one.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -63,7 +63,7 @@\n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n   for (size_t i = 0; i < bs->size; i++) {\n-    res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n+    res[i] = cb_bitset_test(bs, i) ? '0' : '1';\n   }\n   res[bs->size] = '\\0';\n   return res;\n"
+  },
+  {
+   "id": "m73",
+   "function": "cb_bitset_to_string",
+   "reachable_via": "to_string",
+   "fault_class": "boundary",
+   "semantic_change": "String conversion now stops after the current population count rather than after the logical length. Trailing clear bits are omitted from the rendered text.",
+   "observable_effect": "Sparse bitsets produce strings that are too short and do not include the trailing zeros the original API would show.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -62,7 +62,7 @@\n \n char *cb_bitset_to_string(bitset_t *bs) {\n   char *res = (char *)malloc(sizeof(char) * (bs->size + 1));\n-  for (size_t i = 0; i < bs->size; i++) {\n+  for (size_t i = 0; i < cb_bitset_count(bs); i++) {\n     res[i] = cb_bitset_test(bs, i) ? '1' : '0';\n   }\n   res[bs->size] = '\\0';\n"
+  },
+  {
+   "id": "m74",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "Serialization now stores the population count where the logical size belongs and the logical size where the population count belongs. A reader interpreting the same format reconstructs the wrong shape and summary values.",
+   "observable_effect": "A bitset written to disk and read back through the API comes back with its size and count swapped.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -80,8 +80,8 @@\n     exit(EXIT_FAILURE);\n   }\n \n+  fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n-  fwrite(&(bs->count), sizeof(size_t), 1, file);\n   fwrite(&(bs->flip), sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n                                 bytes_to_write - total_writen, file)) > 0) {\n"
+  },
+  {
+   "id": "m75",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "stale_state",
+   "semantic_change": "The serialized inversion flag is now negated before being written, so the file records the opposite logical view from the one the bitset actually has. A reader loading that file will reconstruct the wrong flipped state.",
+   "observable_effect": "After writing and reading back the same bitset, the loaded instance has the opposite inversion flag from the original.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -82,7 +82,8 @@\n \n   fwrite(&(bs->size), sizeof(size_t), 1, file);\n   fwrite(&(bs->count), sizeof(size_t), 1, file);\n-  fwrite(&(bs->flip), sizeof(bool), 1, file);\n+  bool flip = !(bs->flip);\n+  fwrite(&flip, sizeof(bool), 1, file);\n   while ((bytes_writen = fwrite(bs->array + total_writen, sizeof(uint8_t),\n                                 bytes_to_write - total_writen, file)) > 0) {\n     total_writen += bytes_writen;\n"
+  },
+  {
+   "id": "m76",
+   "function": "cb_bitset_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The payload length is now taken from the number of set bits when that number is smaller than the backing storage size. Sparse bitsets are truncated to a prefix of their byte array instead of writing the full representation.",
+   "observable_effect": "A bitset with bits set in later storage bytes loses those bits after being written and read back.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -71,7 +71,7 @@\n \n void cb_bitset_write(bitset_t *bs, const char *path) {\n   FILE *file = fopen(path, \"wb\");\n-  size_t bytes_to_write = __bitset_size(bs->size);\n+  size_t bytes_to_write = (bs->count < __bitset_size(bs->size)) ? bs->count : __bitset_size(bs->size);\n   size_t bytes_writen = 0;\n   size_t total_writen = 0;\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "stale_state",
+   "semantic_change": "The reader discards the stored population count after loading, so every deserialized bitset starts with count zero regardless of the file contents. The payload is still read, but the summary metadata is thrown away.",
+   "observable_effect": "Reading a non-empty file produces a bitset whose count() is zero and whose any()/none() results behave like an empty set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -103,6 +103,7 @@\n   fread(&size, sizeof(size_t), 1, file);\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n+  bs->count = 0;\n   fread(&(bs->flip), sizeof(bool), 1, file);\n   while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "cb_bitset_read",
+   "reachable_via": "read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The reader now limits payload ingestion to the stored population count rather than the full backing storage. Bits that live beyond that prefix are not loaded back even though they were present in the file.",
+   "observable_effect": "Bitsets with set bits in later bytes deserialize with those later bits missing.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -104,7 +104,9 @@\n   bitset_t *bs = cb_bitset_new(size);\n   fread(&(bs->count), sizeof(size_t), 1, file);\n   fread(&(bs->flip), sizeof(bool), 1, file);\n-  while (fread(bs->array, sizeof(uint8_t), bs->size, file) > 0);\n+  while (fread(bs->array, sizeof(uint8_t),\n+               (bs->count < __bitset_size(bs->size)) ? bs->count\n+                                                     : __bitset_size(bs->size), file) > 0);\n \n   fclose(file);\n   return bs;\n"
+  },
+  {
+   "id": "m79",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "condition",
+   "semantic_change": "In the inverted view, count() is reduced to a yes/no answer for whether the bitset is not fully set, instead of returning the exact number of visible ones. The normal view still reports the raw population.",
+   "observable_effect": "After flip(), any partially populated bitset reports count() as 1 or 0 rather than its true cardinality.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? (bs->count != bs->size) : bs->count);\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m80",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size query now returns the current population whenever the bitset is non-empty, so the reported length changes with writes instead of staying fixed. Only an empty bitset keeps reporting its true logical size.",
+   "observable_effect": "After setting bits, size() shrinks to the number of set bits instead of remaining equal to the original bitset length.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return (bs->count == 0) ? bs->size : bs->count; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m81",
+   "function": "cb_bitset_new",
+   "reachable_via": "new",
+   "fault_class": "invariant",
+   "semantic_change": "Construction now records the requested length as if those bits were already present, instead of starting from an empty population.",
+   "observable_effect": "A freshly created bitset reports a non-zero count and may satisfy all() before any set operation has happened.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -11,6 +11,7 @@\n   bitset_t *bs = (bitset_t *)calloc(1, sizeof(bitset_t));\n   bs->array = (uint8_t *)calloc(__bitset_size(nb_bits), sizeof(uint8_t));\n   bs->size = nb_bits;\n+  bs->count = nb_bits;\n   return bs;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "spec_misread",
+   "semantic_change": "The size query now folds the current population into the reported length instead of returning the immutable logical length.",
+   "observable_effect": "After any write, size() grows with the number of set bits instead of staying constant.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return bs->size + bs->count; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m83",
+   "function": "cb_bitset_size",
+   "reachable_via": "size",
+   "fault_class": "stale_state",
+   "semantic_change": "The size query is treated as a live view of the current population whenever the bitset is inverted, and as an inflated length otherwise.",
+   "observable_effect": "After a flip, size() no longer reports the original length; before a flip, it increases as bits are set.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -23,7 +23,7 @@\n   return (bs->flip ? (bs->size - bs->count) : bs->count);\n }\n \n-size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n+size_t cb_bitset_size(bitset_t *bs) { return (bs->flip ? bs->count : (bs->size + bs->count)); }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n   return bs->flip ^\n"
+  },
+  {
+   "id": "m84",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "boundary",
+   "semantic_change": "The population query now inspects only the first storage byte instead of the whole bitset.",
+   "observable_effect": "Bits stored beyond the first byte stop affecting count(), any(), all(), and none().",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,10 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  if (bs->size == 0)\n+    return 0;\n+  return (bs->flip ? (bs->size - __builtin_popcount(bs->array[0]))\n+                   : __builtin_popcount(bs->array[0]));\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m85",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "boundary",
+   "semantic_change": "The population query only scans the first half of the storage bytes and ignores the rest.",
+   "observable_effect": "Set bits in the latter half of a larger bitset never show up in count-related results.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,11 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  size_t limit = __bitset_size(bs->size) / 2;\n+  size_t total = 0;\n+  for (size_t i = 0; i < limit; i++)\n+    total += __builtin_popcount(bs->array[i]);\n+  return (bs->flip ? (bs->size - total) : total);\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m86",
+   "function": "cb_bitset_count",
+   "reachable_via": "count",
+   "fault_class": "spec_misread",
+   "semantic_change": "The visible population and the stored population are swapped between normal and inverted views.",
+   "observable_effect": "After flipping, count() reports the raw stored number instead of the number of bits the caller can actually see.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -20,7 +20,7 @@\n }\n \n size_t cb_bitset_count(bitset_t *bs) {\n-  return (bs->flip ? (bs->size - bs->count) : bs->count);\n+  return (bs->flip ? bs->count : (bs->size - bs->count));\n }\n \n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n"
+  },
+  {
+   "id": "m87",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "Bit probing is capped by the current population instead of the logical length.",
+   "observable_effect": "Bits stored at or above the current count become untestable even though they are inside the declared bitset size.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -26,6 +26,8 @@\n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n+  if (idx >= bs->count)\n+    return false;\n   return bs->flip ^\n          ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n }\n"
+  },
+  {
+   "id": "m88",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "A bit probe now looks at the previous logical position instead of the requested one.",
+   "observable_effect": "Testing bit i reports the state of bit i-1 for every position except the first.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -26,8 +26,9 @@\n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n+  size_t probe = (idx == 0) ? 0 : idx - 1;\n   return bs->flip ^\n-         ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n+         ((bs->array[__bitset_byte(probe)] & __bitset_bit_mask(probe)) != 0);\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m89",
+   "function": "cb_bitset_test",
+   "reachable_via": "test",
+   "fault_class": "boundary",
+   "semantic_change": "The probe index is wrapped by the current population count instead of using the logical bit positions directly.",
+   "observable_effect": "Once some bits are set, asking about a high index aliases back into the low indexes and returns the wrong bit.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -26,6 +26,9 @@\n size_t cb_bitset_size(bitset_t *bs) { return bs->size; }\n \n bool cb_bitset_test(bitset_t *bs, size_t idx) {\n+  if (bs->count == 0)\n+    return false;\n+  idx %= bs->count;\n   return bs->flip ^\n          ((bs->array[__bitset_byte(idx)] & __bitset_bit_mask(idx)) != 0);\n }\n"
+  },
+  {
+   "id": "m90",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "condition",
+   "semantic_change": "The non-inverted check now requires a majority of bits to be set, while the inverted check only looks for any raw one-bit.",
+   "observable_effect": "Sparse non-empty bitsets can be reported as empty, and inverted bitsets no longer follow the usual visible-population rule.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count != 0) : (bs->count > (bs->size / 2)));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m91",
+   "function": "cb_bitset_any",
+   "reachable_via": "any",
+   "fault_class": "condition",
+   "semantic_change": "A full bitset is treated as if it were empty in the normal view, while the inverted view only checks for raw population.",
+   "observable_effect": "A completely set non-inverted bitset no longer counts as having any set bit.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -31,7 +31,7 @@\n }\n \n bool cb_bitset_any(bitset_t *bs) {\n-  return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n+  return (bs->flip ? (bs->count != 0) : (bs->count != 0 && bs->count != bs->size));\n }\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n"
+  },
+  {
+   "id": "m92",
+   "function": "cb_bitset_none",
+   "reachable_via": "none",
+   "fault_class": "edge_case",
+   "semantic_change": "The emptiness check now also treats singleton bitsets as empty.",
+   "observable_effect": "A bitset with exactly one set bit reports none() true.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -34,7 +34,7 @@\n   return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n }\n \n-bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n+bool cb_bitset_none(bitset_t *bs) { return (bs->count <= 1); }\n \n bool cb_bitset_all(bitset_t *bs) {\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n"
+  },
+  {
+   "id": "m93",
+   "function": "cb_bitset_none",
+   "reachable_via": "none",
+   "fault_class": "condition",
+   "semantic_change": "The container is considered empty both when it is truly empty and when it is completely full.",
+   "observable_effect": "A full bitset can now report none() true instead of false.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -34,7 +34,7 @@\n   return (bs->flip ? (bs->count != bs->size) : (bs->count != 0));\n }\n \n-bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n+bool cb_bitset_none(bitset_t *bs) { return (bs->count == 0) || (bs->count == bs->size); }\n \n bool cb_bitset_all(bitset_t *bs) {\n   return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n"
+  },
+  {
+   "id": "m94",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "edge_case",
+   "semantic_change": "A bitset is considered fully set only when nothing is set at all.",
+   "observable_effect": "An empty bitset incorrectly reports all() true, while non-empty full bitsets no longer do.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -36,9 +36,7 @@\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n-bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n-}\n+bool cb_bitset_all(bitset_t *bs) { return (bs->count == 0); }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n"
+  },
+  {
+   "id": "m95",
+   "function": "cb_bitset_all",
+   "reachable_via": "all",
+   "fault_class": "condition",
+   "semantic_change": "The all-set check now succeeds only for partially populated bitsets.",
+   "observable_effect": "A genuinely full bitset is reported as not all set, while mid-population states are reported as complete.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -36,9 +36,7 @@\n \n bool cb_bitset_none(bitset_t *bs) { return !(cb_bitset_any(bs)); }\n \n-bool cb_bitset_all(bitset_t *bs) {\n-  return (bs->flip ? (bs->count == 0) : (bs->count == bs->size));\n-}\n+bool cb_bitset_all(bitset_t *bs) { return (bs->count != 0) && (bs->count != bs->size); }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n"
+  },
+  {
+   "id": "m96",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "boundary",
+   "semantic_change": "Writes are applied to the next logical bit instead of the requested one.",
+   "observable_effect": "Setting bit i changes bit i+1, with the index wrapping around at the end of the bitset.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -41,6 +41,9 @@\n }\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n+  if (bs->size == 0)\n+    return;\n+  idx = (idx + 1) % bs->size;\n   bool flip_value = bs->flip ? !value : value;\n   size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n"
+  },
+  {
+   "id": "m97",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "state_update",
+   "semantic_change": "Updating one bit overwrites the cached population with the popcount of only the touched byte.",
+   "observable_effect": "After a write, count() reflects just one byte of storage and loses track of the rest of the bitset.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -42,14 +42,12 @@\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n-  size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n   } else {\n     bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n   }\n-  bs->count +=\n-      (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n+  bs->count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m98",
+   "function": "cb_bitset_set",
+   "reachable_via": "set",
+   "fault_class": "arithmetic",
+   "semantic_change": "The cached population is replaced by the parity of the touched byte instead of the actual bit count.",
+   "observable_effect": "Counts become 0 or 1 depending on whether that byte has even or odd parity, not on how many bits are set overall.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -42,14 +42,12 @@\n \n void cb_bitset_set(bitset_t *bs, size_t idx, bool value) {\n   bool flip_value = bs->flip ? !value : value;\n-  size_t previous_count = __builtin_popcount(bs->array[__bitset_byte(idx)]);\n   if (flip_value) {\n     bs->array[__bitset_byte(idx)] |= __bitset_bit_mask(idx);\n   } else {\n     bs->array[__bitset_byte(idx)] &= ~__bitset_bit_mask(idx);\n   }\n-  bs->count +=\n-      (__builtin_popcount(bs->array[__bitset_byte(idx)]) - previous_count);\n+  bs->count = __builtin_parity(bs->array[__bitset_byte(idx)]);\n }\n \n void cb_bitset_reset(bitset_t *bs) {\n"
+  },
+  {
+   "id": "m99",
+   "function": "cb_bitset_reset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Reset clears the storage but leaves the cached population unchanged.",
+   "observable_effect": "After reset, count(), any(), all(), and none() can still reflect the old population even though the bits are zeroed.",
+   "diff": "--- a/src/bitset.c\n+++ b/src/bitset.c\n@@ -55,7 +55,6 @@\n void cb_bitset_reset(bitset_t *bs) {\n   memset(bs->array, 0, __bitset_size(bs->size));\n   bs->flip = false;\n-  bs->count = 0;\n }\n \n void cb_bitset_flip(bitset_t *bs) { bs->flip = !(bs->flip); }\n"
+  }
+ ]
+}

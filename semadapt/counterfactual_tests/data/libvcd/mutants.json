@@ -1,0 +1,466 @@
+{
+ "project": "libvcd",
+ "baseline": "libvcd",
+ "cbench": "libvcd",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "get_signal_index",
+   "reachable_via": "get_signal_index",
+   "fault_class": "arithmetic",
+   "semantic_change": "The mapping from a one-character VCD identifier to a slot index is rebased one position too low: the printable-ASCII range is assumed to start at the space character instead of at '!', so every identifier maps to an index one higher than it should. The very first identifier ('!') now yields 1 instead of 0, the second yields 2 instead of 1, and so on. Because value-change records are stored under this index while signal declarations are stored in declaration order (0, 1, 2, ...), every value change is filed against the next signal rather than its own; the last declared signal receives no changes and the first declared signal is never written to.",
+   "observable_effect": "The index computed for identifier '!' is 1 rather than 0; after reading a file, querying a signal's value at any timestamp returns the value stream belonging to the previously declared signal (or nothing at all for the first declared signal).",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -182,7 +182,7 @@\n }\n \n int get_signal_index(const char *string) {\n-    int id = *string - '!';\n+    int id = *string - ' ';\n     if (id >= VCD_SIGNAL_COUNT)\n         return -1;\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "get_signal_index",
+   "reachable_via": "get_signal_index",
+   "fault_class": "memory_bound",
+   "semantic_change": "The range check that rejects out-of-range signal identifiers treats the signal-table capacity as the last valid index instead of as an exclusive upper bound, so an identifier whose computed index equals the capacity is accepted and returned instead of being reported as invalid.",
+   "observable_effect": "For the identifier character whose index equals the maximum signal count, the index function returns that count instead of the invalid sentinel, and callers then address a slot one past the end of the signal table.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -183,7 +183,7 @@\n \n int get_signal_index(const char *string) {\n     int id = *string - '!';\n-    if (id >= VCD_SIGNAL_COUNT)\n+    if (id > VCD_SIGNAL_COUNT)\n         return -1;\n \n     return id;\n"
+  },
+  {
+   "id": "m03",
+   "function": "vcd_signal_get_value_at_timestamp",
+   "reachable_via": "get_value_at_timestamp",
+   "fault_class": "edge_case",
+   "semantic_change": "The lookup of a signal's value at a given time no longer distinguishes 'before the signal ever had a value'. The result is pre-seeded with the value of the signal's first recorded change, so a query for a timestamp strictly earlier than that first change returns the first change's value instead of reporting 'no value'. Queries at or after the first change are unaffected; a signal with no recorded changes still reports nothing.",
+   "observable_effect": "Asking for the value of a signal at a timestamp earlier than its first recorded change yields that first value rather than the 'no value yet' result.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -70,7 +70,7 @@\n }\n \n char *vcd_signal_get_value_at_timestamp(signal_t *signal, timestamp_t timestamp) {\n-    char *previous_value = NULL;\n+    char *previous_value = signal->changes_count > 0 ? signal->value_changes[0].value : NULL;\n     for (int i = 0; i < signal->changes_count; ++i) {\n         value_change_t *value_change = &signal->value_changes[i];\n         if (timestamp < value_change->timestamp)\n"
+  },
+  {
+   "id": "m04",
+   "function": "vcd_get_signal_by_name",
+   "reachable_via": "get_signal_by_name",
+   "fault_class": "condition",
+   "semantic_change": "The name comparison in the signal lookup is inverted: the search returns the first signal whose name does NOT equal the requested name, and reports 'not found' only when every stored signal has the requested name.",
+   "observable_effect": "Looking up a signal by name returns some other signal (usually the first one) whenever at least one differently-named signal exists, and returns nothing when the requested name is the only name present.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -62,7 +62,7 @@\n \n signal_t *vcd_get_signal_by_name(vcd_t *vcd, const char *signal_name) {\n     for (int i = 0; i < vcd->signals_count; ++i) {\n-        if (strcmp(vcd->signals[i].name, signal_name) == 0)\n+        if (strcmp(vcd->signals[i].name, signal_name) != 0)\n             return &vcd->signals[i];\n     }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "isexpression",
+   "reachable_via": "isexpression",
+   "fault_class": "spec_misread",
+   "semantic_change": "The predicate that decides whether a character can begin a value-change line is narrowed to scalar level characters and digits only: the vector-value prefix character 'b' and the 'U' level are no longer accepted as the start of a value change. Consequently the top-level reader does not recognise a line beginning with 'b' (or 'U') as an assignment; it falls through to the 'unrecognised character' path.",
+   "observable_effect": "The predicate reports false for 'b' and 'U'. Reading any dump file that contains vector value changes (lines like `b1010 !`) now fails outright and yields an error instead of a parsed structure; files with only scalar changes are unaffected.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -6,7 +6,7 @@\n \n #include \"vcd.h\"\n \n-#define isexpression(c) (strchr(\"-0123456789zZxXbU\", (c)))\n+#define isexpression(c) (strchr(\"-0123456789zZxX\", (c)))\n \n #define BUFFER_LENGTH 512\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "parse_instruction",
+   "reachable_via": "parse_instruction",
+   "fault_class": "state_update",
+   "semantic_change": "The scope-nesting state machine loses its intermediate level: the very first scope declaration moves the parser directly into the 'inside a nested module' state instead of the 'inside the top module' state. Since variable declarations are recorded only while in the top-module state and merely skipped while nested, no signal declaration is ever recorded, no matter how shallow the scope nesting.",
+   "observable_effect": "After parsing a file, the signal table is empty: signal lookups by name find nothing and value changes are silently discarded, even though parsing reports success.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -93,8 +93,6 @@\n     if (strcmp(instruction, \"scope\") == 0) {\n         switch (*state) {\n         case BEFORE_MODULE_DEFINITIONS:\n-            *state = INSIDE_TOP_MODULE;\n-            break;\n         case INSIDE_TOP_MODULE:\n             *state = INSIDE_INNER_MODULES;\n             break;\n"
+  },
+  {
+   "id": "m07",
+   "function": "parse_timestamp",
+   "reachable_via": "parse_timestamp",
+   "fault_class": "spec_misread",
+   "semantic_change": "A timestamp marker is interpreted as an increment relative to the current simulation time rather than as an absolute time. The number read is added to the running timestamp instead of replacing it, so times accumulate across markers. Parsing failure still leaves the running timestamp untouched.",
+   "observable_effect": "For a file whose markers are 0, 10, 20, the value changes are recorded at 0, 10 and 30 instead of 0, 10 and 20; querying a signal's value at 20 returns the value that should only take effect at 30's predecessor, and the last value appears later than it should. With a single marker at 0 there is no visible difference.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -150,7 +150,10 @@\n }\n \n bool parse_timestamp(FILE *file, timestamp_t *timestamp) {\n-    bool successful = fscanf(file, \"%u\", timestamp) == 1;\n+    timestamp_t delta = 0;\n+    bool successful = fscanf(file, \"%u\", &delta) == 1;\n+    if (successful)\n+        *timestamp += delta;\n     return successful;\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a parsed value string is stored into a value-change record, the copy length is taken from the signal's declared bit width instead of from the capacity of the value buffer. A bit count is thus used where a character count is meant, and the recorded text is truncated to the signal's bit width \u2014 which is one character short for vector values, because the stored text also includes the radix prefix character. Any characters beyond the bit width are dropped.",
+   "observable_effect": "For a 4-bit signal, the value change `b1010` is stored and later reported as `b101`; for an 8-bit signal `b10101010` becomes `b1010101`. Scalar (1-bit) signals whose values are a single character are unaffected.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -175,7 +175,7 @@\n \n     size_t changes_count = vcd->signals[index].changes_count;\n     vcd->signals[index].value_changes[changes_count].timestamp = timestamp;\n-    strncpy(vcd->signals[index].value_changes[changes_count].value, value, VCD_SIGNAL_SIZE);\n+    strncpy(vcd->signals[index].value_changes[changes_count].value, value, vcd->signals[index].size);\n     vcd->signals[index].changes_count += 1;\n \n     return true;\n"
+  },
+  {
+   "id": "m09",
+   "function": "vcd_read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "error_path",
+   "semantic_change": "When the reader meets input it cannot interpret \u2014 an unknown character, a malformed directive, a bad timestamp or a bad value change \u2014 it stops reading but reports success, handing back the partially built structure it has accumulated so far instead of reporting a parse error. Only a file that cannot be opened at all is still reported as a failure.",
+   "observable_effect": "Reading a corrupt or truncated dump file returns a usable object containing whatever was parsed before the bad input (possibly empty, with missing later signals and value changes) instead of signalling an error to the caller.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -52,8 +52,7 @@\n             continue;\n \n         fclose(file);\n-        free(vcd);\n-        return NULL;\n+        return vcd;\n     }\n \n     fclose(file);\n"
+  },
+  {
+   "id": "m10",
+   "function": "vcd_read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "ordering",
+   "semantic_change": "The character used to decide that a line is a value change is consumed by the dispatcher and never given back to the input stream before the value-change parser runs. The assignment parser therefore sees the line with its first character missing, and its first decision \u2014 whether the line carries a scalar level or a radix-prefixed vector \u2014 is made on the wrong character. Scalar lines lose their level character and are seen as an identifier alone, and vector lines lose their radix prefix.",
+   "observable_effect": "Any dump file containing value changes now fails to parse (or records the wrong value/identifier split); reading such a file yields an error instead of a populated structure, while files consisting only of header directives still read fine.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -42,7 +42,6 @@\n         }\n \n         else if (isexpression(character)) {\n-            ungetc(character, file);\n             bool successful = parse_assignment(file, vcd, current_timestamp);\n             if (successful)\n                 continue;\n"
+  },
+  {
+   "id": "m11",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "spec_misread",
+   "semantic_change": "A value-change line is now always split as if it were a scalar change: exactly the first character of the line is taken as the new value, and everything after it (after skipping any whitespace) is taken as the signal identifier. For multi-bit (vector) changes such as `b1010 !`, the value becomes just the single character `b` and the identifier becomes the rest of the line (`1010 !`); because the parser's rule 'identifiers longer than one character are ignored' then applies, the change is silently discarded and no value-change record is created, while the line is still reported as successfully parsed. Single-character scalar changes such as `0!`, `x\"`, `z#` are unaffected. A side effect of the same misreading is that a one-character value that is not a level character (e.g. a `U` line) is now accepted as a scalar change instead of being rejected as a malformed line.",
+   "observable_effect": "After reading a dump that contains multi-bit signals, those signals have zero recorded value changes: querying a vector signal's value at any timestamp yields 'no value' instead of the expected bit string, and the signal's change count stays at zero. Scalar signals still behave normally, and the overall read still reports success rather than a parse error.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -161,7 +161,7 @@\n     fscanf(file, \"%[^\\n]\", buffer);\n \n     bool is_vector = strchr(\"01xXzZ\", buffer[0]) == NULL;\n-    char *assignment_format_string = is_vector ? \"%[^ ] %[^\\n]\" : \"%1s%[^\\n]\";\n+    char *assignment_format_string = is_vector ? \"%1s %[^\\n]\" : \"%1s%[^\\n]\";\n     if (sscanf(buffer, assignment_format_string, value, signal_id) != 2)\n         return false;\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "parse_instruction",
+   "reachable_via": "parse_instruction",
+   "fault_class": "control_flow",
+   "semantic_change": "The `dumpvars` and `dumpall` directives are now treated as declarative blocks whose body must be skipped, like `scope` or `comment`: on seeing either directive the parser consumes and discards all remaining input up to (but not including) the next `$` directive marker, then reports success. Previously these directives were a no-op that consumed nothing, so the value-change lines that make up the body of the block were handed back to the main reader and recorded as ordinary value changes at the current timestamp. The `end` directive keeps its old no-op behaviour.",
+   "observable_effect": "Initial values dumped inside a `$dumpvars ... $end` (or `$dumpall ... $end`) block are lost: after reading such a file, every signal whose only assignment came from that block has no recorded value changes, and querying its value at the timestamp in force when the block appeared (typically time 0) returns 'no value' instead of the dumped level or bit string. Signals that also change later still show those later changes, and the file still parses without error.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -87,8 +87,13 @@\n     if (fscanf(file, \"%s\", instruction) != 1)\n         return false;\n \n-    if (strcmp(instruction, \"end\") == 0 || strcmp(instruction, \"dumpvars\") == 0 || strcmp(instruction, \"dumpall\") == 0)\n+    if (strcmp(instruction, \"end\") == 0)\n         return true;\n+\n+    if (strcmp(instruction, \"dumpvars\") == 0 || strcmp(instruction, \"dumpall\") == 0) {\n+        fscanf(file, \"\\n%*[^$]\");\n+        return true;\n+    }\n \n     if (strcmp(instruction, \"scope\") == 0) {\n         switch (*state) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "isexpression",
+   "reachable_via": "isexpression",
+   "fault_class": "spec_misread",
+   "semantic_change": "The expression-character classifier treats uppercase unknown and high-impedance scalar values as invalid instead of accepting both uppercase and lowercase spellings. The difference is visible when an assignment begins with uppercase X or Z.",
+   "observable_effect": "A VCD file containing a scalar assignment such as X! or Z! is rejected during reading instead of being parsed as a value change.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -6,7 +6,7 @@\n \n #include \"vcd.h\"\n \n-#define isexpression(c) (strchr(\"-0123456789zZxXbU\", (c)))\n+#define isexpression(c) (strchr(\"-0123456789zxbU\", (c)))\n \n #define BUFFER_LENGTH 512\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "vcd_read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "condition",
+   "semantic_change": "The file-open success check is inverted. Existing readable files are reported as failures, while missing or unreadable files continue down the parsing path with no valid file handle.",
+   "observable_effect": "Calling the reader on a valid VCD path returns no parsed object instead of parsing the file.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -20,7 +20,7 @@\n \n vcd_t *vcd_read_from_path(char *path) {\n     FILE *file = fopen(path, \"r\");\n-    if (file == NULL)\n+    if (file != NULL)\n         return NULL;\n \n     vcd_t *vcd = new_vcd();\n"
+  },
+  {
+   "id": "m15",
+   "function": "vcd_read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "error_path",
+   "semantic_change": "The top-level reader ignores whether a dollar-prefixed directive was recognized. Previously, an unknown directive caused the whole file read to fail; now the reader always skips past the directive name and continues.",
+   "observable_effect": "A file containing an unsupported directive such as $bogus can be accepted and returned as a parsed VCD object instead of causing read_from_path to return failure.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -30,9 +30,8 @@\n     int character = 0;\n     while ((character = fgetc(file)) != EOF) {\n         if (character == '$') {\n-            bool successful = parse_instruction(file, vcd, &state);\n-            if (successful)\n-                continue;\n+            parse_instruction(file, vcd, &state);\n+            continue;\n         }\n \n         else if (character == '#') {\n"
+  },
+  {
+   "id": "m16",
+   "function": "vcd_get_signal_by_name",
+   "reachable_via": "get_signal_by_name",
+   "fault_class": "condition",
+   "semantic_change": "The signal-name comparison is inverted. The lookup returns the first signal whose name is different from the requested name instead of the signal whose name matches.",
+   "observable_effect": "Looking up an existing first signal by its exact name fails or returns a different signal, while looking up a missing name may return an unrelated signal.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -62,7 +62,7 @@\n \n signal_t *vcd_get_signal_by_name(vcd_t *vcd, const char *signal_name) {\n     for (int i = 0; i < vcd->signals_count; ++i) {\n-        if (strcmp(vcd->signals[i].name, signal_name) == 0)\n+        if (strcmp(vcd->signals[i].name, signal_name) != 0)\n             return &vcd->signals[i];\n     }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "vcd_signal_get_value_at_timestamp",
+   "reachable_via": "get_value_at_timestamp",
+   "fault_class": "boundary",
+   "semantic_change": "A value change is treated as taking effect only after its timestamp rather than at that timestamp. Previously, querying exactly at a change time returned the new value; now it returns the previous value, or no value for the first change.",
+   "observable_effect": "For a signal that changes at time 10, querying time 10 yields the value from before time 10 instead of the value assigned at time 10.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -73,7 +73,7 @@\n     char *previous_value = NULL;\n     for (int i = 0; i < signal->changes_count; ++i) {\n         value_change_t *value_change = &signal->value_changes[i];\n-        if (timestamp < value_change->timestamp)\n+        if (timestamp <= value_change->timestamp)\n             break;\n         previous_value = value_change->value;\n     }\n"
+  },
+  {
+   "id": "m18",
+   "function": "new_vcd",
+   "reachable_via": "read_from_path",
+   "fault_class": "alloc_size",
+   "semantic_change": "Creating a new VCD object reserves space as if the object were only a reference-sized value rather than the full VCD container. Subsequent parsing writes the normal fields into storage that is too small.",
+   "observable_effect": "Reading even a small valid VCD can corrupt adjacent memory, crash, or return a malformed parsed object instead of a correctly initialized VCD.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -80,7 +80,7 @@\n     return previous_value;\n }\n \n-vcd_t *new_vcd() { return (vcd_t *)calloc(1, sizeof(vcd_t)); }\n+vcd_t *new_vcd() { return (vcd_t *)calloc(1, sizeof(vcd_t *)); }\n \n bool parse_instruction(FILE *file, vcd_t *vcd, state_t *state) {\n     char instruction[BUFFER_LENGTH];\n"
+  },
+  {
+   "id": "m19",
+   "function": "parse_instruction",
+   "reachable_via": "parse_instruction",
+   "fault_class": "spec_misread",
+   "semantic_change": "Variable declarations are accepted only while inside the top module scope. Previously, declarations before any scope were also recorded; now declarations outside the top scope are skipped as if they belonged to an ignored nested module.",
+   "observable_effect": "A VCD file that declares signals at the root level without an enclosing top scope reads successfully but has no corresponding signals available by name, and later assignments to those signals are ignored.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -112,7 +112,7 @@\n     }\n \n     if (strcmp(instruction, \"var\") == 0) {\n-        if (*state == INSIDE_INNER_MODULES) {\n+        if (*state != INSIDE_TOP_MODULE) {\n             fscanf(file, \" %*[^\\n]\\n\");\n             return true;\n         }\n"
+  },
+  {
+   "id": "m20",
+   "function": "parse_timestamp",
+   "reachable_via": "parse_timestamp",
+   "fault_class": "spec_misread",
+   "semantic_change": "Timestamps are interpreted as hexadecimal numbers instead of decimal numbers. The parse still succeeds for digit-only timestamps, but values containing decimal digits beyond a single place are stored with the wrong numeric value.",
+   "observable_effect": "A timestamp written as #10 is treated as time 16, so value changes appear at the wrong times when queried.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -150,7 +150,7 @@\n }\n \n bool parse_timestamp(FILE *file, timestamp_t *timestamp) {\n-    bool successful = fscanf(file, \"%u\", timestamp) == 1;\n+    bool successful = fscanf(file, \"%x\", timestamp) == 1;\n     return successful;\n }\n \n"
+  },
+  {
+   "id": "m21",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "memory_bound",
+   "semantic_change": "The number of recorded value changes is increased before choosing the slot to write. The first assignment is stored in the second slot while the public count says only one change exists; later assignments continue to be written one position past the logical end.",
+   "observable_effect": "After parsing the first assignment for a signal, querying that signal sees the still-empty first change slot instead of the assigned value. With enough assignments, the writer can advance one slot beyond the intended change array range.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -173,10 +173,10 @@\n     if (index == -1 || index >= vcd->signals_count)\n         return true;\n \n+    vcd->signals[index].changes_count += 1;\n     size_t changes_count = vcd->signals[index].changes_count;\n     vcd->signals[index].value_changes[changes_count].timestamp = timestamp;\n     strncpy(vcd->signals[index].value_changes[changes_count].value, value, VCD_SIGNAL_SIZE);\n-    vcd->signals[index].changes_count += 1;\n \n     return true;\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "get_signal_index",
+   "reachable_via": "get_signal_index",
+   "fault_class": "arithmetic",
+   "semantic_change": "Signal identifier characters are indexed from the first printable ASCII character, space, instead of from the first VCD identifier character, exclamation mark. Every normal signal identifier maps to an index one larger than before.",
+   "observable_effect": "The identifier ! maps to index 1 instead of index 0, so assignments for the first declared signal are recorded against the wrong slot and the named signal appears to have no value changes.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -182,7 +182,7 @@\n }\n \n int get_signal_index(const char *string) {\n-    int id = *string - '!';\n+    int id = *string - ' ';\n     if (id >= VCD_SIGNAL_COUNT)\n         return -1;\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "error_path",
+   "semantic_change": "A malformed $-directive is no longer fatal. Instead of stopping the whole parse when the directive parser rejects a token, the reader now skips that directive and keeps scanning the rest of the file.",
+   "observable_effect": "A file containing a broken directive now yields a partially parsed VCD object instead of read_from_path returning NULL.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -31,7 +31,7 @@\n     while ((character = fgetc(file)) != EOF) {\n         if (character == '$') {\n             bool successful = parse_instruction(file, vcd, &state);\n-            if (successful)\n+            if (!successful)\n                 continue;\n         }\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "error_path",
+   "semantic_change": "A bad timestamp marker is no longer treated as a parse failure. The reader now skips an unreadable time marker and continues with the rest of the input.",
+   "observable_effect": "Inputs with a malformed #time token no longer make read_from_path fail immediately; the reader can return a structure built from later tokens.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -37,7 +37,7 @@\n \n         else if (character == '#') {\n             bool successful = parse_timestamp(file, &current_timestamp);\n-            if (successful)\n+            if (!successful)\n                 continue;\n         }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "error_path",
+   "semantic_change": "A malformed value-change line is no longer fatal. If the assignment parser rejects a token, the top-level reader now skips it and continues instead of aborting the entire file.",
+   "observable_effect": "Files with a bad signal assignment can still be read successfully, producing whatever earlier changes were valid instead of NULL.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -44,7 +44,7 @@\n         else if (isexpression(character)) {\n             ungetc(character, file);\n             bool successful = parse_assignment(file, vcd, current_timestamp);\n-            if (successful)\n+            if (!successful)\n                 continue;\n         }\n \n"
+  },
+  {
+   "id": "m26",
+   "function": "read_from_path",
+   "reachable_via": "read_from_path",
+   "fault_class": "control_flow",
+   "semantic_change": "Characters that are neither whitespace nor a recognized token are no longer treated as a hard syntax error. They are silently skipped like separators.",
+   "observable_effect": "A file containing stray punctuation or other garbage between valid tokens is accepted instead of making read_from_path fail.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -51,9 +51,7 @@\n         else if (isspace(character))\n             continue;\n \n-        fclose(file);\n-        free(vcd);\n-        return NULL;\n+        continue;\n     }\n \n     fclose(file);\n"
+  },
+  {
+   "id": "m27",
+   "function": "get_signal_by_name",
+   "reachable_via": "get_signal_by_name",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lookup now treats a stored signal name as a match when it is only a prefix of the requested name, instead of requiring full equality.",
+   "observable_effect": "A query for a longer name can incorrectly return a shorter signal whose name is the same prefix, even though the exact requested name is not present.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -62,7 +62,7 @@\n \n signal_t *vcd_get_signal_by_name(vcd_t *vcd, const char *signal_name) {\n     for (int i = 0; i < vcd->signals_count; ++i) {\n-        if (strcmp(vcd->signals[i].name, signal_name) == 0)\n+        if (strncmp(vcd->signals[i].name, signal_name, strlen(vcd->signals[i].name)) == 0)\n             return &vcd->signals[i];\n     }\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "get_signal_by_name",
+   "reachable_via": "get_signal_by_name",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lookup now compares the end of each stored name against the query instead of the whole name. A suffix match is accepted as if it were exact.",
+   "observable_effect": "Names that share a suffix now collide: asking for one signal can return another whose name merely ends with the requested text.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -62,7 +62,10 @@\n \n signal_t *vcd_get_signal_by_name(vcd_t *vcd, const char *signal_name) {\n     for (int i = 0; i < vcd->signals_count; ++i) {\n-        if (strcmp(vcd->signals[i].name, signal_name) == 0)\n+        size_t name_length = strlen(vcd->signals[i].name);\n+        size_t query_length = strlen(signal_name);\n+        if (name_length >= query_length &&\n+            strcmp(vcd->signals[i].name + name_length - query_length, signal_name) == 0)\n             return &vcd->signals[i];\n     }\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "get_signal_by_name",
+   "reachable_via": "get_signal_by_name",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lookup now accepts any stored name that merely contains the requested text anywhere inside it, not just names that exactly equal the query.",
+   "observable_effect": "A query can return a signal whose name only embeds the requested string as a substring, so unrelated signals become accidental matches.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -62,7 +62,7 @@\n \n signal_t *vcd_get_signal_by_name(vcd_t *vcd, const char *signal_name) {\n     for (int i = 0; i < vcd->signals_count; ++i) {\n-        if (strcmp(vcd->signals[i].name, signal_name) == 0)\n+        if (strstr(vcd->signals[i].name, signal_name) != NULL)\n             return &vcd->signals[i];\n     }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "get_value_at_timestamp",
+   "reachable_via": "get_value_at_timestamp",
+   "fault_class": "boundary",
+   "semantic_change": "The lookup now returns a value only when the query time exactly equals a recorded change time. Values are no longer carried forward across later timestamps.",
+   "observable_effect": "A timestamp between two recorded changes now returns NULL instead of the most recent earlier value.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -73,8 +73,8 @@\n     char *previous_value = NULL;\n     for (int i = 0; i < signal->changes_count; ++i) {\n         value_change_t *value_change = &signal->value_changes[i];\n-        if (timestamp < value_change->timestamp)\n-            break;\n+        if (timestamp != value_change->timestamp)\n+            continue;\n         previous_value = value_change->value;\n     }\n     return previous_value;\n"
+  },
+  {
+   "id": "m31",
+   "function": "get_value_at_timestamp",
+   "reachable_via": "get_value_at_timestamp",
+   "fault_class": "ordering",
+   "semantic_change": "The lookup now stops at the first change that is at or after the query time, returning a future value instead of the most recent past value.",
+   "observable_effect": "A query between two changes sees the later change's value rather than the earlier one that should still be in effect.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -73,8 +73,10 @@\n     char *previous_value = NULL;\n     for (int i = 0; i < signal->changes_count; ++i) {\n         value_change_t *value_change = &signal->value_changes[i];\n-        if (timestamp < value_change->timestamp)\n+        if (timestamp <= value_change->timestamp) {\n+            previous_value = value_change->value;\n             break;\n+        }\n         previous_value = value_change->value;\n     }\n     return previous_value;\n"
+  },
+  {
+   "id": "m32",
+   "function": "get_value_at_timestamp",
+   "reachable_via": "get_value_at_timestamp",
+   "fault_class": "edge_case",
+   "semantic_change": "When a query is earlier than the first recorded change, the lookup now starts from the last recorded value instead of from no value.",
+   "observable_effect": "A timestamp before the signal ever changed returns the signal's newest value rather than NULL.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -71,6 +71,8 @@\n \n char *vcd_signal_get_value_at_timestamp(signal_t *signal, timestamp_t timestamp) {\n     char *previous_value = NULL;\n+    if (signal->changes_count > 0)\n+        previous_value = signal->value_changes[signal->changes_count - 1].value;\n     for (int i = 0; i < signal->changes_count; ++i) {\n         value_change_t *value_change = &signal->value_changes[i];\n         if (timestamp < value_change->timestamp)\n"
+  },
+  {
+   "id": "m33",
+   "function": "get_value_at_timestamp",
+   "reachable_via": "get_value_at_timestamp",
+   "fault_class": "boundary",
+   "semantic_change": "The search stops one change too early. The newest recorded change is never considered when answering a timestamp query.",
+   "observable_effect": "A query at or after the final recorded change returns the previous value instead of the last change's value.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -71,7 +71,7 @@\n \n char *vcd_signal_get_value_at_timestamp(signal_t *signal, timestamp_t timestamp) {\n     char *previous_value = NULL;\n-    for (int i = 0; i < signal->changes_count; ++i) {\n+    for (int i = 0; i + 1 < signal->changes_count; ++i) {\n         value_change_t *value_change = &signal->value_changes[i];\n         if (timestamp < value_change->timestamp)\n             break;\n"
+  },
+  {
+   "id": "m34",
+   "function": "new_vcd",
+   "reachable_via": "read_from_path",
+   "fault_class": "stale_state",
+   "semantic_change": "The newly created VCD container is no longer zero-initialized. Its counters and metadata start with whatever bytes happened to be in the allocated memory.",
+   "observable_effect": "Parsing can begin from garbage counts or stale strings, so even a simple file may behave unpredictably or fail where the clean allocation would succeed.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -80,7 +80,7 @@\n     return previous_value;\n }\n \n-vcd_t *new_vcd() { return (vcd_t *)calloc(1, sizeof(vcd_t)); }\n+vcd_t *new_vcd() { return (vcd_t *)malloc(sizeof(vcd_t)); }\n \n bool parse_instruction(FILE *file, vcd_t *vcd, state_t *state) {\n     char instruction[BUFFER_LENGTH];\n"
+  },
+  {
+   "id": "m35",
+   "function": "parse_instruction",
+   "reachable_via": "read_from_path",
+   "fault_class": "state_update",
+   "semantic_change": "The first scope declaration no longer advances the parser into the top-module state. It leaves the parser in the pre-module state instead.",
+   "observable_effect": "Signal declarations that should be accepted after the first scope are ignored, so the resulting file appears to contain no top-level signals.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -93,7 +93,7 @@\n     if (strcmp(instruction, \"scope\") == 0) {\n         switch (*state) {\n         case BEFORE_MODULE_DEFINITIONS:\n-            *state = INSIDE_TOP_MODULE;\n+            *state = BEFORE_MODULE_DEFINITIONS;\n             break;\n         case INSIDE_TOP_MODULE:\n             *state = INSIDE_INNER_MODULES;\n"
+  },
+  {
+   "id": "m36",
+   "function": "parse_instruction",
+   "reachable_via": "read_from_path",
+   "fault_class": "state_update",
+   "semantic_change": "A nested scope no longer changes the parser into the inner-module state. Nested declarations are treated as if they were still at the top level.",
+   "observable_effect": "Variables declared inside nested modules are recorded instead of being skipped, so the parsed signal set contains entries that should have been ignored.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -96,7 +96,7 @@\n             *state = INSIDE_TOP_MODULE;\n             break;\n         case INSIDE_TOP_MODULE:\n-            *state = INSIDE_INNER_MODULES;\n+            *state = INSIDE_TOP_MODULE;\n             break;\n         default:\n             break;\n"
+  },
+  {
+   "id": "m37",
+   "function": "parse_instruction",
+   "reachable_via": "read_from_path",
+   "fault_class": "stale_state",
+   "semantic_change": "An upscope directive now resets the parser all the way back to the pre-module state instead of just leaving the current scope level.",
+   "observable_effect": "After leaving a nested module, later top-level declarations are handled as if no module were open, so subsequent signal handling becomes inconsistent.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -107,6 +107,8 @@\n \n     if (strcmp(instruction, \"scope\") == 0 || strcmp(instruction, \"upscope\") == 0 ||\n         strcmp(instruction, \"enddefinitions\") == 0 || strcmp(instruction, \"comment\") == 0) {\n+        if (strcmp(instruction, \"upscope\") == 0)\n+            *state = BEFORE_MODULE_DEFINITIONS;\n         fscanf(file, \"\\n%*[^$]\");\n         return true;\n     }\n"
+  },
+  {
+   "id": "m38",
+   "function": "parse_instruction",
+   "reachable_via": "read_from_path",
+   "fault_class": "stale_state",
+   "semantic_change": "The end-of-definitions marker now resets the parser's scope state instead of simply finishing the declaration section.",
+   "observable_effect": "Files that continue with further tokens after the definitions section are parsed as though module state had been rewound, changing which later declarations are accepted.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -107,6 +107,8 @@\n \n     if (strcmp(instruction, \"scope\") == 0 || strcmp(instruction, \"upscope\") == 0 ||\n         strcmp(instruction, \"enddefinitions\") == 0 || strcmp(instruction, \"comment\") == 0) {\n+        if (strcmp(instruction, \"enddefinitions\") == 0)\n+            *state = BEFORE_MODULE_DEFINITIONS;\n         fscanf(file, \"\\n%*[^$]\");\n         return true;\n     }\n"
+  },
+  {
+   "id": "m39",
+   "function": "parse_instruction",
+   "reachable_via": "read_from_path",
+   "fault_class": "control_flow",
+   "semantic_change": "Comment directives no longer consume their text body. The parser returns immediately and leaves the comment contents in the input stream to be interpreted as ordinary tokens.",
+   "observable_effect": "A file containing a comment can start failing on the comment text itself, instead of ignoring the whole comment block as before.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -107,7 +107,8 @@\n \n     if (strcmp(instruction, \"scope\") == 0 || strcmp(instruction, \"upscope\") == 0 ||\n         strcmp(instruction, \"enddefinitions\") == 0 || strcmp(instruction, \"comment\") == 0) {\n-        fscanf(file, \"\\n%*[^$]\");\n+        if (strcmp(instruction, \"comment\") != 0)\n+            fscanf(file, \"\\n%*[^$]\");\n         return true;\n     }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "parse_timestamp",
+   "reachable_via": "read_from_path",
+   "fault_class": "arithmetic",
+   "semantic_change": "The parsed time value is shifted down by one after every successful read, so the stored timeline is 1-based instead of absolute.",
+   "observable_effect": "Every timestamp after the first is recorded one step too early, and a marker like #1 is treated as time 0.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -151,6 +151,8 @@\n \n bool parse_timestamp(FILE *file, timestamp_t *timestamp) {\n     bool successful = fscanf(file, \"%u\", timestamp) == 1;\n+    if (successful && *timestamp > 0)\n+        *timestamp -= 1;\n     return successful;\n }\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "parse_timestamp",
+   "reachable_via": "read_from_path",
+   "fault_class": "spec_misread",
+   "semantic_change": "The timestamp reader now discards the least significant digit of every time marker after parsing it, instead of keeping the full decimal value.",
+   "observable_effect": "A marker like #123 is stored as 12, so every recorded change appears much earlier than intended.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -151,6 +151,8 @@\n \n bool parse_timestamp(FILE *file, timestamp_t *timestamp) {\n     bool successful = fscanf(file, \"%u\", timestamp) == 1;\n+    if (successful)\n+        *timestamp /= 10;\n     return successful;\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "parse_timestamp",
+   "reachable_via": "read_from_path",
+   "fault_class": "boundary",
+   "semantic_change": "A timestamp of zero is now treated as invalid, even though it was previously accepted as a normal absolute time.",
+   "observable_effect": "A file whose first change happens at time 0 now fails to parse instead of producing a valid zero-time change record.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -151,6 +151,8 @@\n \n bool parse_timestamp(FILE *file, timestamp_t *timestamp) {\n     bool successful = fscanf(file, \"%u\", timestamp) == 1;\n+    if (successful && *timestamp == 0)\n+        successful = false;\n     return successful;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "spec_misread",
+   "semantic_change": "Every assignment is parsed as a vector-style assignment, even when the line actually carries a single scalar value.",
+   "observable_effect": "Scalar changes like 1! stop being understood correctly, so valid scalar value updates are rejected or misparsed.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -160,8 +160,8 @@\n     char signal_id[VCD_NAME_SIZE];\n     fscanf(file, \"%[^\\n]\", buffer);\n \n-    bool is_vector = strchr(\"01xXzZ\", buffer[0]) == NULL;\n-    char *assignment_format_string = is_vector ? \"%[^ ] %[^\\n]\" : \"%1s%[^\\n]\";\n+    bool is_vector = true;\n+    char *assignment_format_string = \"%[^ ] %[^\\n]\";\n     if (sscanf(buffer, assignment_format_string, value, signal_id) != 2)\n         return false;\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "spec_misread",
+   "semantic_change": "Longer signal identifiers are no longer ignored. Instead, they are collapsed to their last character and treated as if that were the whole identifier.",
+   "observable_effect": "A multi-character signal id can update the wrong signal slot if the final character maps to a different signal than the first one.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -167,7 +167,7 @@\n \n     /* For now, we ignore longer signal ids. */\n     if (strlen(signal_id) > 1)\n-        return true;\n+        signal_id[0] = signal_id[strlen(signal_id) - 1];\n \n     size_t index = get_signal_index(signal_id);\n     if (index == -1 || index >= vcd->signals_count)\n"
+  },
+  {
+   "id": "m46",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "invariant",
+   "semantic_change": "Identical repeated updates at the same timestamp are now collapsed away instead of being recorded as distinct changes.",
+   "observable_effect": "If the same value is written twice at the same time, the second write is silently dropped and later history lookups see only one recorded change.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -174,6 +174,10 @@\n         return true;\n \n     size_t changes_count = vcd->signals[index].changes_count;\n+    if (changes_count > 0 &&\n+        vcd->signals[index].value_changes[changes_count - 1].timestamp == timestamp &&\n+        strcmp(vcd->signals[index].value_changes[changes_count - 1].value, value) == 0)\n+        return true;\n     vcd->signals[index].value_changes[changes_count].timestamp = timestamp;\n     strncpy(vcd->signals[index].value_changes[changes_count].value, value, VCD_SIGNAL_SIZE);\n     vcd->signals[index].changes_count += 1;\n"
+  },
+  {
+   "id": "m47",
+   "function": "parse_assignment",
+   "reachable_via": "parse_assignment",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each parsed value change is written one slot past the current end of the history instead of into the next free slot.",
+   "observable_effect": "The first recorded change is left out of the visible history, and later queries can read stale or missing data because the logical length and physical write position are out of sync.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -174,8 +174,8 @@\n         return true;\n \n     size_t changes_count = vcd->signals[index].changes_count;\n-    vcd->signals[index].value_changes[changes_count].timestamp = timestamp;\n-    strncpy(vcd->signals[index].value_changes[changes_count].value, value, VCD_SIGNAL_SIZE);\n+    vcd->signals[index].value_changes[changes_count + 1].timestamp = timestamp;\n+    strncpy(vcd->signals[index].value_changes[changes_count + 1].value, value, VCD_SIGNAL_SIZE);\n     vcd->signals[index].changes_count += 1;\n \n     return true;\n"
+  },
+  {
+   "id": "m48",
+   "function": "get_signal_index",
+   "reachable_via": "get_signal_index",
+   "fault_class": "arithmetic",
+   "semantic_change": "The index is now derived from the last character of the identifier string instead of the first one.",
+   "observable_effect": "A multi-character identifier maps to a different slot than before, so callers that pass longer names get a different index than the one encoded in the leading character.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -182,7 +182,8 @@\n }\n \n int get_signal_index(const char *string) {\n-    int id = *string - '!';\n+    const char *end = string + strlen(string);\n+    int id = end > string ? end[-1] - '!' : -1;\n     if (id >= VCD_SIGNAL_COUNT)\n         return -1;\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "get_signal_index",
+   "reachable_via": "get_signal_index",
+   "fault_class": "arithmetic",
+   "semantic_change": "The index is computed from the length of the identifier string instead of from its character code.",
+   "observable_effect": "Different identifiers of the same length collapse to the same index, while a one-character identifier no longer maps to the slot implied by its character.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -182,7 +182,7 @@\n }\n \n int get_signal_index(const char *string) {\n-    int id = *string - '!';\n+    int id = (int)strlen(string);\n     if (id >= VCD_SIGNAL_COUNT)\n         return -1;\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "get_signal_index",
+   "reachable_via": "get_signal_index",
+   "fault_class": "boundary",
+   "semantic_change": "The first valid identifier value is now rejected as out of range instead of being accepted as slot zero.",
+   "observable_effect": "The lowest signal identifier maps to no index at all, so the first signal in the table becomes unreachable.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -183,7 +183,7 @@\n \n int get_signal_index(const char *string) {\n     int id = *string - '!';\n-    if (id >= VCD_SIGNAL_COUNT)\n+    if (id <= 0 || id >= VCD_SIGNAL_COUNT)\n         return -1;\n \n     return id;\n"
+  },
+  {
+   "id": "m51",
+   "function": "isexpression",
+   "reachable_via": "isexpression",
+   "fault_class": "spec_misread",
+   "semantic_change": "The expression starter set now accepts uppercase B as a value-change prefix in addition to the original characters.",
+   "observable_effect": "A line beginning with B is treated as the start of a value assignment instead of being rejected as an unknown token.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -6,7 +6,7 @@\n \n #include \"vcd.h\"\n \n-#define isexpression(c) (strchr(\"-0123456789zZxXbU\", (c)))\n+#define isexpression(c) (strchr(\"-0123456789zZxXbUB\", (c)))\n \n #define BUFFER_LENGTH 512\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "isexpression",
+   "reachable_via": "isexpression",
+   "fault_class": "spec_misread",
+   "semantic_change": "The expression starter set now also accepts real-value prefixes r and R, even though the rest of the parser does not understand those forms.",
+   "observable_effect": "A real-valued change line is now handed to the assignment parser instead of being rejected up front, changing whether the file is accepted.",
+   "diff": "--- a/src/vcd.c\n+++ b/src/vcd.c\n@@ -6,7 +6,7 @@\n \n #include \"vcd.h\"\n \n-#define isexpression(c) (strchr(\"-0123456789zZxXbU\", (c)))\n+#define isexpression(c) (strchr(\"-0123456789zZxXbUrR\", (c)))\n \n #define BUFFER_LENGTH 512\n \n"
+  }
+ ]
+}

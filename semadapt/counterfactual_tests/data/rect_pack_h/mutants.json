@@ -1,0 +1,1024 @@
+{
+ "project": "rect_pack_h",
+ "baseline": "rect_pack_h",
+ "cbench": "rect_pack_h",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The pre-pass that orders the input rectangles by their longest side is reversed: rectangles are now sorted smallest-longest-side first (ascending, with the shorter side as ascending tie-break) instead of largest first. The packer still consumes the list in order, but the seed rectangle that sizes the initial bin is now the smallest one and the big rectangles arrive last, so the growth decisions and every resulting coordinate change. Visible whenever two or more rectangles of different sizes are packed: the reported x/y positions differ, the sorted order of the caller's array differs, and layouts that previously fit inside the page limits may now fail to fit.",
+   "observable_effect": "For any input with rectangles of differing sizes, the output order of the rectangle array and the assigned coordinates differ from the reference, and packing that used to succeed within the given maximum width/height can report failure (or use more pages).",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -98,11 +98,11 @@\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n     int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h) - __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h);\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h) - __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m02",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The free-region fit test now requires the rectangle to be strictly narrower than the free region instead of allowing an exact width match; the height test is unchanged. A rectangle whose width exactly equals the width of an otherwise suitable free region is rejected as not fitting, so it is placed elsewhere or triggers a growth of the bin, or fails to pack at all.",
+   "observable_effect": "Rectangles whose width exactly matches an available free area are no longer placed there: coordinates shift, extra growth happens, and in tight cases the pack reports a rectangle as unpacked (and the overall result as failure) even though it exactly fits.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w < node->w) && (h <= node->h)) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m03",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "When a free region is consumed by a placed rectangle, the leftover space is cut along the other axis. Previously the region below the placed rectangle spanned the full width of the region and the region to its right was only as tall as the placed rectangle. Now the region below is only as wide as the placed rectangle and the region to the right spans the full height of the region. Both are still non-overlapping partitions of the leftover space, but the shapes of the free regions differ, so every subsequent placement that lands in one of these leftovers gets a different position, and rectangles that previously fit in the wide bottom strip may no longer fit anywhere.",
+   "observable_effect": "From the third rectangle onward the assigned coordinates differ from the reference layout, and inputs that previously packed completely can now report some rectangles as unpacked (or spill onto an extra page).",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,8 +124,8 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->down = create_bnode(node->x, node->y + h, w, node->h - h);\n+    node->right = create_bnode(node->x + w, node->y, node->w - w, node->h);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "stale_state",
+   "semantic_change": "When the bin is widened to the right, the newly created column of free space must start at the previous right edge of the bin and be as tall as the previous bin. The mutant reads the bin's dimensions after they have already been enlarged, so the new column starts at the *new* right edge (previous width plus the rectangle's width) and is as tall as the new height. The column therefore lies entirely outside the bin, and the rectangle that caused the growth (and any later rectangle placed in that column) is assigned an x coordinate one rectangle-width too far to the right, so its right edge can exceed the maximum allowed width.",
+   "observable_effect": "As soon as a rectangle is placed by widening the bin, its reported x equals previous_width + its own width instead of previous_width, so the rectangle's right edge sticks out past the packing area and past the declared maximum width, while the call still reports success.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -139,7 +139,7 @@\n     root->w = old->w + r->w;\n     root->h = old->h;\n     root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = create_bnode(root->w, 0, r->w, root->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m05",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "invariant",
+   "semantic_change": "When the bin is grown downwards, the new root keeps two children: the previously built subtree and the freshly added bottom band. The convention is that the existing subtree is the child that gets searched first, so leftover holes inside the already-packed area are reused before the fresh band at the bottom. The mutant attaches them the other way round (mirroring the grow-right case), so the empty bottom band is searched before the existing subtree. Geometry stays valid, but every rectangle placed after a downward growth prefers the fresh bottom band over the leftover holes in the older part of the layout.",
+   "observable_effect": "After the first downward growth, subsequent rectangles get different coordinates (pushed to the bottom band instead of filling holes higher up), the packing becomes taller/less dense, and inputs that previously fitted inside the maximum height can now report unpacked rectangles.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -158,8 +158,8 @@\n     root->y = 0;\n     root->w = old->w;\n     root->h = old->h + r->h;\n-    root->down = create_bnode(0, old->h, old->w, r->h);\n-    root->right = old;\n+    root->down = old;\n+    root->right = create_bnode(0, old->h, old->w, r->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if (node) {\n"
+  },
+  {
+   "id": "m06",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The preference rule that decides which way to enlarge the bin is inverted. Originally the bin is widened only when doing so keeps it no wider than it is tall (i.e. growth keeps the packed area roughly square), and heightened only when that keeps it no taller than it is wide. Now the two tests are exchanged: the bin is widened when it is already wider than the prospective new height, and heightened when it is already taller than the prospective new width, so growth is biased toward the dimension that already dominates. The fallback order (widen if possible, otherwise heighten) is unchanged.",
+   "observable_effect": "Layouts become long and thin rather than square: coordinates differ from the reference for any input that requires the bin to grow more than once, and packings that previously fitted inside the maximum width or height now run into one of those limits and report unpacked rectangles.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -173,8 +173,8 @@\n     bool can_grow_down = (r->w <= root->w) && ((r->h + root->h) <= max_h);\n     bool can_grow_right = (r->h <= root->h) && ((r->w + root->w) <= max_w);\n \n-    bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n-    bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n+    bool should_grow_right = can_grow_right && (root->w >= (root->h + r->h));\n+    bool should_grow_down = can_grow_down && (root->h >= (root->w + r->w));\n \n     if(should_grow_right) {\n         return grow_right(root, r);\n"
+  },
+  {
+   "id": "m07",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "After a pass over the current page, the packer records the index range of work still to do for the next page: the first rectangle that failed and the last rectangle that failed. The mutant records the *first* failure as both ends of the range, so the end-of-range marker is only written on the first failure of the pass and never extended to later failures. The next page therefore only revisits rectangles up to the first failure; any rectangle that failed later in the same pass is silently dropped from further consideration. Because the pass over that truncated range can succeed completely, the whole packing is then declared successful.",
+   "observable_effect": "With paging enabled and two or more rectangles failing on one page, the later failures are never retried: they stay marked unpacked with default coordinates, yet the call reports overall success (true) instead of failure.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -234,8 +234,10 @@\n                 } else {\n                     r[i].info.packed = false;\n                     res.all_fit = false;\n-                    contiguous = false;\n-                    last = i;\n+                    if(contiguous) {\n+                        contiguous = false;\n+                        last = i;\n+                    }\n                 }\n             }\n         }\n"
+  },
+  {
+   "id": "m08",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The packing context carries a field that the packing pass consumes as the *last valid index* of the range to process (its loop runs while the index is less than or equal to it). The caller now initialises that field with the element count instead of count minus one, i.e. as an exclusive end. The very first pass therefore steps one element past the end of the rectangle array and reads its dimensions and writes its placement.",
+   "observable_effect": "Every non-empty pack call touches one element beyond the end of the caller's rectangle slice: in a bounds-checked implementation this aborts with an out-of-range index; otherwise it corrupts memory just past the array while the packing of the real rectangles proceeds.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -267,7 +267,7 @@\n     ctx.n = rects_size;\n     ctx.page = 0;\n     ctx.next = 0;\n-    ctx.last = rects_size - 1;\n+    ctx.last = rects_size;\n \n     bool ok = false;\n     bool all_packed = false;\n"
+  },
+  {
+   "id": "m09",
+   "function": "empty_rect_r",
+   "reachable_via": "default",
+   "fault_class": "state_update",
+   "semantic_change": "The default/empty placement record for a rectangle is created with its 'packed' flag already set instead of cleared. Since the packer resets every rectangle to this default before it starts and then skips any rectangle whose flag is set, no rectangle is ever considered for placement.",
+   "observable_effect": "A freshly created placement record reports itself as packed; and a pack call leaves every rectangle at position (0,0), page 0, marked packed, and returns success without doing any work.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -89,7 +89,7 @@\n }\n \n rect_out_info empty_rect_r() {\n-    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = 0};\n+    rect_out_info info = {.x = 0, .y = 0, .packed = true, .page = 0};\n     return info;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The initial bin for a page is seeded from the dimensions of the first rectangle of the page, but those dimensions must be clamped to the page limits so that a rectangle larger than the page can never be placed. The mutant drops the clamping and seeds the bin with the raw rectangle dimensions. A first rectangle that is wider or taller than the allowed maximum now becomes the bin itself and is placed at the origin and reported as packed; subsequent free regions inherited from that oversized bin also extend past the page limits, so further rectangles can be placed outside the allowed area.",
+   "observable_effect": "Packing a set whose largest rectangle exceeds the maximum width or height returns success and marks that rectangle as packed at (0,0) instead of returning failure and leaving it unpacked; other rectangles may also be given coordinates whose extent exceeds the declared maximums.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -203,8 +203,8 @@\n     int root_h = r[ctx->next].h;\n \n     bnode* root = create_bnode(0, 0, \n-                                root_w <= ctx->max_w ? root_w : ctx->max_w,\n-                                root_h <= ctx->max_h ? root_h : ctx->max_h);\n+                                root_w,\n+                                root_h);\n \n     bool contiguous = true;\n     int last = ctx->last;\n"
+  },
+  {
+   "id": "m100",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The pre-sort is skipped for small inputs with only two rectangles. The heuristic order is only applied once there are three or more items.",
+   "observable_effect": "A two-rectangle input is processed in its original order instead of heuristic order, which can change which rectangle seeds the page and therefore the result.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -257,7 +257,9 @@\n     }\n \n     // Sort nodes by the max side\n-    qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    if(rects_size > 2) {\n+        qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    }\n \n     // building context variable\n     pack_ctx ctx;\n"
+  },
+  {
+   "id": "m101",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "ordering",
+   "semantic_change": "When two rectangles tie on their longest side, the secondary ordering key is the rectangle identifier instead of the shape of the rectangle. Among equal-sized candidates, the packer now prefers whatever comes first by id rather than by geometry.",
+   "observable_effect": "Calls that supply the same set of rectangle sizes but different ids can be packed in a different order, which can change which rectangles fit on the first page and which spill to later pages.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -101,8 +101,7 @@\n         __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n-        diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        diff = ((rect_r*)r2)->id - ((rect_r*)r1)->id;\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m102",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "When two rectangles share the same longest side, the tiebreak now uses how far each rectangle is from being square instead of using the shorter side. More elongated shapes are now ordered differently from squarer shapes even when their longest edge is the same.",
+   "observable_effect": "For inputs with equal max-side lengths, the sorted order can flip among otherwise similar rectangles, which can alter packing density and the set of rectangles that fit on a page.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -101,8 +101,7 @@\n         __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n-        diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        diff = abs(((rect_r*)r2)->w - ((rect_r*)r2)->h) - abs(((rect_r*)r1)->w - ((rect_r*)r1)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m103",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "New free-space nodes store their size values in the position fields instead of the coordinates passed in. Any child region created by a split or growth step is recorded at the wrong location.",
+   "observable_effect": "After the packer creates internal free regions, later rectangle placements can be assigned shifted or overlapping coordinates instead of the intended split positions.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -65,8 +65,8 @@\n         return n;\n     }\n \n-    n->x = x;\n-    n->y = y;\n+    n->x = w;\n+    n->y = h;\n     n->w = w;\n     n->h = h;\n \n"
+  },
+  {
+   "id": "m104",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fit test compares the rectangle against the node's dimensions in the wrong orientation. A rectangle now fits only when its width matches the node's height and its height matches the node's width.",
+   "observable_effect": "Rectangles that should fit a free region in the normal orientation are rejected unless they happen to be transposed versions of the region.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w <= node->h) && (h <= node->w)) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m105",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "A free region is now accepted only when one of the rectangle's edges matches the region exactly. Rectangles that fit with slack on both axes are wrongly rejected unless they touch an edge exactly.",
+   "observable_effect": "Exact or edge-aligned placements still succeed, but ordinary 'fits comfortably inside' cases can fail and be forced into growth or rejection.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if(((w == node->w) || (h == node->h)) && (w <= node->w) && (h <= node->h)) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m106",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "invariant",
+   "semantic_change": "Splitting a region now discards the leftover space to the right entirely instead of keeping it as a searchable child region. Only the lower remainder is preserved.",
+   "observable_effect": "After one rectangle is placed, later rectangles that would have fit in the horizontal remainder can no longer be packed into that page.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -125,7 +125,7 @@\n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n     node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->right = NULL;\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m107",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The lower leftover band keeps only the width of the placed rectangle instead of the full width of the original free region. Space below the placed rectangle but outside its width is lost.",
+   "observable_effect": "When a later rectangle could have fit under the placed rectangle in the unused portion of the row, the packer now fails to find that space.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,7 +124,7 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n+    node->down = create_bnode(node->x, node->y + h, w, node->h - h);\n     node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n     return node;\n }\n"
+  },
+  {
+   "id": "m108",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "Rightward growth makes the new column taller by the triggering rectangle's height instead of preserving the old page height. The expanded strip now contains extra free space below the original page.",
+   "observable_effect": "A later rectangle can be packed into the extra vertical space of the new right-hand column even though that space should not exist after a pure rightward expansion.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -139,7 +139,7 @@\n     root->w = old->w + r->w;\n     root->h = old->h;\n     root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = create_bnode(old->w, 0, r->w, old->h + r->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m109",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "Downward growth makes the new bottom band wider by the triggering rectangle's width instead of preserving the old page width. The expanded band now contains extra free space to the right of the original page.",
+   "observable_effect": "A later rectangle can be packed into horizontal space that should not be available after a pure downward expansion.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -158,7 +158,7 @@\n     root->y = 0;\n     root->w = old->w;\n     root->h = old->h + r->h;\n-    root->down = create_bnode(0, old->h, old->w, r->h);\n+    root->down = create_bnode(0, old->h, old->w + r->w, r->h);\n     root->right = old;\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n"
+  },
+  {
+   "id": "m11",
+   "function": "empty_rect_r",
+   "reachable_via": "default",
+   "fault_class": "state_update",
+   "semantic_change": "The default placement record now numbers pages from 1 instead of 0. Any rectangle that remains unpacked after packing, or any caller that reads the default value directly, sees page 1 where the API previously reported page 0.",
+   "observable_effect": "Unpacked rectangles report the wrong page number, so a caller can distinguish this mutant whenever a rectangle is left out of the packing result.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -89,7 +89,7 @@\n }\n \n rect_out_info empty_rect_r() {\n-    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = 0};\n+    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = 1};\n     return info;\n }\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The squareness heuristic compares the page shape against the triggering rectangle's opposite side. When both growth directions are possible, the choice is made from the wrong rectangle dimension.",
+   "observable_effect": "For inputs where both expansions would fit, the packer can pick the less suitable direction and change which later rectangles fit on the page.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -173,8 +173,8 @@\n     bool can_grow_down = (r->w <= root->w) && ((r->h + root->h) <= max_h);\n     bool can_grow_right = (r->h <= root->h) && ((r->w + root->w) <= max_w);\n \n-    bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n-    bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n+    bool should_grow_right = can_grow_right && (root->h >= (root->w + r->h));\n+    bool should_grow_down = can_grow_down && (root->w >= (root->h + r->w));\n \n     if(should_grow_right) {\n         return grow_right(root, r);\n"
+  },
+  {
+   "id": "m111",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The initial free region is seeded one cell narrower than the first rectangle on the page. Exact-width seeds that should fit now come up short by one column.",
+   "observable_effect": "Rectangles that exactly match the page's intended width can fail to seed the page and may force unnecessary growth or rejection.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -199,7 +199,7 @@\n \n     rect_r* r = ctx->r;\n \n-    int root_w = r[ctx->next].w;\n+    int root_w = r[ctx->next].w - 1;\n     int root_h = r[ctx->next].h;\n \n     bnode* root = create_bnode(0, 0, \n"
+  },
+  {
+   "id": "m112",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The initial free region is seeded one cell shorter than the first rectangle on the page. Exact-height seeds that should fit now come up short by one row.",
+   "observable_effect": "Rectangles that exactly match the page's intended height can fail to seed the page and may force unnecessary growth or rejection.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -200,7 +200,7 @@\n     rect_r* r = ctx->r;\n \n     int root_w = r[ctx->next].w;\n-    int root_h = r[ctx->next].h;\n+    int root_h = r[ctx->next].h - 1;\n \n     bnode* root = create_bnode(0, 0, \n                                 root_w <= ctx->max_w ? root_w : ctx->max_w,\n"
+  },
+  {
+   "id": "m113",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "stale_state",
+   "semantic_change": "Only rectangles that fit without growth clear the 'nothing fit' marker for the page. If every packed rectangle on a page required growth, the page is still treated as if nothing fit.",
+   "observable_effect": "In paging mode, a page made entirely of grown placements can be mistaken for empty and stop the pagination loop too early.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -230,7 +230,6 @@\n                     r[i].info.y = expanded->y;\n                     r[i].info.packed = true;\n                     r[i].info.page = ctx->page;\n-                    res.none_fit = false;\n                 } else {\n                     r[i].info.packed = false;\n                     res.all_fit = false;\n"
+  },
+  {
+   "id": "m114",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The heuristic sort now runs only for tiny inputs instead of all non-empty inputs. Larger rectangle sets keep the caller's original order rather than being reordered by size.",
+   "observable_effect": "With three or more rectangles, packing can produce a different arrangement and different success/failure outcome because the heuristic ordering is skipped.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -257,7 +257,9 @@\n     }\n \n     // Sort nodes by the max side\n-    qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    if(rects_size < 3) {\n+        qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    }\n \n     // building context variable\n     pack_ctx ctx;\n"
+  },
+  {
+   "id": "m115",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "The first page is numbered -1 instead of 0. All packed rectangles inherit that shifted page index in their output metadata.",
+   "observable_effect": "Callers that inspect the packed rectangles' page numbers see negative page indices for the first page instead of the documented zero-based numbering.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -265,7 +265,7 @@\n     ctx.max_h = max_h;\n     ctx.r = rects;\n     ctx.n = rects_size;\n-    ctx.page = 0;\n+    ctx.page = -1;\n     ctx.next = 0;\n     ctx.last = rects_size - 1;\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "empty_rect_r",
+   "reachable_via": "default",
+   "fault_class": "edge_case",
+   "semantic_change": "The default unpacked position is now a negative sentinel instead of the origin. Any rectangle that fails to pack keeps those negative coordinates rather than the documented zero coordinate pair.",
+   "observable_effect": "A caller that inspects an unpacked rectangle's x or y coordinate sees -1 instead of 0.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -89,7 +89,7 @@\n }\n \n rect_out_info empty_rect_r() {\n-    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = 0};\n+    rect_out_info info = {.x = -1, .y = -1, .packed = false, .page = 0};\n     return info;\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The ordering function now ranks rectangles by area first rather than by their longest side. Rectangles with the same area but different shapes, or different areas with the same longest side, will be ordered differently during the pre-sort.",
+   "observable_effect": "The packing result changes whenever the input set contains rectangles whose areas and longest sides do not induce the same order.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -98,11 +98,11 @@\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n     int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        (((rect_r*)r2)->w * ((rect_r*)r2)->h) - (((rect_r*)r1)->w * ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m14",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "ordering",
+   "semantic_change": "When two rectangles share the same longest side, the tie-break now prefers the smaller short side first instead of the larger one. That changes the order among similarly sized rectangles even though their maximum side is equal.",
+   "observable_effect": "Inputs containing equal-longest-side rectangles are packed in a different order, which can change which rectangle becomes the seed for a page and therefore the final layout.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -102,7 +102,7 @@\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h) - __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m15",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The comparator now ranks rectangles by their shorter side first and only uses the longer side as a tie-breaker. That is the opposite of the intended heuristic, so rectangles that should be considered large can be placed behind smaller ones.",
+   "observable_effect": "The packer processes the input in a different order, which changes page seeding and the eventual placement of rectangles with mixed aspect ratios.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -98,11 +98,11 @@\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n     int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m18",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "Free regions are recorded as one unit larger than they really are in both dimensions. The tree therefore believes it has an extra row and column of usable space inside every node.",
+   "observable_effect": "Exact-fit rectangles can be reported as fitting when they should not, and later placements can overlap or extend beyond the true boundary of the page.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -67,8 +67,8 @@\n \n     n->x = x;\n     n->y = y;\n-    n->w = w;\n-    n->h = h;\n+    n->w = w + 1;\n+    n->h = h + 1;\n \n     n->used = false;\n     n->right = NULL;\n"
+  },
+  {
+   "id": "m19",
+   "function": "create_bnode_empty",
+   "reachable_via": "pack",
+   "fault_class": "alloc_size",
+   "semantic_change": "The temporary node storage is allocated as if it were only large enough for a pointer, not for the full node object. Later writes to the copied node state can spill past the allocated block when the tree grows.",
+   "observable_effect": "Packing larger inputs can corrupt memory or crash during growth because the helper allocation is too small for the object it stores.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -53,7 +53,7 @@\n };\n \n bnode* create_bnode_empty() {\n-    bnode* n = (bnode*)malloc(sizeof(bnode));\n+    bnode* n = (bnode*)malloc(sizeof(bnode*));\n     n->right = n->down = NULL;\n     return n;\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "ordering",
+   "semantic_change": "When a node has already been split, the search now explores the lower subtree before the right subtree. This changes which free region is chosen when both children could hold the rectangle.",
+   "observable_effect": "The same set of rectangles can end up in different positions because the search prefers downward holes instead of rightward ones.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -113,8 +113,8 @@\n \n bnode* find_bin_tree(bnode* node, int w, int h) {\n     if(node->used) {\n-        bnode* right = find_bin_tree(node->right, w, h);\n-        return right ? right : find_bin_tree(node->down, w, h);\n+        bnode* down = find_bin_tree(node->down, w, h);\n+        return down ? down : find_bin_tree(node->right, w, h);\n     } else if((w <= node->w) && (h <= node->h)) {\n         return node;\n     } else {\n"
+  },
+  {
+   "id": "m21",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "error_path",
+   "semantic_change": "If the right subtree cannot place the rectangle, the search now stops instead of checking the lower subtree. A fit that exists only below the current split is treated as if no fit exists.",
+   "observable_effect": "Some rectangles that previously packed successfully now fail whenever the only available space is in the lower branch of an already used node.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -114,7 +114,7 @@\n bnode* find_bin_tree(bnode* node, int w, int h) {\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n-        return right ? right : find_bin_tree(node->down, w, h);\n+        return right;\n     } else if((w <= node->w) && (h <= node->h)) {\n         return node;\n     } else {\n"
+  },
+  {
+   "id": "m22",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The fit test now rejects rectangles whose height exactly matches the free region. Exact-height placements are treated as too large even though they should fit.",
+   "observable_effect": "A rectangle that is an exact vertical fit is left unpacked and may force unnecessary growth or a false failure.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w <= node->w) && (h < node->h)) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m23",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The lower leftover band starts one cell too far down after every placement. This leaves a one-cell gap below the placed rectangle instead of reusing the immediately adjacent space.",
+   "observable_effect": "Packings lose a row of usable space after each split, so some rectangles that should fit no longer do.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,7 +124,7 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n+    node->down = create_bnode(node->x, node->y + h + 1, node->w, node->h - h);\n     node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n     return node;\n }\n"
+  },
+  {
+   "id": "m24",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The free region to the right is now carved as tall as the entire source region instead of only as tall as the placed rectangle. Later placements can therefore use space that should have remained unavailable above and below the placed item.",
+   "observable_effect": "Rectangles can be packed into the right-hand branch in positions that overlap the area above or below the rectangle that triggered the split.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -125,7 +125,7 @@\n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n     node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->right = create_bnode(node->x + w, node->y, node->w - w, node->h);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "Both leftover children are made one cell smaller than the space that actually remains. Exact-fit packings therefore lose usable capacity even though the tree still thinks the split succeeded.",
+   "observable_effect": "Rectangles that should fit into the leftover space are rejected or pushed to later pages because the free regions are shrunk by one unit in both directions.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,8 +124,8 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->down = create_bnode(node->x, node->y + h, node->w - 1, node->h - h - 1);\n+    node->right = create_bnode(node->x + w, node->y, node->w - w - 1, h - 1);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m26",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "invariant",
+   "semantic_change": "When the tree grows to the right, the previously packed area is attached as the second child instead of the first. The search then prefers the new strip before reusing holes in the existing tree, which breaks the intended reuse order.",
+   "observable_effect": "Later rectangles are placed in a different order and may consume the newly created strip before filling old gaps, producing a different page layout.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -138,8 +138,8 @@\n     root->y = 0;\n     root->w = old->w + r->w;\n     root->h = old->h;\n-    root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = old;\n+    root->down = create_bnode(old->w, 0, r->w, old->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The new column of free space is only as tall as the rectangle that triggered the growth instead of being as tall as the current page. Space above or below that rectangle in the expanded column is lost.",
+   "observable_effect": "Rectangles that should fit in the unused part of the grown-right column are rejected or deferred to later pages.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -139,7 +139,7 @@\n     root->w = old->w + r->w;\n     root->h = old->h;\n     root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = create_bnode(old->w, 0, r->w, r->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "Growing the page downward now widens it instead of extending its height. The root dimensions are updated along the wrong axis, so the page's free-space geometry no longer matches the growth direction.",
+   "observable_effect": "Inputs that need a new row can consume horizontal capacity instead, which changes which rectangles fit and which page they end up on.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -156,8 +156,8 @@\n     root->used = true;\n     root->x = 0;\n     root->y = 0;\n-    root->w = old->w;\n-    root->h = old->h + r->h;\n+    root->w = old->w + r->w;\n+    root->h = old->h;\n     root->down = create_bnode(0, old->h, old->w, r->h);\n     root->right = old;\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The newly added bottom band is sized to the triggering rectangle's width instead of the current page width. The grown-down free region no longer spans the full width of the page.",
+   "observable_effect": "Rectangles that should be able to reuse the unused left or right part of the lower band are rejected or pushed to another page.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -158,7 +158,7 @@\n     root->y = 0;\n     root->w = old->w;\n     root->h = old->h + r->h;\n-    root->down = create_bnode(0, old->h, old->w, r->h);\n+    root->down = create_bnode(0, old->h, r->w, r->h);\n     root->right = old;\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n"
+  },
+  {
+   "id": "m30",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The growth feasibility checks now compare the rectangle against the wrong page axis. A shape that should be eligible to grow downward can be treated as eligible for rightward growth and vice versa.",
+   "observable_effect": "The packer picks the wrong expansion direction for some rectangles, changing both the number of pages and the coordinates of packed items.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -170,8 +170,8 @@\n }\n \n bnode* grow_bin_tree(bnode* root, rect_r* r, int max_w, int max_h) {\n-    bool can_grow_down = (r->w <= root->w) && ((r->h + root->h) <= max_h);\n-    bool can_grow_right = (r->h <= root->h) && ((r->w + root->w) <= max_w);\n+    bool can_grow_down = (r->h <= root->w) && ((r->h + root->h) <= max_h);\n+    bool can_grow_right = (r->w <= root->h) && ((r->w + root->w) <= max_w);\n \n     bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n     bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n"
+  },
+  {
+   "id": "m31",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "control_flow",
+   "semantic_change": "If neither preferred growth direction is chosen, the function now gives up instead of trying the other direction that still fits. Packable rectangles can therefore fail purely because the heuristic did not pick them first.",
+   "observable_effect": "A rectangle that could have been accommodated by growth is left unpacked when it misses the heuristic's preferred branch.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -179,12 +179,6 @@\n     if(should_grow_right) {\n         return grow_right(root, r);\n     } else if(should_grow_down) {\n-        return grow_down(root, r);\n-    }\n-\n-    if(can_grow_right) {\n-        return grow_right(root, r);\n-    } else if (can_grow_down) {\n         return grow_down(root, r);\n     }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The initial free region for a page is seeded from the last rectangle in the page range instead of the first. That typically makes the seed region much smaller than the rectangle the page is supposed to start with.",
+   "observable_effect": "Packing requires extra growth or fails earlier because the page starts with the wrong initial dimensions.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -199,8 +199,8 @@\n \n     rect_r* r = ctx->r;\n \n-    int root_w = r[ctx->next].w;\n-    int root_h = r[ctx->next].h;\n+    int root_w = r[ctx->last].w;\n+    int root_h = r[ctx->last].h;\n \n     bnode* root = create_bnode(0, 0, \n                                 root_w <= ctx->max_w ? root_w : ctx->max_w,\n"
+  },
+  {
+   "id": "m33",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "A failed rectangle no longer breaks the contiguous run of successfully packed rectangles. The loop keeps advancing the next-page start past the failure, so the failed rectangle is silently skipped on later pages.",
+   "observable_effect": "After a page failure, later pages can be packed without ever retrying the rectangle that caused the failure, leaving it unpacked in the final result.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -234,7 +234,7 @@\n                 } else {\n                     r[i].info.packed = false;\n                     res.all_fit = false;\n-                    contiguous = false;\n+                    contiguous = true;\n                     last = i;\n                 }\n             }\n"
+  },
+  {
+   "id": "m34",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "stale_state",
+   "semantic_change": "A rectangle that fits without requiring growth no longer clears the 'nothing fit on this page' flag. Pages made only of exact fits can therefore be mistaken for empty, which affects whether paging continues.",
+   "observable_effect": "When a page contains only direct fits, the outer packing loop can stop paging too early even though later rectangles still remain to be packed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -221,9 +221,16 @@\n                 r[i].info.page = ctx->page;\n \n                 split_bin_tree(node, r[i].w, r[i].h);\n-                res.none_fit = false;\n \n             } else {\n+                bnode* expanded = grow_bin_tree(root, &r[i], ctx->max_w, ctx->max_h);\n+                if(expanded) {\n+                    r[i].info.x = expanded->x;\n+                    r[i].info.y = expanded->y;\n+                    r[i].info.packed = true;\n+                    r[i].info.page = ctx->page;\n+                    res.none_fit = false;\n+                } else {\n                 bnode* expanded = grow_bin_tree(root, &r[i], ctx->max_w, ctx->max_h);\n                 if(expanded) {\n                     r[i].info.x = expanded->x;\n"
+  },
+  {
+   "id": "m35",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "edge_case",
+   "semantic_change": "The empty-input case now reports failure instead of success. A caller that asks to pack zero rectangles gets the opposite answer from the documented no-op behaviour.",
+   "observable_effect": "Calling the packer with no rectangles returns false instead of true.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -253,7 +253,7 @@\n \n bool rect_pack(int max_w, int max_h, bool paging, rect_r* rects, int rects_size) {\n     if(rects_size == 0) {\n-        return true;\n+        return false;\n     }\n \n     // Sort nodes by the max side\n"
+  },
+  {
+   "id": "m36",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "The first packed page is numbered 1 instead of 0. Every rectangle that gets placed inherits that shifted page number in its output metadata.",
+   "observable_effect": "Callers reading the placement info see page 1 for the first page rather than page 0.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -265,7 +265,7 @@\n     ctx.max_h = max_h;\n     ctx.r = rects;\n     ctx.n = rects_size;\n-    ctx.page = 0;\n+    ctx.page = 1;\n     ctx.next = 0;\n     ctx.last = rects_size - 1;\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The pre-sort now only runs when paging is enabled. Single-page packing keeps the caller's original order, so the heuristic is not applied in the common no-paging mode.",
+   "observable_effect": "With paging disabled, the rectangles are packed in input order instead of by the intended size order, which changes the layout and can change whether packing succeeds.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -257,7 +257,9 @@\n     }\n \n     // Sort nodes by the max side\n-    qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    if(paging && (rects_size > 1)) {\n+        qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    }\n \n     // building context variable\n     pack_ctx ctx;\n"
+  },
+  {
+   "id": "m38",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "stale_state",
+   "semantic_change": "The first rectangle's output record is no longer reset before packing starts. If that rectangle is left unpacked or a previous call left stale data behind, the caller can observe old placement information.",
+   "observable_effect": "The first rectangle can retain coordinates, page number, or packed status from an earlier use of the same array instead of being reinitialised for the new pack.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -272,7 +272,7 @@\n     bool ok = false;\n     bool all_packed = false;\n \n-    for(int i = 0; i < ctx.n; i++) {\n+    for(int i = 1; i < ctx.n; i++) {\n         rects[i].info = empty_rect_r();\n     }\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "return_value",
+   "semantic_change": "The overall success flag now reflects only the last page processed, not whether earlier pages were also successful. In multi-page mode, an earlier failure can be forgotten if the final page happens to fit.",
+   "observable_effect": "The function can report the wrong overall success value on paged packing runs, especially when some earlier pages fail but the last page succeeds.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -279,7 +279,7 @@\n     while(!ok) {\n         pack_res res = pack_bin_tree(&ctx);\n         ok = res.all_fit;\n-        all_packed = all_packed || ok;\n+        all_packed = ok;\n \n         if(!paging || res.none_fit) {\n             break;\n"
+  },
+  {
+   "id": "m40",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "Packing now starts from the second rectangle in the sorted list instead of the first. The largest rectangle is skipped on the initial page and may never be considered at all.",
+   "observable_effect": "The first sorted rectangle remains unpacked even though it should have been the seed for the page, causing failures or a different page structure.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -266,7 +266,7 @@\n     ctx.r = rects;\n     ctx.n = rects_size;\n     ctx.page = 0;\n-    ctx.next = 0;\n+    ctx.next = 1;\n     ctx.last = rects_size - 1;\n \n     bool ok = false;\n"
+  },
+  {
+   "id": "m41",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "Fresh tree nodes are now marked as already occupied instead of free. The search routine will skip a newly created region as though it had already been split.",
+   "observable_effect": "Packing can fail or grow the bin unnecessarily on inputs that should fit into a newly created free region, because the first available region is treated as unavailable.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -70,7 +70,7 @@\n     n->w = w;\n     n->h = h;\n \n-    n->used = false;\n+    n->used = true;\n     n->right = NULL;\n     n->down = NULL;\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "New free regions record their height from their width instead of from the actual vertical extent passed in. The node becomes square-shaped in its stored geometry even when the available space is not square.",
+   "observable_effect": "Rectangles that depend on the true height of a region can be packed into the wrong places, while rectangles that should fit in a tall narrow space may be rejected or force extra growth.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -68,7 +68,7 @@\n     n->x = x;\n     n->y = y;\n     n->w = w;\n-    n->h = h;\n+    n->h = w;\n \n     n->used = false;\n     n->right = NULL;\n"
+  },
+  {
+   "id": "m43",
+   "function": "empty_rect_r",
+   "reachable_via": "pack",
+   "fault_class": "edge_case",
+   "semantic_change": "The default page number for an unpacked rectangle is now a sentinel value instead of the documented zero. Unpacked rectangles no longer report the same page index as before.",
+   "observable_effect": "Any caller that inspects the output record for a rectangle that did not pack sees page -1 instead of page 0.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -89,7 +89,7 @@\n }\n \n rect_out_info empty_rect_r() {\n-    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = 0};\n+    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = -1};\n     return info;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "empty_rect_r",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "The default coordinates for an unpacked rectangle now start at one instead of the origin. Unplaced rectangles inherit a nonzero position before any packing work happens.",
+   "observable_effect": "A rectangle that remains unpacked reports coordinates (1, 1) rather than (0, 0).",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -89,7 +89,7 @@\n }\n \n rect_out_info empty_rect_r() {\n-    rect_out_info info = {.x = 0, .y = 0, .packed = false, .page = 0};\n+    rect_out_info info = {.x = 1, .y = 1, .packed = false, .page = 0};\n     return info;\n }\n \n"
+  },
+  {
+   "id": "m45",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The pre-sort now ranks rectangles by perimeter-like total side length instead of by the longest side. Rectangles with the same longest side but different totals move into a different order before packing starts.",
+   "observable_effect": "The packing order changes for shapes that share a maximum side but differ in their total width plus height, which can change page count or whether growth is needed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -98,7 +98,7 @@\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n     int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        (((rect_r*)r2)->w + ((rect_r*)r2)->h) - (((rect_r*)r1)->w + ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n         diff =\n"
+  },
+  {
+   "id": "m46",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "When two rectangles tie on their longest side, the comparator now treats them as fully equivalent instead of applying any tie-break. The sort stops distinguishing between shapes that should still have a deterministic relative order.",
+   "observable_effect": "Inputs containing several rectangles with the same longest side can be reordered arbitrarily by the sort, which can change packing outcomes that depend on the pre-pass order.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -101,8 +101,7 @@\n         __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n-        diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        return 0;\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m47",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "ordering",
+   "semantic_change": "The tie-break among rectangles with the same longest side is reversed. Shapes that should come earlier in the sorted order now come later, and vice versa.",
+   "observable_effect": "The pre-sort still groups rectangles by longest side, but equal-longest-side rectangles are ordered in the opposite direction from the intended heuristic, which can alter page layout.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -102,7 +102,7 @@\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h) - __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m48",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The primary ordering key now uses only the stored width of each rectangle instead of the longest side. Tall narrow rectangles are no longer treated the same way as wide ones with the same dominant side.",
+   "observable_effect": "The input order after sorting changes whenever two rectangles have different widths but the same longest side, so the packer may seed pages with the wrong rectangle.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -97,8 +97,7 @@\n #define __MAX(a, b) ((a) > (b) ? (a) : (b))\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n-    int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+    int diff = ((rect_r*)r2)->w - ((rect_r*)r1)->w;\n \n     if(diff == 0) {\n         diff =\n"
+  },
+  {
+   "id": "m49",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "A free region is now considered suitable when either its width or its height is large enough, rather than requiring both dimensions to fit. The fit test has become permissive in one axis and can admit oversized rectangles.",
+   "observable_effect": "Rectangles that are too wide but not too tall, or too tall but not too wide, can be placed into a region that cannot actually contain them, producing invalid packing results.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w <= node->w) || (h <= node->h)) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m50",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "error_path",
+   "semantic_change": "Once a region has been split, the search now checks only the right child and never falls back to the lower child. Any fit that exists only below the split is treated as if no fit exists.",
+   "observable_effect": "Some rectangles that should be placeable in the lower subtree are reported as unplaceable, which can force unnecessary growth or make packing fail entirely.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -113,8 +113,7 @@\n \n bnode* find_bin_tree(bnode* node, int w, int h) {\n     if(node->used) {\n-        bnode* right = find_bin_tree(node->right, w, h);\n-        return right ? right : find_bin_tree(node->down, w, h);\n+        return find_bin_tree(node->right, w, h);\n     } else if((w <= node->w) && (h <= node->h)) {\n         return node;\n     } else {\n"
+  },
+  {
+   "id": "m51",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "A rectangle must now be strictly smaller than a free region in both dimensions to fit. Exact fits on either edge are rejected as though they were too large.",
+   "observable_effect": "Rectangles whose width exactly matches a region's width or whose height exactly matches a region's height are no longer packed even though they should fit.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w < node->w) && (h < node->h)) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m52",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "invariant",
+   "semantic_change": "Splitting a region no longer marks the consumed node as occupied. The same free region can be discovered again later as if it were still untouched.",
+   "observable_effect": "Multiple rectangles can be assigned overlapping coordinates because the region that was already used remains visible to later searches as free space.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -123,7 +123,7 @@\n }\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n-    node->used = true;\n+    node->used = false;\n     node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n     node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n     return node;\n"
+  },
+  {
+   "id": "m53",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The lower leftover region now begins at the same vertical position as the placed rectangle instead of below it. The split leaves the consumed rectangle and the lower free region starting from the same edge.",
+   "observable_effect": "Later placements can reuse the just-occupied top strip of the node, which causes rectangles to overlap vertically or be reported in the wrong position.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,7 +124,7 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n+    node->down = create_bnode(node->x, node->y, node->w, node->h - h);\n     node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n     return node;\n }\n"
+  },
+  {
+   "id": "m54",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The right-hand leftover region now starts from the left edge of the consumed node instead of from the rectangle's right edge. The split no longer moves the free space sideways past the placed rectangle.",
+   "observable_effect": "A later rectangle can be placed into the same horizontal span as the one just packed, so the reported coordinates can overlap or the free-space search can choose the wrong region.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -125,7 +125,7 @@\n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n     node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->right = create_bnode(node->x, node->y, node->w - w, h);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "Growing the page to the right now increases the page width by the triggering rectangle's height instead of its width. The growth amount is taken from the wrong axis.",
+   "observable_effect": "The bin can become too narrow or too wide after a rightward expansion, changing which later rectangles fit and where they are placed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -136,7 +136,7 @@\n     root->used = true;\n     root->x = 0;\n     root->y = 0;\n-    root->w = old->w + r->w;\n+    root->w = old->w + r->h;\n     root->h = old->h;\n     root->down = old;\n     root->right = create_bnode(old->w, 0, r->w, old->h);\n"
+  },
+  {
+   "id": "m56",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "control_flow",
+   "semantic_change": "After widening the page, the search now looks only in the newly added strip and ignores the already existing packed area. Any hole in the old subtree is no longer reusable after a rightward expansion.",
+   "observable_effect": "Rectangles that would fit into an unused space in the original tree may be reported as needing further growth or as unplaceable, even though the space is still available.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -141,7 +141,7 @@\n     root->down = old;\n     root->right = create_bnode(old->w, 0, r->w, old->h);\n \n-    bnode* node = find_bin_tree(root, r->w, r->h);\n+    bnode* node = find_bin_tree(root->right, r->w, r->h);\n     if(node) {\n         return split_bin_tree(node, r->w, r->h);\n     } else {\n"
+  },
+  {
+   "id": "m57",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The newly added free strip starts one rectangle-width too far to the right instead of touching the old page edge. The expansion leaves an empty gap between the old tree and the new column.",
+   "observable_effect": "The bin loses usable width after each rightward growth, so some rectangles that should fit after expansion still do not fit because the new space is detached from the old area.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -139,7 +139,7 @@\n     root->w = old->w + r->w;\n     root->h = old->h;\n     root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = create_bnode(old->w + r->w, 0, r->w, old->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "Growing the page downward now increases height by the triggering rectangle's width instead of its height. The vertical growth amount is taken from the wrong dimension.",
+   "observable_effect": "A downward expansion can stop too early or extend too far, which changes whether later rectangles fit on the page and where they are assigned.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -157,7 +157,7 @@\n     root->x = 0;\n     root->y = 0;\n     root->w = old->w;\n-    root->h = old->h + r->h;\n+    root->h = old->h + r->w;\n     root->down = create_bnode(0, old->h, old->w, r->h);\n     root->right = old;\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "control_flow",
+   "semantic_change": "After extending the page downward, the search now checks only the new bottom band and ignores the already packed original area. Existing holes are no longer reused after a downward growth step.",
+   "observable_effect": "Rectangles that would fit into free space inside the old page can be skipped or forced onto later pages because the old subtree is no longer searched.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -161,7 +161,7 @@\n     root->down = create_bnode(0, old->h, old->w, r->h);\n     root->right = old;\n \n-    bnode* node = find_bin_tree(root, r->w, r->h);\n+    bnode* node = find_bin_tree(root->down, r->w, r->h);\n     if (node) {\n         return split_bin_tree(node, r->w, r->h);\n     } else {\n"
+  },
+  {
+   "id": "m60",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The choice of growth direction now depends on the new rectangle's aspect ratio instead of the current page shape. The heuristic uses the rectangle's own proportions as the deciding factor.",
+   "observable_effect": "Inputs whose next rectangle is wide or tall can force the bin to grow in the wrong direction compared with the intended balancing rule, changing page layout and fit success.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -173,8 +173,8 @@\n     bool can_grow_down = (r->w <= root->w) && ((r->h + root->h) <= max_h);\n     bool can_grow_right = (r->h <= root->h) && ((r->w + root->w) <= max_w);\n \n-    bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n-    bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n+    bool should_grow_right = can_grow_right && (r->w >= r->h);\n+    bool should_grow_down = can_grow_down && (r->h >= r->w);\n \n     if(should_grow_right) {\n         return grow_right(root, r);\n"
+  },
+  {
+   "id": "m61",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The page can no longer grow exactly up to the declared maximum width or height. Growth now requires at least one unit of unused space beyond the page limit.",
+   "observable_effect": "Rectangles that would fit exactly after expanding to the maximum size are rejected, so some packings that should succeed instead stop one cell early.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -170,8 +170,8 @@\n }\n \n bnode* grow_bin_tree(bnode* root, rect_r* r, int max_w, int max_h) {\n-    bool can_grow_down = (r->w <= root->w) && ((r->h + root->h) <= max_h);\n-    bool can_grow_right = (r->h <= root->h) && ((r->w + root->w) <= max_w);\n+    bool can_grow_down = (r->w <= root->w) && ((r->h + root->h) < max_h);\n+    bool can_grow_right = (r->h <= root->h) && ((r->w + root->w) < max_w);\n \n     bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n     bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n"
+  },
+  {
+   "id": "m62",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The page-processing loop now stops before the recorded last rectangle instead of including it. The final rectangle in the current range is never examined on that pass.",
+   "observable_effect": "The last rectangle in a page can be left unpacked even when it would fit, causing extra pages or a false failure.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -209,7 +209,7 @@\n     bool contiguous = true;\n     int last = ctx->last;\n \n-    for(int i = ctx->next; i <= ctx->last; i++) {\n+    for(int i = ctx->next; i < ctx->last; i++) {\n         \n         if(!r[i].info.packed) {\n             bnode* node = find_bin_tree(root, r[i].w, r[i].h);\n"
+  },
+  {
+   "id": "m63",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "When a rectangle cannot be placed, the next-page range now starts after that rectangle instead of at it. The failed rectangle is effectively skipped on later pages.",
+   "observable_effect": "A rectangle that should have been retried on the next page can disappear from consideration entirely, so the caller sees it remain unpacked even when later pages have room.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -235,7 +235,7 @@\n                     r[i].info.packed = false;\n                     res.all_fit = false;\n                     contiguous = false;\n-                    last = i;\n+                    last = i + 1;\n                 }\n             }\n         }\n"
+  },
+  {
+   "id": "m64",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "The starting index for the next page is advanced even after a failure breaks contiguity. Rectangles that were not packed on the current page are no longer guaranteed to remain in the next-page range.",
+   "observable_effect": "After one failure, later pages can start too far ahead and skip the failing rectangle, so the API reports that rectangle as still unpacked without ever trying it again.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -240,9 +240,7 @@\n             }\n         }\n \n-        if(contiguous) {\n-            ctx->next = i + 1;\n-        }\n+        ctx->next = i + 1;\n     }\n \n     ctx->last = last;\n"
+  },
+  {
+   "id": "m65",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each page is now seeded as the full available container size instead of being sized from the first rectangle on that page. The initial free region no longer reflects the first item being packed.",
+   "observable_effect": "Pages can accept different rectangles in a different order and can succeed without the growth steps that the original algorithm would have needed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -203,8 +203,8 @@\n     int root_h = r[ctx->next].h;\n \n     bnode* root = create_bnode(0, 0, \n-                                root_w <= ctx->max_w ? root_w : ctx->max_w,\n-                                root_h <= ctx->max_h ? root_h : ctx->max_h);\n+                                ctx->max_w,\n+                                ctx->max_h);\n \n     bool contiguous = true;\n     int last = ctx->last;\n"
+  },
+  {
+   "id": "m66",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The reset pass now stops before the final rectangle in the array. The last rectangle keeps whatever placement data it already had before packing started.",
+   "observable_effect": "After a call to the packer, the final rectangle can retain stale coordinates, packed state, or page number instead of being reset to the default empty record.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -272,7 +272,7 @@\n     bool ok = false;\n     bool all_packed = false;\n \n-    for(int i = 0; i < ctx.n; i++) {\n+    for(int i = 0; i < ctx.n - 1; i++) {\n         rects[i].info = empty_rect_r();\n     }\n \n"
+  },
+  {
+   "id": "m67",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The paging flag is now treated as a reason to stop after the first page instead of a reason to continue. Multi-page packing no longer advances past the first page when paging is enabled.",
+   "observable_effect": "Inputs that need more than one page will stop after the initial page whenever paging is true, leaving later rectangles unpacked even though additional pages were allowed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -281,7 +281,7 @@\n         ok = res.all_fit;\n         all_packed = all_packed || ok;\n \n-        if(!paging || res.none_fit) {\n+        if(paging || res.none_fit) {\n             break;\n         }\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "edge_case",
+   "semantic_change": "A single-rectangle input is now mistaken for the empty-input no-op case. The function returns success without running the packing logic for that lone rectangle.",
+   "observable_effect": "When exactly one rectangle is supplied, the call reports success but leaves that rectangle without the placement metadata that the packer normally fills in.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -252,7 +252,7 @@\n }\n \n bool rect_pack(int max_w, int max_h, bool paging, rect_r* rects, int rects_size) {\n-    if(rects_size == 0) {\n+    if(rects_size <= 1) {\n         return true;\n     }\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The packer now treats the array as if it contained one fewer rectangle than it actually does. The final rectangle is never included in the range processed by the packing pass.",
+   "observable_effect": "The last input rectangle can be ignored entirely, leaving it unpacked even when space exists and the rest of the input is processed normally.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -264,7 +264,7 @@\n     ctx.max_w = max_w;\n     ctx.max_h = max_h;\n     ctx.r = rects;\n-    ctx.n = rects_size;\n+    ctx.n = rects_size - 1;\n     ctx.page = 0;\n     ctx.next = 0;\n     ctx.last = rects_size - 1;\n"
+  },
+  {
+   "id": "m70",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The pre-sort now leaves the last rectangle out of the ordering pass. One element keeps its original position instead of being included in the heuristic sort.",
+   "observable_effect": "The final rectangle can appear out of order relative to the others, which changes which rectangle seeds the page and can alter the eventual packing result.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -257,7 +257,7 @@\n     }\n \n     // Sort nodes by the max side\n-    qsort(rects, rects_size, sizeof(rect_r), compare_rect_r_max_side);\n+    qsort(rects, rects_size - 1, sizeof(rect_r), compare_rect_r_max_side);\n \n     // building context variable\n     pack_ctx ctx;\n"
+  },
+  {
+   "id": "m71",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The pre-sort no longer ranks rectangles by their longest side. It now ranks them by how far they are from being square, so skinny rectangles are ordered differently from boxy ones even when their maximum side is the same.",
+   "observable_effect": "Inputs that contain rectangles with the same longest side but different aspect ratios will be packed in a different order, which can change page breaks and the reported coordinates of later rectangles.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -98,11 +98,11 @@\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n     int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        abs(((rect_r*)r2)->w - ((rect_r*)r2)->h) - abs(((rect_r*)r1)->w - ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m72",
+   "function": "compare_rect_r_max_side",
+   "reachable_via": "pack",
+   "fault_class": "ordering",
+   "semantic_change": "The ordering key is switched to the shorter side, and ties are then broken by the longer side. Rectangles that previously compared by their longest edge now move according to their narrow edge instead.",
+   "observable_effect": "When the input contains tall thin and wide short rectangles, the sorted order changes and later packing decisions can differ, even if the longest side lengths are unchanged.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -98,11 +98,11 @@\n #define __MIN(a, b) ((a) < (b) ? (a) : (b))\n \n     int diff =\n-        __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+        __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n \n     if(diff == 0) {\n         diff =\n-            __MIN(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MIN(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n+            __MAX(((rect_r*)r2)->w, ((rect_r*)r2)->h) - __MAX(((rect_r*)r1)->w, ((rect_r*)r1)->h);\n     }\n \n     return diff;\n"
+  },
+  {
+   "id": "m73",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "control_flow",
+   "semantic_change": "When a region has already been split, the search no longer always checks the right child first. It now chooses the taller child subtree first, so equally valid holes can be found in a different order.",
+   "observable_effect": "For inputs where both child subtrees can hold the next rectangle, the rectangle can end up in a different slot and later rectangles may be forced onto different pages.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -113,8 +113,15 @@\n \n bnode* find_bin_tree(bnode* node, int w, int h) {\n     if(node->used) {\n-        bnode* right = find_bin_tree(node->right, w, h);\n-        return right ? right : find_bin_tree(node->down, w, h);\n+        int right_h = node->right ? node->right->h : 0;\n+        int down_h = node->down ? node->down->h : 0;\n+        if(right_h >= down_h) {\n+            bnode* right = find_bin_tree(node->right, w, h);\n+            return right ? right : find_bin_tree(node->down, w, h);\n+        } else {\n+            bnode* down = find_bin_tree(node->down, w, h);\n+            return down ? down : find_bin_tree(node->right, w, h);\n+        }\n     } else if((w <= node->w) && (h <= node->h)) {\n         return node;\n     } else {\n"
+  },
+  {
+   "id": "m74",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "A free region is now accepted only when one side matches the rectangle exactly. Rectangles that fit with slack in both dimensions are rejected unless they touch an edge exactly.",
+   "observable_effect": "A rectangle that should fit cleanly into a larger free region will be treated as too hard to place, so the packer may grow the page or fail where the original code would succeed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w <= node->w) && (h <= node->h) && ((w == node->w) || (h == node->h))) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m75",
+   "function": "find_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "A free region is now accepted only when the rectangle has exactly the same area as the region. Shape compatibility is ignored, so many rectangles that would normally fit are rejected.",
+   "observable_effect": "Rectangles that fit by dimensions but not by exact area no longer get placed and the packer can fail or spill onto later pages unexpectedly.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -115,7 +115,7 @@\n     if(node->used) {\n         bnode* right = find_bin_tree(node->right, w, h);\n         return right ? right : find_bin_tree(node->down, w, h);\n-    } else if((w <= node->w) && (h <= node->h)) {\n+    } else if((w <= node->w) && (h <= node->h) && ((w * h) == (node->w * node->h))) {\n         return node;\n     } else {\n         return NULL;\n"
+  },
+  {
+   "id": "m76",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two leftover free regions are assigned to the opposite sides of the placed rectangle. Space that should have remained below it is instead treated as space to the right, and vice versa.",
+   "observable_effect": "After a placement, later rectangles are searched in the wrong leftover region, so the packing layout and page usage can diverge from the intended bin split.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,8 +124,8 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->down = create_bnode(node->x + w, node->y, node->w - w, node->h);\n+    node->right = create_bnode(node->x, node->y + h, node->w, node->h - h);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The split treats the remaining free space as a single bottom-right corner rectangle instead of two L-shaped leftovers. The code effectively forgets the free space that should remain along the full bottom and right edges.",
+   "observable_effect": "Rectangles that should have fit into the leftover band or strip after a placement are no longer considered placeable, so the packer wastes capacity and may grow more pages.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,8 +124,8 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n-    node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n+    node->down = create_bnode(node->x + w, node->y + h, node->w - w, node->h - h);\n+    node->right = create_bnode(node->x + w, node->y + h, node->w - w, node->h - h);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "split_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "The vertical offset of the lower leftover band is computed from the rectangle's width instead of its height. The split is shifted to the wrong row whenever the rectangle is not square.",
+   "observable_effect": "Non-square rectangles leave the free band starting at the wrong y position, which changes which later rectangles fit and where they are placed.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -124,7 +124,7 @@\n \n bnode* split_bin_tree(bnode* node, int w, int h) {\n     node->used = true;\n-    node->down = create_bnode(node->x, node->y + h, node->w, node->h - h);\n+    node->down = create_bnode(node->x, node->y + w, node->w, node->h - w);\n     node->right = create_bnode(node->x + w, node->y, node->w - w, h);\n     return node;\n }\n"
+  },
+  {
+   "id": "m79",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "Growing the page to the right now also changes the stored page height to the height of the triggering rectangle instead of preserving the old height.",
+   "observable_effect": "After a rightward growth, later placement checks use the wrong page height and rectangles that should still fit vertically can be rejected.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -137,7 +137,7 @@\n     root->x = 0;\n     root->y = 0;\n     root->w = old->w + r->w;\n-    root->h = old->h;\n+    root->h = r->h;\n     root->down = old;\n     root->right = create_bnode(old->w, 0, r->w, old->h);\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The newly created free strip is placed one cell away from the existing page instead of touching its edge. That inserts a gap between the old content and the expanded area.",
+   "observable_effect": "Rectangles that should have fit immediately in the new right-hand strip now fail because the strip is offset by an empty column.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -139,7 +139,7 @@\n     root->w = old->w + r->w;\n     root->h = old->h;\n     root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = create_bnode(old->w + 1, 0, r->w, old->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m81",
+   "function": "grow_right",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The new right-hand strip is anchored at the bottom edge of the old page instead of at the top edge. The expansion is attached to the wrong corner of the existing tree.",
+   "observable_effect": "Later rectangles see the added strip in the wrong place, so packing decisions and coordinates differ from the intended rightward growth layout.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -139,7 +139,7 @@\n     root->w = old->w + r->w;\n     root->h = old->h;\n     root->down = old;\n-    root->right = create_bnode(old->w, 0, r->w, old->h);\n+    root->right = create_bnode(old->w, old->h, r->w, old->h);\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n     if(node) {\n"
+  },
+  {
+   "id": "m82",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "Growing the page downward now overwrites the stored page width with the width of the triggering rectangle instead of preserving the old width.",
+   "observable_effect": "After a downward growth step, rectangles that would have fit within the original page width can be rejected because the page is remembered as narrower than it really is.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -156,7 +156,7 @@\n     root->used = true;\n     root->x = 0;\n     root->y = 0;\n-    root->w = old->w;\n+    root->w = r->w;\n     root->h = old->h + r->h;\n     root->down = create_bnode(0, old->h, old->w, r->h);\n     root->right = old;\n"
+  },
+  {
+   "id": "m83",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "The newly added bottom band starts one cell too low, leaving a blank row between the old page and the new free space.",
+   "observable_effect": "Rectangles that should fit immediately below the old page instead fail or get pushed into later growth because the new band is offset by a gap.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -158,7 +158,7 @@\n     root->y = 0;\n     root->w = old->w;\n     root->h = old->h + r->h;\n-    root->down = create_bnode(0, old->h, old->w, r->h);\n+    root->down = create_bnode(0, old->h + 1, old->w, r->h);\n     root->right = old;\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n"
+  },
+  {
+   "id": "m84",
+   "function": "grow_down",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The new bottom band is sized using the old page height instead of the old page width. The added free area is no longer guaranteed to span the full width of the existing page.",
+   "observable_effect": "After a downward expansion, wide rectangles that should fit across the entire page width can no longer be placed in the new band.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -158,7 +158,7 @@\n     root->y = 0;\n     root->w = old->w;\n     root->h = old->h + r->h;\n-    root->down = create_bnode(0, old->h, old->w, r->h);\n+    root->down = create_bnode(0, old->h, old->h, r->h);\n     root->right = old;\n \n     bnode* node = find_bin_tree(root, r->w, r->h);\n"
+  },
+  {
+   "id": "m85",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "The helper now prefers the first direction that is merely feasible instead of honoring the shape-based preference rule first. The squareness heuristic is effectively ignored.",
+   "observable_effect": "When both growth directions are possible, the packer can choose a different expansion than before, which changes where later rectangles land and can alter success or failure.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -176,15 +176,15 @@\n     bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n     bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n \n+    if(can_grow_right) {\n+        return grow_right(root, r);\n+    } else if (can_grow_down) {\n+        return grow_down(root, r);\n+    }\n+\n     if(should_grow_right) {\n         return grow_right(root, r);\n     } else if(should_grow_down) {\n-        return grow_down(root, r);\n-    }\n-\n-    if(can_grow_right) {\n-        return grow_right(root, r);\n-    } else if (can_grow_down) {\n         return grow_down(root, r);\n     }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "control_flow",
+   "semantic_change": "Whenever any growth is possible, the helper now always attempts a rightward growth first, even when only downward growth would actually fit the page limits.",
+   "observable_effect": "Rectangles that can only be accommodated by growing downward may now fail because the code insists on trying to grow right instead.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -176,15 +176,13 @@\n     bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n     bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n \n+    if(can_grow_right || can_grow_down) {\n+        return grow_right(root, r);\n+    }\n+\n     if(should_grow_right) {\n         return grow_right(root, r);\n     } else if(should_grow_down) {\n-        return grow_down(root, r);\n-    }\n-\n-    if(can_grow_right) {\n-        return grow_right(root, r);\n-    } else if (can_grow_down) {\n         return grow_down(root, r);\n     }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "grow_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "condition",
+   "semantic_change": "When both growth directions are feasible, the helper now always grows downward instead of using the shape heuristic to decide which side is better.",
+   "observable_effect": "For rectangles that can be added either horizontally or vertically, the chosen page shape changes and later placements may differ as a result.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -176,15 +176,17 @@\n     bool should_grow_right = can_grow_right && (root->h >= (root->w + r->w));\n     bool should_grow_down = can_grow_down && (root->w >= (root->h + r->h));\n \n+    if(can_grow_down && can_grow_right) {\n+        return grow_down(root, r);\n+    } else if(can_grow_right) {\n+        return grow_right(root, r);\n+    } else if (can_grow_down) {\n+        return grow_down(root, r);\n+    }\n+\n     if(should_grow_right) {\n         return grow_right(root, r);\n     } else if(should_grow_down) {\n-        return grow_down(root, r);\n-    }\n-\n-    if(can_grow_right) {\n-        return grow_right(root, r);\n-    } else if (can_grow_down) {\n         return grow_down(root, r);\n     }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "arithmetic",
+   "semantic_change": "New tree nodes store an x coordinate that is one cell too far to the right. Every free region built from this constructor is shifted horizontally.",
+   "observable_effect": "Placed rectangles and leftover regions report x positions that are offset by one, so callers see different coordinates even when the packing shape is otherwise the same.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -65,7 +65,7 @@\n         return n;\n     }\n \n-    n->x = x;\n+    n->x = x + 1;\n     n->y = y;\n     n->w = w;\n     n->h = h;\n"
+  },
+  {
+   "id": "m89",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "Every new free region is recorded as one unit wider than it really is. The node claims an extra column of usable space.",
+   "observable_effect": "The packer can believe a rectangle fits into a region that is actually one cell too narrow, changing success and placement results.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -67,7 +67,7 @@\n \n     n->x = x;\n     n->y = y;\n-    n->w = w;\n+    n->w = w + 1;\n     n->h = h;\n \n     n->used = false;\n"
+  },
+  {
+   "id": "m90",
+   "function": "create_bnode",
+   "reachable_via": "pack",
+   "fault_class": "boundary",
+   "semantic_change": "Every new free region is recorded as one unit taller than it really is. The node claims an extra row of usable space.",
+   "observable_effect": "Rectangles can be accepted into a region whose real height is insufficient, so packing decisions and page growth can change.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -68,7 +68,7 @@\n     n->x = x;\n     n->y = y;\n     n->w = w;\n-    n->h = h;\n+    n->h = h + 1;\n \n     n->used = false;\n     n->right = NULL;\n"
+  },
+  {
+   "id": "m91",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "spec_misread",
+   "semantic_change": "The initial page seed is built from the first rectangle with width and height swapped. The page is sized according to the wrong orientation of the seed rectangle.",
+   "observable_effect": "Any non-square first rectangle can cause the first page to be seeded with the wrong dimensions, which changes whether later rectangles fit or force growth.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -199,8 +199,8 @@\n \n     rect_r* r = ctx->r;\n \n-    int root_w = r[ctx->next].w;\n-    int root_h = r[ctx->next].h;\n+    int root_w = r[ctx->next].h;\n+    int root_h = r[ctx->next].w;\n \n     bnode* root = create_bnode(0, 0, \n                                 root_w <= ctx->max_w ? root_w : ctx->max_w,\n"
+  },
+  {
+   "id": "m92",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "The page seed is now sized from the larger width and height among the first two rectangles in the current range, instead of from the first rectangle alone.",
+   "observable_effect": "When the second rectangle is larger than the first, the initial page becomes oversized and the packing order or page count can change; with a single rectangle, behavior stays the same.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -201,6 +201,15 @@\n \n     int root_w = r[ctx->next].w;\n     int root_h = r[ctx->next].h;\n+\n+    if(ctx->next < ctx->last) {\n+        if(r[ctx->next + 1].w > root_w) {\n+            root_w = r[ctx->next + 1].w;\n+        }\n+        if(r[ctx->next + 1].h > root_h) {\n+            root_h = r[ctx->next + 1].h;\n+        }\n+    }\n \n     bnode* root = create_bnode(0, 0, \n                                 root_w <= ctx->max_w ? root_w : ctx->max_w,\n"
+  },
+  {
+   "id": "m93",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "The page number written into each packed rectangle is scaled by two instead of using the current page index directly.",
+   "observable_effect": "Packed rectangles on later pages report page numbers 0, 2, 4, and so on rather than the actual page indices.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -229,7 +229,7 @@\n                     r[i].info.x = expanded->x;\n                     r[i].info.y = expanded->y;\n                     r[i].info.packed = true;\n-                    r[i].info.page = ctx->page;\n+                    r[i].info.page = ctx->page * 2;\n                     res.none_fit = false;\n                 } else {\n                     r[i].info.packed = false;\n"
+  },
+  {
+   "id": "m94",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "return_value",
+   "semantic_change": "A page now starts out marked as not fully packed even before any rectangles are examined. The success flag has to be earned but is never set back to true.",
+   "observable_effect": "Even when every rectangle on a page fits, the page-level result stays false and the top-level pack call can report failure.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -194,7 +194,7 @@\n \n pack_res pack_bin_tree(pack_ctx* ctx) {\n     pack_res res;\n-    res.all_fit = true;\n+    res.all_fit = false;\n     res.none_fit = true;\n \n     rect_r* r = ctx->r;\n"
+  },
+  {
+   "id": "m95",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "stale_state",
+   "semantic_change": "A rectangle that fits directly into an existing hole no longer clears the 'nothing fit' flag. Only rectangles that required a growth step count as proof that something fit on the page.",
+   "observable_effect": "A page made entirely of exact fits can be mistaken for empty, which can stop paging early and leave later rectangles unpacked.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -221,7 +221,6 @@\n                 r[i].info.page = ctx->page;\n \n                 split_bin_tree(node, r[i].w, r[i].h);\n-                res.none_fit = false;\n \n             } else {\n                 bnode* expanded = grow_bin_tree(root, &r[i], ctx->max_w, ctx->max_h);\n"
+  },
+  {
+   "id": "m96",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "state_update",
+   "semantic_change": "When a rectangle cannot be placed, the retry range now ends just before the failed rectangle rather than including it. The failed item is no longer scheduled for another page.",
+   "observable_effect": "A rectangle that fails on the current page is omitted from later pages, so it can disappear from the packing attempt instead of being retried.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -235,7 +235,7 @@\n                     r[i].info.packed = false;\n                     res.all_fit = false;\n                     contiguous = false;\n-                    last = i;\n+                    last = i - 1;\n                 }\n             }\n         }\n"
+  },
+  {
+   "id": "m97",
+   "function": "pack_bin_tree",
+   "reachable_via": "pack",
+   "fault_class": "memory_bound",
+   "semantic_change": "After a contiguous run of successful placements, the next page starts two items later when possible instead of one item later. The first packed item after a run is skipped on the next page.",
+   "observable_effect": "In multi-page packing, some rectangles are never reconsidered because the next-page start jumps past them whenever the packed prefix stays contiguous.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -241,7 +241,7 @@\n         }\n \n         if(contiguous) {\n-            ctx->next = i + 1;\n+            ctx->next = (i + 2 <= ctx->last) ? i + 2 : i + 1;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "stale_state",
+   "semantic_change": "The caller-visible rectangle metadata is cleared after packing instead of before it. Any placement results computed by the packer are wiped out before the function returns.",
+   "observable_effect": "Successful packs leave the caller's rectangles reset to their empty defaults, so all reported positions, packed flags, and pages disappear.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -272,10 +272,6 @@\n     bool ok = false;\n     bool all_packed = false;\n \n-    for(int i = 0; i < ctx.n; i++) {\n-        rects[i].info = empty_rect_r();\n-    }\n-\n     while(!ok) {\n         pack_res res = pack_bin_tree(&ctx);\n         ok = res.all_fit;\n@@ -288,6 +284,10 @@\n         ctx.page++;\n     }\n \n+    for(int i = 0; i < ctx.n; i++) {\n+        rects[i].info = empty_rect_r();\n+    }\n+\n     return all_packed;\n }\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "rect_pack",
+   "reachable_via": "pack",
+   "fault_class": "return_value",
+   "semantic_change": "The overall success accumulator starts out as if packing had already succeeded. Later failures can no longer make the final return value false.",
+   "observable_effect": "The top-level pack call reports success even when rectangles remain unpacked or a page fails to fit everything.",
+   "diff": "--- a/rect_pack.h\n+++ b/rect_pack.h\n@@ -270,7 +270,7 @@\n     ctx.last = rects_size - 1;\n \n     bool ok = false;\n-    bool all_packed = false;\n+    bool all_packed = true;\n \n     for(int i = 0; i < ctx.n; i++) {\n         rects[i].info = empty_rect_r();\n"
+  }
+ ]
+}

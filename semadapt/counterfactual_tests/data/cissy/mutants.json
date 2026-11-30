@@ -1,0 +1,394 @@
+{
+ "project": "cissy",
+ "baseline": "cissy",
+ "cbench": "cissy",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "csvfield_set",
+   "reachable_via": "set",
+   "fault_class": "memory_bound",
+   "semantic_change": "When storing text into a field, the decision whether the existing buffer is big enough now compares the text length against the buffer capacity without reserving room for the terminating byte the routine always writes after the text. So a buffer whose capacity is exactly equal to the number of text bytes is considered adequate: the text fills the whole buffer and the terminator is then written one byte past the end of the allocation. Previously the routine required capacity of at least text-length + 1 and reallocated otherwise.",
+   "observable_effect": "Setting a field with a text length exactly equal to the field's current buffer capacity writes one byte beyond the buffer (heap corruption / out-of-bounds write, or in a bounds-checked port an index-out-of-range failure), instead of the field growing and holding the text correctly.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -53,7 +53,7 @@\n */\n void csvfield_set(struct csvfield* pField, const char* buf, int offset, int buflen) {\n \t// create a bigger buffer if needed\n-\tif (buflen+1 > pField->len) {\n+\tif (buflen > pField->len) {\n \t\tif (pField->data != NULL) {\n \t\t\tfree(pField->data);\n \t\t}\n"
+  },
+  {
+   "id": "m02",
+   "function": "csvfield_append",
+   "reachable_via": "append",
+   "fault_class": "memory_bound",
+   "semantic_change": "Appending to a field determines where the existing content ends from the field's stored size value (its buffer capacity, minus one for the terminator) instead of measuring the length of the text actually stored. Because the buffer is deliberately over-allocated with slack, the append position is past the real end of the text: the new bytes land after a gap of never-written bytes, and the terminator is written after them. The growth calculation is driven by the same inflated 'current length', so the buffer is enlarged more than necessary.",
+   "observable_effect": "After appending to a field that already contains text, reading the field back yields only the original text - the appended text is not visible because it sits beyond the end-of-text marker in a region of unset bytes. Repeated appends never accumulate.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -77,7 +77,7 @@\n * @param buflen length\n */\n void csvfield_append(struct csvfield* pField, const char* buf, int offset, int buflen) {\n-  int origflen = ( pField->data ? strlen(pField->data) : 0);\n+  int origflen = ( pField->data ? pField->len - 1 : 0);\n   if ( (origflen + buflen + 1) > pField->len ) {\n     char* tmp = pField->data;\n     pField->len = pField->len + buflen + STR_MEM_PAD;\n"
+  },
+  {
+   "id": "m03",
+   "function": "csvline_reset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Resetting a line for re-use clears the contents of every field slot and restores the end-of-line string, but no longer resets the count of fields currently in the line. The line therefore claims to still contain as many fields as it did before the reset, all of them now empty, and the next field added is stored after them rather than at position zero.",
+   "observable_effect": "After reset, the field count is the count from before the reset instead of zero, and every field reads back as empty. Adding a field after a reset makes it appear at index (old count) rather than index 0, so a re-used line accumulates empty leading fields.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -41,7 +41,6 @@\n       csvfield_reset(ptr->field[i]);\n     }\n   }\n-  ptr->currentIdx = 0;\n   ptr->eolStr = \"\\n\";\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "csvline_getField",
+   "reachable_via": "get_field",
+   "fault_class": "boundary",
+   "semantic_change": "The bounds check when fetching a field by index treats the line's field count as the last valid index rather than as the count of valid indices. An index equal to the number of fields in the line is therefore accepted and the slot just past the last real field is returned, instead of the empty-string result used for out-of-range indices.",
+   "observable_effect": "Requesting field number N from a line holding N fields returns the contents of an unused/left-over slot (empty or the text of a previously parsed longer line) instead of the empty string that signals 'no such field'. Callers that loop until they see an empty field, or that compare against out-of-range behaviour, get an extra bogus field.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -27,7 +27,7 @@\n }\n \n char* csvline_getField(struct csvline* cline, size_t idx) {\n-  if (idx >= cline->currentIdx) {\n+  if (idx > cline->currentIdx) {\n     return \"\";\n   }\n   return cline->field[idx]->data;\n"
+  },
+  {
+   "id": "m05",
+   "function": "csvline_addField",
+   "reachable_via": "add_field",
+   "fault_class": "spec_misread",
+   "semantic_change": "When copying a slice of the source buffer into a new field, the length argument is now interpreted as an end offset inside the source buffer rather than as a number of bytes: the number of bytes copied becomes (length - start) instead of length. For a field taken from the very start of the buffer the two agree, but for any field taken from an offset the stored text is shortened by the offset.",
+   "observable_effect": "Adding a field with a non-zero start offset stores only the first (len - start) characters of the intended text, so all fields after the first on a line come back truncated; if the start offset exceeds the length the operation asks for a negative/huge byte count and fails outright.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -91,7 +91,7 @@\n       cline->field[i]=csvfield_create();\n     }\n   }\n-  csvfield_set(cline->field[cline->currentIdx], txtfield, fieldstartidx, fieldlen);\n+  csvfield_set(cline->field[cline->currentIdx], txtfield, fieldstartidx, fieldlen - fieldstartidx);\n   cline->currentIdx++;\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "csvline_appendField",
+   "reachable_via": "append_field",
+   "fault_class": "spec_misread",
+   "semantic_change": "Appending text to 'the last field of the line' now targets the slot at the current insertion index rather than the slot one before it. Since the insertion index points at the next, not-yet-used slot, the text is appended to an unused slot instead of to the most recently added field.",
+   "observable_effect": "After add_field followed by append_field, the last field reads back without the appended text; the appended text is silently lost (a subsequent add_field overwrites the slot it went into), or, if the line has no fields yet or the slot is beyond the allocated slots, the call fails with an out-of-range access.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -97,5 +97,5 @@\n \n // append to the last field in the line\n void csvline_appendField(struct csvline* cline, const char* txtfield, int fieldstartidx, int fieldlen) {\n-  csvfield_append(cline->field[cline->currentIdx - 1], txtfield, fieldstartidx, fieldlen);\n+  csvfield_append(cline->field[cline->currentIdx], txtfield, fieldstartidx, fieldlen);\n }\n"
+  },
+  {
+   "id": "m07",
+   "function": "rangeContainsNum",
+   "reachable_via": "contains_num",
+   "fault_class": "spec_misread",
+   "semantic_change": "Membership testing for a start-end range now treats the end value as exclusive rather than inclusive: a number equal to the range's end is reported as not contained. Single-value and open-ended entries are unaffected.",
+   "observable_effect": "For a range written as 'a-b', asking whether b itself is in the range answers false instead of true (e.g. columns 2-4 select only columns 2 and 3), while every other number gives the same answer as before.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -240,7 +240,7 @@\n     if (ptr->rangetype == GREATEREQUAL && num >= ptr->start) {\n       return true;\n     }\n-    if (ptr->rangetype == STARTEND && num >= ptr->start && num <= ptr->end) {\n+    if (ptr->rangetype == STARTEND && num >= ptr->start && num < ptr->end) {\n       return true;\n     }\n     ptr = ptr->next;\n"
+  },
+  {
+   "id": "m08",
+   "function": "parseIntRanges",
+   "reachable_via": "parse_int_ranges",
+   "fault_class": "stale_state",
+   "semantic_change": "When the parser finishes one comma-separated item it clears the digit accumulator, the end value and the dash flag, but no longer clears the remembered start value. The remembered start therefore leaks into the next item: the following item, which should be parsed as a standalone number (or as its own range), is instead treated as the end of a range beginning at the previous item's number.",
+   "observable_effect": "Parsing a list of two or more comma-separated plain numbers, e.g. \"2,5\", produces the single value 2 followed by the range 2-5 instead of the two single values 2 and 5; membership tests then accept 3 and 4 as well. Any list whose second item's number is smaller than the first item's number is rejected as an illegal start/end range.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -313,7 +313,6 @@\n       }\n       memset(numbuf, 0, sizeof(numbuf));\n       numbufi = 0;\n-      start = 0;\n       end = 0;\n       state = 0;\n     }\n"
+  },
+  {
+   "id": "m09",
+   "function": "rangeElementToString",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "When formatting a start-end range as text, the two numbers are emitted in the opposite order: the end is printed before the dash and the start after it. Single, open-ended and empty entries format as before.",
+   "observable_effect": "A range 2-5 renders as \"[5-2]\" instead of \"[2-5]\", both when formatting one element and when formatting a whole list.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -182,7 +182,7 @@\n     snprintf(buf, bufsize, \"[%d-]\", element->start);\n     return buf;\n   case STARTEND:\n-    snprintf(buf, bufsize, \"[%d-%d]\", element->start, element->end);\n+    snprintf(buf, bufsize, \"[%d-%d]\", element->end, element->start);\n     return buf;\n   case EMPTY:\n     snprintf(buf, bufsize, \"[]\");\n"
+  },
+  {
+   "id": "m10",
+   "function": "csvline_printToFile",
+   "reachable_via": "print_to_file",
+   "fault_class": "boundary",
+   "semantic_change": "The debug dump of a line starts iterating at the second field slot instead of the first, so the first field is omitted from the printed listing while the reported slot count and index are unchanged.",
+   "observable_effect": "Printing/debugging a line shows one fewer field entry than the line holds - the very first field never appears in the output - although the trailing counts still say how many slots exist.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -61,7 +61,7 @@\n void csvline_printToFile(struct csvline* ptr, FILE* fp) {\n   fprintf(fp, \"[[\");\n   int i;\n-  for (i=0; i<ptr->fieldsize; i++) {\n+  for (i=1; i<ptr->fieldsize; i++) {\n     fprintf(stderr, \"[%s:%d]\", ptr->field[i]->data, (int) ptr->field[i]->len);\n   }\n   fprintf(fp, \"]\");\n"
+  },
+  {
+   "id": "m11",
+   "function": "rangeAddStartEnd",
+   "reachable_via": "add_start_end",
+   "fault_class": "boundary",
+   "semantic_change": "Adding a start-end entry to a range list now interprets the supplied end as an exclusive upper bound instead of an inclusive one. The entry that gets stored covers start through end-1: a request whose end is exactly one more than its start is stored as a single-value entry for start, any wider request is stored as a start-end entry whose recorded end is one less than the value passed in, and a request where start equals end stores a degenerate entry that matches nothing. Membership tests and textual rendering both read back the shrunken entry. The same misreading applies whether the entry is the first one in a new list or is appended to an existing list.",
+   "observable_effect": "After adding the range 2..5, a membership query for 5 reports false (only 2, 3, 4 match) and the list renders as \"[2-4]\" instead of \"[2-5]\"; adding the range 3..4 renders as \"[3]\" and matches only 3; adding 3..3 matches nothing at all.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -76,12 +76,12 @@\n   if (startOfList == NULL) {\n     startOfList = rangeCreate();\n     startOfList->start = start;\n-    if (start == end) {\n+    if (end == start + 1) {\n       startOfList->rangetype = SINGLE;\n     }\n     else {\n       startOfList->rangetype = STARTEND;\n-      startOfList->end = end;\n+      startOfList->end = end - 1;\n     }\n     return startOfList;\n   }\n@@ -93,12 +93,12 @@\n   ptr->next = rangeCreate();\n   ptr = ptr->next;\n   ptr->start = start;\n-  if (end == start) {\n+  if (end == start + 1) {\n     ptr->rangetype = SINGLE;\n   }\n   else {\n     ptr->rangetype = STARTEND;\n-    ptr->end = end;\n+    ptr->end = end - 1;\n   }\n   return startOfList;\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "parseIntRanges",
+   "reachable_via": "parse_int_ranges",
+   "fault_class": "state_update",
+   "semantic_change": "While parsing a comma-separated column specification, reaching the '-' separator converts the digits accumulated so far into the item's start value but no longer empties the digit accumulator. The digits of the start therefore stay in the accumulator and any digits typed after the dash are appended to them, so the item's end is parsed from the concatenation of the start digits and the end digits. As a side effect, an item that ends with a dash and nothing after it no longer looks like an open-ended item (the accumulator is not empty), so it is parsed as a closed range from start to start instead of 'start and everything after'.",
+   "observable_effect": "Parsing \"2-5\" produces the range 2..25 instead of 2..5, so a membership query for 10 returns true and the list renders as \"[2-25]\". Parsing \"2-\" produces a single-value entry for 2 instead of an open-ended entry, so a membership query for 7 returns false.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -290,8 +290,6 @@\n \tfprintf(stderr, \"error: start range <= 0\\n\");\n \texit(-1);\n       }\n-      memset(numbuf, 0, sizeof(numbuf));\n-      numbufi = 0;\n     }\n     else if (text[i] == ',') {\n       if (numbufi == 0) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "csvfield_set",
+   "reachable_via": "set",
+   "fault_class": "memory_bound",
+   "semantic_change": "Setting a field's contents from a source buffer now treats the supplied length as the total space the stored field occupies including its terminating position, rather than as the number of source characters to store. Consequently only length-1 characters are taken from the source, starting at the given offset, and the field's contents end one character early. A length of zero still stores an empty field.",
+   "observable_effect": "Setting a field from \"hello\" with length 5 yields the stored value \"hell\"; reading the field back (directly or through the line that owns it) returns text one character shorter than requested, and every field produced by adding a field to a line loses its final character.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -64,8 +64,9 @@\n \t\t\texit(-1);\n \t\t}\n \t}\n-\tstrncpy(pField->data, &buf[offset], buflen);\n-\tpField->data[buflen] = '\\0';\n+\tint copylen = (buflen > 0 ? buflen - 1 : 0);\n+\tstrncpy(pField->data, &buf[offset], copylen);\n+\tpField->data[copylen] = '\\0';\n }\n \n /**\n"
+  },
+  {
+   "id": "m14",
+   "function": "csvline_getFieldCnt",
+   "reachable_via": "get_field_count",
+   "fault_class": "spec_misread",
+   "semantic_change": "Querying how many fields a line contains now reports the number of field slots the line has allocated rather than the number of slots actually filled. Slots are created in blocks of ten as fields are added, so as soon as the first field is added the reported count jumps to the block size and stays there until the next block is allocated. Field lookup is unchanged and still treats only the filled slots as valid, so indices between the real number of fields and the reported count return the empty string.",
+   "observable_effect": "After adding three fields to a line, the reported field count is 10 rather than 3, and a caller iterating from 0 to the reported count gets three real values followed by seven empty strings; after adding eleven fields the count reads 20.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -23,7 +23,7 @@\n #include \"csvfield.h\"\n \n size_t csvline_getFieldCnt(struct csvline* cline) {\n-  return cline->currentIdx;\n+  return cline->fieldsize;\n }\n \n char* csvline_getField(struct csvline* cline, size_t idx) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "csvfield_append",
+   "reachable_via": "append",
+   "fault_class": "memory_bound",
+   "semantic_change": "Appending text to a field writes the new text immediately after the existing content, but the end of the field afterwards is taken to be the length of the newly appended chunk alone instead of the existing length plus the chunk length. The field's value therefore becomes the concatenation truncated to the appended chunk's length: anything beyond that position, whether it came from the old content or from the newly appended text, is discarded. Appending to an empty field is unaffected, and appending a chunk at least as long as the existing content leaves a prefix of the concatenation.",
+   "observable_effect": "Appending \"ab\" to a field already holding \"xyz\" leaves the field reading \"xy\" instead of \"xyzab\"; appending \"abcde\" to \"xyz\" leaves \"xyzab\". A quoted CSV field assembled from several appended pieces comes back truncated to the size of its last piece.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -92,7 +92,7 @@\n     }\n   }\n   strncpy(&pField->data[origflen], &buf[offset], buflen);\n-  pField->data[origflen + buflen] = '\\0';\n+  pField->data[buflen] = '\\0';\n }\n \n /**\n"
+  },
+  {
+   "id": "m16",
+   "function": "csvfield_printToFile",
+   "reachable_via": "print_to_file",
+   "fault_class": "return_value",
+   "semantic_change": "The debug printer reports one less than the field's stored size instead of the stored size itself.",
+   "observable_effect": "A caller that prints a field sees the recorded length reduced by one even though the field content is unchanged.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -39,7 +39,7 @@\n * @param fp output file\n */\n void csvfield_printToFile(const struct csvfield* pField, FILE* fp) {\n-\tfprintf(fp, \"[%s:%d]\\n\", pField->data, (int) pField->len);\n+\tfprintf(fp, \"[%s:%d]\\n\", pField->data, (int) pField->len - 1);\n }\n \n /**\n"
+  },
+  {
+   "id": "m17",
+   "function": "csvfield_create",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "An empty field is created with one extra byte of recorded space, so its advertised size is larger than the original implementation's.",
+   "observable_effect": "Debug output for freshly created or unused fields reports a larger length, and later growth decisions can be delayed by one byte.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -106,7 +106,7 @@\n       fprintf(stderr, \"csvfield_create: malloc error\\n\");\n       exit(-1);\n     }\t\n-\tpField->len = STR_MEM_PAD;\n+\tpField->len = STR_MEM_PAD + 1;\n     pField->data = malloc(pField->len);\n     if (pField->data == NULL) {\n       fprintf(stderr, \"csvfield_create: malloc error\\n\");\n"
+  },
+  {
+   "id": "m18",
+   "function": "csvfield_reset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Resetting a field now clears only its recorded size and leaves its stored text behind.",
+   "observable_effect": "After a reset, debug and reuse paths can still expose the old field contents even though the field is supposed to be empty.",
+   "diff": "--- a/src/csvfield.c\n+++ b/src/csvfield.c\n@@ -122,5 +122,5 @@\n *\n */\n void csvfield_reset(struct csvfield* pField) {\n-\tpField->data = '\\0';\n+\tpField->len = 0;\n }\n"
+  },
+  {
+   "id": "m19",
+   "function": "csvline_getFieldCnt",
+   "reachable_via": "get_field_count",
+   "fault_class": "boundary",
+   "semantic_change": "The reported field count is now one smaller than the number of fields that have actually been added, except when the line is empty.",
+   "observable_effect": "A non-empty line appears to have one fewer field than it really has, so callers that trust the count will skip the last field.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -23,7 +23,7 @@\n #include \"csvfield.h\"\n \n size_t csvline_getFieldCnt(struct csvline* cline) {\n-  return cline->currentIdx;\n+  return cline->currentIdx - (cline->currentIdx > 0 ? 1 : 0);\n }\n \n char* csvline_getField(struct csvline* cline, size_t idx) {\n"
+  },
+  {
+   "id": "m20",
+   "function": "csvline_getField",
+   "reachable_via": "get_field",
+   "fault_class": "boundary",
+   "semantic_change": "An out-of-range field lookup returns the last real field instead of the empty string.",
+   "observable_effect": "Requesting a field index at or beyond the end no longer gives the sentinel empty result; it repeats the last value instead.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -28,7 +28,7 @@\n \n char* csvline_getField(struct csvline* cline, size_t idx) {\n   if (idx >= cline->currentIdx) {\n-    return \"\";\n+    return (cline->currentIdx == 0 ? \"\" : cline->field[cline->currentIdx - 1]->data);\n   }\n   return cline->field[idx]->data;\n }\n"
+  },
+  {
+   "id": "m21",
+   "function": "csvline_reset",
+   "reachable_via": "reset",
+   "fault_class": "stale_state",
+   "semantic_change": "Resetting a line now leaves the final field slot untouched instead of clearing every field slot.",
+   "observable_effect": "After a reset, the last field can still carry old data forward into later debug output or reuse.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -36,7 +36,7 @@\n // try to be efficient\n void csvline_reset(struct csvline* ptr) {\n   int i;\n-  for (i=0; i<ptr->fieldsize; i++) {\n+  for (i=0; i + 1 < ptr->fieldsize; i++) {\n     if (ptr->field[i] != NULL) {\n       csvfield_reset(ptr->field[i]);\n     }\n"
+  },
+  {
+   "id": "m22",
+   "function": "csvline_create",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A newly created line uses a different end-of-line marker than the rest of the code expects.",
+   "observable_effect": "Serialized output from a fresh line uses CRLF line endings instead of the original single newline terminator.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -54,7 +54,7 @@\n   ptr->field = NULL;\n   ptr->fieldsize = 0;\n   ptr->currentIdx = 0;\n-  ptr->eolStr = \"\\n\";\n+  ptr->eolStr = \"\\r\\n\";\n   return ptr;\n }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "csvline_printToFile",
+   "reachable_via": "print_to_file",
+   "fault_class": "boundary",
+   "semantic_change": "The debug dump now iterates only over the populated field count rather than over every allocated slot.",
+   "observable_effect": "Unused preallocated slots disappear from the printed output, so the dump no longer reflects the full internal layout.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -61,7 +61,7 @@\n void csvline_printToFile(struct csvline* ptr, FILE* fp) {\n   fprintf(fp, \"[[\");\n   int i;\n-  for (i=0; i<ptr->fieldsize; i++) {\n+  for (i=0; i<ptr->currentIdx; i++) {\n     fprintf(stderr, \"[%s:%d]\", ptr->field[i]->data, (int) ptr->field[i]->len);\n   }\n   fprintf(fp, \"]\");\n"
+  },
+  {
+   "id": "m24",
+   "function": "csvline_addField",
+   "reachable_via": "add_field",
+   "fault_class": "alloc_size",
+   "semantic_change": "When the line grows, it now reserves and reports one extra slot each time instead of growing in blocks of ten.",
+   "observable_effect": "Debug output shows a different field-slot count, and the growth threshold shifts so reallocation happens at different points.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -76,7 +76,7 @@\n   if (cline->fieldsize <= cline->currentIdx) {\n     //realloc a block for effieciency\n     struct csvfield** tmp = cline->field;\n-    cline->field = malloc( (cline->fieldsize + 10)*sizeof(struct csvfield*));\n+    cline->field = malloc( (cline->fieldsize + 11)*sizeof(struct csvfield*));\n     if (cline->field == NULL) {\n       fprintf(stderr, \"error: malloc\\n\");\n       exit(-1);\n@@ -85,9 +85,9 @@\n       memcpy(cline->field, tmp, cline->fieldsize*sizeof(struct csvfield *));\n       free(tmp);\n     }\n-    cline->fieldsize += 10;\n+    cline->fieldsize += 11;\n     int i;\n-    for (i=cline->fieldsize-10; i<cline->fieldsize; i++) {\n+    for (i=cline->fieldsize-11; i<cline->fieldsize; i++) {\n       cline->field[i]=csvfield_create();\n     }\n   }\n"
+  },
+  {
+   "id": "m25",
+   "function": "csvline_appendField",
+   "reachable_via": "append_field",
+   "fault_class": "spec_misread",
+   "semantic_change": "Appending to 'the last field' now targets the field before the last one whenever there is more than one field.",
+   "observable_effect": "A caller that appends to the current field sees the text land in the previous field instead, leaving the real last field unchanged.",
+   "diff": "--- a/src/csvline.c\n+++ b/src/csvline.c\n@@ -97,5 +97,5 @@\n \n // append to the last field in the line\n void csvline_appendField(struct csvline* cline, const char* txtfield, int fieldstartidx, int fieldlen) {\n-  csvfield_append(cline->field[cline->currentIdx - 1], txtfield, fieldstartidx, fieldlen);\n+  csvfield_append(cline->field[(cline->currentIdx > 1) ? cline->currentIdx - 2 : 0], txtfield, fieldstartidx, fieldlen);\n }\n"
+  },
+  {
+   "id": "m27",
+   "function": "rangeAddStartEnd",
+   "reachable_via": "add_start_end",
+   "fault_class": "return_value",
+   "semantic_change": "When a range is appended to an existing list, the function now returns the newly appended tail node rather than the list head.",
+   "observable_effect": "Callers that keep using the returned pointer lose access to earlier ranges and only retain the most recently appended segment.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -100,7 +100,7 @@\n     ptr->rangetype = STARTEND;\n     ptr->end = end;\n   }\n-  return startOfList;\n+  return ptr;\n }\n \n /**\n"
+  },
+  {
+   "id": "m29",
+   "function": "rangeAddGreaterEqual",
+   "reachable_via": "add_greater_equal",
+   "fault_class": "spec_misread",
+   "semantic_change": "An open-ended lower-bounded range is stored as a single exact value instead of as a threshold range.",
+   "observable_effect": "After adding 'n-', only the exact number n is considered contained; larger numbers stop matching.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -117,7 +117,7 @@\n   if (startOfList == NULL) {\n     startOfList = rangeCreate();\n     startOfList->start = num;\n-    startOfList->rangetype = GREATEREQUAL;\n+    startOfList->rangetype = SINGLE;\n     return startOfList;\n   }\n   struct rangeElement* ptr = startOfList;\n"
+  },
+  {
+   "id": "m30",
+   "function": "rangeAddGreaterEqual",
+   "reachable_via": "add_greater_equal",
+   "fault_class": "arithmetic",
+   "semantic_change": "The threshold for an open-ended range is shifted up by one before it is stored.",
+   "observable_effect": "A request for 'n-' behaves like 'n+1-'; the original lower bound is no longer included.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -127,7 +127,7 @@\n   }\n   ptr->next = rangeCreate();\n   ptr = ptr->next;\n-  ptr->start = num;\n+  ptr->start = num + 1;\n   ptr->rangetype = GREATEREQUAL;\n   return startOfList;\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "rangeAddSingle",
+   "reachable_via": "add_single",
+   "fault_class": "spec_misread",
+   "semantic_change": "A single number is recorded as if it were a lower-bounded open-ended range.",
+   "observable_effect": "After adding a singleton, every larger value is also reported as present.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -146,7 +146,7 @@\n   if (startOfList == NULL) {\n     startOfList = rangeCreate();\n     startOfList->start = num;\n-    startOfList->rangetype = SINGLE;\n+    startOfList->rangetype = GREATEREQUAL;\n     return startOfList;\n   }\n   struct rangeElement* ptr = startOfList;\n"
+  },
+  {
+   "id": "m32",
+   "function": "rangeAddSingle",
+   "reachable_via": "add_single",
+   "fault_class": "return_value",
+   "semantic_change": "Appending a singleton to an existing list now returns the tail node instead of the list head.",
+   "observable_effect": "Callers that chain additions through the returned pointer lose the earlier ranges and keep only the newest tail.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -158,7 +158,7 @@\n   ptr = ptr->next;\n   ptr->start = num;\n   ptr->rangetype = SINGLE;\n-  return startOfList;\n+  return ptr;\n }\n \n /**\n"
+  },
+  {
+   "id": "m33",
+   "function": "rangeElementToString",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "A singleton is formatted as an open-ended lower-bounded range instead of as a plain single value.",
+   "observable_effect": "String output for a singleton gains a trailing dash, changing what callers read back from the formatter.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -176,7 +176,7 @@\n   assert(element != NULL);\n   switch (element->rangetype) {\n   case SINGLE:\n-    snprintf(buf, bufsize, \"[%d]\", element->start);\n+    snprintf(buf, bufsize, \"[%d-]\", element->start);\n     return buf;\n   case GREATEREQUAL:\n     snprintf(buf, bufsize, \"[%d-]\", element->start);\n"
+  },
+  {
+   "id": "m34",
+   "function": "rangeElementToString",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "An open-ended range is formatted like a singleton, dropping the trailing dash that marks it as unbounded above.",
+   "observable_effect": "A caller that serializes a threshold range can no longer distinguish it from a single exact value.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -179,7 +179,7 @@\n     snprintf(buf, bufsize, \"[%d]\", element->start);\n     return buf;\n   case GREATEREQUAL:\n-    snprintf(buf, bufsize, \"[%d-]\", element->start);\n+    snprintf(buf, bufsize, \"[%d]\", element->start);\n     return buf;\n   case STARTEND:\n     snprintf(buf, bufsize, \"[%d-%d]\", element->start, element->end);\n"
+  },
+  {
+   "id": "m35",
+   "function": "rangeElementToString",
+   "reachable_via": "to_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "A closed interval is rendered with a comma separator instead of a dash separator.",
+   "observable_effect": "The textual representation of a start-end range changes even though the underlying bounds are the same.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -182,7 +182,7 @@\n     snprintf(buf, bufsize, \"[%d-]\", element->start);\n     return buf;\n   case STARTEND:\n-    snprintf(buf, bufsize, \"[%d-%d]\", element->start, element->end);\n+    snprintf(buf, bufsize, \"[%d,%d]\", element->start, element->end);\n     return buf;\n   case EMPTY:\n     snprintf(buf, bufsize, \"[]\");\n"
+  },
+  {
+   "id": "m36",
+   "function": "rangeListToString",
+   "reachable_via": "list_to_string",
+   "fault_class": "control_flow",
+   "semantic_change": "List formatting now inserts commas between elements instead of concatenating them directly.",
+   "observable_effect": "A multi-element range list serializes differently, making the element boundaries visible in the output.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -216,6 +216,10 @@\n     // try not to buffer overflow\n     int copylen = ( (tblen+bufidx) >= bufsize ? bufsize-bufidx : tblen);\n     strncat(buf, tmpbuf, copylen);\n+    if (ptr->next != NULL) {\n+      strncat(buf, \",\", 1);\n+      bufidx++;\n+    }\n     bufidx += copylen;\n     ptr = ptr->next;\n   }\n"
+  },
+  {
+   "id": "m37",
+   "function": "rangeListToString",
+   "reachable_via": "list_to_string",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the destination buffer is nearly full, the formatter now reserves one extra byte and truncates the copied text one character earlier than before.",
+   "observable_effect": "A buffer that used to fit the last character exactly now loses that last character in the serialized range list.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -214,7 +214,7 @@\n     rangeElementToString(&tmpbuf[0], tmpbufsize, ptr);\n     int tblen = sizeof(tmpbuf);\n     // try not to buffer overflow\n-    int copylen = ( (tblen+bufidx) >= bufsize ? bufsize-bufidx : tblen);\n+    int copylen = ( (tblen+bufidx) >= bufsize ? (bufsize-bufidx > 0 ? bufsize-bufidx-1 : 0) : tblen);\n     strncat(buf, tmpbuf, copylen);\n     bufidx += copylen;\n     ptr = ptr->next;\n"
+  },
+  {
+   "id": "m38",
+   "function": "rangeListToString",
+   "reachable_via": "list_to_string",
+   "fault_class": "edge_case",
+   "semantic_change": "The formatter stops after the first element instead of walking the whole list.",
+   "observable_effect": "Only the first range survives in the textual output when the list contains more than one entry.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -217,7 +217,7 @@\n     int copylen = ( (tblen+bufidx) >= bufsize ? bufsize-bufidx : tblen);\n     strncat(buf, tmpbuf, copylen);\n     bufidx += copylen;\n-    ptr = ptr->next;\n+    break;\n   }\n   return buf;\n }\n"
+  },
+  {
+   "id": "m39",
+   "function": "rangeContainsNum",
+   "reachable_via": "contains_num",
+   "fault_class": "boundary",
+   "semantic_change": "An open-ended range no longer includes its starting value.",
+   "observable_effect": "Querying the exact lower bound of a threshold range now returns false even though it used to return true.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -237,7 +237,7 @@\n     if (ptr->rangetype == SINGLE && ptr->start == num) {\n       return true;\n     }\n-    if (ptr->rangetype == GREATEREQUAL && num >= ptr->start) {\n+    if (ptr->rangetype == GREATEREQUAL && num > ptr->start) {\n       return true;\n     }\n     if (ptr->rangetype == STARTEND && num >= ptr->start && num <= ptr->end) {\n"
+  },
+  {
+   "id": "m40",
+   "function": "rangeContainsNum",
+   "reachable_via": "contains_num",
+   "fault_class": "boundary",
+   "semantic_change": "A closed interval now excludes both endpoints and only matches values strictly inside the range.",
+   "observable_effect": "Numbers equal to the start or end of the interval are reported as absent.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -240,7 +240,7 @@\n     if (ptr->rangetype == GREATEREQUAL && num >= ptr->start) {\n       return true;\n     }\n-    if (ptr->rangetype == STARTEND && num >= ptr->start && num <= ptr->end) {\n+    if (ptr->rangetype == STARTEND && num > ptr->start && num < ptr->end) {\n       return true;\n     }\n     ptr = ptr->next;\n"
+  },
+  {
+   "id": "m41",
+   "function": "rangeContainsNum",
+   "reachable_via": "contains_num",
+   "fault_class": "condition",
+   "semantic_change": "A single-value entry matches that value and every smaller number, not just the exact value.",
+   "observable_effect": "Queries below the singleton's value incorrectly report that the number is contained.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -234,7 +234,7 @@\n   assert(num >= 0);\n   struct rangeElement* ptr = startOfList;\n   while(true) {\n-    if (ptr->rangetype == SINGLE && ptr->start == num) {\n+    if (ptr->rangetype == SINGLE && ptr->start >= num) {\n       return true;\n     }\n     if (ptr->rangetype == GREATEREQUAL && num >= ptr->start) {\n"
+  },
+  {
+   "id": "m42",
+   "function": "parseIntRanges",
+   "reachable_via": "parse_int_ranges",
+   "fault_class": "state_update",
+   "semantic_change": "After one comma-separated item is finished, the parser keeps the dash-seen state instead of clearing it.",
+   "observable_effect": "A later item in the same input can be misclassified as if it had already seen a dash, causing parsing errors or open-ended-range misparses.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -315,7 +315,7 @@\n       numbufi = 0;\n       start = 0;\n       end = 0;\n-      state = 0;\n+      state = flag_dash;\n     }\n   }\n   // finish up\n"
+  },
+  {
+   "id": "m43",
+   "function": "parseIntRanges",
+   "reachable_via": "parse_int_ranges",
+   "fault_class": "edge_case",
+   "semantic_change": "The parser stops before committing a trailing pending number, so the final token is only processed if it was already terminated earlier.",
+   "observable_effect": "A string that ends with a bare number loses that last number from the parsed range list.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -319,10 +319,8 @@\n     }\n   }\n   // finish up\n-  if (numbufi == 0) {\n-    if (flag_dash) {\n-      rv = rangeAddGreaterEqual(start, rv);\n-    }\n+  if (numbufi > 0) {\n+    return rv;\n   }\n   else if (start > 0) {\n     end = atoi(numbuf);\n"
+  },
+  {
+   "id": "m44",
+   "function": "parseIntRanges",
+   "reachable_via": "parse_int_ranges",
+   "fault_class": "edge_case",
+   "semantic_change": "A leading dash is no longer rejected; it is treated as if the missing start value were 1.",
+   "observable_effect": "Inputs that should fail fast instead parse as ranges beginning at 1.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -282,8 +282,9 @@\n       state |= flag_dash;\n       if (numbufi == 0) {\n \t// nothing stored for start\n-\tfprintf(stderr, \"error: range cannot start with '-'\\n\");\n-\texit(-1);\n+\tnumbuf[0] = '1';\n+\tnumbuf[1] = '\\0';\n+\tnumbufi = 1;\n       }\n       start = atoi(numbuf);\n       if (start <= 0) {\n"
+  },
+  {
+   "id": "m45",
+   "function": "parseIntRanges",
+   "reachable_via": "parse_int_ranges",
+   "fault_class": "spec_misread",
+   "semantic_change": "A bare number in the input is interpreted as an open-ended lower-bounded range instead of as a singleton.",
+   "observable_effect": "Parsing something like '5' or '5,7' yields threshold ranges that also include larger numbers.",
+   "diff": "--- a/src/range.c\n+++ b/src/range.c\n@@ -309,7 +309,7 @@\n       }\n       else {\n \tstart = atoi(numbuf);\n-\trv = rangeAddSingle(start, rv);\n+\trv = rangeAddGreaterEqual(start, rv);\n       }\n       memset(numbuf, 0, sizeof(numbuf));\n       numbufi = 0;\n"
+  }
+ ]
+}

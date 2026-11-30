@@ -1,0 +1,1069 @@
+{
+ "project": "mvptree",
+ "baseline": "mvptree",
+ "cbench": "mvptree",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "select_vantage_points",
+   "reachable_via": "select_vantage_points",
+   "fault_class": "spec_misread",
+   "semantic_change": "Vantage-point selection no longer searches all pairs for the two mutually most-distant points. It fixes the first point of the list as the first vantage point and picks as the second vantage point whichever remaining point is farthest from that first point. Whenever the true maximally separated pair does not involve element 0, the returned pair of indices differs from the correct one; the first returned index is now always 0. Also, distances are only evaluated for pairs involving element 0, so a negative/NaN distance occurring only between two other points is no longer reported as an error.",
+   "observable_effect": "For a point set whose farthest pair does not include the first element, the two returned positions differ (first is always 0), which in turn changes the pivots and the shape of any tree built from those points, visible in a tree dump or in which points a radius query returns.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -207,19 +207,17 @@\n     *sv2_pos = -1;\n \n     float max_dist = 0.0f, d;\n-    int i, j;\n-    for (i = 0; i < nb; i++) {\n-        for (j = i+1; j < nb; j++) {\n-            d = dist(points[i], points[j]);\n-            if (is_nan(d) || d < 0.0f) {\n-                return -2;\n-            }\n-\n-            if (d > max_dist) {\n-                max_dist = d;\n-                *sv1_pos = i;\n-                *sv2_pos = j;\n-            }\n+    int i = 0, j;\n+    for (j = 1; j < nb; j++) {\n+        d = dist(points[i], points[j]);\n+        if (is_nan(d) || d < 0.0f) {\n+            return -2;\n+        }\n+\n+        if (d > max_dist) {\n+            max_dist = d;\n+            *sv1_pos = i;\n+            *sv2_pos = j;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "find_splits",
+   "reachable_via": "find_splits",
+   "fault_class": "boundary",
+   "semantic_change": "The quantile positions used to choose split values are computed as if the sorted distance list were being divided into `lengthM` equal parts rather than `lengthM + 1` parts (M split values always produce M+1 bins). Every split value is therefore taken from a position further along the sorted distance array than it should be, and the last split value lands on (or beyond, and is then clamped to) the maximum distance, so the final bin becomes empty and all other bins are skewed.",
+   "observable_effect": "For the same input points the returned split/pivot array holds larger values than it should (the last entry equals the largest distance), and trees built with it place nearly all points in the lower bins with the final child bin empty.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -260,7 +260,7 @@\n     }\n \n     for (i = 0; i < lengthM; i++) {\n-        int index = (i+1)*nb/(lengthM+1);\n+        int index = (i+1)*nb/lengthM;\n         if (index <= 0) { index = 0; }\n         if (index >= nb) { index = nb-1; }\n         M[i] = dist[index];\n"
+  },
+  {
+   "id": "m03",
+   "function": "sort_points",
+   "reachable_via": "sort_points",
+   "fault_class": "edge_case",
+   "semantic_change": "Binning treats each interval as strictly-below its pivot instead of below-or-equal, while the trailing-bin test that catches everything above the last pivot still requires strictly-greater-than the last pivot. A point whose distance to the vantage point is exactly equal to one of the pivot values therefore matches no bin at all and is silently discarded: it is placed in none of the returned bins and counted in none of the bin lengths. Because pivots are themselves taken from actual point distances, at least one point is normally lost on every call.",
+   "observable_effect": "The sum of the returned bin counts is smaller than the number of points supplied (points sitting exactly on a pivot vanish), and points dropped this way never appear in a tree built from these points, so a query centred on such a point returns fewer results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -307,7 +307,7 @@\n         }\n \n         for (k = 0; k < lengthM1; k++) {\n-            if (d <= pivots[k]) {\n+            if (d < pivots[k]) {\n                 bins[k][(*counts)[k]] = points[i];\n                 (*counts)[k]++;\n                 break;\n"
+  },
+  {
+   "id": "m04",
+   "function": "create_internal",
+   "reachable_via": "add",
+   "fault_class": "alloc_size",
+   "semantic_change": "An internal node's child-pointer table is allocated with room for `branchfactor` children instead of `branchfactor * branchfactor`. The node still indexes children as `first_level_bin * branchfactor + second_level_bin`, i.e. it uses the full two-level fan-out, so every child slot beyond the first `branchfactor` entries lies outside the allocated table.",
+   "observable_effect": "As soon as enough points are inserted to create an internal node, writing and later reading child slots past the branch factor corrupts memory / indexes out of range: children are lost or garbage, so tree traversal, printing and retrieval yield wrong or missing subtrees (in a bounds-checked implementation, an out-of-range index panic).",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -146,7 +146,7 @@\n     node->internal.sv2 = NULL;\n     node->internal.M1 = (float*) calloc(bf-1, sizeof(float));\n     node->internal.M2 = (float*) calloc(bf, sizeof(float));\n-    node->internal.child_nodes = calloc(bf*bf, sizeof(Node*));\n+    node->internal.child_nodes = calloc(bf, sizeof(Node*));\n     node->internal.type = INTERNAL_NODE;\n \n     return node;\n"
+  },
+  {
+   "id": "m05",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When adding points to an existing leaf, the 'does it still fit' test allows one more point than the leaf's storage capacity, on the assumption that one of the incoming points will be promoted to the leaf's second vantage point and therefore not stored. That assumption only holds when the leaf has no second vantage point yet; when it already has one, all incoming points are stored and the leaf writes one element past the end of its point array and of both stored-distance arrays instead of splitting the leaf into a new subtree.",
+   "observable_effect": "Filling a leaf to exactly capacity+1 through repeated adds writes past the leaf's arrays (heap corruption, or an out-of-range index in a bounds-checked port) and the leaf reports one more point than it can hold, instead of the leaf being rebuilt as an internal node; a subsequent print or retrieve shows a corrupted or over-full leaf.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -490,7 +490,7 @@\n         }\n     } else { /* node already exists */\n         if (new_node->leaf.type == LEAF_NODE) {\n-            if (new_node->leaf.nbpoints + nbpoints <= tree->leafcap) {\n+            if (new_node->leaf.nbpoints + nbpoints <= tree->leafcap + 1) {\n                 /* add points into leaf - plenty of room */\n                 if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv1,tree,lvl) < 0) {\n                     *error = MVP_NOSV1RANGE;\n"
+  },
+  {
+   "id": "m06",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "condition",
+   "semantic_change": "In the leaf-node triangle-inequality filter, the two per-point precomputed distance arrays are used the wrong way round: the query's distance to the leaf's first vantage point is compared against each point's stored distance to the *second* vantage point, and the query's distance to the second vantage point against each point's stored distance to the *first*. Points are therefore pruned on the basis of unrelated quantities, so genuine matches inside the search radius are skipped without ever having their real distance computed.",
+   "observable_effect": "Radius queries silently return fewer results than they should: points that lie within the radius but whose two vantage distances differ are not reported, while the results that are returned are still all within the radius (no false positives, only misses).",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -681,8 +681,8 @@\n                 */\n \n                 /* filter points before checking */\n-                if (d1 - radius <= node->leaf.d1[i] && d1 + radius >= node->leaf.d1[i]) {\n-                    if (d2 - radius <= node->leaf.d2[i] && d2 + radius >= node->leaf.d2[i]) {\n+                if (d1 - radius <= node->leaf.d2[i] && d1 + radius >= node->leaf.d2[i]) {\n+                    if (d2 - radius <= node->leaf.d1[i] && d2 + radius >= node->leaf.d1[i]) {\n                         int endpath = (lvl+1 < tree->pathlength) ? lvl+1 : tree->pathlength;\n                         int skip = 0;\n                         for (j=0; j < endpath; j++) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "find_distance_range_for_vp",
+   "reachable_via": "find_distance_range_for_vp",
+   "fault_class": "boundary",
+   "semantic_change": "The guard that decides whether the current level still fits in a data point's fixed-length path vector treats the configured path length as the index of the last usable slot rather than as the number of slots. When the level equals the path length, the distance is written into the slot one past the end of every point's path array instead of being discarded.",
+   "observable_effect": "Calling the distance-range routine with a level equal to the tree's path length (which happens for deep trees during insertion) writes past the end of each point's path buffer \u2014 heap corruption or an out-of-range index in a bounds-checked port \u2014 instead of quietly skipping the recording.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -338,7 +338,7 @@\n         if (is_nan(d) || d < 0.0f) {\n             return -2;\n         }\n-        if (lvl < tree->pathlength) {\n+        if (lvl <= tree->pathlength) {\n             points[i]->path[lvl] = d;\n         }\n     }\n"
+  },
+  {
+   "id": "m08",
+   "function": "write_datapoint/read_datapoint",
+   "reachable_via": "write",
+   "fault_class": "type_width",
+   "semantic_change": "The stored data-length field is treated as a byte count rather than as an element count, so the element width implied by the point's data type is no longer applied when serialising or deserialising a data point. Both the writer and the reader (and the record's declared byte length) now move only `datalen` bytes of payload instead of `datalen * element_size`. For any data type wider than one byte the payload is truncated on write and only that truncated prefix is restored on read, while the reported element count stays unchanged.",
+   "observable_effect": "After writing a tree to a file and reading it back, every data point's payload contains only the first `datalen` bytes of the original data (garbage/zero beyond that) although `datalen` still claims the full element count; distances computed on the reloaded points differ, so queries on a reloaded tree give different results from the in-memory tree. With single-byte element types nothing changes.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -841,7 +841,7 @@\n     uint32_t datalength = dp->datalen;\n     uint8_t type = dp->type;\n     bytelength = sizeof(uint8_t) + idlen + sizeof(uint32_t) +\n-                            datalength*type + (tree->pathlength)*sizeof(float);\n+                            datalength + (tree->pathlength)*sizeof(float);\n \n     memcpy(&buf[pos++], &active    , 1);\n     memcpy(&buf[pos]  , &bytelength, sizeof(uint32_t));\n@@ -851,8 +851,8 @@\n     pos += idlen;\n     memcpy(&buf[pos]  , &datalength, sizeof(uint32_t));\n     pos += sizeof(uint32_t);\n-    memcpy(&buf[pos]  , dp->data   , datalength*type);\n-    pos += datalength*type;\n+    memcpy(&buf[pos]  , dp->data   , datalength);\n+    pos += datalength;\n     memcpy(&buf[pos]  , dp->path   , (tree->pathlength)*sizeof(float));\n     pos += (tree->pathlength)*sizeof(float);\n \n@@ -1048,9 +1048,9 @@\n     tree->pos += sizeof(uint32_t);\n \n     dp->datalen = datalength;\n-    dp->data = malloc(datalength*tree->datatype);\n-    memcpy(dp->data, &tree->buf[tree->pos], datalength*tree->datatype);\n-    tree->pos += datalength*tree->datatype;\n+    dp->data = malloc(datalength);\n+    memcpy(dp->data, &tree->buf[tree->pos], datalength);\n+    tree->pos += datalength;\n     memcpy(dp->path, &tree->buf[tree->pos], tree->pathlength*sizeof(float));\n     tree->pos += tree->pathlength*sizeof(float);\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "_mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "arithmetic",
+   "semantic_change": "When recursing from an internal node into its children, the depth counter used for labelling printed nodes is increased by one instead of by two, even though each internal node consumes two path levels (one per vantage point).",
+   "observable_effect": "The depth numbers shown next to each node in the textual dump of a tree with at least one internal node are wrong (children are labelled one level shallower than they should be, compounding with depth).",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1236,7 +1236,7 @@\n             fprintf(stream, \"\\n\");\n \n             for (i=0; i < fanout; i++) {\n-                error = _mvptree_print(stream, tree, node->internal.child_nodes[i], lvl+2);\n+                error = _mvptree_print(stream, tree, node->internal.child_nodes[i], lvl+1);\n                 if (error != MVP_SUCCESS) { break; }\n             }\n         } else {\n"
+  },
+  {
+   "id": "m10",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "When emitting the file header, the write cursor is advanced past the magic tag by the tag's character count only, not including its terminating byte, so every following header field (format version, branch factor, path length, leaf capacity, data type) is written one byte earlier than the reader expects.",
+   "observable_effect": "A file produced by the writer can no longer be parsed correctly by the reader: the version and the branch-factor/path-length/leaf-capacity/data-type bytes come back shifted by one, so a tree read back from the file has wrong parameters and its contents do not match what was written.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -988,7 +988,7 @@\n \n     /* write header */\n     memcpy(&buf[pos], tag, strlen(tag)+1);\n-    pos += strlen(tag)+1;\n+    pos += strlen(tag);\n     memcpy(&buf[pos], &version, sizeof(version));\n     pos += sizeof(version);\n     memcpy(&buf[pos++], &bf, 1);\n"
+  },
+  {
+   "id": "m100",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The file header records the tree's path length where the branching factor should be, and records the branching factor where the path length should be. The two structural dimensions are written into the wrong fields.",
+   "observable_effect": "A file produced by the mutant will be reopened with the wrong tree shape, so later queries and serializations no longer match the original tree.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -991,8 +991,8 @@\n     pos += strlen(tag)+1;\n     memcpy(&buf[pos], &version, sizeof(version));\n     pos += sizeof(version);\n+    memcpy(&buf[pos++], &pl, 1);\n     memcpy(&buf[pos++], &bf, 1);\n-    memcpy(&buf[pos++], &pl, 1);\n     memcpy(&buf[pos++], &lc, 1);\n     memcpy(&buf[pos++], &ht, 1);\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "type_width",
+   "semantic_change": "The data-type byte in the file header is taken from the leaf capacity instead of from the element type of the stored points. The reopened file therefore advertises the wrong payload width.",
+   "observable_effect": "Readers that trust the header will construct datapoints with an incorrect type, so serialized records are decoded with the wrong element size.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -984,7 +984,7 @@\n     uint8_t bf = tree->branchfactor;\n     uint8_t pl = tree->pathlength;\n     uint8_t lc = tree->leafcap;\n-    uint8_t ht = (uint8_t) tree->node->internal.sv1->type;\n+    uint8_t ht = (uint8_t) tree->leafcap;\n \n     /* write header */\n     memcpy(&buf[pos], tag, strlen(tag)+1);\n"
+  },
+  {
+   "id": "m102",
+   "function": "mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "error_path",
+   "semantic_change": "Passing a null stream or a null tree is treated as a successful no-op instead of as an argument error.",
+   "observable_effect": "Callers can no longer detect misuse of the print API from its return value, so invalid calls appear to succeed.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1251,7 +1251,7 @@\n \n MVPError mvptree_print(FILE *stream, MVPTree *tree) {\n     if (stream == NULL || tree == NULL) {\n-        return MVP_ARGERR;\n+        return MVP_SUCCESS;\n     }\n \n     MVPError err = _mvptree_print(stream, tree, tree->node, 0);\n"
+  },
+  {
+   "id": "m103",
+   "function": "_mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "ordering",
+   "semantic_change": "Leaf points are printed in reverse order instead of insertion order. The textual dump remains complete, but the sequence of points is inverted.",
+   "observable_effect": "A printed tree no longer lists leaf members in the same order as they were stored, which changes the visible structure of the dump.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1218,7 +1218,7 @@\n             }\n \n             int i;\n-            for (i = 0; i < next_node->leaf.nbpoints; i++) {\n+            for (i = next_node->leaf.nbpoints - 1; i >= 0; i--) {\n                 fprintf(stream, \"        point[%d]: %s\\n\", i, next_node->leaf.points[i]->id);\n             }\n         } else if (next_node->internal.type == INTERNAL_NODE) {\n"
+  },
+  {
+   "id": "m104",
+   "function": "_mvptree_clear",
+   "reachable_via": "clear",
+   "fault_class": "control_flow",
+   "semantic_change": "Only every other child subtree is cleared. Half of the descendants are skipped entirely instead of being visited and released.",
+   "observable_effect": "With a custom destructor callback, clearing the tree reports too few releases; even without one, parts of the tree remain uncleared.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -173,7 +173,7 @@\n     int i;\n     if (node->internal.type == INTERNAL_NODE) {\n         int fanout = tree->branchfactor*tree->branchfactor;\n-        for (i = 0; i < fanout; i++) {\n+        for (i = 0; i < fanout; i += 2) {\n             _mvptree_clear(tree, node->internal.child_nodes[i], free_func, lvl+1);\n         }\n         dp_free(node->internal.sv1, free_func);\n"
+  },
+  {
+   "id": "m105",
+   "function": "dp_free",
+   "reachable_via": "clear",
+   "fault_class": "state_update",
+   "semantic_change": "The datapoint's path buffer is now treated as if it belonged to the caller-provided destructor instead of being freed directly by the library. The cleanup contract therefore changes whenever a custom free callback is supplied.",
+   "observable_effect": "Clearing a tree with a custom destructor now invokes that destructor on one more owned object, so callback counts and side effects differ from the original behavior.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -82,11 +82,11 @@\n \n void dp_free(MVPDP *dp, MVPFreeFunc free_func) {\n     if (dp) {\n-        if (dp->path) { free(dp->path); }\n         if (free_func) {\n+            if (dp->path) free_func(dp->path);\n             if (dp->id)    free_func(dp->id);\n             if (dp->data) free_func(dp->data);\n-        }\n+        } else if (dp->path) { free(dp->path); }\n         free(dp);\n     }\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "mvp_errstr",
+   "reachable_via": "error_to_string",
+   "fault_class": "return_value",
+   "semantic_change": "Error codes up to and including the file-close slot still map to their original text, but every later code is shifted back by one position in the message table. The duplicate file-open entry is effectively treated as a filler, so later failures report the wrong string.",
+   "observable_effect": "Calling the error-string API with any error code after file-close yields a neighbouring message instead of the correct one, while earlier error codes still look right.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -67,7 +67,9 @@\n \n \n const char* mvp_errstr(MVPError err) {\n-    return error_msgs[(int) err];\n+    int idx = (int) err;\n+    if (idx >= MVP_FILECLOSE) { idx--; }\n+    return error_msgs[idx];\n }\n \n MVPDP* dp_alloc(MVPDataType type) {\n"
+  },
+  {
+   "id": "m107",
+   "function": "mvptree_alloc",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor stores the requested path length in the per-leaf capacity field instead of the caller's leaf-capacity argument. Trees therefore behave as if leaves can hold only as many ordinary points as the configured path depth, not as many as the caller asked for.",
+   "observable_effect": "A tree built with a large leaf capacity and a small path length starts splitting or rebuilding far earlier than requested, and that wrong capacity persists in later operations.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -107,7 +107,7 @@\n \n     retTree->branchfactor = bf;\n     retTree->pathlength   = p;\n-    retTree->leafcap      = k;\n+    retTree->leafcap      = p;\n     retTree->dist         = distance;\n     retTree->datatype     = 0;\n     retTree->node         = NULL;\n"
+  },
+  {
+   "id": "m108",
+   "function": "select_vantage_points",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The search for the farthest pair stops one element too early, so the final point in the candidate list is never considered as the second vantage point. When the true maximum-separation pair involves the last element, the chosen pair is wrong.",
+   "observable_effect": "Adding a batch where the farthest point sits at the end of the array produces a different leaf or internal-node split than the correct algorithm would choose.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -209,7 +209,7 @@\n     float max_dist = 0.0f, d;\n     int i, j;\n     for (i = 0; i < nb; i++) {\n-        for (j = i+1; j < nb; j++) {\n+        for (j = i+1; j < nb-1; j++) {\n             d = dist(points[i], points[j]);\n             if (is_nan(d) || d < 0.0f) {\n                 return -2;\n"
+  },
+  {
+   "id": "m109",
+   "function": "find_splits",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each split threshold is sampled as though there were one extra partition to divide the distance list, so every pivot is pulled toward smaller distances. The bins become unbalanced because the cut points are all too far to the left.",
+   "observable_effect": "Trees built from the same points choose different split boundaries, which changes which child bin a point falls into and can change retrieval results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -260,7 +260,7 @@\n     }\n \n     for (i = 0; i < lengthM; i++) {\n-        int index = (i+1)*nb/(lengthM+1);\n+        int index = (i+1)*nb/(lengthM+2);\n         if (index <= 0) { index = 0; }\n         if (index >= nb) { index = nb-1; }\n         M[i] = dist[index];\n"
+  },
+  {
+   "id": "m11",
+   "function": "mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "The tree's element data type is treated as a cache of the most recent insertion rather than as an immutable property fixed by the first insertion. Previously, the type was recorded once (when still unset) and every later batch had to match it, otherwise the insertion was rejected with a 'datatypes in conflict' error and nothing was added. Now the type is simply overwritten with the type of the first point of each incoming batch, so a batch whose points have a different type from the points already stored is accepted silently and the tree's recorded type becomes that of the newest batch. The difference is visible whenever points of two different data types are added to the same tree.",
+   "observable_effect": "Adding a batch of points whose data type differs from the type already established for the tree returns success instead of the type-mismatch error, and the points are actually inserted. The tree's recorded data type then reflects the last batch, so a subsequent serialisation records the wrong element type in the file header and the elements of earlier points are re-interpreted with the wrong width when the file is read back.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -610,12 +610,7 @@\n     if (nbpoints == 0) { return err; }\n \n     if (tree && points) {\n-        if (tree->datatype == 0) {\n-            tree->datatype = points[0]->type;\n-        }\n-        if (tree->datatype != points[0]->type) {\n-            return MVP_TYPEMISMATCH;\n-        }\n+        tree->datatype = points[0]->type;\n \n         unsigned int i;\n         for (i=0; i < nbpoints; i++) {\n"
+  },
+  {
+   "id": "m110",
+   "function": "sort_points",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "Points are assigned by scanning the pivot array from the largest interval down to the smallest, so a distance that qualifies for several bins is placed in the highest-numbered matching bin instead of the first one. The binning order is therefore reversed whenever intervals overlap by equality.",
+   "observable_effect": "Points whose distances lie on or below several split values are routed to a different child bin than before, which changes tree shape and downstream searches.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -306,7 +306,7 @@\n             return NULL;\n         }\n \n-        for (k = 0; k < lengthM1; k++) {\n+        for (k = lengthM1 - 1; k >= 0; k--) {\n             if (d <= pivots[k]) {\n                 bins[k][(*counts)[k]] = points[i];\n                 (*counts)[k]++;\n"
+  },
+  {
+   "id": "m111",
+   "function": "find_distance_range_for_vp",
+   "reachable_via": "add",
+   "fault_class": "stale_state",
+   "semantic_change": "Only even-numbered path levels are cached, so one of each pair of vantage-point distances is never recorded in the point's path vector. The cached state is therefore incomplete even though the recursion visits every level.",
+   "observable_effect": "Later retrievals that depend on the path cache see zeros or stale values at every odd depth, reducing pruning accuracy and changing which points are returned.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -338,7 +338,7 @@\n         if (is_nan(d) || d < 0.0f) {\n             return -2;\n         }\n-        if (lvl < tree->pathlength) {\n+        if (lvl < tree->pathlength && (lvl % 2 == 0)) {\n             points[i]->path[lvl] = d;\n         }\n     }\n"
+  },
+  {
+   "id": "m112",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "A leaf keeps its second vantage point only when it has more than two incoming points, so a two-point leaf is treated as if it had no second representative. The point that should have been the second pivot is then stored as an ordinary payload point instead.",
+   "observable_effect": "Inserting exactly two points into a fresh leaf produces a different leaf layout, different cached distances, and different results from later searches or serialisation.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -375,7 +375,7 @@\n             }\n \n             new_node->leaf.sv1 = (sv1_pos >= 0) ? points[sv1_pos] : NULL;\n-            new_node->leaf.sv2 = (sv2_pos >= 0) ? points[sv2_pos] : NULL;\n+            new_node->leaf.sv2 = (sv2_pos >= 0 && nbpoints > 2) ? points[sv2_pos] : NULL;\n \n             if (find_distance_range_for_vp(points, nbpoints, new_node->leaf.sv1,tree,lvl) < 0) {\n                 *error = MVP_NOSV1RANGE;\n"
+  },
+  {
+   "id": "m113",
+   "function": "mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "edge_case",
+   "semantic_change": "A singleton batch is treated as a no-op, so the first point in a one-element insert is never added to the tree. Only empty batches remain the true no-op case.",
+   "observable_effect": "Adding a tree with exactly one point leaves the tree empty, so later retrievals, prints, and writes behave as though nothing was inserted.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -607,7 +607,7 @@\n \n MVPError mvptree_add(MVPTree *tree, MVPDP **points, unsigned int nbpoints) {\n     MVPError err = MVP_SUCCESS;\n-    if (nbpoints == 0) { return err; }\n+    if (nbpoints <= 1) { return err; }\n \n     if (tree && points) {\n         if (tree->datatype == 0) {\n"
+  },
+  {
+   "id": "m114",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "condition",
+   "semantic_change": "The first-level pruning test now looks for subtrees that lie entirely to the right of the query ball instead of subtrees whose split is merely reachable by the ball. That means branches are explored only when the query sits on the wrong side of the boundary.",
+   "observable_effect": "Queries near split boundaries miss points that should have been searched, so the returned set is smaller than it should be.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -733,7 +733,7 @@\n \n         /* check <= each 1st level bins */\n         for (i=0; i < lengthM1; i++) {\n-            if (d1 - radius <= node->internal.M1[i]) {\n+            if (d1 + radius <= node->internal.M1[i]) {\n                 /* check <= each 2nd level bins */\n                 for (j=0; j < lengthM1; j++) {\n                     if (d2 - radius <= node->internal.M2[i*lengthM1+j]) {\n"
+  },
+  {
+   "id": "m115",
+   "function": "mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "state_update",
+   "semantic_change": "The requested result limit is stored one higher than the caller asked for, so the recursive search is allowed to report an extra match. The cap is therefore looser than the public API promised.",
+   "observable_effect": "A nearest-neighbour query can return one more point than requested before the search stops, especially when there are many matches within the radius.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -812,7 +812,7 @@\n         free(results);\n         return NULL;\n     }\n-    tree->k = knearest;\n+    tree->k = knearest + 1;\n \n     *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);\n \n"
+  },
+  {
+   "id": "m116",
+   "function": "extend_mvpfile",
+   "reachable_via": "write",
+   "fault_class": "state_update",
+   "semantic_change": "The enlarged file is mapped privately instead of shared, so modifications go only to the process-local mapping. The write path appears to succeed in memory, but the updated bytes are not propagated back to the file on disk.",
+   "observable_effect": "Writing a tree that needs extension appears to complete, but reopening the file later reveals missing or stale data because the growth was never made durable.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -869,7 +869,7 @@\n     }\n \n     tree->size += tree->pgsize;\n-    char *buf = (char*) mmap(NULL, tree->size, PROT_READ|PROT_WRITE, MAP_SHARED, tree->fd, 0);\n+    char *buf = (char*) mmap(NULL, tree->size, PROT_READ|PROT_WRITE, MAP_PRIVATE, tree->fd, 0);\n     if (buf == NULL) {\n         return -3;\n     }\n"
+  },
+  {
+   "id": "m117",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "Node data begins one byte after the declared end of the header instead of immediately after it, leaving a one-byte gap between the header and the serialized tree. The reader still starts at the nominal header boundary, so it consumes the wrong byte as the first node tag.",
+   "observable_effect": "Files written by the mutant reopen as malformed trees because the first node is misaligned by one byte and the deserialiser reads the wrong structure.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -997,7 +997,7 @@\n     memcpy(&buf[pos++], &ht, 1);\n \n     tree->buf = buf;\n-    pos = HEADER_SIZE;\n+    pos = HEADER_SIZE + 1;\n     tree->pos = pos;\n \n     /* write nodes */\n"
+  },
+  {
+   "id": "m118",
+   "function": "_mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "Child-node offsets are written relative to the current node's start instead of as absolute file positions. The file layout still contains all the subtrees, but the stored offsets no longer point to them correctly when the file is reopened.",
+   "observable_effect": "A tree written to disk cannot be read back correctly because the reader seeks to the wrong place for each child subtree.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -945,7 +945,7 @@\n                     break;\n                 }\n             }\n-            off_t offset = _mvptree_write(tree, node->internal.child_nodes[i], error, lvl+2);\n+            off_t offset = _mvptree_write(tree, node->internal.child_nodes[i], error, lvl+2) - start_pos;\n             memcpy(&tree->buf[saved_pos++], &fileno, 1);\n             memcpy(&tree->buf[saved_pos]  , &offset, sizeof(off_t));\n             saved_pos += sizeof(off_t);\n"
+  },
+  {
+   "id": "m119",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "alloc_size",
+   "semantic_change": "The reader uses the file's type byte as the branching factor and the file's branch-factor byte as the leaf capacity, so the reconstructed tree is built with the wrong fan-out and the wrong per-leaf storage limit. The payload type itself is still loaded, but the structural dimensions are misinterpreted.",
+   "observable_effect": "Reopening a valid file produces a tree with the wrong shape, which changes traversal, printing, and the ability to add more points later.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1173,7 +1173,7 @@\n     memcpy(&lc, &buf[pos++], 1);\n     memcpy(&ht, &buf[pos++], 1);\n \n-    tree = mvptree_alloc(NULL, fnc, bf, pl, lc);\n+    tree = mvptree_alloc(NULL, fnc, ht, pl, bf);\n     if (!tree) {\n         *error = MVP_MEMALLOC;\n         return NULL;\n"
+  },
+  {
+   "id": "m12",
+   "function": "mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "ordering",
+   "semantic_change": "The per-query result cap requested by the caller is published to the search state only after the search has run, instead of before it. The recursive search consults the tree's stored cap after appending each match and stops with a 'number retrieved exceeds k' condition as soon as the number of collected results reaches that cap. Because the cap is now written after the traversal, the traversal uses whatever cap was left over from a previous query, and zero on a freshly built or freshly loaded tree. With a cap of zero the very first match already satisfies 'collected >= cap', so the search aborts immediately after one result.",
+   "observable_effect": "The first retrieval performed on a tree returns at most one result together with the 'number retrieved exceeds k' status, even when the requested limit is large and many points lie within the radius. Later retrievals silently use the limit of the preceding query: asking for a large limit after a small one truncates the result list; asking for a small limit after a large one can return more results than requested.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -812,9 +812,9 @@\n         free(results);\n         return NULL;\n     }\n+    *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);\n+\n     tree->k = knearest;\n-\n-    *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);\n \n     free(target->path);\n     target->path = NULL;\n"
+  },
+  {
+   "id": "m120",
+   "function": "_mvptree_read_node",
+   "reachable_via": "mvptree_read",
+   "fault_class": "control_flow",
+   "semantic_change": "The child-pointer flag is treated as a real presence marker, and a zero flag means the child is skipped even though the writer always stores zero there. As a result, every internal node is rebuilt without its children.",
+   "observable_effect": "A file containing internal nodes reopens as a tree with missing subtrees, so printing or retrieving from the loaded tree only sees the top node and nothing beneath it.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1118,8 +1118,10 @@\n             memcpy(&offset, &tree->buf[saved_pos], sizeof(offset));\n             saved_pos += sizeof(offset);\n \n-            tree->pos = offset;\n-            node->internal.child_nodes[i] = _mvptree_read_node(tree, error, lvl+2);\n+            if (fileno != 0) {\n+                tree->pos = offset;\n+                node->internal.child_nodes[i] = _mvptree_read_node(tree, error, lvl+2);\n+            }\n             if (*error != MVP_SUCCESS) { break; }\n         }\n     } else {\n"
+  },
+  {
+   "id": "m13",
+   "function": "read_datapoint",
+   "reachable_via": "mvptree_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "When deserialising a data point, the stored identifier-length field is interpreted as the number of bytes including a terminating byte, whereas the writer stores it as the number of characters in the identifier proper. The reader therefore takes one character fewer than it should from the record for every identifier it loads, and terminates the string one position early. The record cursor still advances by the full stored length, so the rest of the record (payload length, payload bytes, path vector) is still parsed at the right offsets and only the identifier is wrong.",
+   "observable_effect": "Every identifier in a tree loaded from a file is missing its last character (an id written as \"point17\" comes back as \"point1\", \"a\" comes back as the empty string). Printing a loaded tree shows the truncated names, and any caller matching retrieved points by identifier fails to find them, while the point's payload and structural position are unchanged.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1040,10 +1040,11 @@\n \n     memcpy(&idlen, &tree->buf[tree->pos], sizeof(uint8_t));\n     tree->pos += sizeof(uint8_t);\n-    dp->id = malloc(idlen+1);\n-    memcpy(dp->id, &tree->buf[tree->pos], idlen);\n+    uint8_t namelen = (idlen > 0) ? idlen - 1 : 0;\n+    dp->id = malloc(namelen+1);\n+    memcpy(dp->id, &tree->buf[tree->pos], namelen);\n     tree->pos += idlen;\n-    dp->id[idlen] = '\\0';\n+    dp->id[namelen] = '\\0';\n     memcpy(&datalength, &tree->buf[tree->pos], sizeof(uint32_t));\n     tree->pos += sizeof(uint32_t);\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "find_distance_range_for_vp",
+   "reachable_via": "find_distance_range_for_vp",
+   "fault_class": "error_path",
+   "semantic_change": "When recording, for a vantage point, the distance to every point of a list into each point's path vector at a given level, an undefined distance (not-a-number, or negative) is now treated as 'nothing to record for this point' instead of as a fatal condition. Previously the first bad distance aborted the whole ranging operation and reported the distance-value failure to the caller; now the offending point is skipped, its path slot keeps whatever value it already held, the remaining points are still processed, and the operation reports success.",
+   "observable_effect": "Calling the range-recording operation with a distance function that yields a negative or not-a-number value for some pair returns success rather than the 'distance value either NaN or less than zero' failure, and the path entries of the well-behaved points are still written. Through insertion, a batch containing such a point is accepted into the tree instead of the insert failing with the 'could not calculate range from an sv1'/'sv2' error, and the affected point is later mis-filtered during retrieval because its recorded path level is stale (zero) rather than a real distance.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -336,7 +336,7 @@\n     for (i = 0; i < nbpoints; i++) {\n         float d = func(vp, points[i]);\n         if (is_nan(d) || d < 0.0f) {\n-            return -2;\n+            continue;\n         }\n         if (lvl < tree->pathlength) {\n             points[i]->path[lvl] = d;\n"
+  },
+  {
+   "id": "m15",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a new leaf is built from a group of points, the two points chosen as the leaf's vantage points are now also stored in the leaf's ordinary point list, on the assumption that a vantage point is still a data point that must be listed. Previously those two positions were skipped and the leaf held exactly the remaining points. The leaf's stored point count therefore becomes the full size of the group rather than the group size minus the two vantage points, which is up to two entries more than the leaf's declared capacity (the capacity is sized for the non-vantage points only), so the last one or two entries are written past the end of the leaf's fixed-size distance and point arrays.",
+   "observable_effect": "A leaf reports two more points than it holds by contract: printing the tree lists the two vantage points both as vantage points and again as ordinary points of the same leaf, and a radius query that matches a vantage point returns it twice (consuming two slots of the caller's result budget). When the group that formed the leaf is at the maximum size that still fits a leaf, the stored count exceeds the leaf's allocated capacity, so writing the last entries runs off the end of the leaf's arrays.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -394,7 +394,6 @@\n             /* add remaining points to leaf */\n             int i, count = 0;\n             for (i=0; i < nbpoints; i++) {\n-                if (i == sv1_pos || i == sv2_pos) { continue; }\n                 new_node->leaf.d1[count] = dist_fnc(points[i], new_node->leaf.sv1);\n                 new_node->leaf.d2[count] = dist_fnc(points[i], new_node->leaf.sv2);\n                 new_node->leaf.points[count++] = points[i];\n"
+  },
+  {
+   "id": "m16",
+   "function": "mvp_errstr",
+   "reachable_via": "error_to_string",
+   "fault_class": "return_value",
+   "semantic_change": "Nonzero error codes are shifted down by one message, so callers see the wrong string for every error after \"no error\".",
+   "observable_effect": "Calling the error-string API with any nonzero code returns the previous message instead of the one named by that code.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -67,7 +67,7 @@\n \n \n const char* mvp_errstr(MVPError err) {\n-    return error_msgs[(int) err];\n+    return error_msgs[(int) err ? (int) err - 1 : 0];\n }\n \n MVPDP* dp_alloc(MVPDataType type) {\n"
+  },
+  {
+   "id": "m17",
+   "function": "mvptree_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The requested leaf capacity is treated as one past the real capacity, so each leaf accepts one extra stored point before it is considered full.",
+   "observable_effect": "Trees created with a given leaf capacity split later than requested, and inserts that should have forced a split now still fit.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -107,7 +107,7 @@\n \n     retTree->branchfactor = bf;\n     retTree->pathlength   = p;\n-    retTree->leafcap      = k;\n+    retTree->leafcap      = k + 1;\n     retTree->dist         = distance;\n     retTree->datatype     = 0;\n     retTree->node         = NULL;\n"
+  },
+  {
+   "id": "m18",
+   "function": "select_vantage_points",
+   "reachable_via": "add",
+   "fault_class": "edge_case",
+   "semantic_change": "A list of one point is now treated as too small to choose vantage points, even though the original code could build a valid single-point leaf.",
+   "observable_effect": "Adding a single point fails instead of producing a one-point tree or leaf.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -201,7 +201,7 @@\n \n static int select_vantage_points(MVPDP **points, unsigned int nb,int *sv1_pos, int *sv2_pos,\n                                                       CmpFunc dist) {\n-    if (!points || !sv1_pos || !sv2_pos || !dist || nb == 0) { return -1; }\n+    if (!points || !sv1_pos || !sv2_pos || !dist || nb < 2) { return -1; }\n \n     *sv1_pos = (nb >= 1) ? 0 : -1;\n     *sv2_pos = -1;\n"
+  },
+  {
+   "id": "m19",
+   "function": "find_splits",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Split thresholds are sampled starting at the first quantile instead of the second, pushing every boundary toward smaller distances.",
+   "observable_effect": "The bins become skewed toward the low end, so points near the intended first split are routed differently after insertion.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -260,7 +260,7 @@\n     }\n \n     for (i = 0; i < lengthM; i++) {\n-        int index = (i+1)*nb/(lengthM+1);\n+        int index = i*nb/(lengthM+1);\n         if (index <= 0) { index = 0; }\n         if (index >= nb) { index = nb-1; }\n         M[i] = dist[index];\n"
+  },
+  {
+   "id": "m20",
+   "function": "sort_points",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "A value exactly equal to the final pivot now falls into the last bin instead of being dropped by the trailing-bin test.",
+   "observable_effect": "Points whose distance matches the last pivot stop disappearing from the partitioning step and can now appear in the tree.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -314,7 +314,7 @@\n             }\n         }\n \n-        if (d > pivots[lengthM1-1]) {\n+        if (d >= pivots[lengthM1-1]) {\n             bins[lengthM1][(*counts)[lengthM1]] = points[i];\n             (*counts)[lengthM1]++;\n         }\n"
+  },
+  {
+   "id": "m21",
+   "function": "find_distance_range_for_vp",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The deepest usable path slot is no longer written, so the last level's distance is omitted from every point's cached path.",
+   "observable_effect": "Searches that rely on the deepest recorded distance prune differently and can miss or include the wrong points.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -338,7 +338,7 @@\n         if (is_nan(d) || d < 0.0f) {\n             return -2;\n         }\n-        if (lvl < tree->pathlength) {\n+        if (lvl + 1 < tree->pathlength) {\n             points[i]->path[lvl] = d;\n         }\n     }\n"
+  },
+  {
+   "id": "m22",
+   "function": "mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "Type validation now looks at the last point in the batch instead of the first, so mixed-type inserts are accepted or rejected based on the wrong element.",
+   "observable_effect": "A batch whose first point matches the tree type but whose last point does not is rejected, while the opposite batch is accepted.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -613,7 +613,7 @@\n         if (tree->datatype == 0) {\n             tree->datatype = points[0]->type;\n         }\n-        if (tree->datatype != points[0]->type) {\n+        if (tree->datatype != points[nbpoints - 1]->type) {\n             return MVP_TYPEMISMATCH;\n         }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "A leaf that is exactly full is now treated as too full, so a batch that should fit without rebuilding forces an early rebuild.",
+   "observable_effect": "Adding points that would exactly fill a leaf now produces a different tree shape and can trigger a split sooner than requested.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -490,7 +490,7 @@\n         }\n     } else { /* node already exists */\n         if (new_node->leaf.type == LEAF_NODE) {\n-            if (new_node->leaf.nbpoints + nbpoints <= tree->leafcap) {\n+            if (new_node->leaf.nbpoints + nbpoints < tree->leafcap) {\n                 /* add points into leaf - plenty of room */\n                 if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv1,tree,lvl) < 0) {\n                     *error = MVP_NOSV1RANGE;\n"
+  },
+  {
+   "id": "m24",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "When a second vantage point is promoted into a partially filled leaf, that promoted point is no longer skipped in the ordinary point list and gets stored twice.",
+   "observable_effect": "Printing or retrieving from such a leaf shows the promoted point both as a vantage point and as a regular stored point.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -500,7 +500,7 @@\n                 int pos = 0;\n                 if (new_node->leaf.sv2 == NULL) {\n                     new_node->leaf.sv2 = points[0];\n-                    pos = 1;\n+                    pos = 0;\n                 }\n \n                 if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv2,tree,lvl+1) < 0) {\n"
+  },
+  {
+   "id": "m25",
+   "function": "mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "boundary",
+   "semantic_change": "A zero-radius query is now rejected before search begins, even though exact-match retrieval should still be valid.",
+   "observable_effect": "Retrieving with radius 0 returns an argument error instead of returning points exactly equal to the target.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -782,7 +782,7 @@\n \n MVPDP** mvptree_retrieve(MVPTree *tree, MVPDP *target, unsigned int knearest, float radius,\n                                                  unsigned int *nbresults,MVPError *error) {\n-    if (!tree || !target || !nbresults || knearest == 0 || radius < 0) {\n+    if (!tree || !target || !nbresults || knearest == 0 || radius <= 0) {\n         *error = MVP_ARGERR;\n         return NULL;\n     }\n"
+  },
+  {
+   "id": "m26",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "return_value",
+   "semantic_change": "The nearest-neighbour cap is enforced only after more than k results have been appended, so one extra match can leak out before the search stops.",
+   "observable_effect": "A query can return k+1 results instead of stopping exactly at the requested limit.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -654,7 +654,7 @@\n         if (lvl < tree->pathlength) { target->path[lvl] = d1; }\n         if (d1 <= radius) {\n             results[(*nbresults)++] = node->leaf.sv1;\n-            if (*nbresults >= tree->k) { return MVP_KNEARESTCAP; }\n+            if (*nbresults > tree->k) { return MVP_KNEARESTCAP; }\n         }\n         if (tree->node->leaf.sv2) {\n             d2 = distance(target, node->leaf.sv2);\n"
+  },
+  {
+   "id": "m27",
+   "function": "extend_mvpfile",
+   "reachable_via": "write",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each mapped-file extension grows by only half a page instead of a full page, so the backing file fills up sooner.",
+   "observable_effect": "Writing large trees starts failing or extending repeatedly much earlier than before.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -864,7 +864,7 @@\n     if (munmap(tree->buf, tree->size) < 0) {\n         return -1;\n     }\n-    if (ftruncate(tree->fd, tree->size + tree->pgsize) < 0) {\n+    if (ftruncate(tree->fd, tree->size + tree->pgsize / 2) < 0) {\n         return -2;\n     }\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "write_datapoint",
+   "reachable_via": "write",
+   "fault_class": "type_width",
+   "semantic_change": "The identifier length written to disk now includes the terminator byte, so the record layout shifts by one byte when the file is read back.",
+   "observable_effect": "Files written by the library can no longer be deserialized into the same ids and payloads because the reader consumes one extra byte for the name.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -837,7 +837,7 @@\n         return start;\n     }\n     active = 1;\n-    uint8_t idlen = strlen(dp->id);\n+    uint8_t idlen = strlen(dp->id) + 1;\n     uint32_t datalength = dp->datalen;\n     uint8_t type = dp->type;\n     bytelength = sizeof(uint8_t) + idlen + sizeof(uint32_t) +\n"
+  },
+  {
+   "id": "m29",
+   "function": "_mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "boundary",
+   "semantic_change": "Each leaf is written with one fewer stored point than it actually contains, so the final point in the leaf disappears from the serialized form.",
+   "observable_effect": "A write/read round-trip loses the last point from every leaf that contained any ordinary points.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -884,7 +884,7 @@\n \n     uint8_t node_type = (uint8_t) node->leaf.type;\n     if (node->leaf.type == LEAF_NODE) {\n-        uint32_t nbpoints = node->leaf.nbpoints;\n+        uint32_t nbpoints = (node->leaf.nbpoints > 0) ? node->leaf.nbpoints - 1 : 0;\n         if (tree->pos >= tree->size - tree->pgsize/2) {\n             if (extend_mvpfile(tree) < 0) {\n                 *error = MVP_FILETRUNCATE;\n"
+  },
+  {
+   "id": "m30",
+   "function": "_mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "alloc_size",
+   "semantic_change": "The writer serializes only one row of child pointers from an internal node instead of the full two-dimensional fan-out.",
+   "observable_effect": "Files written from internal trees lose most subtrees on disk and cannot be reconstructed back into the original shape.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -925,7 +925,7 @@\n         int bf = tree->branchfactor;\n         int lengthM1 = bf - 1;\n         int lengthM2 = (bf - 1)*bf;\n-        int fanout   = bf*bf;\n+        int fanout   = bf;\n \n         memcpy(&tree->buf[tree->pos++], &node_type, 1);\n         write_datapoint(node->internal.sv1, tree);\n"
+  },
+  {
+   "id": "m31",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "return_value",
+   "semantic_change": "A successful flush is now interpreted as a write-side failure, so the write call reports an error even when the file was written correctly.",
+   "observable_effect": "The public write API returns a memory-mapping error on successful writes.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1005,7 +1005,7 @@\n     _mvptree_write(tree, tree->node, &error, 0);\n \n     /* cleanup */\n-    if (msync(tree->buf, tree->size, MS_SYNC) < 0) {\n+    if (msync(tree->buf, tree->size, MS_SYNC) == 0) {\n         error = MVP_MEMMAP;\n     }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "read_datapoint",
+   "reachable_via": "mvptree_read",
+   "fault_class": "boundary",
+   "semantic_change": "The copied identifier is terminated one byte too early, so every loaded name loses its final character.",
+   "observable_effect": "Printing or inspecting a tree read from disk shows truncated ids for every stored point.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1043,7 +1043,7 @@\n     dp->id = malloc(idlen+1);\n     memcpy(dp->id, &tree->buf[tree->pos], idlen);\n     tree->pos += idlen;\n-    dp->id[idlen] = '\\0';\n+    dp->id[idlen - 1] = '\\0';\n     memcpy(&datalength, &tree->buf[tree->pos], sizeof(uint32_t));\n     tree->pos += sizeof(uint32_t);\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "_mvptree_read_node",
+   "reachable_via": "mvptree_read",
+   "fault_class": "boundary",
+   "semantic_change": "Leaf readback stops one stored point early, so the last point in every serialized leaf is not reconstructed.",
+   "observable_effect": "Round-tripping a file through the reader loses the final point from each leaf.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1079,7 +1079,7 @@\n         off_t saved_pos = tree->pos;\n         int i;\n         off_t offset;\n-        for (i = 0; i < nbpoints; i++) {\n+        for (i = 0; i + 1 < nbpoints; i++) {\n             memcpy(&(node->leaf.d1[i]), &tree->buf[saved_pos], sizeof(float));\n             saved_pos += sizeof(float);\n             memcpy(&(node->leaf.d2[i]), &tree->buf[saved_pos], sizeof(float));\n"
+  },
+  {
+   "id": "m34",
+   "function": "_mvptree_read_node",
+   "reachable_via": "mvptree_read",
+   "fault_class": "boundary",
+   "semantic_change": "Internal-node readback loads one child fewer than was written, so the final subtree of each internal node is lost on deserialization.",
+   "observable_effect": "Reading a file back into memory yields a tree missing the last child subtree from every internal node.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1112,7 +1112,7 @@\n \n         int i;\n         off_t offset, saved_pos = tree->pos;\n-        for (i = 0;i < fanout; i++) {\n+        for (i = 0; i + 1 < fanout; i++) {\n             memcpy(&fileno, &tree->buf[saved_pos], sizeof(fileno));\n             saved_pos += sizeof(fileno);\n             memcpy(&offset, &tree->buf[saved_pos], sizeof(offset));\n"
+  },
+  {
+   "id": "m35",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "error_path",
+   "semantic_change": "A missing file is now treated as a fatal null return instead of yielding an empty tree object with a file-not-found error.",
+   "observable_effect": "Callers that used to receive an empty tree on a missing file now get a null pointer instead.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1141,9 +1141,8 @@\n     int fd = open(filename, O_RDONLY);\n     if (fd < 0) {\n         /* file not found return empty tree */\n-        tree = mvptree_alloc(NULL, fnc, branchfactor, pathlength, leafcapacity);\n         *error = MVP_FILENOTFOUND;\n-        return tree;\n+        return NULL;\n     }\n \n     struct stat file_info;\n"
+  },
+  {
+   "id": "m36",
+   "function": "_mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "control_flow",
+   "semantic_change": "Printing an internal node now only descends through the first row of children, so the textual dump omits most descendants.",
+   "observable_effect": "The printed tree becomes incomplete even though the underlying structure still contains the skipped subtrees.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1235,7 +1235,7 @@\n             }\n             fprintf(stream, \"\\n\");\n \n-            for (i=0; i < fanout; i++) {\n+            for (i=0; i < lengthM1; i++) {\n                 error = _mvptree_print(stream, tree, node->internal.child_nodes[i], lvl+2);\n                 if (error != MVP_SUCCESS) { break; }\n             }\n"
+  },
+  {
+   "id": "m37",
+   "function": "mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "return_value",
+   "semantic_change": "A malformed tree still gets its warning printed, but the public print call now reports success instead of the underlying error.",
+   "observable_effect": "Callers cannot detect a bad tree from the return value even though the diagnostic message was emitted.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1259,5 +1259,5 @@\n         fprintf(stream, \"malformed tree: %s\\n\", mvp_errstr(err));\n     }\n \n-    return err;\n-}\n+    return MVP_SUCCESS;\n+}\n"
+  },
+  {
+   "id": "m38",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reader now rebuilds the tree from the caller's requested dimensions instead of the dimensions stored in the file header.",
+   "observable_effect": "If the caller passes parameters that do not match the file, the loaded tree is reconstructed with the wrong shape and later operations behave differently.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1173,7 +1173,7 @@\n     memcpy(&lc, &buf[pos++], 1);\n     memcpy(&ht, &buf[pos++], 1);\n \n-    tree = mvptree_alloc(NULL, fnc, bf, pl, lc);\n+    tree = mvptree_alloc(NULL, fnc, branchfactor, pathlength, leafcapacity);\n     if (!tree) {\n         *error = MVP_MEMALLOC;\n         return NULL;\n"
+  },
+  {
+   "id": "m39",
+   "function": "is_nan",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "A zero distance is now treated as invalid, so exact matches are rejected by the code paths that depend on distance validation.",
+   "observable_effect": "Searches and inserts involving points at distance zero fail where they previously succeeded.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -124,7 +124,7 @@\n /* custom isnan function */\n static int is_nan(float x) {\n     float var = x;\n-    return (var != var) ? 1 : 0;\n+    return (var != var || var == 0.0f) ? 1 : 0;\n }\n \n static Node* create_leaf(unsigned int leafcap) {\n"
+  },
+  {
+   "id": "m40",
+   "function": "mvptree_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The tree is given one extra path slot beyond what the caller requested, so path recording runs at a different depth than configured.",
+   "observable_effect": "Trees built with the same public parameters record and serialize one more level of path data than expected.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -106,7 +106,7 @@\n     }\n \n     retTree->branchfactor = bf;\n-    retTree->pathlength   = p;\n+    retTree->pathlength   = p + 1;\n     retTree->leafcap      = k;\n     retTree->dist         = distance;\n     retTree->datatype     = 0;\n"
+  },
+  {
+   "id": "m41",
+   "function": "mvptree_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The requested branch factor is treated as one smaller than the actual fan-out, so every internal node is built with one extra branch.",
+   "observable_effect": "Trees created from the same public parameters split into more bins than the caller asked for, changing add and search behavior.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -105,7 +105,7 @@\n         retTree = tree;\n     }\n \n-    retTree->branchfactor = bf;\n+    retTree->branchfactor = bf + 1;\n     retTree->pathlength   = p;\n     retTree->leafcap      = k;\n     retTree->dist         = distance;\n"
+  },
+  {
+   "id": "m42",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "boundary",
+   "semantic_change": "Queries that land exactly on the outer first-level split boundary no longer descend into the last first-level bin.",
+   "observable_effect": "Points on that exact boundary are omitted from retrieval results even though they should still be considered.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -755,7 +755,7 @@\n         }\n \n         /* check >= last 1st level bin */\n-        if (d1 + radius >= node->internal.M1[lengthM1-1]) {\n+        if (d1 + radius > node->internal.M1[lengthM1-1]) {\n             /* check <= each 2nd level bins */\n             for (j=0; j < lengthM1; j++) {\n                 if (d2 - radius <= node->internal.M2[lengthM1*lengthM1+j]) {\n"
+  },
+  {
+   "id": "m43",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "boundary",
+   "semantic_change": "The final exact distance test becomes strict, so points exactly on the query radius are no longer returned.",
+   "observable_effect": "A radius query that used to include boundary points now misses them.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -700,7 +700,7 @@\n                             if (is_nan(d) || d < 0.0) {\n                                 return MVP_BADDISTVAL;\n                             }\n-                            if (d <= radius) {\n+                            if (d < radius) {\n                                 results[(*nbresults)++] = node->leaf.points[i];\n                                 if (*nbresults >= tree->k) {\n                                     return MVP_KNEARESTCAP;\n"
+  },
+  {
+   "id": "m44",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "type_width",
+   "semantic_change": "The header writes the data-type byte from the branch factor instead of from the stored point type, so reopened files advertise the wrong payload width.",
+   "observable_effect": "A file written by the library can be reopened with the wrong data-type metadata, which changes how points are reconstructed.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -984,7 +984,7 @@\n     uint8_t bf = tree->branchfactor;\n     uint8_t pl = tree->pathlength;\n     uint8_t lc = tree->leafcap;\n-    uint8_t ht = (uint8_t) tree->node->internal.sv1->type;\n+    uint8_t ht = (uint8_t) tree->branchfactor;\n \n     /* write header */\n     memcpy(&buf[pos], tag, strlen(tag)+1);\n"
+  },
+  {
+   "id": "m45",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The file's data-type byte is taken from the branch-factor field instead of the dedicated type field, so loaded points use the wrong element width whenever the branch factor differs from the stored type.",
+   "observable_effect": "Reading a file back produces points with corrupted payload interpretation when the branch factor is not the same as the data type.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1183,7 +1183,7 @@\n     tree->buf = buf;\n     tree->pos = HEADER_SIZE;\n     tree->fd = fd;\n-    tree->datatype = (MVPDataType) ht;\n+    tree->datatype = (MVPDataType) bf;\n     tree->dist = fnc;\n     tree->node = _mvptree_read_node(tree, error, 0);\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "mvp_errstr",
+   "reachable_via": "error_to_string",
+   "fault_class": "return_value",
+   "semantic_change": "A successful status now maps to the next error message instead of \"no error\". Nonzero codes still use their own message, but callers asking for the string form of success get a failure description.",
+   "observable_effect": "error_to_string(MVP_SUCCESS) no longer returns the success text; it reports the message for the next error code instead.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -67,7 +67,7 @@\n \n \n const char* mvp_errstr(MVPError err) {\n-    return error_msgs[(int) err];\n+    return error_msgs[(int) err + (err == MVP_SUCCESS ? 1 : 0)];\n }\n \n MVPDP* dp_alloc(MVPDataType type) {\n"
+  },
+  {
+   "id": "m47",
+   "function": "mvptree_alloc",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "A newly created tree starts out with its element type preset from the branch factor instead of being left unset until the first insertion. The first batch of points is then validated against that preset type rather than establishing the type from its own contents.",
+   "observable_effect": "Creating a fresh tree and adding a normal batch of points can now be rejected with a datatype mismatch unless the payload type happens to equal the branch factor.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -109,7 +109,7 @@\n     retTree->pathlength   = p;\n     retTree->leafcap      = k;\n     retTree->dist         = distance;\n-    retTree->datatype     = 0;\n+    retTree->datatype     = bf;\n     retTree->node         = NULL;\n     retTree->fd           = 0;\n     retTree->k            = 0;\n"
+  },
+  {
+   "id": "m48",
+   "function": "select_vantage_points",
+   "reachable_via": "select_vantage_points",
+   "fault_class": "edge_case",
+   "semantic_change": "A batch of exactly two points is now treated as too small to choose two vantage points. The routine only accepts larger batches, even though a pair is enough to define a maximum separation.",
+   "observable_effect": "Adding exactly two points that should form a valid tiny tree now fails with the vantage-point selection error instead of building the tree.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -201,7 +201,7 @@\n \n static int select_vantage_points(MVPDP **points, unsigned int nb,int *sv1_pos, int *sv2_pos,\n                                                       CmpFunc dist) {\n-    if (!points || !sv1_pos || !sv2_pos || !dist || nb == 0) { return -1; }\n+    if (!points || !sv1_pos || !sv2_pos || !dist || nb < 2) { return -1; }\n \n     *sv1_pos = (nb >= 1) ? 0 : -1;\n     *sv2_pos = -1;\n"
+  },
+  {
+   "id": "m49",
+   "function": "select_vantage_points",
+   "reachable_via": "select_vantage_points",
+   "fault_class": "condition",
+   "semantic_change": "When two candidate pairs are tied for maximum separation, the later one now replaces the earlier one instead of keeping the first maximum found. Equal-distance ties therefore change which points become the chosen pair.",
+   "observable_effect": "On inputs with several equally far-apart pairs, tree construction can pick different vantage points and produce a different partitioning than before.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -215,7 +215,7 @@\n                 return -2;\n             }\n \n-            if (d > max_dist) {\n+            if (d >= max_dist) {\n                 max_dist = d;\n                 *sv1_pos = i;\n                 *sv2_pos = j;\n"
+  },
+  {
+   "id": "m50",
+   "function": "find_splits",
+   "reachable_via": "find_splits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Split thresholds are sampled from the mirrored upper tail of the sorted distances instead of from the intended quantile positions. The boundaries therefore come from much larger distances than the code is supposed to use.",
+   "observable_effect": "Building the tree on the same points now produces different split values and different bin assignments, which changes later retrieval results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -263,7 +263,7 @@\n         int index = (i+1)*nb/(lengthM+1);\n         if (index <= 0) { index = 0; }\n         if (index >= nb) { index = nb-1; }\n-        M[i] = dist[index];\n+        M[i] = dist[nb - 1 - index];\n     }\n \n     free(dist);\n"
+  },
+  {
+   "id": "m51",
+   "function": "sort_points",
+   "reachable_via": "sort_points",
+   "fault_class": "boundary",
+   "semantic_change": "A point is stored in the bin immediately before the one whose pivot accepted it, except for the first bin. The pivot test still stops at the same place, but the point is recorded under the wrong interval.",
+   "observable_effect": "Tree construction distributes points into different children than before, so later retrieval can miss or include different neighbors.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -308,8 +308,8 @@\n \n         for (k = 0; k < lengthM1; k++) {\n             if (d <= pivots[k]) {\n-                bins[k][(*counts)[k]] = points[i];\n-                (*counts)[k]++;\n+                bins[(k == 0) ? 0 : k - 1][(*counts)[(k == 0) ? 0 : k - 1]] = points[i];\n+                (*counts)[(k == 0) ? 0 : k - 1]++;\n                 break;\n             }\n         }\n"
+  },
+  {
+   "id": "m52",
+   "function": "find_distance_range_for_vp",
+   "reachable_via": "find_distance_range_for_vp",
+   "fault_class": "boundary",
+   "semantic_change": "Distances are written one level deeper in each point's cached path than the level being processed. Every stored path therefore has its values shifted by one slot, with the first slot left untouched.",
+   "observable_effect": "After insertion, the cached path values used by pruning and round-tripping no longer line up with the actual depth at which they were measured.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -338,8 +338,8 @@\n         if (is_nan(d) || d < 0.0f) {\n             return -2;\n         }\n-        if (lvl < tree->pathlength) {\n-            points[i]->path[lvl] = d;\n+        if (lvl + 1 < tree->pathlength) {\n+            points[i]->path[lvl + 1] = d;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "ordering",
+   "semantic_change": "In a freshly created leaf, the second vantage point records its distances at the same depth as the first one instead of at the next depth. The two vantage points therefore compete for the same path slot.",
+   "observable_effect": "Leaves built from a small batch now cache the second vantage-point distances under the wrong level, which changes later pruning and can alter retrieval results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -384,7 +384,7 @@\n             }\n \n             if (new_node->leaf.sv2) {\n-                if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv2,tree,lvl+1) < 0) {\n+                if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv2,tree,lvl) < 0) {\n                     *error = MVP_NOSV2RANGE;\n                     free_node(new_node);\n                     return NULL;\n"
+  },
+  {
+   "id": "m54",
+   "function": "mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each inserted point's path buffer is only zeroed up to the penultimate slot. The last cached-path entry is left as whatever happened to be in the allocation.",
+   "observable_effect": "Later pruning and serialization can see stale or uninitialised path data in the final slot instead of a clean zeroed vector.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -623,7 +623,7 @@\n             if (points[i]->path == NULL) {\n                 return MVP_PATHALLOC;\n             }\n-            memset(points[i]->path, 0, tree->pathlength*sizeof(float));\n+            memset(points[i]->path, 0, (tree->pathlength > 0 ? tree->pathlength - 1 : 0) * sizeof(float));\n         }\n         tree->node = _mvptree_add(tree, tree->node, points, nbpoints, &err, 0);\n     } else {\n"
+  },
+  {
+   "id": "m55",
+   "function": "mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "The tree's element type is now inferred from the second point in the batch when one exists, rather than from the first point. Mixed-type batches are therefore accepted or rejected based on the wrong sample.",
+   "observable_effect": "A batch whose first point matches the tree but whose second point does not can now fail as a type mismatch, and the reverse mix can be accepted when it should not.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -611,7 +611,7 @@\n \n     if (tree && points) {\n         if (tree->datatype == 0) {\n-            tree->datatype = points[0]->type;\n+            tree->datatype = points[(nbpoints > 1) ? 1 : 0]->type;\n         }\n         if (tree->datatype != points[0]->type) {\n             return MVP_TYPEMISMATCH;\n"
+  },
+  {
+   "id": "m56",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "condition",
+   "semantic_change": "The traversal test now only follows a first-level bin when the entire query ball lies to the left of the split, instead of following bins whose range overlaps the ball. Bins near the boundary are pruned too aggressively.",
+   "observable_effect": "Queries near split boundaries miss points that should have been reachable, because the search skips subtrees that still intersect the requested radius.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -733,7 +733,7 @@\n \n         /* check <= each 1st level bins */\n         for (i=0; i < lengthM1; i++) {\n-            if (d1 - radius <= node->internal.M1[i]) {\n+            if (d1 + radius <= node->internal.M1[i]) {\n                 /* check <= each 2nd level bins */\n                 for (j=0; j < lengthM1; j++) {\n                     if (d2 - radius <= node->internal.M2[i*lengthM1+j]) {\n"
+  },
+  {
+   "id": "m57",
+   "function": "mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "state_update",
+   "semantic_change": "The search cap is stored one lower than the caller requested. The recursive search therefore stops after one fewer match than the public API asked for.",
+   "observable_effect": "A query that should return exactly k matches now stops at k-1, especially on dense point sets where enough points lie within the radius.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -812,7 +812,7 @@\n         free(results);\n         return NULL;\n     }\n-    tree->k = knearest;\n+    tree->k = knearest - 1;\n \n     *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "write_datapoint",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stored record length now understates the path-vector payload by one float slot. The writer still emits the full path bytes, but the length field says the record is shorter than it really is.",
+   "observable_effect": "Files written by the library no longer line up cleanly on readback; later records start at the wrong offset and deserialisation becomes corrupted.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -841,7 +841,7 @@\n     uint32_t datalength = dp->datalen;\n     uint8_t type = dp->type;\n     bytelength = sizeof(uint8_t) + idlen + sizeof(uint32_t) +\n-                            datalength*type + (tree->pathlength)*sizeof(float);\n+                            datalength*type + (tree->pathlength > 0 ? tree->pathlength - 1 : 0)*sizeof(float);\n \n     memcpy(&buf[pos++], &active    , 1);\n     memcpy(&buf[pos]  , &bytelength, sizeof(uint32_t));\n"
+  },
+  {
+   "id": "m59",
+   "function": "write_datapoint",
+   "reachable_via": "write",
+   "fault_class": "memory_bound",
+   "semantic_change": "The writer copies one fewer cached path value than the tree actually holds. The final path slot is omitted from the serialized record even though the record still advances past it.",
+   "observable_effect": "A tree written to disk and read back loses the deepest path distance for every point, which changes pruning and can change retrieval results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -853,7 +853,7 @@\n     pos += sizeof(uint32_t);\n     memcpy(&buf[pos]  , dp->data   , datalength*type);\n     pos += datalength*type;\n-    memcpy(&buf[pos]  , dp->path   , (tree->pathlength)*sizeof(float));\n+    memcpy(&buf[pos]  , dp->path   , (tree->pathlength > 0 ? tree->pathlength - 1 : 0)*sizeof(float));\n     pos += (tree->pathlength)*sizeof(float);\n \n     tree->pos = pos;\n"
+  },
+  {
+   "id": "m60",
+   "function": "extend_mvpfile",
+   "reachable_via": "write",
+   "fault_class": "alloc_size",
+   "semantic_change": "The file is 'extended' to its current size instead of being grown by another page. Once the mapped region fills up, the writer no longer makes room for more data.",
+   "observable_effect": "Writing larger trees now fails or corrupts the file once the current mapping is exhausted, instead of transparently extending the backing file.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -864,7 +864,7 @@\n     if (munmap(tree->buf, tree->size) < 0) {\n         return -1;\n     }\n-    if (ftruncate(tree->fd, tree->size + tree->pgsize) < 0) {\n+    if (ftruncate(tree->fd, tree->size) < 0) {\n         return -2;\n     }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "_mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "state_update",
+   "semantic_change": "A leaf's second vantage point is serialized as a duplicate of the first one. The on-disk record no longer distinguishes the two vantage points.",
+   "observable_effect": "After writing and reading the tree back, leaf nodes contain the same point twice as their two vantage points, which changes printed output and search behaviour.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -895,7 +895,7 @@\n         /* save node */\n         memcpy(&tree->buf[tree->pos++], &node_type, 1);\n         write_datapoint(node->leaf.sv1, tree);\n-        write_datapoint(node->leaf.sv2, tree);\n+        write_datapoint(node->leaf.sv1, tree);\n         memcpy(&tree->buf[tree->pos], &nbpoints, sizeof(uint32_t));\n         tree->pos += sizeof(uint32_t);\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "spec_misread",
+   "semantic_change": "The header records leaf capacity in the slot reserved for path length. A reader reopening the file will therefore believe the tree has a different depth than it was actually built with.",
+   "observable_effect": "A written file reopens with the wrong path length, so cached paths are read at the wrong depth and later searches or rewrites use the wrong layout.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -982,7 +982,7 @@\n     off_t pos = 0;\n \n     uint8_t bf = tree->branchfactor;\n-    uint8_t pl = tree->pathlength;\n+    uint8_t pl = tree->leafcap;\n     uint8_t lc = tree->leafcap;\n     uint8_t ht = (uint8_t) tree->node->internal.sv1->type;\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "read_datapoint",
+   "reachable_via": "mvptree_read",
+   "fault_class": "stale_state",
+   "semantic_change": "Loaded points no longer restore the cached path distances stored in the file; their path vectors are reset to zero instead. The reader still advances past the on-disk bytes, but the in-memory state is discarded.",
+   "observable_effect": "A tree that is written and then read back loses the path history of every point, which changes pruning and can change later retrieval results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1051,7 +1051,7 @@\n     dp->data = malloc(datalength*tree->datatype);\n     memcpy(dp->data, &tree->buf[tree->pos], datalength*tree->datatype);\n     tree->pos += datalength*tree->datatype;\n-    memcpy(dp->path, &tree->buf[tree->pos], tree->pathlength*sizeof(float));\n+    memset(dp->path, 0, tree->pathlength*sizeof(float));\n     tree->pos += tree->pathlength*sizeof(float);\n \n     return dp;\n"
+  },
+  {
+   "id": "m64",
+   "function": "_mvptree_read_node",
+   "reachable_via": "mvptree_read",
+   "fault_class": "ordering",
+   "semantic_change": "Internal nodes load their two vantage points in the opposite order from the file layout. The stored points are both read, but their roles are swapped in memory.",
+   "observable_effect": "Trees reopened from disk print different vantage-point labels and can route queries differently because the two split references have been exchanged.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1102,8 +1102,8 @@\n             *error = MVP_NOINTERNAL;\n             return node;\n         }\n+        node->internal.sv2 = read_datapoint(tree);\n         node->internal.sv1 = read_datapoint(tree);\n-        node->internal.sv2 = read_datapoint(tree);\n \n         memcpy(node->internal.M1, &tree->buf[tree->pos], lengthM1*sizeof(float));\n         tree->pos += lengthM1*sizeof(float);\n"
+  },
+  {
+   "id": "m65",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reconstructed tree swaps the path-length and leaf-capacity values from the file header. A file written with one configuration is reopened as a tree with the other two settings exchanged.",
+   "observable_effect": "Reading a saved tree yields the wrong leaf capacity and path depth, so later insertion, serialization, and retrieval all follow a different configuration than the original tree.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1173,7 +1173,7 @@\n     memcpy(&lc, &buf[pos++], 1);\n     memcpy(&ht, &buf[pos++], 1);\n \n-    tree = mvptree_alloc(NULL, fnc, bf, pl, lc);\n+    tree = mvptree_alloc(NULL, fnc, bf, lc, pl);\n     if (!tree) {\n         *error = MVP_MEMALLOC;\n         return NULL;\n"
+  },
+  {
+   "id": "m66",
+   "function": "_mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "edge_case",
+   "semantic_change": "The textual dump of a leaf now starts at the second ordinary point instead of the first. The first stored point is silently omitted from the printed list.",
+   "observable_effect": "Printing a tree produces incomplete leaf listings even though the tree still contains the omitted point.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1218,7 +1218,7 @@\n             }\n \n             int i;\n-            for (i = 0; i < next_node->leaf.nbpoints; i++) {\n+            for (i = 1; i < next_node->leaf.nbpoints; i++) {\n                 fprintf(stream, \"        point[%d]: %s\\n\", i, next_node->leaf.points[i]->id);\n             }\n         } else if (next_node->internal.type == INTERNAL_NODE) {\n"
+  },
+  {
+   "id": "m67",
+   "function": "mvptree_print",
+   "reachable_via": "print",
+   "fault_class": "return_value",
+   "semantic_change": "Passing a null stream or a null tree is treated as a successful no-op instead of an argument error. The function now hides misuse rather than reporting it.",
+   "observable_effect": "A caller that passes invalid arguments gets a success code back from print even though nothing was printed.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1251,7 +1251,7 @@\n \n MVPError mvptree_print(FILE *stream, MVPTree *tree) {\n     if (stream == NULL || tree == NULL) {\n-        return MVP_ARGERR;\n+        return MVP_SUCCESS;\n     }\n \n     MVPError err = _mvptree_print(stream, tree, tree->node, 0);\n"
+  },
+  {
+   "id": "m68",
+   "function": "create_leaf",
+   "reachable_via": "add",
+   "fault_class": "memory_bound",
+   "semantic_change": "A leaf reserves one fewer ordinary-point slot than the tree says it has. Leaves therefore fill up early and force rebuilding sooner than they should.",
+   "observable_effect": "Adding points to a tree reaches the leaf-capacity threshold one point too early, so some insertions that should fit trigger a structural rebuild instead.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -131,9 +131,9 @@\n     Node *node = (Node*) malloc(sizeof(Node));\n     node->leaf.sv1 = NULL;\n     node->leaf.sv2 = NULL;\n-    node->leaf.points = (MVPDP**) calloc(leafcap, sizeof(MVPDP*));\n-    node->leaf.d1 = (float*) calloc(leafcap,sizeof(float));\n-    node->leaf.d2 = (float*) calloc(leafcap,sizeof(float));\n+    node->leaf.points = (MVPDP**) calloc(leafcap > 0 ? leafcap - 1 : 0, sizeof(MVPDP*));\n+    node->leaf.d1 = (float*) calloc(leafcap > 0 ? leafcap - 1 : 0,sizeof(float));\n+    node->leaf.d2 = (float*) calloc(leafcap > 0 ? leafcap - 1 : 0,sizeof(float));\n     node->leaf.nbpoints = 0;\n     node->leaf.type = LEAF_NODE;\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "create_internal",
+   "reachable_via": "add",
+   "fault_class": "alloc_size",
+   "semantic_change": "An internal node allocates one fan-out row fewer child pointers than the two-level indexing scheme expects. The tree still indexes as if the full square fan-out exists, but some slots were never reserved.",
+   "observable_effect": "Trees with a full internal fan-out can lose or misplace children when deeper nodes are created, changing subsequent retrieval and print output.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -146,7 +146,7 @@\n     node->internal.sv2 = NULL;\n     node->internal.M1 = (float*) calloc(bf-1, sizeof(float));\n     node->internal.M2 = (float*) calloc(bf, sizeof(float));\n-    node->internal.child_nodes = calloc(bf*bf, sizeof(Node*));\n+    node->internal.child_nodes = calloc(bf > 0 ? bf * (bf - 1) : 0, sizeof(Node*));\n     node->internal.type = INTERNAL_NODE;\n \n     return node;\n"
+  },
+  {
+   "id": "m70",
+   "function": "is_nan",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "Infinite distances are now treated as invalid in the same way as NaN. The validation no longer accepts a finite-or-infinite distance distinction.",
+   "observable_effect": "If a distance function ever returns positive or negative infinity, insertion and retrieval abort with a bad-distance error instead of proceeding.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -124,7 +124,7 @@\n /* custom isnan function */\n static int is_nan(float x) {\n     float var = x;\n-    return (var != var) ? 1 : 0;\n+    return (var != var || isinf(var)) ? 1 : 0;\n }\n \n static Node* create_leaf(unsigned int leafcap) {\n"
+  },
+  {
+   "id": "m71",
+   "function": "dp_alloc",
+   "reachable_via": "mvptree_read",
+   "fault_class": "type_width",
+   "semantic_change": "Newly allocated datapoints lose the payload type they were supposed to carry and instead come back with type zero. The type from the containing tree is discarded at allocation time.",
+   "observable_effect": "After reading a saved tree, the reconstructed points no longer remember their element width, which can make later serialization or insertion use the wrong byte width.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -75,7 +75,7 @@\n     newdp->id = NULL;\n     newdp->data = NULL;\n     newdp->datalen = 0;\n-    newdp->type = type;\n+    newdp->type = 0;\n     newdp->path = NULL;\n     return newdp;\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "dp_free",
+   "reachable_via": "clear",
+   "fault_class": "state_update",
+   "semantic_change": "When a datapoint owns both an id and a data buffer, the custom destructor now runs for only one of them instead of both. The cleanup path silently stops after freeing the first present field.",
+   "observable_effect": "Clearing a tree with a counting free callback reports fewer frees than before, because some owned buffers are no longer handed back to the caller.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -85,7 +85,7 @@\n         if (dp->path) { free(dp->path); }\n         if (free_func) {\n             if (dp->id)    free_func(dp->id);\n-            if (dp->data) free_func(dp->data);\n+            else if (dp->data) free_func(dp->data);\n         }\n         free(dp);\n     }\n"
+  },
+  {
+   "id": "m73",
+   "function": "_mvptree_clear",
+   "reachable_via": "clear",
+   "fault_class": "invariant",
+   "semantic_change": "Leaf clearing no longer releases the second vantage point through the caller-provided destructor. The tree structure is torn down, but one owned point is left out of the cleanup sequence.",
+   "observable_effect": "A clear operation that uses a counting or side-effectful free callback frees one fewer datapoint than it should for each leaf.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -180,7 +180,6 @@\n         dp_free(node->internal.sv2, free_func);\n     } else {\n         dp_free(node->leaf.sv1, free_func);\n-        dp_free(node->leaf.sv2, free_func);\n \n         for (i=0; i< node->leaf.nbpoints; i++) {\n             dp_free(node->leaf.points[i], free_func);\n"
+  },
+  {
+   "id": "m74",
+   "function": "mvptree_clear",
+   "reachable_via": "clear",
+   "fault_class": "error_path",
+   "semantic_change": "The null-handle guard now only succeeds when both the tree pointer and the root pointer are null, so a null tree handle is no longer protected. Calling clear with a null tree now dereferences it instead of returning early.",
+   "observable_effect": "clear(NULL, ...) crashes or otherwise misbehaves instead of being safely ignored as an empty input.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -190,7 +190,7 @@\n }\n \n void mvptree_clear(MVPTree *tree, MVPFreeFunc free_func) {\n-    if (!tree || !tree->node) { return; }\n+    if (!tree && !tree->node) { return; }\n     _mvptree_clear(tree, tree->node, free_func, 0);\n }\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "type_width",
+   "semantic_change": "The file's data-type byte is written from the path-length setting instead of from the actual payload type. Reopened files therefore advertise the wrong element width in their header.",
+   "observable_effect": "A tree written to disk and read back carries the path length in the type field, so loaded points use the wrong byte width and the file format becomes inconsistent.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -984,7 +984,7 @@\n     uint8_t bf = tree->branchfactor;\n     uint8_t pl = tree->pathlength;\n     uint8_t lc = tree->leafcap;\n-    uint8_t ht = (uint8_t) tree->node->internal.sv1->type;\n+    uint8_t ht = (uint8_t) tree->pathlength;\n \n     /* write header */\n     memcpy(&buf[pos], tag, strlen(tag)+1);\n"
+  },
+  {
+   "id": "m76",
+   "function": "select_vantage_points",
+   "reachable_via": "add",
+   "fault_class": "condition",
+   "semantic_change": "The vantage-point chooser now prefers the closest pair of points instead of the most widely separated pair. The two representatives selected for a node therefore come from the tightest cluster in the batch rather than spanning it.",
+   "observable_effect": "Trees built from the same input can split very differently, which changes which points end up in each node and which results are returned by later searches.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -206,7 +206,7 @@\n     *sv1_pos = (nb >= 1) ? 0 : -1;\n     *sv2_pos = -1;\n \n-    float max_dist = 0.0f, d;\n+    float max_dist = INFINITY, d;\n     int i, j;\n     for (i = 0; i < nb; i++) {\n         for (j = i+1; j < nb; j++) {\n@@ -215,7 +215,7 @@\n                 return -2;\n             }\n \n-            if (d > max_dist) {\n+            if (d < max_dist) {\n                 max_dist = d;\n                 *sv1_pos = i;\n                 *sv2_pos = j;\n"
+  },
+  {
+   "id": "m77",
+   "function": "mvptree_alloc",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor now stores the leaf capacity where the branching factor belongs, and the branching factor where the leaf capacity belongs. The tree is therefore configured with the wrong fan-out and the wrong per-leaf storage limit.",
+   "observable_effect": "A tree created with one shape behaves as though it had a different branching structure and leaf size, which changes insert, print, retrieve, and write behavior for the same inputs.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -105,9 +105,9 @@\n         retTree = tree;\n     }\n \n-    retTree->branchfactor = bf;\n+    retTree->branchfactor = k;\n     retTree->pathlength   = p;\n-    retTree->leafcap      = k;\n+    retTree->leafcap      = bf;\n     retTree->dist         = distance;\n     retTree->datatype     = 0;\n     retTree->node         = NULL;\n"
+  },
+  {
+   "id": "m78",
+   "function": "create_leaf",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly created leaf now starts out reporting itself as full instead of empty. Later insertions therefore treat the brand-new node as already filled to capacity.",
+   "observable_effect": "The first insertion into a new leaf can trigger the overflow/rebuild path immediately, so the tree shape and stored points differ from what a caller requested.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -134,7 +134,7 @@\n     node->leaf.points = (MVPDP**) calloc(leafcap, sizeof(MVPDP*));\n     node->leaf.d1 = (float*) calloc(leafcap,sizeof(float));\n     node->leaf.d2 = (float*) calloc(leafcap,sizeof(float));\n-    node->leaf.nbpoints = 0;\n+    node->leaf.nbpoints = leafcap;\n     node->leaf.type = LEAF_NODE;\n \n     return node;\n"
+  },
+  {
+   "id": "m79",
+   "function": "mvp_errstr",
+   "reachable_via": "error_to_string",
+   "fault_class": "return_value",
+   "semantic_change": "All error codes above the file-open range now collapse to the same message as file-open failures instead of mapping to their own strings.",
+   "observable_effect": "Calls that should explain a later error now report the wrong text, so callers cannot distinguish several distinct failure modes.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -67,7 +67,7 @@\n \n \n const char* mvp_errstr(MVPError err) {\n-    return error_msgs[(int) err];\n+    return error_msgs[(int) ((err > MVP_FILEOPEN) ? MVP_FILEOPEN : err)];\n }\n \n MVPDP* dp_alloc(MVPDataType type) {\n"
+  },
+  {
+   "id": "m80",
+   "function": "mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "error_path",
+   "semantic_change": "The first batch is checked against the tree's recorded type before the tree is allowed to learn that type from the batch itself. An empty tree therefore rejects its first insertion instead of adopting the incoming type.",
+   "observable_effect": "Adding the first points to a new tree fails with a type mismatch where the original code would accept them and initialise the tree's element type.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -610,11 +610,11 @@\n     if (nbpoints == 0) { return err; }\n \n     if (tree && points) {\n+        if (tree->datatype != points[0]->type) {\n+            return MVP_TYPEMISMATCH;\n+        }\n         if (tree->datatype == 0) {\n             tree->datatype = points[0]->type;\n-        }\n-        if (tree->datatype != points[0]->type) {\n-            return MVP_TYPEMISMATCH;\n         }\n \n         unsigned int i;\n"
+  },
+  {
+   "id": "m81",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "ordering",
+   "semantic_change": "A new leaf now records the two selected vantage points in opposite roles. The point chosen as the first representative is stored as the second, and vice versa.",
+   "observable_effect": "The tree is built around swapped pivots, which changes the cached distances, the leaf contents, and the results of later retrievals.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -374,8 +374,8 @@\n                 return NULL;\n             }\n \n-            new_node->leaf.sv1 = (sv1_pos >= 0) ? points[sv1_pos] : NULL;\n-            new_node->leaf.sv2 = (sv2_pos >= 0) ? points[sv2_pos] : NULL;\n+            new_node->leaf.sv1 = (sv2_pos >= 0) ? points[sv2_pos] : NULL;\n+            new_node->leaf.sv2 = (sv1_pos >= 0) ? points[sv1_pos] : NULL;\n \n             if (find_distance_range_for_vp(points, nbpoints, new_node->leaf.sv1,tree,lvl) < 0) {\n                 *error = MVP_NOSV1RANGE;\n"
+  },
+  {
+   "id": "m82",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "When a partially filled leaf needs its second vantage point, the tree now promotes the last point in the incoming batch and still stores that point among the ordinary entries. The promoted point is no longer treated as the first incoming element that should be skipped.",
+   "observable_effect": "One inserted point can be both a vantage point and an ordinary leaf point, which changes search pruning and can make the same point appear twice in the leaf's bookkeeping.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -499,8 +499,8 @@\n \n                 int pos = 0;\n                 if (new_node->leaf.sv2 == NULL) {\n-                    new_node->leaf.sv2 = points[0];\n-                    pos = 1;\n+                    new_node->leaf.sv2 = points[nbpoints-1];\n+                    pos = 0;\n                 }\n \n                 if (find_distance_range_for_vp(points,nbpoints,new_node->leaf.sv2,tree,lvl+1) < 0) {\n"
+  },
+  {
+   "id": "m84",
+   "function": "_mvptree_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "When a leaf is rebuilt because it overflowed, the rebuilt subtree now starts one level deeper than the leaf it replaces. The cached distances for the rebuilt points are therefore written as though the subtree lived lower in the tree.",
+   "observable_effect": "After a leaf splits, the stored paths and later retrieval decisions no longer match the rest of the tree, so results can move between levels or disappear.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -538,7 +538,7 @@\n                 }\n                 Node *old_node = new_node;\n                 free_node(old_node);\n-                new_node = _mvptree_add(tree, NULL, tmp_pts, new_nb, error, lvl);\n+                new_node = _mvptree_add(tree, NULL, tmp_pts, new_nb, error, lvl+1);\n \n                 free(tmp_pts);\n             }\n"
+  },
+  {
+   "id": "m85",
+   "function": "sort_points",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "Distances that belong in the catch-all bin above the last pivot are now filed into the previous bin instead. The last interval is effectively left empty for values that should have gone there.",
+   "observable_effect": "Points near the far end of the distance range are grouped with a tighter bin, which changes the tree's split pattern and later pruning decisions.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -315,8 +315,8 @@\n         }\n \n         if (d > pivots[lengthM1-1]) {\n-            bins[lengthM1][(*counts)[lengthM1]] = points[i];\n-            (*counts)[lengthM1]++;\n+            bins[lengthM1-1][(*counts)[lengthM1-1]] = points[i];\n+            (*counts)[lengthM1-1]++;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "find_splits",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each split threshold is taken one quantile later than intended. The chosen cut points therefore come from farther to the right in the sorted distance list.",
+   "observable_effect": "Tree partitions shift toward larger distances, so a caller sees different child bins and different search results for the same point set.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -260,7 +260,7 @@\n     }\n \n     for (i = 0; i < lengthM; i++) {\n-        int index = (i+1)*nb/(lengthM+1);\n+        int index = (i+2)*nb/(lengthM+1);\n         if (index <= 0) { index = 0; }\n         if (index >= nb) { index = nb-1; }\n         M[i] = dist[index];\n"
+  },
+  {
+   "id": "m87",
+   "function": "find_distance_range_for_vp",
+   "reachable_via": "add",
+   "fault_class": "stale_state",
+   "semantic_change": "Every computed vantage-point distance is written into the first path slot instead of the slot for the current tree level. Distances from deeper levels overwrite earlier cached values instead of extending the path.",
+   "observable_effect": "The per-point path cache no longer records one distance per level, so later pruning and any serialization of the path vector use corrupted history.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -339,7 +339,7 @@\n             return -2;\n         }\n         if (lvl < tree->pathlength) {\n-            points[i]->path[lvl] = d;\n+            points[i]->path[0] = d;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "ordering",
+   "semantic_change": "The search cap is published to the tree only after the recursive search has already run. The recursion therefore consults whatever cap happened to be left over from a previous query.",
+   "observable_effect": "A retrieval can return too many or too few matches depending on the last search that ran before it, rather than obeying the caller's requested limit.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -812,9 +812,8 @@\n         free(results);\n         return NULL;\n     }\n+    *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);\n     tree->k = knearest;\n-\n-    *error = _mvptree_retrieve(tree, tree->node, target, radius, results, nbresults, 0);\n \n     free(target->path);\n     target->path = NULL;\n"
+  },
+  {
+   "id": "m89",
+   "function": "_mvptree_retrieve",
+   "reachable_via": "retrieve",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two-dimensional grid of second-level bins is addressed with its row and column indices swapped. The search follows a transposed child slot and compares against the wrong split value.",
+   "observable_effect": "Queries near a node boundary descend into the wrong subtree, so some valid matches are missed while unrelated branches may be searched instead.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -736,9 +736,9 @@\n             if (d1 - radius <= node->internal.M1[i]) {\n                 /* check <= each 2nd level bins */\n                 for (j=0; j < lengthM1; j++) {\n-                    if (d2 - radius <= node->internal.M2[i*lengthM1+j]) {\n-\n-                        err = _mvptree_retrieve(tree,node->internal.child_nodes[i*bf+j],target,\n+                    if (d2 - radius <= node->internal.M2[j*lengthM1+i]) {\n+\n+                        err = _mvptree_retrieve(tree,node->internal.child_nodes[j*bf+i],target,\n                                                                         radius, results, nbresults, lvl+2);\n \n                         if (err != MVP_SUCCESS) { return err; }\n"
+  },
+  {
+   "id": "m91",
+   "function": "write_datapoint",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "A serialized datapoint now stores its payload bytes before its identifier bytes. The record layout no longer matches the reader's expected field order.",
+   "observable_effect": "Files written by the library will reopen with scrambled ids and payloads, or fail to parse cleanly, even when the data themselves are valid.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -846,13 +846,13 @@\n     memcpy(&buf[pos++], &active    , 1);\n     memcpy(&buf[pos]  , &bytelength, sizeof(uint32_t));\n     pos += sizeof(uint32_t);\n-    memcpy(&buf[pos++], &idlen     , 1);\n-    memcpy(&buf[pos]  , dp->id     , idlen);\n-    pos += idlen;\n     memcpy(&buf[pos]  , &datalength, sizeof(uint32_t));\n     pos += sizeof(uint32_t);\n     memcpy(&buf[pos]  , dp->data   , datalength*type);\n     pos += datalength*type;\n+    memcpy(&buf[pos++], &idlen     , 1);\n+    memcpy(&buf[pos]  , dp->id     , idlen);\n+    pos += idlen;\n     memcpy(&buf[pos]  , dp->path   , (tree->pathlength)*sizeof(float));\n     pos += (tree->pathlength)*sizeof(float);\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "read_datapoint",
+   "reachable_via": "mvptree_read",
+   "fault_class": "condition",
+   "semantic_change": "An inactive record is now deserialized as an empty datapoint object instead of being treated as a null slot. Missing points are therefore turned into concrete, but empty, values.",
+   "observable_effect": "A file with absent vantage points no longer round-trips cleanly: the reader invents placeholder points where the writer stored none.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1030,7 +1030,10 @@\n     memcpy(&bytelength, &tree->buf[tree->pos], sizeof(bytelength));\n     tree->pos += sizeof(bytelength);\n \n-    if (active == 0 && bytelength == 0) return NULL;\n+    if (active == 0 && bytelength == 0) {\n+        MVPDP *dp = dp_alloc(tree->datatype);\n+        return dp;\n+    }\n \n     MVPDP *dp = dp_alloc(tree->datatype);\n     if (!dp) { return NULL; }\n"
+  },
+  {
+   "id": "m93",
+   "function": "extend_mvpfile",
+   "reachable_via": "write",
+   "fault_class": "alloc_size",
+   "semantic_change": "The file is extended on disk, but the new mapping is created at the old size instead of the grown size. The caller therefore cannot safely use the freshly added space.",
+   "observable_effect": "Large writes that should continue into the newly grown region still run out of mapping room and fail or corrupt the write position.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -869,7 +869,7 @@\n     }\n \n     tree->size += tree->pgsize;\n-    char *buf = (char*) mmap(NULL, tree->size, PROT_READ|PROT_WRITE, MAP_SHARED, tree->fd, 0);\n+    char *buf = (char*) mmap(NULL, tree->size - tree->pgsize, PROT_READ|PROT_WRITE, MAP_SHARED, tree->fd, 0);\n     if (buf == NULL) {\n         return -3;\n     }\n"
+  },
+  {
+   "id": "m94",
+   "function": "_mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "Leaf entries are serialized in reverse point order instead of the order they were stored in memory. The on-disk record still contains the same data, but the sequence is reversed.",
+   "observable_effect": "A leaf written to disk and read back no longer preserves the original point order, which changes printouts and any logic that depends on traversal order.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -903,7 +903,7 @@\n         int i;\n         off_t saved_pos = tree->pos;\n         tree->pos += (tree->leafcap)*(2*sizeof(float)+sizeof(off_t));\n-        for (i=0; i < nbpoints; i++) {\n+        for (i = nbpoints - 1; i >= 0; i--) {\n             if (tree->pos >= tree->size - tree->pgsize/2) {\n                 if (extend_mvpfile(tree) < 0) {\n                     *error = MVP_FILETRUNCATE;\n"
+  },
+  {
+   "id": "m95",
+   "function": "_mvptree_write",
+   "reachable_via": "write",
+   "fault_class": "ordering",
+   "semantic_change": "An internal node's children are written out in reverse fan-out order. The file still contains all children, but their serialized positions no longer match the layout expected by the reader.",
+   "observable_effect": "Reopening a file written by the mutant can attach subtrees to the wrong slots, changing both printed structure and search results.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -938,7 +938,7 @@\n         off_t saved_pos = tree->pos;\n         tree->pos += fanout*(sizeof(uint8_t) + sizeof(off_t));\n         int i;\n-        for (i=0; i < fanout; i++) {\n+        for (i=fanout-1; i >= 0; i--) {\n             if (tree->pos >= tree->size - tree->pgsize/2) {\n                 if (extend_mvpfile(tree) < 0) {\n                     *error = MVP_FILETRUNCATE;\n"
+  },
+  {
+   "id": "m96",
+   "function": "_mvptree_read_node",
+   "reachable_via": "mvptree_read",
+   "fault_class": "ordering",
+   "semantic_change": "Leaf contents are reconstructed in reverse order from the serialized record. The reader still loads the same records, but it assigns them to opposite positions in the leaf.",
+   "observable_effect": "A tree read from disk prints its leaf points in the opposite order from the one that was written, and order-sensitive searches can follow a different traversal history.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1080,15 +1080,15 @@\n         int i;\n         off_t offset;\n         for (i = 0; i < nbpoints; i++) {\n-            memcpy(&(node->leaf.d1[i]), &tree->buf[saved_pos], sizeof(float));\n+            memcpy(&(node->leaf.d1[nbpoints - 1 - i]), &tree->buf[saved_pos], sizeof(float));\n             saved_pos += sizeof(float);\n-            memcpy(&(node->leaf.d2[i]), &tree->buf[saved_pos], sizeof(float));\n+            memcpy(&(node->leaf.d2[nbpoints - 1 - i]), &tree->buf[saved_pos], sizeof(float));\n             saved_pos += sizeof(float);\n             memcpy(&offset, &tree->buf[saved_pos], sizeof(off_t));\n             saved_pos += sizeof(off_t);\n \n             tree->pos = offset;\n-            node->leaf.points[i] = read_datapoint(tree);\n+            node->leaf.points[nbpoints - 1 - i] = read_datapoint(tree);\n         }\n     } else if (node_type == INTERNAL_NODE) {\n         int bf = tree->branchfactor;\n"
+  },
+  {
+   "id": "m97",
+   "function": "_mvptree_read_node",
+   "reachable_via": "mvptree_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reader ignores the stored child offset and assumes each child node is laid out immediately after the previous one. The serialized file format is therefore parsed as an inline sequence instead of using the recorded positions.",
+   "observable_effect": "Files written with offset-based child placement are misparsed on reopen, so internal nodes reconstruct the wrong subtrees or fail partway through reading.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1118,7 +1118,6 @@\n             memcpy(&offset, &tree->buf[saved_pos], sizeof(offset));\n             saved_pos += sizeof(offset);\n \n-            tree->pos = offset;\n             node->internal.child_nodes[i] = _mvptree_read_node(tree, error, lvl+2);\n             if (*error != MVP_SUCCESS) { break; }\n         }\n"
+  },
+  {
+   "id": "m98",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The tree is reconstructed using the file's path length where the branching factor should be, and the file's branching factor where the path length should be. The dimensions stored in the header are therefore interpreted in the wrong slots.",
+   "observable_effect": "Reopening a file with this mutant yields a tree with the wrong shape, which changes insertion, traversal depth, and serialized output after a read/write round trip.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1173,7 +1173,7 @@\n     memcpy(&lc, &buf[pos++], 1);\n     memcpy(&ht, &buf[pos++], 1);\n \n-    tree = mvptree_alloc(NULL, fnc, bf, pl, lc);\n+    tree = mvptree_alloc(NULL, fnc, pl, bf, lc);\n     if (!tree) {\n         *error = MVP_MEMALLOC;\n         return NULL;\n"
+  },
+  {
+   "id": "m99",
+   "function": "mvptree_read",
+   "reachable_via": "mvptree_read",
+   "fault_class": "error_path",
+   "semantic_change": "A missing file is now reported as a hard failure instead of producing an empty tree object tagged with a file-not-found status.",
+   "observable_effect": "Code that expects to receive an empty tree for a missing file now gets no tree at all, changing the public API's error-handling contract.",
+   "diff": "--- a/mvptree.c\n+++ b/mvptree.c\n@@ -1140,10 +1140,8 @@\n \n     int fd = open(filename, O_RDONLY);\n     if (fd < 0) {\n-        /* file not found return empty tree */\n-        tree = mvptree_alloc(NULL, fnc, branchfactor, pathlength, leafcapacity);\n         *error = MVP_FILENOTFOUND;\n-        return tree;\n+        return NULL;\n     }\n \n     struct stat file_info;\n"
+  }
+ ]
+}

@@ -1,0 +1,988 @@
+{
+ "project": "Remimu",
+ "baseline": "Remimu",
+ "cbench": "Remimu",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "_REGEX_SET_MASK (set_mask)",
+   "reachable_via": "set_mask",
+   "fault_class": "spec_misread",
+   "semantic_change": "A character-class bitmap is 16 words of 16 bits, addressed by splitting a byte value into a word index (the high nibble) and a bit index (the low nibble). The setter now uses the low nibble to pick the word and the high nibble to pick the bit inside it, i.e. the two halves of the byte are transposed when a character is added to a class. The tester (bit lookup) is unchanged, so any character added through this path is recorded under a different byte value than the one it should represent. The difference is invisible only for bytes whose two nibbles are equal (0x00, 0x11, ... 0xFF).",
+   "observable_effect": "Literal characters and explicit character-class members match the wrong bytes: a pattern for 'a' (0x61) refuses to match 'a' but matches the byte 0x16; class ranges likewise light up transposed byte values. Shorthand classes such as \\w or \\d, which fill the bitmap directly, still behave correctly, making the fault look inconsistent.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -215,7 +215,7 @@\n         } \\\n     }\n     \n-    #define _REGEX_SET_MASK(byte) { token.mask[((uint8_t)(byte))>>4] |= 1 << ((uint8_t)(byte) & 0xF); }\n+    #define _REGEX_SET_MASK(byte) { token.mask[((uint8_t)(byte)) & 0xF] |= 1 << (((uint8_t)(byte))>>4); }\n     #define _REGEX_SET_MASK_ALL() { \\\n         for (int n = 0; n < 16; n++) \\\n             token.mask[n] = 0xFFFF; \\\n"
+  },
+  {
+   "id": "m02",
+   "function": "_REGEX_CHECK_MASK (check_mask)",
+   "reachable_via": "check_mask",
+   "fault_class": "condition",
+   "semantic_change": "The membership test for 'is this byte in this token's character set' combines the stored bitmap word with the probe bit using a union instead of an intersection, so the test reports true for every byte regardless of the stored set.",
+   "observable_effect": "Every single-character token matches any byte, so e.g. the pattern 'abc' matches the text 'xyz' with length 3, and negated classes accept everything. Debug printing of tokens also shows the full 0x00-0xFF range for every token.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -812,7 +812,7 @@\n } RegexMatcherState;\n \n // NOTE: undef'd later\n-#define _REGEX_CHECK_MASK(K, byte) (!!(tokens[K].mask[((uint8_t)byte)>>4] & (1 << ((uint8_t)byte & 0xF))))\n+#define _REGEX_CHECK_MASK(K, byte) (!!(tokens[K].mask[((uint8_t)byte)>>4] | (1 << ((uint8_t)byte & 0xF))))\n \n // Returns match length if text starts with a regex match.\n // Returns -1 if the text doesn't start with a regex match.\n"
+  },
+  {
+   "id": "m03",
+   "function": "_REGEX_DO_INVERT (invert_mask)",
+   "reachable_via": "invert_mask",
+   "fault_class": "type_width",
+   "semantic_change": "Complementing a character-class bitmap for a negated class treats each element of the bitmap as holding 8 flags instead of 16: only the lower half of each block of 16 byte values is complemented, and the upper half is forced to 'not a member'. As a result a negated class only ever accepts byte values whose low nibble is 0-7, and never accepts byte values whose low nibble is 8-15.",
+   "observable_effect": "'[^a]' matches 'b' (0x62) but fails to match 'z' (0x7A), '8' (0x38), 'i' (0x69) or any other byte whose low nibble is 8 or greater; likewise '\\D', when expressed via a negated class, silently drops half the alphabet.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -195,7 +195,7 @@\n     \n     #define _REGEX_DO_INVERT() { \\\n         for (int n = 0; n < 16; n++) \\\n-            token.mask[n] = ~token.mask[n]; \\\n+            token.mask[n] = (uint16_t)(~token.mask[n] & 0xFF); \\\n         token.mode &= ~REMIMU_MODE_INVERTED; \\\n     }\n     \n"
+  },
+  {
+   "id": "m04",
+   "function": "_REGEX_PUSH_TOKEN (push_to_vec)",
+   "reachable_via": "push_to_vec",
+   "fault_class": "memory_bound",
+   "semantic_change": "The capacity check performed before appending a parsed token treats the caller-supplied token capacity as the last writable index rather than as the number of writable slots. When the output buffer is exactly full, the append is allowed and the token is written one slot past the end of the buffer instead of the parse failing with the 'buffer too small' error code.",
+   "observable_effect": "Parsing a pattern that needs exactly one token more than the buffer holds no longer returns the -2 'not enough tokens' status; it reports success while having written past the end of the token buffer (out-of-bounds write / panic in a bounds-checked port), and the reported token count exceeds the capacity that was passed in.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -205,7 +205,7 @@\n         if (k == 0 || tokens[k-1].kind != token.kind || (token.kind != REMIMU_KIND_BOUND && token.kind != REMIMU_KIND_NBOUND)) \\\n         { \\\n             if (token.mode & REMIMU_MODE_INVERTED) _REGEX_DO_INVERT() \\\n-            if (k >= tokens_len) \\\n+            if (k > tokens_len) \\\n             { \\\n                 puts(\"buffer overflow\"); \\\n                 return -2; \\\n"
+  },
+  {
+   "id": "m05",
+   "function": "_REGEX_CLEAR_TOKEN (new / default)",
+   "reachable_via": "new",
+   "fault_class": "invariant",
+   "semantic_change": "A freshly created/reset token is given a default repetition range of 'zero or one' instead of 'exactly one'. Since every token starts from this default and only explicitly quantified tokens overwrite the minimum, every unquantified element of a pattern (literals, classes, dots, and unquantified groups) becomes optional.",
+   "observable_effect": "Matching becomes far too permissive: 'abc' matches the text 'xyz' with a zero-length match (return value 0 instead of -1), 'a' matches an empty string, and required literals can be skipped. Token dumps show a minimum repetition count of 0 for plain literals.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -190,7 +190,7 @@\n     int char_class_mem = -1;\n     \n     RegexToken token;\n-    #define _REGEX_CLEAR_TOKEN(TOKEN) { memset(&(TOKEN), 0, sizeof(RegexToken)); token.count_lo = 1; token.count_hi = 2; }\n+    #define _REGEX_CLEAR_TOKEN(TOKEN) { memset(&(TOKEN), 0, sizeof(RegexToken)); token.count_lo = 0; token.count_hi = 2; }\n     _REGEX_CLEAR_TOKEN(token);\n     \n     #define _REGEX_DO_INVERT() { \\\n"
+  },
+  {
+   "id": "m06",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The upper repetition bound stored on a token is defined as 'the first disallowed count' (exclusive), but explicit brace quantifiers now store the parsed number directly as if the field were the inclusive maximum. Both the exact form {n} and the ranged form {n,m} are affected, so a token that should allow up to m repetitions allows only m-1, and {n} stores a minimum of n with an exclusive maximum of n. Because an exclusive maximum of 1 is the encoding for 'this token can never match', {1} degenerates into an unmatchable token that is skipped entirely.",
+   "observable_effect": "'a{2,4}' consumes at most 3 characters of 'aaaa' instead of 4; 'a{3}' against 'aaa' can no longer take the third repetition and fails; 'a{1}' matches the empty string (the token is skipped) instead of requiring one 'a'. Star, plus and question-mark quantifiers are unaffected.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -273,7 +273,7 @@\n                         i += 1;\n                     }\n                     token.count_lo = val;\n-                    token.count_hi = val + 1;\n+                    token.count_hi = val;\n                     if (pattern[i] == ',')\n                     {\n                         token.count_hi = 0; // unlimited\n@@ -298,7 +298,7 @@\n                                 puts(\"quantifier range is backwards\");\n                                 return -1; // unsupported length\n                             }\n-                            token.count_hi = val2 + 1;\n+                            token.count_hi = val2;\n                         }\n                     }\n                     \n"
+  },
+  {
+   "id": "m07",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "When a character-class range 'x-y' is expanded, the loop that adds the characters between the remembered start and the just-read end now starts one below the end character, so the range's upper endpoint is treated as exclusive and is never added to the class. The lower endpoint remains included (it was added when it was read).",
+   "observable_effect": "'[a-z]' matches 'a' through 'y' but not 'z'; '[0-9]' rejects '9'; '[A-Z]' rejects 'Z'. Single-character ranges like '[a-a]' still match 'a'. Debug printing shows the class range one shorter than written.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -683,7 +683,7 @@\n                         return -1; // range is in wrong order\n                     }\n                     //printf(\"enabling char class from %d to %d...\\n\", char_class_mem, c);\n-                    for (uint8_t i = c; i > char_class_mem; i--)\n+                    for (uint8_t i = c - 1; i > char_class_mem; i--)\n                         _REGEX_SET_MASK(i);\n                     state = STATE_CC_NORMAL;\n                     char_class_mem = -1;\n"
+  },
+  {
+   "id": "m08",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "spec_misread",
+   "semantic_change": "When capture information is harvested after a successful match, the second output array is documented and consumed as a length (span) for each capture group, but the closing-position handler now stores the absolute text index at which the group ended instead of the difference between the end and the recorded start. The start positions are still written correctly.",
+   "observable_effect": "Capture lengths are inflated by the group's start offset: matching '(b)' inside 'ab' reports position 1 with span 2 instead of span 1; a zero-length capture at position 3 reports span 3 instead of 0. Groups that happen to start at index 0 still report the correct value, so the fault looks intermittent.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1369,7 +1369,7 @@\n                 if (tokens[s.k].kind == REMIMU_KIND_OPEN)\n                     cap_pos[cap_index] = s.i;\n                 else if (cap_pos[cap_index] >= 0)\n-                    cap_span[cap_index] = s.i - cap_pos[cap_index];\n+                    cap_span[cap_index] = s.i;\n             }\n         }\n         // re-deinitialize capture positions that have no associated capture span\n"
+  },
+  {
+   "id": "m09",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "memory_bound",
+   "semantic_change": "While assigning capture slots to capturing groups, the guard that stops once the caller-supplied number of slots is exhausted treats that number as the highest usable slot index rather than as the count of available slots. One capture group beyond the caller's capacity is therefore registered and its position/span entries are initialised and later written at the index equal to the slot count, i.e. one element past the end of both caller-provided arrays; the internal count of used captures also ends up one too high, so the post-match cleanup pass touches that same out-of-range element.",
+   "observable_effect": "Calling the matcher with fewer capture slots than the pattern has capturing groups (including the common case of zero slots and no capture arrays at all) writes past the end of the capture buffers \u2014 an out-of-bounds write, i.e. a panic or corrupted neighbouring data in a bounds-checked port \u2014 instead of quietly ignoring the extra groups.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -857,7 +857,7 @@\n     \n     while (tokens[k].kind != REMIMU_KIND_END)\n     {\n-        if (tokens[k].kind == REMIMU_KIND_OPEN && caps < cap_slots)\n+        if (tokens[k].kind == REMIMU_KIND_OPEN && caps <= cap_slots)\n         {\n             q_group_cap_index[tokens[k].mask[0]] = caps;\n             q_group_cap_index[tokens[k + tokens[k].pair_offset].mask[0]] = caps;\n"
+  },
+  {
+   "id": "m10",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "arithmetic",
+   "semantic_change": "When the debug dump prints each token's repetition range, the maximum shown is computed by adding one to the stored exclusive upper bound instead of subtracting one, so the printed maximum is two higher than the real maximum.",
+   "observable_effect": "Token dumps show e.g. {1,3} for a plain literal that repeats exactly once, and {0,2} for a '?' quantifier; the printed minimum and all other fields are unchanged.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1456,7 +1456,7 @@\n             printf(\"%04x\", tokens[k].mask[i]);\n         */\n         \n-        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n+        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi + 1, tokens[k].pair_offset);\n         \n         if (tokens[k].kind == REMIMU_KIND_END)\n             break;\n"
+  },
+  {
+   "id": "m100",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "The upper repetition limit for quantified groups is widened by one. Groups continue one step beyond the parsed maximum before the matcher considers them out of range.",
+   "observable_effect": "A quantified group that should stop at three copies can now survive to four, changing which branch the backtracker ultimately settles on.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1118,7 +1118,7 @@\n                         IF_VERBOSE(printf(\"qrqrqrqrqrqrqrq-------      k %d, gs %d, gaz %d, i %zd, tklo %d, rmin %zd, tkhi %d, rmax %zd, prev %d, sn %d\\n\", k, q_group_state[tokens[k].mask[0]], q_group_accepts_zero[tokens[k].mask[0]], i, tokens[k].count_lo, range_min, tokens[k].count_hi, range_max, prev, stack_n);)\n                         \n                         range_max = tokens[k].count_hi;\n-                        range_max -= 1;\n+                        range_max += 1;\n                         range_min = q_group_accepts_zero[tokens[k].mask[0]] ? 0 : tokens[k].count_lo;\n                         //assert(q_group_state[tokens[k + tokens[k].pair_offset].mask[0]] <= i);\n                         //if (prev) assert(rewind_stack[prev].i <= i);\n"
+  },
+  {
+   "id": "m101",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Lazy token retries are allowed to extend one step beyond the saved limit. The equality case now still counts as room to grow.",
+   "observable_effect": "A lazy quantifier can consume one more character than intended before the matcher gives up and backtracks.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1313,7 +1313,7 @@\n                         if (limit == 0)\n                             limit = ~limit;\n                         \n-                        if (_REGEX_CHECK_MASK(k, text[i]) && text[i] != 0 && range_min < limit)\n+                        if (_REGEX_CHECK_MASK(k, text[i]) && text[i] != 0 && range_min <= limit)\n                         {\n                             IF_VERBOSE(printf(\"match2!! (%c) (k: %d)\\n\", text[i], k);)\n                             i += 1;\n"
+  },
+  {
+   "id": "m102",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "ordering",
+   "semantic_change": "When backtracking through a nested group, the matcher jumps as if the opener were already the alternation marker. It skips to the end of the whole group instead of the next viable branch point.",
+   "observable_effect": "Patterns with nested alternation start missing valid branches after a rewind, because the retry point lands too far ahead in the token stream.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1053,7 +1053,7 @@\n                         if (tokens[k-1].kind == REMIMU_KIND_OR)\n                             k += tokens[k-1].pair_offset - 1;\n                         else if (tokens[k-1].kind == REMIMU_KIND_OPEN || tokens[k-1].kind == REMIMU_KIND_NCOPEN)\n-                            k += tokens[k-1].mask[15] - 1;\n+                            k += tokens[k-1].pair_offset - 1;\n                         \n                         IF_VERBOSE(printf(\"kamakama %d %d\\n\", k, tokens[k].kind);)\n                         \n"
+  },
+  {
+   "id": "m104",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Once a quantified group has matched empty, the matcher now forgets that fact instead of recording it. Later retries behave as if the group had never been observed to accept zero length.",
+   "observable_effect": "Empty matches in quantified groups are rediscovered repeatedly, which changes which backtracking path survives in zero-length-heavy patterns.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1164,7 +1164,7 @@\n                             IF_VERBOSE(printf(\"rejecting zero-length match..... %d %zd %zd\\n\", force_zero, rewind_stack[prev].i, i);)\n                             IF_VERBOSE(printf(\"%d (k: %d)\\n\", q_group_state[tokens[k].mask[0]], k);)\n                             \n-                            q_group_accepts_zero[tokens[k].mask[0]] = 1;\n+                            q_group_accepts_zero[tokens[k].mask[0]] = 0;\n                             _REWIND_OR_ABORT()\n                             //range_max = q_group_state[tokens[k].mask[0]];\n                             //range_min = 0;\n"
+  },
+  {
+   "id": "m105",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "edge_case",
+   "semantic_change": "The special zero-length fallback now fires even when the previous saved position is exactly the same as the current one. The matcher treats more ordinary retries as if they were empty matches.",
+   "observable_effect": "Some quantified groups that should keep retrying their current length are instead forced into the zero-length rejection path one step too early.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1147,7 +1147,7 @@\n                         // fallback case to detect zero-length matches when we backtracked into the inside of this group\n                         // after an attempted parse of a second copy of itself\n                         uint8_t force_zero = 0;\n-                        if (prev != 0 && (uint32_t)rewind_stack[prev].i > (uint32_t)i)\n+                        if (prev != 0 && (uint32_t)rewind_stack[prev].i >= (uint32_t)i)\n                         {\n                             // find matching open paren\n                             size_t n = stack_n - 1;\n"
+  },
+  {
+   "id": "m106",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "arithmetic",
+   "semantic_change": "The debug printer now reports the stored exclusive upper bound directly instead of converting it to the inclusive maximum that users expect to read.",
+   "observable_effect": "Token dumps show every maximum repetition one higher than the regex actually allows.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1456,7 +1456,7 @@\n             printf(\"%04x\", tokens[k].mask[i]);\n         */\n         \n-        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n+        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi, tokens[k].pair_offset);\n         \n         if (tokens[k].kind == REMIMU_KIND_END)\n             break;\n"
+  },
+  {
+   "id": "m107",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "spec_misread",
+   "semantic_change": "The debug dump swaps the names for greedy and possessive modes. The underlying tokens are unchanged, but the human-readable output reports the wrong mode name.",
+   "observable_effect": "A printed possessive token is shown as greedy and a greedy token is shown as possessive, which can mislead anyone inspecting the token stream.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1404,8 +1404,8 @@\n         \"END\",\n     };\n     const char * mode_to_str[] = {\n+        \"POSSESS\",\n         \"GREEDY\",\n-        \"POSSESS\",\n         \"LAZY\",\n     };\n     for (int k = 0;; k++)\n"
+  },
+  {
+   "id": "m108",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "condition",
+   "semantic_change": "The bitmap dump is emitted for non-literal tokens instead of literal character-set tokens. The printer now hides the real membership map and shows it on the wrong token kinds.",
+   "observable_effect": "Debug output for normal literal tokens loses their character list, while anchors and other non-set tokens start producing an empty or meaningless bitmap dump.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1413,7 +1413,7 @@\n         printf(\"%s\\t%s\\t\", kind_to_str[tokens[k].kind], mode_to_str[tokens[k].mode]);\n         \n         int c_old = -1;\n-        for (int c = 0; c < (tokens[k].kind ? 0 : 256); c++)\n+        for (int c = 0; c < (tokens[k].kind ? 256 : 0); c++)\n         {\n             #define _PRINT_C_SMART(c) { \\\n                 if (c >= 0x20 && c <= 0x7E) \\\n"
+  },
+  {
+   "id": "m109",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "spec_misread",
+   "semantic_change": "The debug output swaps the names of the start and end anchors. A caret token is now printed as a dollar anchor and vice versa.",
+   "observable_effect": "When printing tokens, the dump misidentifies `^` and `$`, which can hide anchor-related bugs during debugging.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1397,8 +1397,8 @@\n         \"NCOPEN\",\n         \"CLOSE\",\n         \"OR\",\n+        \"DOLLAR\",\n         \"CARET\",\n-        \"DOLLAR\",\n         \"BOUND\",\n         \"NBOUND\",\n         \"END\",\n"
+  },
+  {
+   "id": "m11",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "When adding a parsed token to the caller-provided token buffer, the capacity is treated as though it were the last valid index rather than the number of available slots. If the parser has already filled exactly the advertised number of slots, it writes one more token before reporting that the buffer is too small.",
+   "observable_effect": "Parsing a pattern whose token stream exactly fills the supplied buffer can corrupt the slot just past the buffer or report a token count larger than the buffer, instead of returning the not-enough-tokens error before writing past the end.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -205,7 +205,7 @@\n         if (k == 0 || tokens[k-1].kind != token.kind || (token.kind != REMIMU_KIND_BOUND && token.kind != REMIMU_KIND_NBOUND)) \\\n         { \\\n             if (token.mode & REMIMU_MODE_INVERTED) _REGEX_DO_INVERT() \\\n-            if (k >= tokens_len) \\\n+            if (k > tokens_len) \\\n             { \\\n                 puts(\"buffer overflow\"); \\\n                 return -2; \\\n"
+  },
+  {
+   "id": "m110",
+   "function": "_REGEX_SET_MASK",
+   "reachable_via": "regex_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "Setting a character-class byte now records it in the next bit position within the same 16-value block, wrapping around at the block edge, instead of recording the byte that was requested.",
+   "observable_effect": "A class that should match one byte now matches the neighboring byte instead, so single-byte classes like `[a]` stop matching their intended character.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -215,7 +215,7 @@\n         } \\\n     }\n     \n-    #define _REGEX_SET_MASK(byte) { token.mask[((uint8_t)(byte))>>4] |= 1 << ((uint8_t)(byte) & 0xF); }\n+    #define _REGEX_SET_MASK(byte) { token.mask[((uint8_t)(byte))>>4] |= 1 << ((((uint8_t)(byte) & 0xF) + 1) & 0xF); }\n     #define _REGEX_SET_MASK_ALL() { \\\n         for (int n = 0; n < 16; n++) \\\n             token.mask[n] = 0xFFFF; \\\n"
+  },
+  {
+   "id": "m111",
+   "function": "_REGEX_CHECK_MASK",
+   "reachable_via": "regex_match",
+   "fault_class": "memory_bound",
+   "semantic_change": "The membership test now probes the next bit position within each 16-value block, wrapping at the block edge, instead of probing the requested byte's bit.",
+   "observable_effect": "A character class no longer recognizes the byte that was inserted into it; it recognizes the neighboring byte instead.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -812,7 +812,7 @@\n } RegexMatcherState;\n \n // NOTE: undef'd later\n-#define _REGEX_CHECK_MASK(K, byte) (!!(tokens[K].mask[((uint8_t)byte)>>4] & (1 << ((uint8_t)byte & 0xF))))\n+#define _REGEX_CHECK_MASK(K, byte) (!!(tokens[K].mask[((uint8_t)byte)>>4] & (1 << ((((uint8_t)byte & 0xF) + 1) & 0xF))))\n \n // Returns match length if text starts with a regex match.\n // Returns -1 if the text doesn't start with a regex match.\n"
+  },
+  {
+   "id": "m112",
+   "function": "_REGEX_PUSH_TOKEN",
+   "reachable_via": "regex_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "Adjacent alternation markers are collapsed as if they were duplicate sentinels, so a doubled bar inside an alternation no longer preserves an empty middle branch.",
+   "observable_effect": "Patterns such as `a||b` stop behaving like they have an empty branch in the middle and instead act like the extra separator was never there.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -202,7 +202,7 @@\n     int16_t k = 0;\n     \n     #define _REGEX_PUSH_TOKEN() { \\\n-        if (k == 0 || tokens[k-1].kind != token.kind || (token.kind != REMIMU_KIND_BOUND && token.kind != REMIMU_KIND_NBOUND)) \\\n+        if (k == 0 || tokens[k-1].kind != token.kind || (token.kind != REMIMU_KIND_BOUND && token.kind != REMIMU_KIND_NBOUND && token.kind != REMIMU_KIND_OR)) \\\n         { \\\n             if (token.mode & REMIMU_MODE_INVERTED) _REGEX_DO_INVERT() \\\n             if (k >= tokens_len) \\\n"
+  },
+  {
+   "id": "m114",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "invariant",
+   "semantic_change": "An ordinary parenthesized group is parsed as non-capturing, so plain capture groups stop producing capture data unless they use some other explicit capture mechanism.",
+   "observable_effect": "A pattern like `(a)` still matches `a`, but the capture arrays no longer report a start and span for that group.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -443,7 +443,7 @@\n                 {\n                     paren_count += 1;\n                     state = STATE_NORMAL;\n-                    token.kind = REMIMU_KIND_OPEN;\n+                    token.kind = REMIMU_KIND_NCOPEN;\n                     token.count_lo = 0;\n                     token.count_hi = 1;\n                     if (pattern[i + 1] == '?' && pattern[i + 2] == ':')\n"
+  },
+  {
+   "id": "m115",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "invariant",
+   "semantic_change": "The synthetic outer wrapper is no longer a capturing group, so the hidden whole-match slot is not created and later capture numbering shifts down.",
+   "observable_effect": "When callers ask for capture output, the reported capture indices move down by one and the outermost match slot is no longer populated.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -223,7 +223,7 @@\n     \n     // start with an invisible group specifier\n     // (this allows the matcher to not need to have a special root-level alternation operator case)\n-    token.kind = REMIMU_KIND_OPEN;\n+    token.kind = REMIMU_KIND_NCOPEN;\n     token.count_lo = 0;\n     token.count_hi = 0;\n \n"
+  },
+  {
+   "id": "m118",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "The end anchor now accepts a newline as a valid terminal boundary, so it matches just before any newline instead of only at the true end of the text.",
+   "observable_effect": "A pattern like `a$` matches the `a` in `a\\nX` instead of rejecting the string.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -977,7 +977,7 @@\n         }\n         else if (tokens[k].kind == REMIMU_KIND_DOLLAR)\n         {\n-            if (text[i] != 0)\n+            if (text[i] != 0 && text[i] != '\\n')\n                 _REWIND_OR_ABORT()\n             continue;\n         }\n"
+  },
+  {
+   "id": "m119",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "When capture data is reconstructed from the saved backtracking trail, the first start position seen for a group is kept and later starts for the same group are ignored.",
+   "observable_effect": "If a group is retried on another branch, it reports the start from the rejected branch instead of the branch that actually won the match.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1366,7 +1366,7 @@\n                 uint16_t cap_index = q_group_cap_index[tokens[s.k].mask[0]];\n                 if (cap_index == 0xFFFF)\n                     continue;\n-                if (tokens[s.k].kind == REMIMU_KIND_OPEN)\n+                if (tokens[s.k].kind == REMIMU_KIND_OPEN && cap_pos[cap_index] < 0)\n                     cap_pos[cap_index] = s.i;\n                 else if (cap_pos[cap_index] >= 0)\n                     cap_span[cap_index] = s.i - cap_pos[cap_index];\n"
+  },
+  {
+   "id": "m12",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The parser still accepts a possessive quantifier suffix, but it no longer marks the quantified atom or group as possessive. Patterns using possessive repetitions are therefore executed as ordinary greedy repetitions.",
+   "observable_effect": "A pattern such as a possessive repetition followed by a token that would require backtracking can now match by backtracking, where the original possessive form would fail.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -326,7 +326,6 @@\n             }\n             else if (c == '+')\n             {\n-                token.mode |= REMIMU_MODE_POSSESSIVE;\n                 continue;\n             }\n         }\n"
+  },
+  {
+   "id": "m120",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Captures that never receive a closing mark are no longer reset to absent; they keep their start position and are forced to look like zero-length captures.",
+   "observable_effect": "A group that should come back as unmatched instead appears as a zero-length capture at a stale start position.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1376,7 +1376,7 @@\n         for (size_t n = 0; n < caps; n++)\n         {\n             if (cap_span[n] == -1)\n-                cap_pos[n] = -1;\n+                cap_span[n] = 0;\n         }\n     }\n     \n"
+  },
+  {
+   "id": "m121",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "control_flow",
+   "semantic_change": "The token dumper stops before emitting the terminating END marker, so the final sentinel line is omitted from the debug listing.",
+   "observable_effect": "A caller inspecting the printed token stream sees one fewer line than the matcher actually consumes, and the END token never appears in the dump.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1456,10 +1456,10 @@\n             printf(\"%04x\", tokens[k].mask[i]);\n         */\n         \n-        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n-        \n         if (tokens[k].kind == REMIMU_KIND_END)\n             break;\n+        \n+        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n     }\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The word-character shorthand is defined as letters and digits only, excluding underscore, both outside and inside character classes. The inverted word-character shorthand correspondingly treats underscore as a non-word character.",
+   "observable_effect": "Patterns using \\w or [\\w] no longer match an underscore, while \\W or [\\W] can match an underscore.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -394,7 +394,7 @@\n                     if (c == 'w')\n                     {\n                         m[4] |= 0xFFFE; // A-O\n-                        m[5] |= 0x87FF; // P-Z_\n+                        m[5] |= 0x07FF; // P-Z\n                         m[6] |= 0xFFFE; // a-o\n                         m[7] |= 0x07FF; // p-z\n                     }\n@@ -618,7 +618,7 @@\n                     if (c == 'w')\n                     {\n                         m[4] |= 0xFFFE; // A-O\n-                        m[5] |= 0x87FF; // P-Z_\n+                        m[5] |= 0x07FF; // P-Z\n                         m[6] |= 0xFFFE; // a-o\n                         m[7] |= 0x07FF; // p-z\n                     }\n"
+  },
+  {
+   "id": "m14",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Character class ranges are interpreted as excluding their upper endpoint. The lower endpoint is still included from when it was read, but the final character named after the dash is not added to the class.",
+   "observable_effect": "A class such as [a-c] matches a and b but not c, instead of matching all three characters.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -683,7 +683,7 @@\n                         return -1; // range is in wrong order\n                     }\n                     //printf(\"enabling char class from %d to %d...\\n\", char_class_mem, c);\n-                    for (uint8_t i = c; i > char_class_mem; i--)\n+                    for (uint8_t i = c - 1; i > char_class_mem; i--)\n                         _REGEX_SET_MASK(i);\n                     state = STATE_CC_NORMAL;\n                     char_class_mem = -1;\n"
+  },
+  {
+   "id": "m15",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "invariant",
+   "semantic_change": "A group written with the non-capturing syntax is parsed as an ordinary capturing group while still consuming the non-capturing prefix. Matching language is unchanged, but capture numbering and capture output include the group.",
+   "observable_effect": "For a pattern such as (?:a)(b), the first capture slot reports the span of the non-capturing group instead of the span of b, and later captures are shifted.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -448,7 +448,7 @@\n                     token.count_hi = 1;\n                     if (pattern[i + 1] == '?' && pattern[i + 2] == ':')\n                     {\n-                        token.kind = REMIMU_KIND_NCOPEN;\n+                        token.kind = REMIMU_KIND_OPEN;\n                         i += 2;\n                     }\n                     else if (pattern[i + 1] == '?' && pattern[i + 2] == '>')\n"
+  },
+  {
+   "id": "m16",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "memory_bound",
+   "semantic_change": "The backtracking stack capacity is treated as though an index equal to the capacity were valid. When a match needs to save a state after the stack is exactly full, the matcher stores one more state instead of reporting that it is out of backtracking room.",
+   "observable_effect": "A highly backtracking-heavy pattern can write past the end of the matcher stack or continue with corrupted state, rather than returning the out-of-memory/too-complex error at the capacity boundary.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -900,7 +900,7 @@\n     }\n     \n     #define _REWIND_DO_SAVE_RAW(K, ISDUMMY) { \\\n-        if (stack_n >= stack_size_max) \\\n+        if (stack_n > stack_size_max) \\\n         { \\\n             puts(\"out of backtracking room. returning\"); \\\n             return -2; \\\n"
+  },
+  {
+   "id": "m17",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "spec_misread",
+   "semantic_change": "The end anchor is made to match either at the true end of the text or immediately before a single final newline. Other positions still fail.",
+   "observable_effect": "A pattern ending in $ can match text that has an unmatched trailing newline remaining, whereas the original matcher required the current position to be the null terminator.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -977,7 +977,7 @@\n         }\n         else if (tokens[k].kind == REMIMU_KIND_DOLLAR)\n         {\n-            if (text[i] != 0)\n+            if (text[i] != 0 && !(text[i] == '\\n' && text[i + 1] == 0))\n                 _REWIND_OR_ABORT()\n             continue;\n         }\n"
+  },
+  {
+   "id": "m18",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "edge_case",
+   "semantic_change": "The capture cleanup treats a zero-length capture the same as a missing capture. Captures with span zero have their start position cleared even though they participated in the match.",
+   "observable_effect": "A pattern with an empty capturing group, or a group that matches zero repetitions, reports that capture as absent rather than reporting a valid start position with length zero.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1375,7 +1375,7 @@\n         // re-deinitialize capture positions that have no associated capture span\n         for (size_t n = 0; n < caps; n++)\n         {\n-            if (cap_span[n] == -1)\n+            if (cap_span[n] <= 0)\n                 cap_pos[n] = -1;\n         }\n     }\n"
+  },
+  {
+   "id": "m19",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "condition",
+   "semantic_change": "The token-printer loop stops when it sees any non-end token rather than stopping when it reaches the end token.",
+   "observable_effect": "Printing a normal parsed regex emits only the first token and then stops, instead of printing the whole token sequence through the end marker.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1458,7 +1458,7 @@\n         \n         printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n         \n-        if (tokens[k].kind == REMIMU_KIND_END)\n+        if (tokens[k].kind != REMIMU_KIND_END)\n             break;\n     }\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "condition",
+   "semantic_change": "A bounded repetition whose lower and upper counts are equal is rejected as though the range were backwards.",
+   "observable_effect": "A pattern such as a{3,3} fails to parse instead of being accepted as an exact-count repetition.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -293,7 +293,7 @@\n                                 }\n                                 i += 1;\n                             }\n-                            if (val2 < val)\n+                            if (val2 <= val)\n                             {\n                                 puts(\"quantifier range is backwards\");\n                                 return -1; // unsupported length\n"
+  },
+  {
+   "id": "m21",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Hex escapes now read the second hex digit from the correct source character instead of duplicating the first digit.",
+   "observable_effect": "A pattern like \\x4A produces byte 0x4A instead of 0x44, so character-class and literal matching on hex escapes changes.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -571,7 +571,7 @@\n                     if (pattern[i+1] == 0 || pattern[i+2] == 0)\n                         return -1; // too-short hex pattern\n                     uint8_t n0 = pattern[i+1];\n-                    uint8_t n1 = pattern[i+1];\n+                    uint8_t n1 = pattern[i+2];\n                     if (n0 < '0' || n0 > 'f' || n1 < '0' || n1 > 'f' ||\n                         (n0 > '9' && n0 < 'A') || (n1 > '9' && n1 < 'A'))\n                         return -1; // invalid hex digit\n"
+  },
+  {
+   "id": "m22",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The dot-no-newlines flag now excludes only line feed and still allows carriage return.",
+   "observable_effect": "With the flag enabled, '.' no longer rejects '\\n' but still matches '\\r', so CRLF handling changes on inputs containing carriage returns.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -519,7 +519,6 @@\n                     if (flags & REMIMU_FLAG_DOT_NO_NEWLINES)\n                     {\n                         token.mask[1] ^= 0x04; // \\n\n-                        token.mask[1] ^= 0x20; // \\r\n                     }\n                     state = STATE_QUANT;\n                 }\n"
+  },
+  {
+   "id": "m23",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Backspace escapes are now accepted inside character classes instead of being rejected as unsupported.",
+   "observable_effect": "A class such as '[\\b]' starts matching the backspace byte rather than causing parse failure.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -628,6 +628,10 @@\n                     \n                     char_class_mem = -1; // range shorthands can't be part of a range\n                     continue;\n+                }\n+                else if (c == 'b')\n+                {\n+                    esc_c = '\\b';\n                 }\n                 else\n                 {\n"
+  },
+  {
+   "id": "m24",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "Atomic-group syntax still parses, but it no longer marks the wrapper as possessive, so the group can backtrack normally.",
+   "observable_effect": "Patterns that rely on atomic grouping to block backtracking start matching the same strings as ordinary non-capturing groups.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -458,7 +458,7 @@\n                         \n                         state = STATE_NORMAL;\n                         token.kind = REMIMU_KIND_NCOPEN;\n-                        token.mode = REMIMU_MODE_POSSESSIVE;\n+                        token.mode = 0;\n                         token.count_lo = 1;\n                         token.count_hi = 2;\n                         \n"
+  },
+  {
+   "id": "m25",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The alternation operator is now parsed as a literal pipe character instead of a branch separator.",
+   "observable_effect": "A pattern like 'a|b' stops matching either branch and instead requires the text to contain a literal '|'.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -535,8 +535,9 @@\n                 }\n                 else if (c == '|')\n                 {\n-                    token.kind = REMIMU_KIND_OR;\n-                    state = STATE_NORMAL;\n+                    token.kind = REMIMU_KIND_NORMAL;\n+                    _REGEX_SET_MASK(c);\n+                    state = STATE_QUANT;\n                 }\n                 else\n                 {\n"
+  },
+  {
+   "id": "m26",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "A reversed explicit repetition range is normalized and accepted instead of being rejected.",
+   "observable_effect": "A pattern like 'a{5,2}' now compiles and behaves like 'a{2,5}' rather than reporting an invalid quantifier.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -295,8 +295,9 @@\n                             }\n                             if (val2 < val)\n                             {\n-                                puts(\"quantifier range is backwards\");\n-                                return -1; // unsupported length\n+                                uint32_t tmp = val;\n+                                val = val2;\n+                                val2 = tmp;\n                             }\n                             token.count_hi = val2 + 1;\n                         }\n"
+  },
+  {
+   "id": "m27",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "ordering",
+   "semantic_change": "Parenthesis links are stored with the forward/backward directions swapped.",
+   "observable_effect": "Grouped patterns and alternations jump to the wrong place during matching, so nested or branching regexes fail or match the wrong text.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -495,8 +495,8 @@\n                     ptrdiff_t diff = k - found;\n                     if (diff > 32767)\n                         return -1; // too long\n-                    token.pair_offset = -diff;\n-                    tokens[found].pair_offset = diff;\n+                    token.pair_offset = diff;\n+                    tokens[found].pair_offset = -diff;\n                     // phantom group for atomic group emulation\n                     if (tokens[found].mode == REMIMU_MODE_POSSESSIVE)\n                     {\n"
+  },
+  {
+   "id": "m28",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Character classes now treat '!' at the opening position as another negation marker.",
+   "observable_effect": "A pattern like '[!abc]' becomes a negated class even though the original syntax only recognized '^' for that role.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -433,7 +433,7 @@\n                     state = STATE_CC_INIT;\n                     char_class_mem = -1;\n                     token.kind = REMIMU_KIND_NORMAL;\n-                    if (pattern[i + 1] == '^')\n+                    if (pattern[i + 1] == '^' || pattern[i + 1] == '!')\n                     {\n                         token.mode |= REMIMU_MODE_INVERTED;\n                         i += 1;\n"
+  },
+  {
+   "id": "m29",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "state_update",
+   "semantic_change": "The lazy and possessive suffixes are interpreted as each other's mode.",
+   "observable_effect": "Patterns like 'a*?' and 'a*+' execute with the opposite backtracking behavior from what the syntax says.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -321,12 +321,12 @@\n             state = STATE_NORMAL;\n             if (c == '?')\n             {\n+                token.mode |= REMIMU_MODE_POSSESSIVE;\n+                continue;\n+            }\n+            else if (c == '+')\n+            {\n                 token.mode |= REMIMU_MODE_LAZY;\n-                continue;\n-            }\n-            else if (c == '+')\n-            {\n-                token.mode |= REMIMU_MODE_POSSESSIVE;\n                 continue;\n             }\n         }\n"
+  },
+  {
+   "id": "m30",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "The phantom fence used for atomic/possessive grouping is attached to lazy groups instead of possessive ones.",
+   "observable_effect": "Possessive groups lose their atomic behavior, while lazy groups unexpectedly stop backtracking through the wrapper.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -498,7 +498,7 @@\n                     token.pair_offset = -diff;\n                     tokens[found].pair_offset = diff;\n                     // phantom group for atomic group emulation\n-                    if (tokens[found].mode == REMIMU_MODE_POSSESSIVE)\n+                    if (tokens[found].mode == REMIMU_MODE_LAZY)\n                     {\n                         _REGEX_PUSH_TOKEN()\n                         token.kind = REMIMU_KIND_CLOSE;\n"
+  },
+  {
+   "id": "m31",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "return_value",
+   "semantic_change": "The matcher now reports the consumed length relative to the requested start offset instead of returning the absolute cursor position.",
+   "observable_effect": "When matching from a nonzero start index, the returned length changes even if the matched substring is identical.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1386,7 +1386,7 @@\n     #undef _P_TEXT_HIGHLIGHTED\n     #undef IF_VERBOSE\n     \n-    return i;\n+    return i - start_i;\n }\n \n static inline void print_regex_tokens(RegexToken * tokens)\n"
+  },
+  {
+   "id": "m32",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Word-boundary handling at the start of the text is inverted, and the same inversion is applied to the interior boundary test.",
+   "observable_effect": "Patterns using '\\b' start matching non-boundary positions and rejecting genuine word edges at the beginning or between characters.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -983,11 +983,11 @@\n         }\n         else if (tokens[k].kind == REMIMU_KIND_BOUND)\n         {\n-            if (i == 0 && !_REGEX_CHECK_IS_W(text[i]))\n+            if (i == 0 && _REGEX_CHECK_IS_W(text[i]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] == 0 && !_REGEX_CHECK_IS_W(text[i-1]))\n+            else if (i != 0 && text[i] == 0 && _REGEX_CHECK_IS_W(text[i-1]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) == _REGEX_CHECK_IS_W(text[i]))\n+            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) != _REGEX_CHECK_IS_W(text[i]))\n                 _REWIND_OR_ABORT()\n         }\n         else if (tokens[k].kind == REMIMU_KIND_NBOUND)\n"
+  },
+  {
+   "id": "m33",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Non-boundary handling is inverted at the text edge and between characters.",
+   "observable_effect": "Patterns using '\\B' accept word boundaries and reject true non-boundary positions.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -992,11 +992,11 @@\n         }\n         else if (tokens[k].kind == REMIMU_KIND_NBOUND)\n         {\n-            if (i == 0 && _REGEX_CHECK_IS_W(text[i]))\n+            if (i == 0 && !_REGEX_CHECK_IS_W(text[i]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] == 0 && _REGEX_CHECK_IS_W(text[i-1]))\n+            else if (i != 0 && text[i] == 0 && !_REGEX_CHECK_IS_W(text[i-1]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) != _REGEX_CHECK_IS_W(text[i]))\n+            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) == _REGEX_CHECK_IS_W(text[i]))\n                 _REWIND_OR_ABORT()\n         }\n         else\n"
+  },
+  {
+   "id": "m36",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "control_flow",
+   "semantic_change": "Lazy and greedy tokens exchange their initial strategy for saving backtracking states.",
+   "observable_effect": "A lazy quantifier starts behaving greedily and a greedy quantifier starts trying the shortest match first.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1279,7 +1279,7 @@\n                         continue;\n                     }\n                     \n-                    if (tokens[k].mode & REMIMU_MODE_LAZY)\n+                    if (!(tokens[k].mode & REMIMU_MODE_LAZY))\n                     {\n                         range_min = n;\n                         range_max = tokens[k].count_hi - 1;\n"
+  },
+  {
+   "id": "m37",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Quantified groups now demand one extra repetition before they are allowed to move on from the minimum-count check.",
+   "observable_effect": "Patterns like 'a{2}' or '(ab){3}' require one more repetition than written before they can proceed.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1125,7 +1125,7 @@\n                         IF_VERBOSE(printf(\"qzqzqzqzqzqzqzq-------      rmin %zd, rmax %zd\\n\", range_min, range_max);)\n                         \n                         // minimum requirement not yet met\n-                        if (q_group_state[tokens[k].mask[0]] + 1 < range_min)\n+                        if (q_group_state[tokens[k].mask[0]] + 1 <= range_min)\n                         {\n                             IF_VERBOSE(puts(\"continuing minimum matches for a quantified group\");)\n                             q_group_state[tokens[k].mask[0]] += 1;\n"
+  },
+  {
+   "id": "m38",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Quantified groups now stop one repetition earlier than the declared maximum allows.",
+   "observable_effect": "A bounded repetition such as '{2,4}' behaves as if its maximum were one lower, rejecting strings that need exactly the top count.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1136,7 +1136,7 @@\n                             continue;\n                         }\n                         // maximum allowance exceeded\n-                        else if (tokens[k].count_hi != 0 && q_group_state[tokens[k].mask[0]] + 1 > range_max)\n+                        else if (tokens[k].count_hi != 0 && q_group_state[tokens[k].mask[0]] + 1 >= range_max)\n                         {\n                             IF_VERBOSE(printf(\"hit maximum allowed instances of a quantified group %d %zd\\n\", q_group_state[tokens[k].mask[0]], range_max);)\n                             range_max -= 1;\n"
+  },
+  {
+   "id": "m39",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "control_flow",
+   "semantic_change": "Alternation jumps overshoot the branch target by one token.",
+   "observable_effect": "In patterns with '|', the first token of the next branch is skipped, so some alternations fail or match the wrong branch.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1256,7 +1256,7 @@\n             else if (tokens[k].kind == REMIMU_KIND_OR)\n             {\n                 IF_VERBOSE(printf(\"hit OR at %d. adding %d\\n\", k, tokens[k].pair_offset);)\n-                k += tokens[k].pair_offset;\n+                k += tokens[k].pair_offset + 1;\n                 k -= 1;\n             }\n             else if (tokens[k].kind == REMIMU_KIND_NORMAL)\n"
+  },
+  {
+   "id": "m40",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "edge_case",
+   "semantic_change": "Optional and zero-repeat tokens are treated as impossible to match whenever the upper bound is one or less.",
+   "observable_effect": "Quantifiers like '?', '{0}', and '{0,1}' stop participating in matches instead of behaving as optional pieces.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1002,7 +1002,7 @@\n         else\n         {\n             // deliberately unmatchable token (e.g. a{0}, a{0,0})\n-            if (tokens[k].count_hi == 1)\n+            if (tokens[k].count_hi <= 1)\n             {\n                 if (tokens[k].kind == REMIMU_KIND_OPEN || tokens[k].kind == REMIMU_KIND_NCOPEN)\n                     k += tokens[k].pair_offset;\n"
+  },
+  {
+   "id": "m41",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "arithmetic",
+   "semantic_change": "Capture spans are reported as inclusive lengths instead of half-open lengths.",
+   "observable_effect": "A capture that spans one byte now reports length 2, so every capture span is one too large.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1369,7 +1369,7 @@\n                 if (tokens[s.k].kind == REMIMU_KIND_OPEN)\n                     cap_pos[cap_index] = s.i;\n                 else if (cap_pos[cap_index] >= 0)\n-                    cap_span[cap_index] = s.i - cap_pos[cap_index];\n+                    cap_span[cap_index] = s.i - cap_pos[cap_index] + 1;\n             }\n         }\n         // re-deinitialize capture positions that have no associated capture span\n"
+  },
+  {
+   "id": "m42",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "spec_misread",
+   "semantic_change": "The capture position and capture span outputs are exchanged during final reporting.",
+   "observable_effect": "Callers read start indexes where spans should be and spans where start indexes should be, so all capture data is mislabelled.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1367,9 +1367,9 @@\n                 if (cap_index == 0xFFFF)\n                     continue;\n                 if (tokens[s.k].kind == REMIMU_KIND_OPEN)\n-                    cap_pos[cap_index] = s.i;\n-                else if (cap_pos[cap_index] >= 0)\n-                    cap_span[cap_index] = s.i - cap_pos[cap_index];\n+                    cap_span[cap_index] = s.i;\n+                else if (cap_span[cap_index] >= 0)\n+                    cap_pos[cap_index] = s.i - cap_span[cap_index];\n             }\n         }\n         // re-deinitialize capture positions that have no associated capture span\n"
+  },
+  {
+   "id": "m43",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Unfinished captures are no longer invalidated; they keep whatever start position they already accumulated and just get a zero span.",
+   "observable_effect": "After a failed or incomplete match, capture outputs can look like empty matches at stale start positions instead of being cleared.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1376,7 +1376,7 @@\n         for (size_t n = 0; n < caps; n++)\n         {\n             if (cap_span[n] == -1)\n-                cap_pos[n] = -1;\n+                cap_span[n] = 0;\n         }\n     }\n     \n"
+  },
+  {
+   "id": "m44",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The start-of-text anchor is parsed as a literal caret character.",
+   "observable_effect": "Patterns that rely on '^' at the beginning stop anchoring and instead require an actual caret in the input.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -525,8 +525,9 @@\n                 }\n                 else if (c == '^')\n                 {\n-                    token.kind = REMIMU_KIND_CARET;\n-                    state = STATE_NORMAL;\n+                    token.kind = REMIMU_KIND_NORMAL;\n+                    _REGEX_SET_MASK(c);\n+                    state = STATE_QUANT;\n                 }\n                 else if (c == '$')\n                 {\n"
+  },
+  {
+   "id": "m45",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The end-of-text anchor is parsed as a literal dollar sign.",
+   "observable_effect": "Patterns using '$' no longer anchor to the end and instead only match text that contains a literal '$'.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -530,8 +530,9 @@\n                 }\n                 else if (c == '$')\n                 {\n-                    token.kind = REMIMU_KIND_DOLLAR;\n-                    state = STATE_NORMAL;\n+                    token.kind = REMIMU_KIND_NORMAL;\n+                    _REGEX_SET_MASK(c);\n+                    state = STATE_QUANT;\n                 }\n                 else if (c == '|')\n                 {\n"
+  },
+  {
+   "id": "m46",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "The start anchor is checked against the requested starting offset instead of the beginning of the full text.",
+   "observable_effect": "When matching from a nonzero start index, '^' can succeed in the middle of the string as long as the match begins at that start offset.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -971,7 +971,7 @@\n         _P_TEXT_HIGHLIGHTED();\n         if (tokens[k].kind == REMIMU_KIND_CARET)\n         {\n-            if (i != 0)\n+            if (i != start_i)\n                 _REWIND_OR_ABORT()\n             continue;\n         }\n"
+  },
+  {
+   "id": "m47",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "invariant",
+   "semantic_change": "Non-capturing groups are now entered into the capture table as if they were capturing groups.",
+   "observable_effect": "Patterns with '?:' start consuming capture slots and reporting capture data for groups that were supposed to be invisible.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -857,7 +857,7 @@\n     \n     while (tokens[k].kind != REMIMU_KIND_END)\n     {\n-        if (tokens[k].kind == REMIMU_KIND_OPEN && caps < cap_slots)\n+        if ((tokens[k].kind == REMIMU_KIND_OPEN || tokens[k].kind == REMIMU_KIND_NCOPEN) && caps < cap_slots)\n         {\n             q_group_cap_index[tokens[k].mask[0]] = caps;\n             q_group_cap_index[tokens[k + tokens[k].pair_offset].mask[0]] = caps;\n"
+  },
+  {
+   "id": "m48",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "spec_misread",
+   "semantic_change": "The debug printer mislabels the possessive and lazy mode names.",
+   "observable_effect": "Printed token dumps show the wrong mode strings for lazy and possessive tokens, which can mislead callers inspecting debug output.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1405,8 +1405,8 @@\n     };\n     const char * mode_to_str[] = {\n         \"GREEDY\",\n+        \"LAZY\",\n         \"POSSESS\",\n-        \"LAZY\",\n     };\n     for (int k = 0;; k++)\n     {\n"
+  },
+  {
+   "id": "m49",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "spec_misread",
+   "semantic_change": "The debug printer swaps the names for word-boundary and non-boundary tokens.",
+   "observable_effect": "Printed token dumps show '\\b' tokens as '\\B' and vice versa, even though the matcher still sees the original token kinds.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1399,8 +1399,8 @@\n         \"OR\",\n         \"CARET\",\n         \"DOLLAR\",\n+        \"NBOUND\",\n         \"BOUND\",\n-        \"NBOUND\",\n         \"END\",\n     };\n     const char * mode_to_str[] = {\n"
+  },
+  {
+   "id": "m50",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "spec_misread",
+   "semantic_change": "The debug printer swaps the labels for capturing and non-capturing opens.",
+   "observable_effect": "Printed token dumps report ordinary groups as non-capturing and vice versa, which can mislead callers diagnosing capture structure.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1393,8 +1393,8 @@\n {\n     const char * kind_to_str[] = {\n         \"NORMAL\",\n+        \"NCOPEN\",\n         \"OPEN\",\n-        \"NCOPEN\",\n         \"CLOSE\",\n         \"OR\",\n         \"CARET\",\n"
+  },
+  {
+   "id": "m51",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The parser now treats the caller's token buffer as one slot smaller than it really is, so a pattern that would have fit exactly is rejected as too long and the final token is never written.",
+   "observable_effect": "Calls that previously succeeded with an exactly sized token buffer now fail with -2 even though the buffer had enough room.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -162,7 +162,7 @@\n /// SAFETY: tokens buffer must have at least the input token_count number of RegexToken objects. They are allowed to be uninitialized.\n static inline int regex_parse(const char * pattern, RegexToken * tokens, int16_t * token_count, int32_t flags)\n {\n-    int64_t tokens_len = *token_count;\n+    int64_t tokens_len = *token_count - 1;\n     uint64_t pattern_len = strlen(pattern);\n     if (token_count == 0)\n         return -2;\n"
+  },
+  {
+   "id": "m52",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Hex escapes now consume only one following character instead of two, so the second hex digit is left in the pattern stream and gets parsed as a separate token.",
+   "observable_effect": "Patterns using \\xHH no longer decode to the intended byte; for example, a literal byte escape can match the wrong text or fail to parse as expected.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -362,7 +362,7 @@\n                     n0 -= '0';\n                     n1 -= '0';\n                     _REGEX_SET_MASK((n1 << 4) | n0)\n-                    i += 2;\n+                    i += 1;\n                 }\n                 else if (c == '{' || c == '}' ||\n                          c == '[' || c == ']' || c == '-' ||\n"
+  },
+  {
+   "id": "m53",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "A bare hyphen at the end of a character class is no longer preserved as a literal member of the class.",
+   "observable_effect": "Classes like [a-] stop matching a trailing hyphen even though the syntax was meant to allow it.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -666,7 +666,6 @@\n                 if (c == ']' && esc_c == 0)\n                 {\n                     char_class_mem = -1;\n-                    _REGEX_SET_MASK('-');\n                     state = STATE_QUANT;\n                     continue;\n                 }\n"
+  },
+  {
+   "id": "m54",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Uppercase shorthand classes are transformed the wrong way before classification, so the uppercase forms no longer become the complements of their lowercase counterparts.",
+   "observable_effect": "Escapes such as \\D, \\S, and \\W match the wrong set of bytes, often everything instead of the intended negated class.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -383,7 +383,7 @@\n                     memset(m, 0, sizeof(m));\n                     \n                     if (is_upper)\n-                        c += 0x20;\n+                        c -= 0x20;\n                     if (c == 'd' || c == 'w')\n                         m[3] |= 0x03FF; // 0~7\n                     if (c == 's')\n"
+  },
+  {
+   "id": "m55",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "The non-capturing group prefix only consumes the leading '(?' and leaves the ':' in the pattern stream as an ordinary character.",
+   "observable_effect": "Patterns written with (?:...) no longer behave as non-capturing groups and can fail or match extra literal characters.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -449,7 +449,7 @@\n                     if (pattern[i + 1] == '?' && pattern[i + 2] == ':')\n                     {\n                         token.kind = REMIMU_KIND_NCOPEN;\n-                        i += 2;\n+                        i += 1;\n                     }\n                     else if (pattern[i + 1] == '?' && pattern[i + 2] == '>')\n                     {\n"
+  },
+  {
+   "id": "m56",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Open-ended repetition ranges are no longer open-ended; the parser treats '{n,}' as if it were the exact count '{n}'.",
+   "observable_effect": "Patterns that should allow arbitrarily many repeats after the lower bound stop matching once they reach the lower bound.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -276,7 +276,7 @@\n                     token.count_hi = val + 1;\n                     if (pattern[i] == ',')\n                     {\n-                        token.count_hi = 0; // unlimited\n+                        token.count_hi = val + 1;\n                         i += 1;\n                         \n                         if (pattern[i] >= '0' && pattern[i] <= '9')\n"
+  },
+  {
+   "id": "m57",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "condition",
+   "semantic_change": "Character-class negation is detected one character too late, so the usual '[^...]' form stops inverting and a later caret can accidentally trigger inversion instead.",
+   "observable_effect": "Negated classes such as [^a] no longer reject their excluded byte, while classes with a caret later in the body can become negated unexpectedly.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -433,7 +433,7 @@\n                     state = STATE_CC_INIT;\n                     char_class_mem = -1;\n                     token.kind = REMIMU_KIND_NORMAL;\n-                    if (pattern[i + 1] == '^')\n+                    if (pattern[i + 2] == '^')\n                     {\n                         token.mode |= REMIMU_MODE_INVERTED;\n                         i += 1;\n"
+  },
+  {
+   "id": "m59",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The digit shorthand's bitmap stops one digit early, so the highest decimal digit is no longer included in the digit class.",
+   "observable_effect": "Escapes that should match digits now reject '9' even though other digits still match.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -609,7 +609,7 @@\n                     if (is_upper)\n                         c += 0x20;\n                     if (c == 'd' || c == 'w')\n-                        m[3] |= 0x03FF; // 0~7\n+                        m[3] |= 0x01FF; // 0~7\n                     if (c == 's')\n                     {\n                         m[0] |= 0x3E00; // \\t-\\r (includes \\n, \\v, and \\f in the middle. 5 enabled bits.)\n"
+  },
+  {
+   "id": "m60",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Word-boundary detection now compares the current character against the following character instead of the preceding one, so boundary checks are shifted one position to the right.",
+   "observable_effect": "Patterns using \\b or \\B report matches at the wrong cursor position around word/non-word transitions.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -987,7 +987,7 @@\n                 _REWIND_OR_ABORT()\n             else if (i != 0 && text[i] == 0 && !_REGEX_CHECK_IS_W(text[i-1]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) == _REGEX_CHECK_IS_W(text[i]))\n+            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i]) == _REGEX_CHECK_IS_W(text[i + 1]))\n                 _REWIND_OR_ABORT()\n         }\n         else if (tokens[k].kind == REMIMU_KIND_NBOUND)\n"
+  },
+  {
+   "id": "m61",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Non-boundary detection now looks at the next character rather than the previous one, so the inverse boundary test is shifted in the same way.",
+   "observable_effect": "The \\B anchor fires at the wrong positions and can reject strings that should have matched or accept ones that should not.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -996,7 +996,7 @@\n                 _REWIND_OR_ABORT()\n             else if (i != 0 && text[i] == 0 && _REGEX_CHECK_IS_W(text[i-1]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) != _REGEX_CHECK_IS_W(text[i]))\n+            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i]) != _REGEX_CHECK_IS_W(text[i + 1]))\n                 _REWIND_OR_ABORT()\n         }\n         else\n"
+  },
+  {
+   "id": "m62",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "return_value",
+   "semantic_change": "When the matcher runs out of backtracking states, it now reports the failure as an invalid-regex error instead of a normal no-match.",
+   "observable_effect": "Inputs that should simply fail to match now return -3 instead of -1 whenever the search exhausts all rewind points.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -928,7 +928,7 @@\n     \n     #define _REWIND_OR_ABORT() { \\\n         if (stack_n == 0) \\\n-            return -1; \\\n+            return -3; \\\n         stack_n -= 1; \\\n         while (stack_n > 0 && rewind_stack[stack_n].prev == 0xFAC7) stack_n -= 1; \\\n         just_rewinded = 1; \\\n"
+  },
+  {
+   "id": "m63",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "edge_case",
+   "semantic_change": "Any token whose minimum repetition is zero is treated as impossible to execute, instead of only the truly empty-count cases that the shortcut was meant to skip.",
+   "observable_effect": "Optional and repeatable elements such as '?', '*', and '{0,n}' stop participating in matching and behave as though they could never be taken.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1002,7 +1002,7 @@\n         else\n         {\n             // deliberately unmatchable token (e.g. a{0}, a{0,0})\n-            if (tokens[k].count_hi == 1)\n+            if (tokens[k].count_lo == 0)\n             {\n                 if (tokens[k].kind == REMIMU_KIND_OPEN || tokens[k].kind == REMIMU_KIND_NCOPEN)\n                     k += tokens[k].pair_offset;\n"
+  },
+  {
+   "id": "m64",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "ordering",
+   "semantic_change": "Lazy repetitions no longer remember how many characters were needed to satisfy the minimum, so their retry window starts from empty instead of from the already-consumed minimum.",
+   "observable_effect": "A lazy quantified token can backtrack as if it had consumed nothing, which changes which branch wins and can make a later token match a different suffix.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1281,7 +1281,7 @@\n                     \n                     if (tokens[k].mode & REMIMU_MODE_LAZY)\n                     {\n-                        range_min = n;\n+                        range_min = 0;\n                         range_max = tokens[k].count_hi - 1;\n                         _REWIND_DO_SAVE(k)\n                     }\n"
+  },
+  {
+   "id": "m65",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "state_update",
+   "semantic_change": "Ordinary greedy repetitions stop saving a backtracking point, while possessive repetitions begin saving one.",
+   "observable_effect": "Patterns that should be able to give characters back, such as greedy repeats followed by a literal suffix, now behave like possessive repeats and fail earlier.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1299,7 +1299,7 @@\n                         }\n                         range_max = n;\n                         IF_VERBOSE(printf(\"set rmin to %zd and rmax to %zd on entry into normal greedy token with k %d\\n\", range_min, range_max, k);)\n-                        if (!(tokens[k].mode & REMIMU_MODE_POSSESSIVE))\n+                        if (tokens[k].mode & REMIMU_MODE_POSSESSIVE)\n                             _REWIND_DO_SAVE(k)\n                     }\n                 }\n"
+  },
+  {
+   "id": "m66",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Once a quantified group has been seen to match empty, the matcher forgets that fact instead of recording it for later retries.",
+   "observable_effect": "Zero-length quantified groups can be retried as though they had never been recognized, which changes whether the engine advances or keeps rewinding on empty matches.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1164,7 +1164,7 @@\n                             IF_VERBOSE(printf(\"rejecting zero-length match..... %d %zd %zd\\n\", force_zero, rewind_stack[prev].i, i);)\n                             IF_VERBOSE(printf(\"%d (k: %d)\\n\", q_group_state[tokens[k].mask[0]], k);)\n                             \n-                            q_group_accepts_zero[tokens[k].mask[0]] = 1;\n+                            q_group_accepts_zero[tokens[k].mask[0]] = 0;\n                             _REWIND_OR_ABORT()\n                             //range_max = q_group_state[tokens[k].mask[0]];\n                             //range_min = 0;\n"
+  },
+  {
+   "id": "m67",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Lazy quantified groups lose the pointer to their last rewind state, so after one retry they cannot continue re-entering the group from the saved stack location.",
+   "observable_effect": "A lazy quantified group may match once and then refuse later retries that would have been needed to satisfy following tokens.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1223,7 +1223,7 @@\n                         {\n                             // lazy rewind: need to try matching the group again\n                             _REWIND_DO_SAVE_DUMMY(k)\n-                            q_group_stack[tokens[k].mask[0]] = stack_n;\n+                            q_group_stack[tokens[k].mask[0]] = 0;\n                             k += tokens[k].pair_offset; // back to start of group\n                             k -= 1; // ensure we actually hit the group node next and not the node after it\n                         }\n"
+  },
+  {
+   "id": "m69",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "control_flow",
+   "semantic_change": "Lazy groups that are allowed to be empty no longer try the empty branch first; only groups with a nonzero minimum do.",
+   "observable_effect": "Patterns such as lazy '*?' or '?', which should stop immediately when they can, instead start by consuming input and can choose a different overall match length.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1020,7 +1020,7 @@\n                     //q_group_state[tokens[k].mask[0]] = i;\n                     \n                     // if we're lazy and the min length is 0, we need to try the non-group case first\n-                    if ((tokens[k].mode & REMIMU_MODE_LAZY) && (tokens[k].count_lo == 0 || q_group_accepts_zero[tokens[k + tokens[k].pair_offset].mask[0]]))\n+                    if ((tokens[k].mode & REMIMU_MODE_LAZY) && (tokens[k].count_lo != 0 && q_group_accepts_zero[tokens[k + tokens[k].pair_offset].mask[0]]))\n                     {\n                         IF_VERBOSE(puts(\"trying non-group case first.....\");)\n                         range_min = 0;\n"
+  },
+  {
+   "id": "m70",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "control_flow",
+   "semantic_change": "The scan for the end of a branch is one nesting level off, so a closing parenthesis is treated as the branch terminator only after one extra level of nesting has been accounted for.",
+   "observable_effect": "Nested alternations and grouped branches jump to the wrong follow-up token, causing valid nested patterns to match the wrong branch or fail altogether.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -759,7 +759,7 @@\n                 }\n                 else if (tokens[l].kind == REMIMU_KIND_CLOSE)\n                 {\n-                    if (balance == 0)\n+                    if (balance == 1)\n                     {\n                         found = l;\n                         break;\n"
+  },
+  {
+   "id": "m71",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "ordering",
+   "semantic_change": "The synthetic outer wrapper is linked one token too far, so the top-level matcher starts or jumps from the wrong place in the token stream.",
+   "observable_effect": "Patterns that depend on the invisible outer group can skip the final close token or land on the wrong continuation token after a branch.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -721,8 +721,8 @@\n     token.kind = REMIMU_KIND_END;\n     _REGEX_PUSH_TOKEN();\n     \n-    tokens[0].pair_offset = k - 2;\n-    tokens[k-2].pair_offset = -(k - 2);\n+    tokens[0].pair_offset = k - 1;\n+    tokens[k-2].pair_offset = -(k - 1);\n     \n     *token_count = k;\n     \n"
+  },
+  {
+   "id": "m72",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Unfinished captures are no longer cleared out; instead they are anchored at the start of the text when the group never closed.",
+   "observable_effect": "A failing or incomplete capture can leak a bogus start position of zero into the caller-visible capture arrays.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1376,7 +1376,7 @@\n         for (size_t n = 0; n < caps; n++)\n         {\n             if (cap_span[n] == -1)\n-                cap_pos[n] = -1;\n+                cap_pos[n] = 0;\n         }\n     }\n     \n"
+  },
+  {
+   "id": "m74",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Newly allocated capture slots start out looking like zero-length captures instead of being marked as unset.",
+   "observable_effect": "If a capture never closes cleanly, the caller can observe a span of zero rather than seeing the capture remain invalid.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -862,7 +862,7 @@\n             q_group_cap_index[tokens[k].mask[0]] = caps;\n             q_group_cap_index[tokens[k + tokens[k].pair_offset].mask[0]] = caps;\n             cap_pos[caps] = -1;\n-            cap_span[caps] = -1;\n+            cap_span[caps] = 0;\n             caps += 1;\n         }\n         k += 1;\n"
+  },
+  {
+   "id": "m75",
+   "function": "regex_match",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "control_flow",
+   "semantic_change": "The token printer stops as soon as it sees the first closing parenthesis instead of waiting for the real end-of-stream marker.",
+   "observable_effect": "Debug output for any regex that contains a group is truncated, so the printed token stream no longer shows the tokens after the first close token.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1458,7 +1458,7 @@\n         \n         printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n         \n-        if (tokens[k].kind == REMIMU_KIND_END)\n+        if (tokens[k].kind == REMIMU_KIND_CLOSE)\n             break;\n     }\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "arithmetic",
+   "semantic_change": "The printed repetition interval is reported with its endpoints swapped, so the lower and upper bounds appear in the wrong fields.",
+   "observable_effect": "The debug dump shows a reversed or misleading quantifier range even though the underlying token still carries the original bounds.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1456,7 +1456,7 @@\n             printf(\"%04x\", tokens[k].mask[i]);\n         */\n         \n-        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_lo, tokens[k].count_hi - 1, tokens[k].pair_offset);\n+        printf(\"\\t{%d,%d}\\t(%d)\\n\", tokens[k].count_hi - 1, tokens[k].count_lo, tokens[k].pair_offset);\n         \n         if (tokens[k].kind == REMIMU_KIND_END)\n             break;\n"
+  },
+  {
+   "id": "m77",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "control_flow",
+   "semantic_change": "The token printer no longer renders the byte membership map for character-class tokens, so the detailed class contents disappear from the dump.",
+   "observable_effect": "Debug output becomes much less informative because the character-set section is always empty, even for ordinary character classes.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1413,7 +1413,7 @@\n         printf(\"%s\\t%s\\t\", kind_to_str[tokens[k].kind], mode_to_str[tokens[k].mode]);\n         \n         int c_old = -1;\n-        for (int c = 0; c < (tokens[k].kind ? 0 : 256); c++)\n+        for (int c = 0; c < 0; c++)\n         {\n             #define _PRINT_C_SMART(c) { \\\n                 if (c >= 0x20 && c <= 0x7E) \\\n"
+  },
+  {
+   "id": "m78",
+   "function": "print_regex_tokens",
+   "reachable_via": "print_regex_tokens",
+   "fault_class": "spec_misread",
+   "semantic_change": "The debug printer no longer labels the end marker as the end marker; it presents it as an ordinary token instead.",
+   "observable_effect": "A token dump does not clearly show where the stream terminates, which makes the final marker indistinguishable from a normal token in the printed output.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1401,7 +1401,7 @@\n         \"DOLLAR\",\n         \"BOUND\",\n         \"NBOUND\",\n-        \"END\",\n+        \"NORMAL\",\n     };\n     const char * mode_to_str[] = {\n         \"GREEDY\",\n"
+  },
+  {
+   "id": "m80",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The optional quantifier now stores a maximum of zero repetitions instead of one. A pattern like `a?` stops accepting the single-character case and behaves as though the atom can only disappear.",
+   "observable_effect": "Parsing still succeeds, but matching `a?` against `a` no longer matches the `a`; only the empty case remains accepted.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -238,7 +238,7 @@\n             if (c == '?')\n             {\n                 token.count_lo = 0;\n-                token.count_hi = 2; // first non-allowed amount\n+                token.count_hi = 1; // first non-allowed amount\n                 continue;\n             }\n             else if (c == '+')\n"
+  },
+  {
+   "id": "m81",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The `+` quantifier loses its minimum repetition requirement and becomes open-ended from zero instead of one. Patterns that should require at least one copy can now skip the atom entirely.",
+   "observable_effect": "A regex such as `a+b` can match just `b`, where the parsed pattern previously required at least one `a` before the `b`.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -243,7 +243,7 @@\n             }\n             else if (c == '+')\n             {\n-                token.count_lo = 1;\n+                token.count_lo = 0;\n                 token.count_hi = 0; // unlimited\n                 continue;\n             }\n"
+  },
+  {
+   "id": "m82",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The `*` quantifier now requires one or more repetitions instead of zero or more. The lower bound has moved up by one, so empty matches disappear.",
+   "observable_effect": "A pattern like `a*` no longer matches the empty string and behaves much more like `a+`.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -249,7 +249,7 @@\n             }\n             else if (c == '*')\n             {\n-                token.count_lo = 0;\n+                token.count_lo = 1;\n                 token.count_hi = 0; // unlimited\n                 continue;\n             }\n"
+  },
+  {
+   "id": "m83",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Exact brace quantifiers now permit one extra repetition beyond the requested count. The stored upper bound is shifted upward, so `{n}` is no longer exact.",
+   "observable_effect": "A pattern like `a{2}` can also match three `a` characters, and bounded ranges accept one more repetition than written.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -273,7 +273,7 @@\n                         i += 1;\n                     }\n                     token.count_lo = val;\n-                    token.count_hi = val + 1;\n+                    token.count_hi = val + 2;\n                     if (pattern[i] == ',')\n                     {\n                         token.count_hi = 0; // unlimited\n"
+  },
+  {
+   "id": "m84",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "After a hex escape, the parser now advances past one extra source character. The byte escape still compiles, but the next literal character in the pattern is silently skipped.",
+   "observable_effect": "In a pattern such as `\\x41b`, the `b` is no longer parsed as a separate token and disappears from the compiled regex.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -362,7 +362,7 @@\n                     n0 -= '0';\n                     n1 -= '0';\n                     _REGEX_SET_MASK((n1 << 4) | n0)\n-                    i += 2;\n+                    i += 3;\n                 }\n                 else if (c == '{' || c == '}' ||\n                          c == '[' || c == ']' || c == '-' ||\n"
+  },
+  {
+   "id": "m86",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The parser swaps the meanings of `\\b` and `\\B`. Boundary tokens are compiled as non-boundaries, and non-boundaries are compiled as boundaries.",
+   "observable_effect": "Any regex using `\\b` or `\\B` behaves opposite to what was written, even though parsing still succeeds.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -407,12 +407,12 @@\n                 }\n                 else if (c == 'b')\n                 {\n+                    token.kind = REMIMU_KIND_NBOUND;\n+                    state = STATE_NORMAL;\n+                }\n+                else if (c == 'B')\n+                {\n                     token.kind = REMIMU_KIND_BOUND;\n-                    state = STATE_NORMAL;\n-                }\n-                else if (c == 'B')\n-                {\n-                    token.kind = REMIMU_KIND_NBOUND;\n                     state = STATE_NORMAL;\n                 }\n                 else\n"
+  },
+  {
+   "id": "m87",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "Atomic-group syntax is compiled as an ordinary capturing group instead of as a non-capturing wrapper. The syntax still parses, but it now exposes capture data and no longer carries atomic semantics.",
+   "observable_effect": "A pattern containing `(?>(...))` starts contributing capture slots where the original library would not, and backtracking can re-enter the group.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -453,7 +453,7 @@\n                     }\n                     else if (pattern[i + 1] == '?' && pattern[i + 2] == '>')\n                     {\n-                        token.kind = REMIMU_KIND_NCOPEN;\n+                        token.kind = REMIMU_KIND_OPEN;\n                         _REGEX_PUSH_TOKEN()\n                         \n                         state = STATE_NORMAL;\n"
+  },
+  {
+   "id": "m88",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "ordering",
+   "semantic_change": "Group links are stored one token too far forward. The parser still accepts the pattern, but the jump distances used later by the matcher now skip the wrong token after a closing parenthesis.",
+   "observable_effect": "Nested groups and alternations jump to the wrong place during matching, so some branches are skipped or entered one token late.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -492,7 +492,7 @@\n                     }\n                     if (found == -1)\n                         return -1; // unbalanced parens\n-                    ptrdiff_t diff = k - found;\n+                    ptrdiff_t diff = k - found + 1;\n                     if (diff > 32767)\n                         return -1; // too long\n                     token.pair_offset = -diff;\n"
+  },
+  {
+   "id": "m89",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "invariant",
+   "semantic_change": "The opener of a quantified group inherits a lower bound that is one larger than the group actually declared. Optional or minimum-zero groups become mandatory sooner than they should.",
+   "observable_effect": "A pattern like `(ab)?` can stop matching the empty string because the copied minimum count has been inflated.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -736,7 +736,7 @@\n             tokens[k2].mask[0] = n++;\n             \n             int16_t k3 = k2 + tokens[k2].pair_offset;\n-            tokens[k3].count_lo = tokens[k2].count_lo;\n+            tokens[k3].count_lo = tokens[k2].count_lo + 1;\n             tokens[k3].count_hi = tokens[k2].count_hi;\n             tokens[k3].mask[0] = n++;\n             tokens[k3].mode = tokens[k2].mode;\n"
+  },
+  {
+   "id": "m90",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "The parser overcounts nested opens while scanning for the next branch terminator. Nested alternation and closing-parenthesis links are now computed as though each level of nesting were two levels deep.",
+   "observable_effect": "Patterns with nested groups and `|` choose the wrong branch boundaries, so some branches never become reachable at match time.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -768,7 +768,7 @@\n                         balance -= 1;\n                 }\n                 else if (tokens[l].kind == REMIMU_KIND_NCOPEN || tokens[l].kind == REMIMU_KIND_OPEN)\n-                    balance += 1;\n+                    balance += 2;\n             }\n             if (found == -1)\n             {\n"
+  },
+  {
+   "id": "m91",
+   "function": "regex_parse",
+   "reachable_via": "regex_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The dot-no-newlines flag now also excludes vertical tab from `.` matches. A character that used to match dot under that flag is now treated as a line-break-like exception.",
+   "observable_effect": "With the flag enabled, `.` stops matching `\\v` in addition to the characters it already excluded.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -520,6 +520,7 @@\n                     {\n                         token.mask[1] ^= 0x04; // \\n\n                         token.mask[1] ^= 0x20; // \\r\n+                        token.mask[0] ^= 0x0800; // \\v\n                     }\n                     state = STATE_QUANT;\n                 }\n"
+  },
+  {
+   "id": "m92",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "The matcher ignores the caller-supplied starting index and always begins matching at the start of the string.",
+   "observable_effect": "Calling `regex_match` with a nonzero `start_i` now returns the same answer as starting from zero, so substrings can no longer be matched in-place.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -885,7 +885,7 @@\n     RegexMatcherState rewind_stack[stack_size_max];\n     uint16_t stack_n = 0;\n     \n-    uint64_t i = start_i;\n+    uint64_t i = 0;\n     \n     uint64_t range_min = 0;\n     uint64_t range_max = 0;\n"
+  },
+  {
+   "id": "m93",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "memory_bound",
+   "semantic_change": "The matcher reserves one capture slot too many and reduces the usable capture capacity by one when the caller asks for the full bookkeeping limit.",
+   "observable_effect": "A match that should populate the last capture slot leaves that slot unused instead, so the caller sees one fewer capture than requested.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -840,8 +840,8 @@\n     const uint16_t stack_size_max = 1024;\n #endif\n     const uint16_t aux_stats_size = 1024;\n-    if (cap_slots > aux_stats_size)\n-        cap_slots = aux_stats_size;\n+    if (cap_slots >= aux_stats_size)\n+        cap_slots = aux_stats_size - 1;\n     \n     // quantified group state\n     uint8_t q_group_accepts_zero[aux_stats_size];\n"
+  },
+  {
+   "id": "m94",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "edge_case",
+   "semantic_change": "The shortcut for tokens that should be skipped entirely now fires on unbounded repetitions instead of only on impossible ones. Unlimited quantifiers are treated as though they need no work and can vanish from the match.",
+   "observable_effect": "Patterns containing `*` or `+` can stop consuming text at all, because the matcher skips the unbounded token as if it were already satisfied.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1002,7 +1002,7 @@\n         else\n         {\n             // deliberately unmatchable token (e.g. a{0}, a{0,0})\n-            if (tokens[k].count_hi == 1)\n+            if (tokens[k].count_hi == 0)\n             {\n                 if (tokens[k].kind == REMIMU_KIND_OPEN || tokens[k].kind == REMIMU_KIND_NCOPEN)\n                     k += tokens[k].pair_offset;\n"
+  },
+  {
+   "id": "m95",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Lazy repetitions now remember one extra allowed repetition beyond the declared maximum. Their retry window is widened by one step instead of stopping at the parsed upper bound.",
+   "observable_effect": "A lazy quantified atom can consume one more character than the regex author allowed before the matcher settles on a result.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1282,7 +1282,7 @@\n                     if (tokens[k].mode & REMIMU_MODE_LAZY)\n                     {\n                         range_min = n;\n-                        range_max = tokens[k].count_hi - 1;\n+                        range_max = tokens[k].count_hi;\n                         _REWIND_DO_SAVE(k)\n                     }\n                     else\n"
+  },
+  {
+   "id": "m96",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "condition",
+   "semantic_change": "Open-ended greedy repetitions no longer get an effectively unlimited retry budget. They stop at the minimum and cannot expand beyond it.",
+   "observable_effect": "A token like `a*` or `a+` loses its ability to grow past the first acceptable size when the matcher explores backtracking alternatives.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -1289,7 +1289,7 @@\n                     {\n                         uint64_t limit = tokens[k].count_hi;\n                         if (limit == 0)\n-                            limit = ~limit;\n+                            limit = 0;\n                         range_min = n;\n                         while (text[i] != 0 && _REGEX_CHECK_MASK(k, text[i]) && n + 1 < limit)\n                         {\n"
+  },
+  {
+   "id": "m97",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "boundary",
+   "semantic_change": "Word-boundary and non-boundary checks become directional instead of symmetric. Only one character transition counts for each token kind, so the opposite direction at the same position no longer matches.",
+   "observable_effect": "A regex using `\\b` or `\\B` matches on one side of a word/non-word transition but misses the mirrored case it used to accept.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -987,7 +987,7 @@\n                 _REWIND_OR_ABORT()\n             else if (i != 0 && text[i] == 0 && !_REGEX_CHECK_IS_W(text[i-1]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) == _REGEX_CHECK_IS_W(text[i]))\n+            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) && !_REGEX_CHECK_IS_W(text[i]))\n                 _REWIND_OR_ABORT()\n         }\n         else if (tokens[k].kind == REMIMU_KIND_NBOUND)\n@@ -996,7 +996,7 @@\n                 _REWIND_OR_ABORT()\n             else if (i != 0 && text[i] == 0 && _REGEX_CHECK_IS_W(text[i-1]))\n                 _REWIND_OR_ABORT()\n-            else if (i != 0 && text[i] != 0 && _REGEX_CHECK_IS_W(text[i-1]) != _REGEX_CHECK_IS_W(text[i]))\n+            else if (i != 0 && text[i] != 0 && !_REGEX_CHECK_IS_W(text[i-1]) && _REGEX_CHECK_IS_W(text[i]))\n                 _REWIND_OR_ABORT()\n         }\n         else\n"
+  },
+  {
+   "id": "m99",
+   "function": "regex_match",
+   "reachable_via": "regex_match",
+   "fault_class": "stale_state",
+   "semantic_change": "Dummy rewind states are no longer distinguishable from real rewind states. The backtracking code can now step through bookkeeping markers as if they were ordinary saved positions.",
+   "observable_effect": "Patterns that rely on dummy capture states can backtrack into those markers and produce incorrect capture histories or failure behavior.",
+   "diff": "--- a/my_regex.h\n+++ b/my_regex.h\n@@ -912,7 +912,7 @@\n         s.range_min = range_min; \\\n         s.range_max = range_max; \\\n         s.prev = 0; \\\n-        if (ISDUMMY) s.prev = 0xFAC7; \\\n+        if (ISDUMMY) s.prev = 0; \\\n         else if (tokens[s.k].kind == REMIMU_KIND_CLOSE) \\\n         { \\\n             s.group_state = q_group_state[tokens[s.k].mask[0]]; \\\n"
+  }
+ ]
+}

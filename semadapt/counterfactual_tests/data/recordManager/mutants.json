@@ -1,0 +1,943 @@
+{
+ "project": "recordManager",
+ "baseline": "recordManager",
+ "cbench": "recordManager",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "getRecordSize",
+   "reachable_via": "get_record_size",
+   "fault_class": "alloc_size",
+   "semantic_change": "The record size returned for a schema is aligned to a 4-byte boundary by rounding DOWN instead of rounding UP. Previously a schema whose attribute sizes summed to, say, 13 bytes reported 16; now it reports 12. The difference is visible for any schema whose summed attribute widths are not already a multiple of four (e.g. a schema containing a string of length 5, or a bool plus an int).",
+   "observable_effect": "get_record_size returns a value smaller than the space actually needed by the attributes. Downstream, record buffers are allocated too small and record slots on a page are sized too small, so the final attribute of a record is truncated: writing an attribute and reading it back yields corrupted data, and the last attribute of a stored record loses its trailing bytes.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -608,7 +608,7 @@\n \n     int padding = totalSize % 4;\n     if (padding != 0) {\n-        totalSize += 4 - padding; \n+        totalSize -= padding; \n     }\n \n     return totalSize;\n"
+  },
+  {
+   "id": "m02",
+   "function": "getAttrPos",
+   "reachable_via": "get_attr_pos",
+   "fault_class": "memory_bound",
+   "semantic_change": "The byte offset of attribute n inside a record is computed as the sum of the widths of attributes 0..n INCLUSIVE instead of 0..n-1. In other words the function now returns the offset of the position just AFTER the requested attribute rather than the start of it. Visible for every attribute of every schema with more than one attribute.",
+   "observable_effect": "get_attr / set_attr address the wrong bytes: attribute 0 is written where attribute 1 lives, attribute 1 where attribute 2 lives, and the final attribute is written past the end of the record buffer (heap overrun). Reading back any attribute yields another attribute's bytes or garbage; serialized records show shifted values.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -778,7 +778,7 @@\n     int attrPos = 0;\n     int sizes[] = {sizeof(int), sizeof(float), 0, sizeof(bool)}; \n     \n-    for (int i = 0; i < attrNum; ++i) {\n+    for (int i = 0; i <= attrNum; ++i) {\n         if (schema->dataTypes[i] == DT_STRING) {\n             attrPos += sizeof(char) * schema->typeLength[i]; \n         } else {\n"
+  },
+  {
+   "id": "m03",
+   "function": "insertRecord",
+   "reachable_via": "insert_record",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a data page is initialised by the very first insert into it, the page's free-slot counter is set to the page's full slot capacity instead of capacity minus the one slot that this insert is consuming. The page therefore believes it has one more free slot than it really has, and the switch to the next free page happens one insert too late. The difference only shows once a page is filled completely.",
+   "observable_effect": "The insert that fills a page writes one record beyond the last slot that fits in the page frame: its marker byte, payload and terminator run past the end of the page buffer and into the adjacent frame's memory, corrupting whichever page occupies the next frame. Record ids assigned after a page boundary also differ from the unmutated version, and reading back records inserted around each page boundary returns wrong data.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -355,7 +355,7 @@\n     if (currentPageHeader->pageIdentifier != 'Y') {\n         currentPageHeader->pageIdentifier = 'Y';\n         currentPageHeader->totalTuples = 0;\n-        currentPageHeader->freeSlotCnt = slotsAvailableOnPage - 1;\n+        currentPageHeader->freeSlotCnt = slotsAvailableOnPage;\n         currentPageHeader->nextFreeSlotInd = 1;\n         currentPageHeader->prevFreePageIndex = -1;\n         currentPageHeader->nextFreePageIndex = pageHandle->pageNum + 1;\n"
+  },
+  {
+   "id": "m04",
+   "function": "pinPage",
+   "reachable_via": "pin_page",
+   "fault_class": "ordering",
+   "semantic_change": "In the LRU strategy, when a pin request hits a page that is already resident, the page is promoted to the FRONT of the recency list (all older entries shifted one position later) instead of being moved to the BACK. The victim search, however, still walks the recency list from the front and evicts the first unpinned candidate it finds. So a cache hit now marks the page as the next thing to be thrown out rather than the last. The difference appears as soon as an LRU pool is full and a page that was re-pinned must compete for survival.",
+   "observable_effect": "With RS_LRU and a full pool, the frame chosen for replacement is the most recently accessed page instead of the least recently accessed one. get_frame_contents after a pin sequence shows different pages resident, and get_num_read_io grows because recently used pages are re-read from disk.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -263,8 +263,8 @@\n                                 break;\n                             }\n                             if (swap_location != -1) {\n-                                memmove(&buffer_pool->updatedOrder[swap_location], &buffer_pool->updatedOrder[swap_location + 1], (lastPosition - swap_location) * sizeof(buffer_pool->updatedOrder[0]));\n-                                buffer_pool->updatedOrder[lastPosition] = pageNum;\n+                                memmove(&buffer_pool->updatedOrder[1], &buffer_pool->updatedOrder[0], swap_location * sizeof(buffer_pool->updatedOrder[0]));\n+                                buffer_pool->updatedOrder[0] = pageNum;\n                             }\n                     }\n                                 else {\n"
+  },
+  {
+   "id": "m05",
+   "function": "forceFlushPool",
+   "reachable_via": "force_flush_pool",
+   "fault_class": "condition",
+   "semantic_change": "Flushing the pool now writes back every dirty frame, including frames that are still pinned by a client, whereas before only dirty frames with a pin count of zero were written. Each such frame also has its dirty flag cleared. The difference is visible whenever force-flush is called while some dirty page is still pinned.",
+   "observable_effect": "get_num_write_io reports more writes than expected after a flush, get_dirty_flags shows a pinned-and-modified page as clean, and because the flag was cleared the page's later modifications made while still pinned are no longer flushed at shutdown, so the file on disk ends up with an intermediate version of that page.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -182,7 +182,7 @@\n         bpl = bm->mgmtData;\n \n         for (int i = 0; bpl != NULL && i < bpl->totalPages; i++) {\n-                if (bpl->fix_count[i] == 0 && bpl->bitdirty[i] == TRUE) {\n+                if (bpl->bitdirty[i] == TRUE) {\n                 FILE *file = fopen(bpl->fhl.fileName, \"r+\");\n                 fseek(file, 0, SEEK_END);\n                 long fileSize = ftell(file);\n"
+  },
+  {
+   "id": "m06",
+   "function": "next",
+   "reachable_via": "next",
+   "fault_class": "state_update",
+   "semantic_change": "The scan's progress counter, which is compared against the table's tuple count to decide when the scan is exhausted, is now advanced for every slot examined rather than only for every live record actually retrieved. Empty and deleted slots therefore consume scan budget. The difference shows up on any table that contains a free or deleted slot before its last record.",
+   "observable_effect": "A full table scan stops early and reports 'no more tuples' before all live records have been returned: after deleting a record from the middle of a table, iterating the scan yields fewer rows than the table contains, and serialize_table_content prints a truncated table.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -691,8 +691,8 @@\n \n         RID currentRID = {.page = scanMgr->currentPageNum, .slot = scanMgr->currentSlotNum};\n         RC recordStatus = getRecord(tableData, currentRID, record);\n+        scanMgr->scanIndex++;\n         if (recordStatus == RC_OK) {\n-            scanMgr->scanIndex++;\n             if (scanMgr->conditionExpression) { \n                 evalExpr(record, tableData->schema, scanMgr->conditionExpression, &evalResult);\n                 if (evalResult->v.boolV) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "ensureCapacity",
+   "reachable_via": "ensure_capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity argument is interpreted as 'the highest page index that must exist' instead of 'the number of pages that must exist'. Both the early-out test and the growth amount are shifted accordingly: a file already holding exactly the requested number of pages is still grown, and when growth happens one page more than requested is appended. Visible for every call whose argument is greater than or equal to the current page count.",
+   "observable_effect": "After ensure_capacity(n) the file reports n+1 total pages instead of n and is one page longer on disk; the current page position also ends up one page further along. Calls that should be no-ops (requesting exactly the current size) append a page and change the block position.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -354,10 +354,10 @@\n         return RC_FILE_HANDLE_NOT_INIT;\n     }\n     int activePageCount = fHandle->totalNumPages;\n-    if (allPagesCount <= activePageCount) {\n+    if (allPagesCount < activePageCount) {\n         return RC_OK;\n     }\n-    int IncrementPageCount = allPagesCount - activePageCount;\n+    int IncrementPageCount = allPagesCount - activePageCount + 1;\n     int FILE_RC, i;\n     for (i = 0; i < IncrementPageCount; i++) {\n         FILE_RC = appendEmptyBlock(fHandle);\n"
+  },
+  {
+   "id": "m08",
+   "function": "valueEquals",
+   "reachable_via": "value_equals",
+   "fault_class": "spec_misread",
+   "semantic_change": "Equality of two string values is decided by comparing their lengths rather than their contents. Two distinct strings of the same length now compare equal, and two equal-content strings still compare equal, so the fault is only visible when the operands differ in content but not in length.",
+   "observable_effect": "value_equals on string values returns true for different strings of the same length; expression evaluation and scans filtered by a string equality predicate return rows that do not match the predicate.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -26,7 +26,7 @@\n \t\tresult->v.boolV = (left->v.boolV == right->v.boolV);\n \t\tbreak;\n \tcase DT_STRING:\n-\t\tresult->v.boolV = (strcmp(left->v.stringV, right->v.stringV) == 0);\n+\t\tresult->v.boolV = (strlen(left->v.stringV) == strlen(right->v.stringV));\n \t\tbreak;\n \t}\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "appendEmptyBlock",
+   "reachable_via": "append_empty_block",
+   "fault_class": "boundary",
+   "semantic_change": "After appending an empty block, the file handle's current block position is set to the new total page count instead of the index of the newly appended (last) page, i.e. it points one page past the end of the file.",
+   "observable_effect": "get_block_pos after append_empty_block reports a position one greater than the last valid page index, and a subsequent read of the current block fails with a non-existing-page error instead of returning the freshly appended empty page.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -344,7 +344,7 @@\n         return RC_WRITE_FAILED;\n     }\n     fHandle->totalNumPages += 1;\n-    fHandle->curPagePos = fHandle->totalNumPages - 1;\n+    fHandle->curPagePos = fHandle->totalNumPages;\n     return RC_OK;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "readPreviousBlock",
+   "reachable_via": "read_previous_block",
+   "fault_class": "arithmetic",
+   "semantic_change": "Reading the previous block reads the block AFTER the current position instead of the one before it, and the guard that rejects reading before the first page now never triggers at position 0.",
+   "observable_effect": "read_previous_block returns the contents of the following page (and advances the current position forward), and at position 0 it succeeds by reading page 1 instead of failing with a non-existing-page error.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -200,7 +200,7 @@\n     int pageNum;\n     const int maxTrial = 2;\n     int Action = 0;\n-    pageNum = fHandle->curPagePos - 1;\n+    pageNum = fHandle->curPagePos + 1;\n     if (pageNum < 0) {\n         return RC_READ_NON_EXISTING_PAGE; \n     }\n"
+  },
+  {
+   "id": "m101",
+   "function": "createTable",
+   "reachable_via": "create_table",
+   "fault_class": "state_update",
+   "semantic_change": "The initialization path now unpins the freshly written header page instead of marking it as modified, so the new table metadata is no longer guaranteed to be written back when the buffer pool shuts down.",
+   "observable_effect": "Creating a table can appear to succeed, but reopening it later can expose the default empty header instead of the schema and table metadata that were just initialized.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -84,7 +84,7 @@\n     char *tableHeaderPtr = pageHandle->data;\n     prepareTableHeader(&tableHeaderPtr, tableManager, schema);\n \n-    result = markDirty(bufferPool, pageHandle);\n+    result = unpinPage(bufferPool, pageHandle);\n     if (result != RC_OK) {\n         handleCleanup(bufferPool, pageHandle, tableManager);\n         return result;\n"
+  },
+  {
+   "id": "m102",
+   "function": "prepareTableHeader",
+   "reachable_via": "create_table",
+   "fault_class": "ordering",
+   "semantic_change": "The first two header fields are written in the wrong order, so the reader reconstructs the tuple count and record size from each other's slots.",
+   "observable_effect": "A table reopened after creation will report nonsensical metadata, which in turn distorts record sizing and later page management.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -114,8 +114,8 @@\n     tableManager->firstFreeSlotNum = 0;\n     tableManager->firstDataPageNum = -1;\n \n+    *headerInt++ = tableManager->recSize;\n     *headerInt++ = tableManager->totalTuples;\n-    *headerInt++ = tableManager->recSize;\n     *headerInt++ = tableManager->firstFreePageNum;\n     *headerInt++ = tableManager->firstFreeSlotNum;\n     *headerInt++ = tableManager->firstDataPageNum;\n"
+  },
+  {
+   "id": "m103",
+   "function": "populateSchemaDetails",
+   "reachable_via": "create_table",
+   "fault_class": "ordering",
+   "semantic_change": "Attribute names are serialized as variable-length strings instead of the fixed-width slots the reader expects, so the rest of the schema header becomes misaligned after the first short name.",
+   "observable_effect": "Opening a table created with this layout can decode the schema incorrectly, because later fields are read from the wrong byte positions.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -130,8 +130,8 @@\n void populateSchemaDetails(char **tableHeaderPtr, Schema *schema) {\n     char *ptr = *tableHeaderPtr;\n     for (int i = 0; i < schema->numAttr; i++) {\n-        strncpy(ptr, schema->attrNames[i], MAX_ATTR_NAME_LEN);\n-        ptr += MAX_ATTR_NAME_LEN;\n+        strcpy(ptr, schema->attrNames[i]);\n+        ptr += strlen(schema->attrNames[i]) + 1;\n \n         *(DataType *)ptr = schema->dataTypes[i];\n         ptr += sizeof(DataType);\n"
+  },
+  {
+   "id": "m104",
+   "function": "openTable",
+   "reachable_via": "open_table",
+   "fault_class": "state_update",
+   "semantic_change": "The stored first-data-page pointer is reconstructed from the first-free-page field instead of from its own header slot, so reopening a table points scans at the allocation frontier.",
+   "observable_effect": "After reopening, scans and other page walks start from the wrong page chain, even though the table header was otherwise read successfully.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -187,7 +187,7 @@\n     *(int *)&tableManager->recSize = *(int *)tableHeader; tableHeader += sizeof(int);\n     *(int *)&tableManager->firstFreePageNum = *(int *)tableHeader; tableHeader += sizeof(int);\n     *(int *)&tableManager->firstFreeSlotNum = *(int *)tableHeader; tableHeader += sizeof(int);\n-    *(int *)&tableManager->firstDataPageNum = *(int *)tableHeader; tableHeader += sizeof(int);\n+    *(int *)&tableManager->firstDataPageNum = tableManager->firstFreePageNum; tableHeader += sizeof(int);\n \n \n     int readIntFromHeader(char **header) {\n"
+  },
+  {
+   "id": "m105",
+   "function": "closeTable",
+   "reachable_via": "close_table",
+   "fault_class": "state_update",
+   "semantic_change": "The close path writes the slot cursor into the first-data-page field, so the table loses the true start of its data chain when it is persisted.",
+   "observable_effect": "Closing and reopening the table reconstructs the metadata from a slot number instead of a page number, which can send later operations to the wrong page.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -276,7 +276,7 @@\n         *pageHeader++ = tableManager->recSize;\n         *pageHeader++ = tableManager->firstFreePageNum;\n         *pageHeader++ = tableManager->firstFreeSlotNum;\n-        *pageHeader = tableManager->firstDataPageNum;\n+        *pageHeader = tableManager->firstFreeSlotNum;\n \n         dirtyStatus = markDirty(tableManager->bufferManagerPtr, tableManager->pageHandlePtr);\n         unpinStatus = unpinPage(tableManager->bufferManagerPtr, tableManager->pageHandlePtr);\n"
+  },
+  {
+   "id": "m106",
+   "function": "createSchema",
+   "reachable_via": "create_schema",
+   "fault_class": "ordering",
+   "semantic_change": "The key index list is stored in reverse order instead of the order supplied by the caller.",
+   "observable_effect": "Any later serialization or key-based logic that reads the schema will see the key columns in the opposite order from what was requested.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -535,7 +535,9 @@\n \n         newSchema->keySize = keySize;\n         newSchema->keyAttrs = (int *)malloc(keySize * sizeof(int));\n-        memcpy(newSchema->keyAttrs, keys, keySize * sizeof(int));\n+        for (int i = 0; i < keySize; i++) {\n+            newSchema->keyAttrs[i] = keys[keySize - 1 - i];\n+        }\n     }\n     return newSchema;\n }\n"
+  },
+  {
+   "id": "m107",
+   "function": "getAttr",
+   "reachable_via": "get_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "String extraction no longer reserves space for a terminating byte, so the returned value is not guaranteed to be NUL-terminated.",
+   "observable_effect": "A caller that prints or compares the extracted string can read past the end of the allocated buffer and produce garbage or crash.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -731,7 +731,7 @@\n \n     switch (schema->dataTypes[attrNum]) {\n         case DT_STRING: {\n-            (*value)->v.stringV = (char *)calloc(1, schema->typeLength[attrNum] + 1);\n+            (*value)->v.stringV = (char *)calloc(1, schema->typeLength[attrNum]);\n             strncpy((*value)->v.stringV, baseAddr, schema->typeLength[attrNum]);\n         } break;\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "setAttr",
+   "reachable_via": "set_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "String writes now copy one byte beyond the declared field width, so values that exactly fill the field overwrite the following byte in the record.",
+   "observable_effect": "Setting a full-width string can corrupt the next attribute or record marker instead of stopping exactly at the field boundary.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -765,7 +765,7 @@\n         float *floatHolder = (float *)target;\n         *floatHolder = value->v.floatV;\n     } else if (schema->dataTypes[attrNum] == DT_STRING) {\n-        memcpy(target, value->v.stringV, schema->typeLength[attrNum]);\n+        memcpy(target, value->v.stringV, schema->typeLength[attrNum] + 1);\n     } else if (schema->dataTypes[attrNum] == DT_BOOL) {\n         bool *boolHolder = (bool *)target;\n         *boolHolder = value->v.boolV;\n"
+  },
+  {
+   "id": "m109",
+   "function": "getAttrPos",
+   "reachable_via": "get_attr_pos",
+   "fault_class": "boundary",
+   "semantic_change": "Every attribute offset is shifted forward by one byte, so field lookup starts one byte after the real start of the record.",
+   "observable_effect": "All callers that use the computed offset read or write the wrong byte range for every attribute.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -775,7 +775,7 @@\n }\n \n int getAttrPos(Schema *schema, int attrNum) {\n-    int attrPos = 0;\n+    int attrPos = 1;\n     int sizes[] = {sizeof(int), sizeof(float), 0, sizeof(bool)}; \n     \n     for (int i = 0; i < attrNum; ++i) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "initBufferPool",
+   "reachable_via": "init_buffer_pool",
+   "fault_class": "state_update",
+   "semantic_change": "The buffer pool now starts in the \"no free frames\" state instead of the \"all frames free\" state. A fresh pool is treated as already full, so the first page pin follows the replacement/full-pool path instead of loading into an empty frame.",
+   "observable_effect": "Initializing a pool and then pinning a page can now fail as if the pool were full, even though no page has been loaded yet.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -51,7 +51,7 @@\n     bp->numWrite = 0;\n     bp->updatedOrder = (int *)calloc(numPages, sizeof(int));\n     bp->bitdirty = (bool *)calloc(numPages, sizeof(bool));\n-    bp->free_space = numPages;\n+    bp->free_space = 0;\n     bp->fhl = fh;\n     bp->pagenum = (int *)calloc(numPages, sizeof(int));\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "getRecord",
+   "reachable_via": "get_record",
+   "fault_class": "boundary",
+   "semantic_change": "An out-of-range slot number is clamped to the final slot instead of being rejected.",
+   "observable_effect": "Requesting a record beyond the end of the page can return the last record on that page rather than a not-found error.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -402,7 +402,7 @@\n     int slotsPerRecord = (PAGE_SIZE - sizeof(PageHeader)) / (tableManager->recSize + 2);\n \n     if (id.slot >= slotsPerRecord) {\n-        return RC_RECORD_NOT_FOUND;\n+        id.slot = slotsPerRecord - 1;\n     }\n \n     BM_PageHandle *pageHandler = tableManager->pageHandlePtr;\n"
+  },
+  {
+   "id": "m111",
+   "function": "updateRecord",
+   "reachable_via": "update_record",
+   "fault_class": "state_update",
+   "semantic_change": "Updating a record no longer marks its page as modified, so the new bytes can be discarded when the buffer pool is later shut down.",
+   "observable_effect": "The update appears to succeed, but reopening the table later can show the old record contents because the change was never flushed.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -448,16 +448,10 @@\n \n     memcpy(targetSlot + 1, record->data, tableManager->recSize);\n \n-    RC dirtyFlag = markDirty(tableManager->bufferManagerPtr, pageHandle);\n     RC unpinFlag = unpinPage(tableManager->bufferManagerPtr, pageHandle);\n \n-    if (dirtyFlag != RC_OK || unpinFlag != RC_OK) {\n-        if (dirtyFlag != RC_OK) {\n-            return RC_ERROR;\n-        }\n-        if (unpinFlag != RC_OK) {\n-            return RC_ERROR;\n-        }\n+    if (unpinFlag != RC_OK) {\n+        return RC_ERROR;\n     }\n \n     return RC_OK;\n"
+  },
+  {
+   "id": "m112",
+   "function": "deleteRecord",
+   "reachable_via": "delete_record",
+   "fault_class": "state_update",
+   "semantic_change": "Deleting a record stops updating the table-wide tuple counter, so the logical row count never decreases.",
+   "observable_effect": "After deleting a record, tuple-count queries still report the deleted row as present even though the slot itself has been marked empty.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -493,8 +493,6 @@\n     memcpy(pageHandle->data + recordPosition, recordIndicator, 1);\n     memcpy(pageHandle->data, header, sizeof(PageHeader));\n \n-    tableMgmt->totalTuples = tableMgmt->totalTuples > 0 ? tableMgmt->totalTuples - 1 : 0;\n-\n     if (markDirty(tableMgmt->bufferManagerPtr, pageHandle) != RC_OK) {\n         unpinPage(tableMgmt->bufferManagerPtr, pageHandle);\n         return RC_ERROR;\n"
+  },
+  {
+   "id": "m113",
+   "function": "startScan",
+   "reachable_via": "start_scan",
+   "fault_class": "state_update",
+   "semantic_change": "The scan is initialized as already exhausted by seeding the progress counter with the total tuple count.",
+   "observable_effect": "The first call to next on a newly started scan immediately reports that there are no more tuples.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -655,7 +655,7 @@\n         .totalEntries = tableManager->totalTuples,\n         .currentPageNum = tableManager->firstDataPageNum,\n         .currentSlotNum = -1,\n-        .scanIndex = 0,\n+        .scanIndex = tableManager->totalTuples,\n         .conditionExpression = conditionExpression\n     };\n     scan->mgmtData = scanManager;\n"
+  },
+  {
+   "id": "m114",
+   "function": "next",
+   "reachable_via": "next",
+   "fault_class": "boundary",
+   "semantic_change": "The scan now considers itself exhausted when only one tuple remains, so the final live tuple is never returned.",
+   "observable_effect": "Tables with a single row produce no scan result at all, and larger tables lose their last row during iteration.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -675,7 +675,7 @@\n     int totalUsableSpace = PAGE_SIZE - pageHeaderSize;\n     int slotsPerPage = totalUsableSpace / sizePerRecord;\n \n-    bool hasScannedAllTuples = scanMgr->scanIndex >= scanMgr->totalEntries;\n+    bool hasScannedAllTuples = scanMgr->scanIndex >= scanMgr->totalEntries - 1;\n     if (hasScannedAllTuples) {\n         return RC_RM_NO_MORE_TUPLES;\n     }\n"
+  },
+  {
+   "id": "m115",
+   "function": "closeScan",
+   "reachable_via": "close_scan",
+   "fault_class": "error_path",
+   "semantic_change": "Closing a scan now fails while there are still unread tuples left, instead of cleaning up the active scan handle.",
+   "observable_effect": "A client that tries to close a partially consumed scan receives an error code even though closing should be a normal operation.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -717,6 +717,11 @@\n RC closeScan(RM_ScanHandle *scan) {\n     if (!scan) return RC_RECORD_NOT_FOUND;\n \n+    ScanManager *scanMgr = scan->mgmtData;\n+    if (scanMgr != NULL && scanMgr->scanIndex < scanMgr->totalEntries) {\n+        return RC_ERROR;\n+    }\n+\n     free(scan->mgmtData);\n     scan->mgmtData = NULL;\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "shutdownBufferPool",
+   "reachable_via": "shutdown_buffer_pool",
+   "fault_class": "condition",
+   "semantic_change": "The shutdown guard now only treats pages with more than one pin as \"in use\". A page pinned exactly once no longer blocks shutdown, so the pool can be torn down while a client still holds it.",
+   "observable_effect": "Calling shutdown with one pinned page now succeeds instead of returning the in-use error.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -98,7 +98,7 @@\n     Bufferpool *bpl = bm->mgmtData;\n     \n     for (int i = 0; i < bpl->totalPages; i++) {\n-        if (bpl->fix_count[i] != 0) {\n+        if (bpl->fix_count[i] > 1) {\n             return RC_BUFFERPOOL_IN_USE;\n         }\n     }\n"
+  },
+  {
+   "id": "m127",
+   "function": "evalExpr",
+   "reachable_via": "eval_expr",
+   "fault_class": "control_flow",
+   "semantic_change": "The comparison operators are evaluated normally and then their boolean result is inverted before being returned.",
+   "observable_effect": "Equality and less-than expressions report the opposite truth value from the primitive comparison they delegate to.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -122,9 +122,11 @@\n \t\t\tbreak;\n \t\tcase OP_COMP_EQUAL:\n \t\t\tCHECK(valueEquals(lIn, rIn, *result));\n+\t\t\tCHECK(boolNot(*result, *result));\n \t\t\tbreak;\n \t\tcase OP_COMP_SMALLER:\n \t\t\tCHECK(valueSmaller(lIn, rIn, *result));\n+\t\t\tCHECK(boolNot(*result, *result));\n \t\t\tbreak;\n \t\tdefault:\n \t\t\tbreak;\n"
+  },
+  {
+   "id": "m128",
+   "function": "readBlock",
+   "reachable_via": "read_block",
+   "fault_class": "boundary",
+   "semantic_change": "The block reader now seeks one page too far into the file, so requesting page n fetches the bytes for page n+1 instead of the requested page. When the caller asks for the last valid page, the seek lands past the available data and the read fails.",
+   "observable_effect": "Reading a page returns the next page's contents instead of the requested page, and reading the final valid page produces a read failure rather than that page's data.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -141,7 +141,7 @@\n     if (pageNum < 0 || pageNum >= fHandle->totalNumPages) {\n         return RC_READ_NON_EXISTING_PAGE;\n     }\n-    offset = (pageNum + 1) * PAGE_SIZE;\n+    offset = (pageNum + 2) * PAGE_SIZE;\n     FILE_RC = fseek(fHandle->mgmtInfo, offset, SEEK_SET);\n     if (FILE_RC != 0) {\n         return RC_SEEK_FAILED;\n"
+  },
+  {
+   "id": "m129",
+   "function": "getAttr",
+   "reachable_via": "get_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "String extraction now copies one byte beyond the declared field width, as if the stored string occupied its terminator slot inside the record. The returned value can therefore include the first byte of the following field or padding.",
+   "observable_effect": "Fetching a string attribute can return an extra trailing character that was not part of the original value, especially when the string exactly fills its fixed-width field.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -732,7 +732,7 @@\n     switch (schema->dataTypes[attrNum]) {\n         case DT_STRING: {\n             (*value)->v.stringV = (char *)calloc(1, schema->typeLength[attrNum] + 1);\n-            strncpy((*value)->v.stringV, baseAddr, schema->typeLength[attrNum]);\n+            strncpy((*value)->v.stringV, baseAddr, schema->typeLength[attrNum] + 1);\n         } break;\n \n         case DT_INT: {\n"
+  },
+  {
+   "id": "m13",
+   "function": "forcePage",
+   "reachable_via": "force_page",
+   "fault_class": "state_update",
+   "semantic_change": "Forcing a page to disk no longer clears its dirty bit; instead it leaves the page marked dirty after the write is reported as complete. The write counter still advances, but the page remains eligible for later flushes.",
+   "observable_effect": "After force_page succeeds, get_dirty_flags still reports the page as dirty instead of clean.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -435,7 +435,7 @@\n         if(bpl->pagenum[i] == page->pageNum) {\n             int record_pointer = i * PAGE_SIZE;\n             printf(\"Simulated writing of page %d to disk at position %d.\\n\", page->pageNum, record_pointer);\n-            bpl->bitdirty[i] = FALSE;\n+            bpl->bitdirty[i] = TRUE;\n             bpl->numWrite++;\n             pageFound = TRUE;\n             break;\n"
+  },
+  {
+   "id": "m130",
+   "function": "forceFlushPool",
+   "reachable_via": "force_flush_pool",
+   "fault_class": "invariant",
+   "semantic_change": "Flushing a dirty page still writes it back, but the page is left marked dirty afterward instead of being restored to the clean state. The flush therefore does not consume the dirty status, and a later flush treats the same page as needing to be written again.",
+   "observable_effect": "After force_flush_pool returns, get_dirty_flags still reports the flushed frames as dirty, and calling force_flush_pool again writes them a second time and increases the write counter again.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -211,7 +211,6 @@\n                 if (bpl != NULL) {\n                     if (i >= 0) {\n                        if (bpl != NULL) {\n-                        *(bpl->bitdirty + i) = FALSE;\n                         (*bpl).numWrite++;\n                     }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "getFixCounts",
+   "reachable_via": "get_fix_counts",
+   "fault_class": "return_value",
+   "semantic_change": "When the pool is empty, the function now exposes the frame-content array instead of the zeroed fix-count sentinel. Callers that print or inspect fix counts will read page numbers where counts should be.",
+   "observable_effect": "Printing pool content on an empty pool shows page-number values in the fix-count column instead of zeros.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -464,7 +464,7 @@\n     if (bpl->free_space == bpl->totalPages) {\n         static int noFixes = 0; \n         printf(\"All pages are available. No fixes are present.\\n\");\n-        return &noFixes;\n+        return bpl->pagenum;\n     } else {\n         printf(\"Returning fix counts for pages in use.\\n\");\n         return bpl->fix_count;\n"
+  },
+  {
+   "id": "m15",
+   "function": "getNumReadIO",
+   "reachable_via": "get_num_read_io",
+   "fault_class": "return_value",
+   "semantic_change": "The read-IO accessor now reports the write counter instead of the read counter. Any operation that performs writes but no reads will inflate the reported read count, and vice versa.",
+   "observable_effect": "After a sequence with only writes, get_num_read_io returns a nonzero value even though no pages were read.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -482,7 +482,7 @@\n     if (bpl == NULL) {\n         return 0;\n     }\n-    int readCount = bpl->numRead;\n+    int readCount = bpl->numWrite;\n     return readCount;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "getNumWriteIO",
+   "reachable_via": "get_num_write_io",
+   "fault_class": "return_value",
+   "semantic_change": "The write-IO accessor now reports the read counter instead of the write counter. Read-heavy workloads will look as if they produced writes.",
+   "observable_effect": "After reading pages without writing, get_num_write_io reports the number of reads instead of zero.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -496,7 +496,7 @@\n         if (bpl == NULL) {\n             return 0;\n         } else {\n-            int writeCount = bpl->numWrite;\n+            int writeCount = bpl->numRead;\n             return writeCount;\n         }\n     }\n"
+  },
+  {
+   "id": "m17",
+   "function": "getFrameContents",
+   "reachable_via": "get_frame_contents",
+   "fault_class": "boundary",
+   "semantic_change": "The function now treats an actually full pool as the only case that hides the frame array, instead of hiding the array when the pool is empty. Right after initialization it returns the backing page array rather than a null result.",
+   "observable_effect": "A freshly initialized pool yields a non-null frame-contents pointer where the original code returned null.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -507,7 +507,7 @@\n {\n     Bufferpool *bpl;\n     bpl = bm->mgmtData;\n-    bool isFull = (bpl->free_space == bpl->totalPages);\n+    bool isFull = (bpl->free_space == 0);\n     PageNumber *result = NULL;\n     if (isFull)\n     {\n"
+  },
+  {
+   "id": "m18",
+   "function": "getDirtyFlags",
+   "reachable_via": "get_dirty_flags",
+   "fault_class": "memory_bound",
+   "semantic_change": "The dirty-flag accessor now points into the page-number array instead of the dirty-bit array. Callers still receive a boolean pointer, but the bytes they read come from the wrong backing storage.",
+   "observable_effect": "Pool content printers show dirty-state values derived from page numbers rather than from the actual dirty bits.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -538,7 +538,7 @@\n     if (bpl == NULL) {\n         return NULL;\n     }\n-    bool *dirtyFlags = bpl->bitdirty;\n+    bool *dirtyFlags = (bool *)bpl->pagenum;\n     if (dirtyFlags == NULL) {\n         return NULL;\n     }\n"
+  },
+  {
+   "id": "m19",
+   "function": "createPageFile",
+   "reachable_via": "create_page_file",
+   "fault_class": "boundary",
+   "semantic_change": "The success check now treats a completely successful page write as a failure because the boundary is inclusive instead of exclusive.",
+   "observable_effect": "Creating a new page file now returns the write-failed error even though the file contents were written.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -28,7 +28,7 @@\n     size_t writeSize = fwrite(emptyPage, sizeof(char), PAGE_SIZE, file);\n     free(emptyPage);\n     fclose(file);\n-    if (writeSize < PAGE_SIZE) {\n+    if (writeSize <= PAGE_SIZE) {\n         return RC_WRITE_FAILED;\n     }\n     return RC_OK;\n"
+  },
+  {
+   "id": "m20",
+   "function": "openPageFile",
+   "reachable_via": "open_page_file",
+   "fault_class": "arithmetic",
+   "semantic_change": "The page count read from disk is inflated by one, so every opened file is treated as if it contains an extra page beyond what the header actually says.",
+   "observable_effect": "Bounds checks accept one page beyond the real end of the file, and reads of the last valid page can start failing or misaddressing pages.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -65,7 +65,7 @@\n     }\n     if (pageData != NULL) {\n         fHandle->fileName = fileName;\n-        fHandle->totalNumPages = atoi(pageData);\n+        fHandle->totalNumPages = atoi(pageData) + 1;\n         fHandle->curPagePos = 0;\n         fHandle->mgmtInfo = fp;\n         free(pageData); \n"
+  },
+  {
+   "id": "m21",
+   "function": "closePageFile",
+   "reachable_via": "close_page_file",
+   "fault_class": "state_update",
+   "semantic_change": "Closing the file now persists the current cursor position instead of the total page count. Reopening the same file later reconstructs the header from the last accessed page rather than from the file's actual size.",
+   "observable_effect": "After closing and reopening, the file reports the wrong total number of pages whenever the current page position differs from the real page count.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -94,7 +94,7 @@\n         free(pageData);\n         return RC_SEEK_FAILED;\n     }\n-    sprintf(pageData, \"%d\", fHandle->totalNumPages);\n+    sprintf(pageData, \"%d\", fHandle->curPagePos);\n     for (Action = 0; Action < maxTrial; Action++) {\n         FILE_RC = fwrite(pageData, PAGE_SIZE, 1, fHandle->mgmtInfo);\n         if (FILE_RC != 1) {\n"
+  },
+  {
+   "id": "m22",
+   "function": "destroyPageFile",
+   "reachable_via": "destroy_page_file",
+   "fault_class": "return_value",
+   "semantic_change": "A successful file removal is now reported as a failure. The function still retries on actual failures, but the successful path returns the wrong status code.",
+   "observable_effect": "delete_table / destroy_page_file reports an error even when the file is actually deleted.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -122,7 +122,7 @@\n     while (Trial < maxTrial) {\n         FILE_RC = remove(fileName);\n         if (FILE_RC == 0) {\n-            return RC_OK;\n+            return RC_DESTROY_FAILED;\n         } else {\n             Trial++;\n         }\n"
+  },
+  {
+   "id": "m23",
+   "function": "readBlock",
+   "reachable_via": "read_block",
+   "fault_class": "boundary",
+   "semantic_change": "The file offset calculation no longer skips the header page. A request for page 0 now reads from the start of the file rather than from the first data page after the header.",
+   "observable_effect": "Reading page 0 returns the header bytes instead of the first data page.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -141,7 +141,7 @@\n     if (pageNum < 0 || pageNum >= fHandle->totalNumPages) {\n         return RC_READ_NON_EXISTING_PAGE;\n     }\n-    offset = (pageNum + 1) * PAGE_SIZE;\n+    offset = pageNum * PAGE_SIZE;\n     FILE_RC = fseek(fHandle->mgmtInfo, offset, SEEK_SET);\n     if (FILE_RC != 0) {\n         return RC_SEEK_FAILED;\n"
+  },
+  {
+   "id": "m24",
+   "function": "readCurrentBlock",
+   "reachable_via": "read_current_block",
+   "fault_class": "boundary",
+   "semantic_change": "The current-block reader now advances to the next page before reading. Calls that are supposed to reread the current page instead return the following page, or fail at the end of the file.",
+   "observable_effect": "read_current_block returns the next page's contents instead of the page at the current cursor.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -218,7 +218,7 @@\n     if (fHandle == NULL || fHandle->mgmtInfo == NULL) {\n         return RC_FILE_HANDLE_NOT_INIT;\n     }\n-    int pageNum = fHandle->curPagePos;\n+    int pageNum = fHandle->curPagePos + 1;\n     if (pageNum < 0 || pageNum >= fHandle->totalNumPages) {\n         return RC_READ_NON_EXISTING_PAGE;\n     }\n"
+  },
+  {
+   "id": "m25",
+   "function": "readFirstBlock",
+   "reachable_via": "read_first_block",
+   "fault_class": "boundary",
+   "semantic_change": "The first-block reader skips the first data page and asks for the second one instead. The function now fails or returns the wrong page whenever the file has only one data page, and otherwise it is off by one page.",
+   "observable_effect": "read_first_block no longer returns page 0; it returns page 1 or an error.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -165,7 +165,7 @@\n     const int maxTrial = 3; \n     int Action = 0;\n     for (Action = 0; Action < maxTrial; Action++) {\n-        read_code = readBlock(0, fHandle, memPage);\n+        read_code = readBlock(1, fHandle, memPage);\n         if (read_code == RC_OK) {\n             break;\n         } else {\n"
+  },
+  {
+   "id": "m26",
+   "function": "readLastBlock",
+   "reachable_via": "read_last_block",
+   "fault_class": "boundary",
+   "semantic_change": "The last-block reader now asks for one page beyond the end instead of the final valid page.",
+   "observable_effect": "read_last_block fails on a nonempty file because it attempts to read a non-existing page.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -181,7 +181,7 @@\n     int pageNum;\n     const int maxTrial = 3; \n     int Action = 0;\n-    pageNum = fHandle->totalNumPages - 1;\n+    pageNum = fHandle->totalNumPages;\n     if (pageNum < 0) {\n         return RC_READ_NON_EXISTING_PAGE;\n     }\n"
+  },
+  {
+   "id": "m27",
+   "function": "readNextBlock",
+   "reachable_via": "read_next_block",
+   "fault_class": "boundary",
+   "semantic_change": "The next-block reader now rereads the current page instead of advancing to the following page.",
+   "observable_effect": "read_next_block returns the current page again rather than the next page in the file.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -239,7 +239,7 @@\n     int pageNum;\n     const int maxTrial = 2; \n     int Action = 0;\n-    pageNum = fHandle->curPagePos + 1;\n+    pageNum = fHandle->curPagePos;\n     for (Action = 0; Action < maxTrial; Action++) {\n         read_code = readBlock(pageNum, fHandle, memPage);\n         if (read_code == RC_OK) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "writeBlock",
+   "reachable_via": "write_block",
+   "fault_class": "boundary",
+   "semantic_change": "Writes are now positioned as if page numbers were zero-based over the raw file, so page 0 overwrites the header region instead of the first data page.",
+   "observable_effect": "Writing page 0 corrupts the file header and subsequent reads see the wrong page contents.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -261,7 +261,7 @@\n     if (pageNum < 0) {\n         return RC_WRITE_FAILED; \n     }\n-    offset = (pageNum + 1) * PAGE_SIZE;\n+    offset = pageNum * PAGE_SIZE;\n     fseek(fp, 0, SEEK_END);\n     long fileSize = ftell(fp);\n     if (offset > fileSize) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "writeCurrentBlock",
+   "reachable_via": "write_current_block",
+   "fault_class": "boundary",
+   "semantic_change": "The current-block writer now targets the previous page instead of the current one.",
+   "observable_effect": "write_current_block modifies the page before the cursor, or fails at position 0.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -294,7 +294,7 @@\n     const int maxWriteTrial = 3; \n     int writeAction;\n     int SuccessStatus = 0;\n-    pageNum = fHandle->curPagePos; \n+    pageNum = fHandle->curPagePos - 1; \n     if (pageNum < 0 || pageNum >= fHandle->totalNumPages) {\n         return RC_WRITE_FAILED; \n     }\n"
+  },
+  {
+   "id": "m30",
+   "function": "appendEmptyBlock",
+   "reachable_via": "append_empty_block",
+   "fault_class": "state_update",
+   "semantic_change": "After appending a page, the file handle no longer points at the appended page; it is reset to the first page instead. The append still changes the file size, but the cursor state is wrong afterward.",
+   "observable_effect": "A follow-up current-block read or write after append_empty_block operates on page 0 instead of the newly appended page.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -344,7 +344,7 @@\n         return RC_WRITE_FAILED;\n     }\n     fHandle->totalNumPages += 1;\n-    fHandle->curPagePos = fHandle->totalNumPages - 1;\n+    fHandle->curPagePos = 0;\n     return RC_OK;\n }\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "startScan",
+   "reachable_via": "start_scan",
+   "fault_class": "state_update",
+   "semantic_change": "The scan cursor now starts at slot 0 instead of one slot before the first record, so the first call to next() advances directly to slot 1 and skips the first slot in the table.",
+   "observable_effect": "A scan that should return a record stored in slot 0 now misses that record.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -654,7 +654,7 @@\n     *scanManager = (ScanManager){\n         .totalEntries = tableManager->totalTuples,\n         .currentPageNum = tableManager->firstDataPageNum,\n-        .currentSlotNum = -1,\n+        .currentSlotNum = 0,\n         .scanIndex = 0,\n         .conditionExpression = conditionExpression\n     };\n"
+  },
+  {
+   "id": "m32",
+   "function": "getNumTuples",
+   "reachable_via": "get_num_tuples",
+   "fault_class": "return_value",
+   "semantic_change": "The tuple-count accessor now reports the first-free-page pointer instead of the number of stored tuples. The reported value tracks page allocation, not logical record count.",
+   "observable_effect": "After inserts or deletes, get_num_tuples returns a page index-like value rather than the actual tuple total.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -332,7 +332,7 @@\n     tableManager = (TableManager *)rel->mgmtData;\n \n     if (tableManager != NULL) {\n-        totalTuples = tableManager->totalTuples;\n+        totalTuples = tableManager->firstFreePageNum;\n     } else {\n         totalTuples = -1; \n     }\n"
+  },
+  {
+   "id": "m33",
+   "function": "createSchema",
+   "reachable_via": "create_schema",
+   "fault_class": "state_update",
+   "semantic_change": "The schema reports one fewer attribute than it actually stores. Downstream code that iterates by the reported attribute count now ignores the last column.",
+   "observable_effect": "Serializing or processing the schema omits the final attribute, even though the caller provided it.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -512,7 +512,7 @@\n Schema *createSchema(int numAttr, char **attrNames, DataType *dataTypes, int *typeLength, int keySize, int *keys) {\n     Schema *newSchema = (Schema *)malloc(sizeof(Schema));\n     if (newSchema != NULL) {\n-        newSchema->numAttr = numAttr;\n+        newSchema->numAttr = numAttr - 1;\n \n     char** attributeNames = (char **)malloc(numAttr * sizeof(char *));\n     newSchema->attrNames = attributeNames;\n"
+  },
+  {
+   "id": "m34",
+   "function": "getAttr",
+   "reachable_via": "get_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "Attribute extraction now starts one byte after the real field start, so every value is decoded from the wrong offset inside the record buffer.",
+   "observable_effect": "Reading any attribute returns shifted or corrupted data instead of the stored value.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -727,7 +727,7 @@\n     *value = (Value *)calloc(1, sizeof(Value));\n     (*value)->dt = schema->dataTypes[attrNum];\n \n-    char *baseAddr = record->data + getAttrPos(schema, attrNum);\n+    char *baseAddr = record->data + getAttrPos(schema, attrNum) + 1;\n \n     switch (schema->dataTypes[attrNum]) {\n         case DT_STRING: {\n"
+  },
+  {
+   "id": "m35",
+   "function": "setAttr",
+   "reachable_via": "set_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "Attribute writes now begin one byte late, so setting a field leaves the leading byte untouched and writes the new value into the wrong part of the record.",
+   "observable_effect": "After set_attr, reading the same attribute back yields a corrupted value or a value shifted by one byte.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -756,7 +756,7 @@\n \n RC setAttr(Record *record, Schema *schema, int attrNum, Value *value) {\n     int position = getAttrPos(schema, attrNum);\n-    char *target = record->data + position;\n+    char *target = record->data + position + 1;\n \n     if (schema->dataTypes[attrNum] == DT_INT) {\n         int *intHolder = (int *)target;\n"
+  },
+  {
+   "id": "m36",
+   "function": "updateRecord",
+   "reachable_via": "update_record",
+   "fault_class": "memory_bound",
+   "semantic_change": "Updating a record now copies one byte too few from the caller's buffer, so the stored record keeps its old trailing byte instead of fully reflecting the new payload.",
+   "observable_effect": "After update_record, reading the tuple back shows a partially stale record even though the call returned success.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -446,7 +446,7 @@\n         return RC_RECORD_NOT_FOUND;\n     }\n \n-    memcpy(targetSlot + 1, record->data, tableManager->recSize);\n+    memcpy(targetSlot + 1, record->data, tableManager->recSize - 1);\n \n     RC dirtyFlag = markDirty(tableManager->bufferManagerPtr, pageHandle);\n     RC unpinFlag = unpinPage(tableManager->bufferManagerPtr, pageHandle);\n"
+  },
+  {
+   "id": "m37",
+   "function": "deleteRecord",
+   "reachable_via": "delete_record",
+   "fault_class": "condition",
+   "semantic_change": "The live-record check is inverted: existing records are now treated as missing, while already deleted slots continue into the deletion path. The function rejects real records instead of deleting them.",
+   "observable_effect": "delete_record returns record-not-found for a tuple that actually exists.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -480,7 +480,7 @@\n \n     int recordPosition = sizeof(PageHeader) + (id.slot * (tableMgmt->recSize + 2));\n     char *recordIndicator = &pageHandle->data[recordPosition];\n-    if (*recordIndicator != 'Y') { \n+    if (*recordIndicator == 'Y') { \n         unpinPage(tableMgmt->bufferManagerPtr, pageHandle);\n         return RC_RECORD_NOT_FOUND;\n     }\n"
+  },
+  {
+   "id": "m41",
+   "function": "shutdownRecordManager",
+   "reachable_via": "shutdown_record_manager",
+   "fault_class": "return_value",
+   "semantic_change": "The shutdown call now reports failure even after completing the normal shutdown sequence. The library still prints the success messages, but the status code handed back to the caller is no longer the success code.",
+   "observable_effect": "A caller that checks the return value from shutdown_record_manager will see an error for an otherwise normal shutdown.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -28,7 +28,7 @@\n     printf(\"Shutting down Record Manager...\\n\");\n \n     printf(\"Record Manager shutdown successfully.\\n\");\n-    return RC_OK;\n+    return RC_GENERAL_ERROR;\n }\n \n void handleCleanup(BM_BufferPool *bufferPool, BM_PageHandle *pageHandle, TableManager *tableManager) {\n"
+  },
+  {
+   "id": "m42",
+   "function": "createTable",
+   "reachable_via": "create_table",
+   "fault_class": "error_path",
+   "semantic_change": "A failure to create the backing file is no longer propagated. The table-creation path now treats that failure as if it succeeded, so callers can be told creation worked even though the file was not created.",
+   "observable_effect": "On an input where the page file cannot be created, create_table can return success instead of an error.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -66,7 +66,7 @@\n     RC result = createPageFile(name);\n     if (result != RC_OK) {\n         handleCleanup(bufferPool, pageHandle, tableManager);\n-        return result;\n+        return RC_OK;\n     }\n \n     result = initBufferPool(bufferPool, name, 3, RS_FIFO, NULL);\n"
+  },
+  {
+   "id": "m43",
+   "function": "closeTable",
+   "reachable_via": "close_table",
+   "fault_class": "state_update",
+   "semantic_change": "The header field that should record the next free page is overwritten with the first data-page pointer instead. After closing and reopening, the table metadata is reconstructed from the wrong slot chain state.",
+   "observable_effect": "After close_table and reopen, the table can resume from the wrong page metadata, so later inserts or scans follow the wrong page chain.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -274,7 +274,7 @@\n         \n         *pageHeader++ = tableManager->totalTuples;\n         *pageHeader++ = tableManager->recSize;\n-        *pageHeader++ = tableManager->firstFreePageNum;\n+        *pageHeader++ = tableManager->firstDataPageNum;\n         *pageHeader++ = tableManager->firstFreeSlotNum;\n         *pageHeader = tableManager->firstDataPageNum;\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "deleteTable",
+   "reachable_via": "delete_table",
+   "fault_class": "return_value",
+   "semantic_change": "A successful file deletion is reported with the destruction-failure code instead of success. The destructive action still happens, but the caller is told it failed.",
+   "observable_effect": "delete_table returns an error even when the page file was removed successfully.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -318,6 +318,7 @@\n         resultCode = destroyPageFile(name);\n \n         if (resultCode == RC_OK) {\n+            return RC_DESTROY_FAILED;\n         } else {\n             return resultCode;\n         }\n"
+  },
+  {
+   "id": "m45",
+   "function": "getNumTuples",
+   "reachable_via": "get_num_tuples",
+   "fault_class": "return_value",
+   "semantic_change": "The tuple-count accessor now reports the current slot cursor within the first free page instead of the logical number of stored tuples. The reported value tracks page-local insertion state rather than table cardinality.",
+   "observable_effect": "After inserts or deletes, get_num_tuples returns a small slot index instead of the actual tuple count.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -332,7 +332,7 @@\n     tableManager = (TableManager *)rel->mgmtData;\n \n     if (tableManager != NULL) {\n-        totalTuples = tableManager->totalTuples;\n+        totalTuples = tableManager->firstFreeSlotNum;\n     } else {\n         totalTuples = -1; \n     }\n"
+  },
+  {
+   "id": "m46",
+   "function": "insertRecord",
+   "reachable_via": "insert_record",
+   "fault_class": "boundary",
+   "semantic_change": "The record identifier returned to the caller is shifted forward by one slot. The record is still written into the current free slot, but the RID handed back points to the next slot instead.",
+   "observable_effect": "A caller that immediately reads or updates the returned RID will target the wrong record slot, so the just-inserted record cannot be found at the advertised location.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -377,7 +377,7 @@\n     currentPageData[positionForNewData + tableMgmt->recSize + 1] = '|';\n \n     record->id.page = pageHandle->pageNum;\n-    record->id.slot = tableMgmt->firstFreeSlotNum;\n+    record->id.slot = tableMgmt->firstFreeSlotNum + 1;\n \n     if (currentPageHeader->freeSlotCnt == 0) {\n         tableMgmt->firstFreePageNum++;\n"
+  },
+  {
+   "id": "m47",
+   "function": "getRecord",
+   "reachable_via": "get_record",
+   "fault_class": "condition",
+   "semantic_change": "The live-record marker test is inverted. Slots that are marked present are now treated as missing, while deleted or empty slots fall through as if they were valid records.",
+   "observable_effect": "Reading a record that was just inserted can now return RC_RECORD_NOT_FOUND, while a deleted slot can be misread as live data.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -412,7 +412,7 @@\n     }\n \n     char *recordLocation = pageHandler->data + sizeof(PageHeader) + (id.slot * (tableManager->recSize + 2));\n-    if (*recordLocation != 'Y') {\n+    if (*recordLocation == 'Y') {\n         unpinPage(tableManager->bufferManagerPtr, pageHandler);\n         return RC_RECORD_NOT_FOUND;\n     }\n"
+  },
+  {
+   "id": "m48",
+   "function": "updateRecord",
+   "reachable_via": "update_record",
+   "fault_class": "condition",
+   "semantic_change": "The update path now rejects slots that are already live and only falls through on non-live slots. Updating an existing record becomes impossible, while deleted or empty slots are treated as eligible update targets.",
+   "observable_effect": "update_record returns RC_RECORD_NOT_FOUND for a valid record RID that should be updatable.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -441,7 +441,7 @@\n     }\n \n     char *targetSlot = pageHandle->data + sizeof(PageHeader) + (record->id.slot * (tableManager->recSize + 2));\n-    if (*targetSlot != 'Y') {\n+    if (*targetSlot == 'Y') {\n         unpinPage(tableManager->bufferManagerPtr, pageHandle);\n         return RC_RECORD_NOT_FOUND;\n     }\n"
+  },
+  {
+   "id": "m49",
+   "function": "deleteRecord",
+   "reachable_via": "delete_record",
+   "fault_class": "state_update",
+   "semantic_change": "Deletion now leaves the slot marked as live instead of empty, while still decrementing the tuple counters. The bookkeeping says the record is gone, but the storage still looks occupied.",
+   "observable_effect": "After delete_record, get_record can still read the supposedly deleted tuple from the same RID.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -485,7 +485,7 @@\n         return RC_RECORD_NOT_FOUND;\n     }\n \n-    *recordIndicator = 'N'; \n+    *recordIndicator = 'Y'; \n     PageHeader *header = (PageHeader *)pageHandle->data;\n     header->totalTuples = header->totalTuples > 0 ? header->totalTuples - 1 : 0;\n     header->freeSlotCnt += 1;\n"
+  },
+  {
+   "id": "m50",
+   "function": "createSchema",
+   "reachable_via": "create_schema",
+   "fault_class": "state_update",
+   "semantic_change": "The schema still stores the key index array, but it advertises that it has no keys. Downstream code that serializes or inspects the schema will ignore the actual key mapping.",
+   "observable_effect": "serialize_schema and related schema readers will show an empty key list even when keys were supplied.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -533,7 +533,7 @@\n             newSchema->typeLength[i] = typeLength[i];\n         }\n \n-        newSchema->keySize = keySize;\n+        newSchema->keySize = 0;\n         newSchema->keyAttrs = (int *)malloc(keySize * sizeof(int));\n         memcpy(newSchema->keyAttrs, keys, keySize * sizeof(int));\n     }\n"
+  },
+  {
+   "id": "m51",
+   "function": "createRecord",
+   "reachable_via": "create_record",
+   "fault_class": "alloc_size",
+   "semantic_change": "Freshly created records are filled with space characters instead of zero bytes. The record buffer no longer starts in a neutral blank state, so untouched fields look non-empty.",
+   "observable_effect": "A newly created record that has not had any fields set serializes or reads back as non-zero garbage instead of an all-zero payload.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -629,7 +629,7 @@\n         return RC_MEMORY_ALLOCATION_FAIL;\n     }\n \n-    memset(recordData, 0, recordSize + 1); \n+    memset(recordData, 0x20, recordSize + 1); \n     tempRecord->data = recordData;\n \n     *record = tempRecord;\n"
+  },
+  {
+   "id": "m52",
+   "function": "freeRecord",
+   "reachable_via": "free_record",
+   "fault_class": "return_value",
+   "semantic_change": "Freeing a null record is treated as a successful no-op instead of an error. The function stops distinguishing between a valid record and the absence of one.",
+   "observable_effect": "free_record(NULL) returns success where the original API reported that no record was present.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -637,7 +637,7 @@\n }\n \n RC freeRecord(Record *record) {\n-    if (!record) return RC_RECORD_NOT_FOUND;\n+    if (!record) return RC_OK;\n \n     free(record->data);\n     record->data = NULL;\n"
+  },
+  {
+   "id": "m53",
+   "function": "startScan",
+   "reachable_via": "start_scan",
+   "fault_class": "state_update",
+   "semantic_change": "The scan cursor starts from the first free page instead of the first data page. Scans therefore begin in the allocation frontier rather than at the logical start of the table.",
+   "observable_effect": "next can skip existing records or immediately report exhaustion depending on where the first free page points.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -653,7 +653,7 @@\n     TableManager *tableManager = (TableManager *)rel->mgmtData;\n     *scanManager = (ScanManager){\n         .totalEntries = tableManager->totalTuples,\n-        .currentPageNum = tableManager->firstDataPageNum,\n+        .currentPageNum = tableManager->firstFreePageNum,\n         .currentSlotNum = -1,\n         .scanIndex = 0,\n         .conditionExpression = conditionExpression\n"
+  },
+  {
+   "id": "m54",
+   "function": "next",
+   "reachable_via": "next",
+   "fault_class": "control_flow",
+   "semantic_change": "A filter expression that rejects one tuple now terminates the scan instead of just skipping that tuple. The scan stops at the first non-matching record rather than searching for the next match.",
+   "observable_effect": "For a scan with a selection predicate, the first tuple that evaluates false causes next to report exhaustion even when later tuples would satisfy the predicate.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -695,10 +695,12 @@\n             scanMgr->scanIndex++;\n             if (scanMgr->conditionExpression) { \n                 evalExpr(record, tableData->schema, scanMgr->conditionExpression, &evalResult);\n-                if (evalResult->v.boolV) {\n+                if (!evalResult->v.boolV) {\n                     free(evalResult);\n-                    return RC_OK;\n+                    return RC_RM_NO_MORE_TUPLES;\n                 }\n+                free(evalResult);\n+                return RC_OK;\n             } else { \n                 free(evalResult);\n                 return RC_OK;\n"
+  },
+  {
+   "id": "m55",
+   "function": "getAttr",
+   "reachable_via": "get_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "String attributes are copied one byte short. The extracted value no longer includes the final character of the stored field.",
+   "observable_effect": "Reading a string attribute returns a truncated value whenever the attribute length is greater than zero.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -732,7 +732,7 @@\n     switch (schema->dataTypes[attrNum]) {\n         case DT_STRING: {\n             (*value)->v.stringV = (char *)calloc(1, schema->typeLength[attrNum] + 1);\n-            strncpy((*value)->v.stringV, baseAddr, schema->typeLength[attrNum]);\n+            strncpy((*value)->v.stringV, baseAddr, schema->typeLength[attrNum] - 1);\n         } break;\n \n         case DT_INT: {\n"
+  },
+  {
+   "id": "m56",
+   "function": "setAttr",
+   "reachable_via": "set_attr",
+   "fault_class": "memory_bound",
+   "semantic_change": "String writes stop one byte early, so the last byte of the destination field is left unchanged from whatever was already in the record buffer.",
+   "observable_effect": "After setting a string attribute and reading it back, the final character can remain stale from a previous value or from the record's initial contents.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -765,7 +765,7 @@\n         float *floatHolder = (float *)target;\n         *floatHolder = value->v.floatV;\n     } else if (schema->dataTypes[attrNum] == DT_STRING) {\n-        memcpy(target, value->v.stringV, schema->typeLength[attrNum]);\n+        memcpy(target, value->v.stringV, schema->typeLength[attrNum] - 1);\n     } else if (schema->dataTypes[attrNum] == DT_BOOL) {\n         bool *boolHolder = (bool *)target;\n         *boolHolder = value->v.boolV;\n"
+  },
+  {
+   "id": "m57",
+   "function": "getAttrPos",
+   "reachable_via": "get_attr_pos",
+   "fault_class": "type_width",
+   "semantic_change": "Boolean attributes are treated as though they occupy an int-sized field when computing offsets. Every attribute after a boolean is shifted by extra bytes.",
+   "observable_effect": "On schemas that contain a boolean before later attributes, get_attr_pos returns offsets that read or write the wrong bytes for all subsequent fields.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -776,7 +776,7 @@\n \n int getAttrPos(Schema *schema, int attrNum) {\n     int attrPos = 0;\n-    int sizes[] = {sizeof(int), sizeof(float), 0, sizeof(bool)}; \n+    int sizes[] = {sizeof(int), sizeof(float), 0, sizeof(int)}; \n     \n     for (int i = 0; i < attrNum; ++i) {\n         if (schema->dataTypes[i] == DT_STRING) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "valueSmaller",
+   "reachable_via": "value_smaller",
+   "fault_class": "boundary",
+   "semantic_change": "For numeric values, equality is now treated as 'smaller than'. The comparison still rejects mixed datatypes, but equal integers or floats no longer count as non-smaller.",
+   "observable_effect": "value_smaller returns true for equal ints or equal floats, where the original code returned false.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -43,10 +43,10 @@\n \n \tswitch(left->dt) {\n \tcase DT_INT:\n-\t\tresult->v.boolV = (left->v.intV < right->v.intV);\n+\t\tresult->v.boolV = (left->v.intV <= right->v.intV);\n \t\tbreak;\n \tcase DT_FLOAT:\n-\t\tresult->v.boolV = (left->v.floatV < right->v.floatV);\n+\t\tresult->v.boolV = (left->v.floatV <= right->v.floatV);\n \t\tbreak;\n \tcase DT_BOOL:\n \t\tresult->v.boolV = (left->v.boolV < right->v.boolV);\n"
+  },
+  {
+   "id": "m59",
+   "function": "boolNot",
+   "reachable_via": "bool_not",
+   "fault_class": "error_path",
+   "semantic_change": "A non-boolean argument is no longer rejected. Instead of raising the boolean-type error, the function quietly returns false for invalid inputs.",
+   "observable_effect": "Calling bool_not on a non-boolean value returns success with a false result instead of raising the datatype error.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -61,8 +61,11 @@\n RC \n boolNot (Value *input, Value *result)\n {\n-\tif (input->dt != DT_BOOL)\n-\t\tTHROW(RC_RM_BOOLEAN_EXPR_ARG_IS_NOT_BOOLEAN, \"boolean NOT requires boolean input\");\n+\tif (input->dt != DT_BOOL) {\n+\t\tresult->dt = DT_BOOL;\n+\t\tresult->v.boolV = FALSE;\n+\t\treturn RC_OK;\n+\t}\n \tresult->dt = DT_BOOL;\n \tresult->v.boolV = !(input->v.boolV);\n \n"
+  },
+  {
+   "id": "m60",
+   "function": "boolOr",
+   "reachable_via": "bool_or",
+   "fault_class": "error_path",
+   "semantic_change": "The OR operator stops signalling a type error and instead returns false whenever either argument is not boolean. Invalid input is now silently converted into a false result.",
+   "observable_effect": "bool_or on a non-boolean input returns success with false instead of raising the datatype error.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -82,8 +82,12 @@\n RC\n boolOr (Value *left, Value *right, Value *result)\n {\n-\tif (left->dt != DT_BOOL || right->dt != DT_BOOL)\n-\t\tTHROW(RC_RM_BOOLEAN_EXPR_ARG_IS_NOT_BOOLEAN, \"boolean OR requires boolean inputs\");\n+\tif (left->dt != DT_BOOL || right->dt != DT_BOOL) {\n+\t\tresult->dt = DT_BOOL;\n+\t\tresult->v.boolV = FALSE;\n+\t\treturn RC_OK;\n+\t}\n+\tresult->dt = DT_BOOL;\n \tresult->v.boolV = (left->v.boolV || right->v.boolV);\n \n \treturn RC_OK;\n"
+  },
+  {
+   "id": "m61",
+   "function": "evalExpr",
+   "reachable_via": "eval_expr",
+   "fault_class": "control_flow",
+   "semantic_change": "Binary operators now evaluate the first operand twice and never evaluate the second operand. Comparisons and boolean connectives therefore operate on two copies of the same value.",
+   "observable_effect": "An expression such as 'a = b' or 'a AND b' can return the result for 'a = a' or 'a AND a' instead of using the second subexpression.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -107,7 +107,7 @@\n \n \t\tCHECK(evalExpr(record, schema, op->args[0], &lIn));\n \t\tif (twoArgs)\n-\t\t\tCHECK(evalExpr(record, schema, op->args[1], &rIn));\n+\t\t\tCHECK(evalExpr(record, schema, op->args[0], &rIn));\n \n \t\tswitch(op->type)\n \t\t{\n"
+  },
+  {
+   "id": "m62",
+   "function": "appendEmptyBlock",
+   "reachable_via": "append_empty_block",
+   "fault_class": "state_update",
+   "semantic_change": "Appending one empty block now advances the file's page count by two. The metadata claims a page was added, but the count jumps past the actual end of the file.",
+   "observable_effect": "After append_empty_block, the reported total number of pages is one larger than the real number of appended blocks.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -343,7 +343,7 @@\n     if (!SuccessStatus) {\n         return RC_WRITE_FAILED;\n     }\n-    fHandle->totalNumPages += 1;\n+    fHandle->totalNumPages += 2;\n     fHandle->curPagePos = fHandle->totalNumPages - 1;\n     return RC_OK;\n }\n"
+  },
+  {
+   "id": "m63",
+   "function": "ensureCapacity",
+   "reachable_via": "ensure_capacity",
+   "fault_class": "boundary",
+   "semantic_change": "The requested capacity is interpreted as the number of pages to append, not the total capacity that should exist after growth. When growth is needed, the function appends too many pages.",
+   "observable_effect": "Calling ensure_capacity with a request larger than the current file size makes the file grow by the request amount instead of just enough pages to reach that size.",
+   "diff": "--- a/storage_mgr.c\n+++ b/storage_mgr.c\n@@ -357,7 +357,7 @@\n     if (allPagesCount <= activePageCount) {\n         return RC_OK;\n     }\n-    int IncrementPageCount = allPagesCount - activePageCount;\n+    int IncrementPageCount = allPagesCount;\n     int FILE_RC, i;\n     for (i = 0; i < IncrementPageCount; i++) {\n         FILE_RC = appendEmptyBlock(fHandle);\n"
+  },
+  {
+   "id": "m64",
+   "function": "shutdownBufferPool",
+   "reachable_via": "shutdown_buffer_pool",
+   "fault_class": "ordering",
+   "semantic_change": "The file is closed before dirty pages are written back. Any flush that depends on the open file handle now happens after the handle has already been closed.",
+   "observable_effect": "Dirty pages can fail to reach disk during shutdown, so later reopen or read-back calls see stale data.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -102,13 +102,13 @@\n             return RC_BUFFERPOOL_IN_USE;\n         }\n     }\n+    if (closePageFile(&bpl->fhl) != RC_OK) {\n+        return RC_CLOSE_FAILED;\n+    }\n+\n     RC rc = writeDirtyPages(bm);\n     if (rc != RC_OK) {\n         return rc; \n-    }\n- \n-    if (closePageFile(&bpl->fhl) != RC_OK) {\n-        return RC_CLOSE_FAILED;\n     }\n     \n     freeBufferPoolMemory(bm);\n"
+  },
+  {
+   "id": "m65",
+   "function": "unpinPage",
+   "reachable_via": "unpin_page",
+   "fault_class": "state_update",
+   "semantic_change": "A matched frame is decremented even when its pin count is already zero. The pin counter can now go negative instead of stopping at zero.",
+   "observable_effect": "Repeated unpin_page calls on the same page can drive the fix count below zero, which then alters shutdown and replacement behavior.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -403,9 +403,7 @@\n         }\n     }\n     if (SearchResultIndex != -1) {\n-        if (bufferPool->fix_count[SearchResultIndex] > 0) {\n-            bufferPool->fix_count[SearchResultIndex]--;\n-        } \n+        bufferPool->fix_count[SearchResultIndex]--;\n     } \n     return RC_OK;\n }\n"
+  },
+  {
+   "id": "m66",
+   "function": "markDirty",
+   "reachable_via": "mark_dirty",
+   "fault_class": "condition",
+   "semantic_change": "Only pages that are already dirty are treated as markable. A clean page no longer transitions to dirty when mark_dirty is called.",
+   "observable_effect": "After modifying a clean page and calling mark_dirty, get_dirty_flags still shows it as clean and force-flush logic will skip it.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -417,7 +417,7 @@\n     bpl = bm->mgmtData;\n     for (int i = 0; i < bpl->totalPages; i++) {\n         if (bpl->pagenum[i] == page->pageNum) {\n-            if (bpl->bitdirty[i] != TRUE) {\n+            if (bpl->bitdirty[i] == TRUE) {\n                 bpl->bitdirty[i] = TRUE; \n                 markedCount++; \n             }\n"
+  },
+  {
+   "id": "m67",
+   "function": "forcePage",
+   "reachable_via": "force_page",
+   "fault_class": "return_value",
+   "semantic_change": "The page-write path no longer records that the target page was found. Even after simulating a successful write, the function falls through to the not-found result path.",
+   "observable_effect": "force_page reports RC_WRITE_FAILED for a page that is actually present in the buffer pool.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -437,7 +437,7 @@\n             printf(\"Simulated writing of page %d to disk at position %d.\\n\", page->pageNum, record_pointer);\n             bpl->bitdirty[i] = FALSE;\n             bpl->numWrite++;\n-            pageFound = TRUE;\n+            pageFound = FALSE;\n             break;\n         }\n     }\n"
+  },
+  {
+   "id": "m68",
+   "function": "getNumReadIO",
+   "reachable_via": "get_num_read_io",
+   "fault_class": "return_value",
+   "semantic_change": "The read-I/O accessor now reports total I/O activity rather than just reads. Every write contributes to the reported read count as well.",
+   "observable_effect": "After any write-heavy workload, get_num_read_io returns a larger value than the number of reads actually performed.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -482,7 +482,7 @@\n     if (bpl == NULL) {\n         return 0;\n     }\n-    int readCount = bpl->numRead;\n+    int readCount = bpl->numRead + bpl->numWrite;\n     return readCount;\n }\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "getNumWriteIO",
+   "reachable_via": "get_num_write_io",
+   "fault_class": "return_value",
+   "semantic_change": "The write-I/O accessor now includes reads in its count. The value returned to callers is the total number of I/O operations instead of writes alone.",
+   "observable_effect": "After a read-only workload, get_num_write_io returns a nonzero count even though no writes occurred.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -496,7 +496,7 @@\n         if (bpl == NULL) {\n             return 0;\n         } else {\n-            int writeCount = bpl->numWrite;\n+            int writeCount = bpl->numWrite + bpl->numRead;\n             return writeCount;\n         }\n     }\n"
+  },
+  {
+   "id": "m70",
+   "function": "forceFlushPool",
+   "reachable_via": "force_flush_pool",
+   "fault_class": "condition",
+   "semantic_change": "Flush now targets pinned dirty frames instead of unpinned dirty frames. Pages that are safe to evict are skipped, while pages still in use are the only ones considered for writing.",
+   "observable_effect": "Calling force_flush_pool on a dirty page with pin count zero no longer writes it back or clears its dirty flag.",
+   "diff": "--- a/buffer_mgr.c\n+++ b/buffer_mgr.c\n@@ -182,7 +182,7 @@\n         bpl = bm->mgmtData;\n \n         for (int i = 0; bpl != NULL && i < bpl->totalPages; i++) {\n-                if (bpl->fix_count[i] == 0 && bpl->bitdirty[i] == TRUE) {\n+                if (bpl->fix_count[i] > 0 && bpl->bitdirty[i] == TRUE) {\n                 FILE *file = fopen(bpl->fhl.fileName, \"r+\");\n                 fseek(file, 0, SEEK_END);\n                 long fileSize = ftell(file);\n"
+  },
+  {
+   "id": "m71",
+   "function": "errorMessage",
+   "reachable_via": "error_message",
+   "fault_class": "return_value",
+   "semantic_change": "When an error description is available, the formatted message now returns only that description and drops the numeric error code and fixed prefix. Callers still get a string back, but the text no longer identifies which error code occurred.",
+   "observable_effect": "Any code that prints or compares error_message output will see plain message text instead of the usual \"EC (...)\" form whenever a descriptive message is set.",
+   "diff": "--- a/dberror.c\n+++ b/dberror.c\n@@ -24,7 +24,7 @@\n \tif (RC_message != NULL)\n \t{\n \t\tmessage = (char *) malloc(strlen(RC_message) + 30);\n-\t\tsprintf(message, \"EC (%i), \\\"%s\\\"\\n\", error, RC_message);\n+\t\tsprintf(message, \"%s\\n\", RC_message);\n \t}\n \telse\n \t{\n"
+  },
+  {
+   "id": "m72",
+   "function": "valueSmaller",
+   "reachable_via": "value_smaller",
+   "fault_class": "spec_misread",
+   "semantic_change": "String ordering is now based on string length instead of lexicographic content. Two different strings of the same length no longer compare by their characters, only by how many characters they contain.",
+   "observable_effect": "Comparisons such as \"ab\" versus \"ba\" now report neither string as smaller, while a shorter but lexicographically larger string can incorrectly compare as smaller.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -51,7 +51,7 @@\n \tcase DT_BOOL:\n \t\tresult->v.boolV = (left->v.boolV < right->v.boolV);\n \tcase DT_STRING:\n-\t\tresult->v.boolV = (strcmp(left->v.stringV, right->v.stringV) < 0);\n+\t\tresult->v.boolV = (strlen(left->v.stringV) < strlen(right->v.stringV));\n \t\tbreak;\n \t}\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "boolNot",
+   "reachable_via": "bool_not",
+   "fault_class": "condition",
+   "semantic_change": "Boolean NOT now behaves like the identity function on valid boolean inputs. True stays true and false stays false, although non-boolean inputs are still rejected.",
+   "observable_effect": "Any expression using logical negation will produce the opposite of the intended result only when the operand is already a boolean value.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -64,7 +64,7 @@\n \tif (input->dt != DT_BOOL)\n \t\tTHROW(RC_RM_BOOLEAN_EXPR_ARG_IS_NOT_BOOLEAN, \"boolean NOT requires boolean input\");\n \tresult->dt = DT_BOOL;\n-\tresult->v.boolV = !(input->v.boolV);\n+\tresult->v.boolV = input->v.boolV;\n \n \treturn RC_OK;\n }\n"
+  },
+  {
+   "id": "m74",
+   "function": "boolAnd",
+   "reachable_via": "bool_and",
+   "fault_class": "condition",
+   "semantic_change": "Boolean conjunction now succeeds when either operand is true instead of requiring both operands to be true.",
+   "observable_effect": "A logical AND expression returns true for inputs like true/false and false/true, not only for true/true.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -74,7 +74,7 @@\n {\n \tif (left->dt != DT_BOOL || right->dt != DT_BOOL)\n \t\tTHROW(RC_RM_BOOLEAN_EXPR_ARG_IS_NOT_BOOLEAN, \"boolean AND requires boolean inputs\");\n-\tresult->v.boolV = (left->v.boolV && right->v.boolV);\n+\tresult->v.boolV = (left->v.boolV || right->v.boolV);\n \n \treturn RC_OK;\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "boolOr",
+   "reachable_via": "bool_or",
+   "fault_class": "condition",
+   "semantic_change": "Boolean disjunction now requires both operands to be true instead of accepting either true operand.",
+   "observable_effect": "An OR expression returns false for true/false and false/true inputs even though one side is already true.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -84,7 +84,7 @@\n {\n \tif (left->dt != DT_BOOL || right->dt != DT_BOOL)\n \t\tTHROW(RC_RM_BOOLEAN_EXPR_ARG_IS_NOT_BOOLEAN, \"boolean OR requires boolean inputs\");\n-\tresult->v.boolV = (left->v.boolV || right->v.boolV);\n+\tresult->v.boolV = (left->v.boolV && right->v.boolV);\n \n \treturn RC_OK;\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "evalExpr",
+   "reachable_via": "eval_expr",
+   "fault_class": "control_flow",
+   "semantic_change": "The evaluator dispatches the two comparison operators to the wrong comparison routine. Equality tests behave like less-than tests, and less-than tests behave like equality tests.",
+   "observable_effect": "Any expression tree containing == or < can return the wrong boolean result even when both operands are otherwise valid.",
+   "diff": "--- a/expr.c\n+++ b/expr.c\n@@ -121,10 +121,10 @@\n \t\t\tCHECK(boolOr(lIn, rIn, *result));\n \t\t\tbreak;\n \t\tcase OP_COMP_EQUAL:\n-\t\t\tCHECK(valueEquals(lIn, rIn, *result));\n+\t\t\tCHECK(valueSmaller(lIn, rIn, *result));\n \t\t\tbreak;\n \t\tcase OP_COMP_SMALLER:\n-\t\t\tCHECK(valueSmaller(lIn, rIn, *result));\n+\t\t\tCHECK(valueEquals(lIn, rIn, *result));\n \t\t\tbreak;\n \t\tdefault:\n \t\t\tbreak;\n"
+  },
+  {
+   "id": "m77",
+   "function": "serializeTableInfo",
+   "reachable_via": "serialize_table_info",
+   "fault_class": "return_value",
+   "semantic_change": "The table summary now reports the schema's attribute count where it should report the number of stored tuples. The heading still looks well-formed, but the statistic is the wrong one.",
+   "observable_effect": "Any caller that formats table metadata will see the tuple count change to the number of columns in the schema.",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -78,7 +78,7 @@\n \tVarString *result;\n \tMAKE_VARSTRING(result);\n \n-\tAPPEND(result, \"TABLE <%s> with <%i> tuples:\\n\", rel->name, getNumTuples(rel));\n+\tAPPEND(result, \"TABLE <%s> with <%i> tuples:\\n\", rel->name, rel->schema->numAttr);\n \tAPPEND_STRING(result, serializeSchema(rel->schema));\n \n \tRETURN_STRING(result);\n"
+  },
+  {
+   "id": "m78",
+   "function": "serializeSchema",
+   "reachable_via": "serialize_schema",
+   "fault_class": "type_width",
+   "semantic_change": "String attribute widths are printed one character smaller than the stored schema width, as if the stored length already included a terminator byte.",
+   "observable_effect": "Schemas containing string columns will be rendered with the wrong size in the textual description, for example STRING[9] instead of STRING[10].",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -132,7 +132,7 @@\n \t\t\tAPPEND_STRING(result, \"FLOAT\");\n \t\t\tbreak;\n \t\tcase DT_STRING:\n-\t\t\tAPPEND(result,\"STRING[%i]\", schema->typeLength[i]);\n+\t\t\tAPPEND(result,\"STRING[%i]\", schema->typeLength[i] - 1);\n \t\t\tbreak;\n \t\tcase DT_BOOL:\n \t\t\tAPPEND_STRING(result,\"BOOL\");\n"
+  },
+  {
+   "id": "m79",
+   "function": "serializeRecord",
+   "reachable_via": "serialize_record",
+   "fault_class": "ordering",
+   "semantic_change": "The record identifier is rendered with slot and page swapped. The record content is unchanged, but the textual RID now reports the two components in the wrong order.",
+   "observable_effect": "Serialised records show identifiers like [slot-page] instead of [page-slot], which is visible to any caller inspecting the output.",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -158,7 +158,7 @@\n \tMAKE_VARSTRING(result);\n \tint i;\n \n-\tAPPEND(result, \"[%i-%i] (\", record->id.page, record->id.slot);\n+\tAPPEND(result, \"[%i-%i] (\", record->id.slot, record->id.page);\n \n \tfor(i = 0; i < schema->numAttr; i++)\n \t{\n"
+  },
+  {
+   "id": "m80",
+   "function": "serializeAttr",
+   "reachable_via": "serialize_attr",
+   "fault_class": "ordering",
+   "semantic_change": "Integer attributes are formatted with the numeric value before the attribute name instead of name before value. The underlying attribute is still read correctly, but the textual representation is reversed.",
+   "observable_effect": "A record containing an integer field serialises that field as '42:age' instead of 'age:42'.",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -188,7 +188,7 @@\n \t{\n \t\tint val = 0;\n \t\tmemcpy(&val,attrData, sizeof(int));\n-\t\tAPPEND(result, \"%s:%i\", schema->attrNames[attrNum], val);\n+\t\tAPPEND(result, \"%i:%s\", val, schema->attrNames[attrNum]);\n \t}\n \tbreak;\n \tcase DT_STRING:\n"
+  },
+  {
+   "id": "m81",
+   "function": "serializeValue",
+   "reachable_via": "serialize_value",
+   "fault_class": "return_value",
+   "semantic_change": "Boolean values are rendered as 0/1 instead of the textual true/false tokens.",
+   "observable_effect": "Any serialised boolean value changes its textual form, so callers comparing against the documented boolean output will see different strings.",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -242,7 +242,7 @@\n \t\tAPPEND(result,\"%s\", val->v.stringV);\n \t\tbreak;\n \tcase DT_BOOL:\n-\t\tAPPEND_STRING(result, ((val->v.boolV) ? \"true\" : \"false\"));\n+\t\tAPPEND(result, \"%i\", val->v.boolV);\n \t\tbreak;\n \t}\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "stringToValue",
+   "reachable_via": "string_to_value",
+   "fault_class": "alloc_size",
+   "semantic_change": "String inputs now preserve the leading type tag instead of stripping it off. A value encoded as 'shello' is decoded as the five-character string 'shello' rather than 'hello'.",
+   "observable_effect": "Any caller that round-trips a string through string_to_value and serialize_value will see the type prefix embedded in the decoded text.",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -266,8 +266,8 @@\n \t\tbreak;\n \tcase 's':\n \t\tresult->dt = DT_STRING;\n-\t\tresult->v.stringV = malloc(strlen(val));\n-\t\tstrcpy(result->v.stringV, val + 1);\n+\t\tresult->v.stringV = malloc(strlen(val) + 1);\n+\t\tstrcpy(result->v.stringV, val);\n \t\tbreak;\n \tcase 'b':\n \t\tresult->dt = DT_BOOL;\n"
+  },
+  {
+   "id": "m83",
+   "function": "attrOffset",
+   "reachable_via": "attr_offset",
+   "fault_class": "type_width",
+   "semantic_change": "String attributes are treated as if they occupied one extra byte when calculating later attribute offsets. Every field after a string starts one byte too far into the record.",
+   "observable_effect": "Getting or setting any attribute that follows a string field reads and writes the wrong bytes in the record image.",
+   "diff": "--- a/rm_serializer.c\n+++ b/rm_serializer.c\n@@ -293,7 +293,7 @@\n \t\tswitch (schema->dataTypes[attrPos])\n \t\t{\n \t\tcase DT_STRING:\n-\t\t\toffset += schema->typeLength[attrPos];\n+\t\t\toffset += schema->typeLength[attrPos] + 1;\n \t\t\tbreak;\n \t\tcase DT_INT:\n \t\t\toffset += sizeof(int);\n"
+  },
+  {
+   "id": "m84",
+   "function": "printPoolContent",
+   "reachable_via": "print_pool_content",
+   "fault_class": "condition",
+   "semantic_change": "The dirty marker printed for each frame is inverted: dirty frames appear clean and clean frames appear dirty.",
+   "observable_effect": "Pool dumps and formatted pool summaries will show an x in exactly the wrong places, even though the underlying dirty flags are unchanged.",
+   "diff": "--- a/buffer_mgr_stat.c\n+++ b/buffer_mgr_stat.c\n@@ -24,7 +24,7 @@\n \tprintf(\" %i}: \", bm->numPages);\n \n \tfor (i = 0; i < bm->numPages; i++)\n-\t\tprintf(\"%s[%i%s%i]\", ((i == 0) ? \"\" : \",\") , frameContent[i], (dirty[i] ? \"x\": \" \"), fixCount[i]);\n+\t\tprintf(\"%s[%i%s%i]\", ((i == 0) ? \"\" : \",\") , frameContent[i], (dirty[i] ? \" \" : \"x\"), fixCount[i]);\n \tprintf(\"\\n\");\n }\n \n"
+  },
+  {
+   "id": "m85",
+   "function": "sprintPoolContent",
+   "reachable_via": "sprint_pool_content",
+   "fault_class": "boundary",
+   "semantic_change": "The serialised pool summary stops one frame early, so the last frame is omitted from the returned string.",
+   "observable_effect": "A caller that formats the pool contents will see one fewer entry than the pool actually contains, especially obvious when the pool is full.",
+   "diff": "--- a/buffer_mgr_stat.c\n+++ b/buffer_mgr_stat.c\n@@ -43,7 +43,7 @@\n \tdirty = getDirtyFlags(bm);\n \tfixCount = getFixCounts(bm);\n \n-\tfor (i = 0; i < bm->numPages; i++)\n+\tfor (i = 0; i < bm->numPages - 1; i++)\n \t\tpos += sprintf(message + pos, \"%s[%i%s%i]\", ((i == 0) ? \"\" : \",\") , frameContent[i], (dirty[i] ? \"x\": \" \"), fixCount[i]);\n \n \treturn message;\n"
+  },
+  {
+   "id": "m86",
+   "function": "printPageContent",
+   "reachable_via": "print_page_content",
+   "fault_class": "boundary",
+   "semantic_change": "The page dump walks the bytes in reverse order instead of in forward order. The same bytes are printed, but their order in the output is inverted.",
+   "observable_effect": "Any caller inspecting a page dump will see the page content mirrored from end to start rather than from start to end.",
+   "diff": "--- a/buffer_mgr_stat.c\n+++ b/buffer_mgr_stat.c\n@@ -57,7 +57,7 @@\n \n \tprintf(\"[Page %i]\\n\", page->pageNum);\n \n-\tfor (i = 1; i <= PAGE_SIZE; i++)\n+\tfor (i = PAGE_SIZE; i >= 1; i--)\n \t\tprintf(\"%02X%s%s\", page->data[i], (i % 8) ? \"\" : \" \", (i % 64) ? \"\" : \"\\n\");\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "printStrat",
+   "reachable_via": "print_strat",
+   "fault_class": "spec_misread",
+   "semantic_change": "The LFU strategy is printed with the label for LRU-K instead of its own name.",
+   "observable_effect": "Formatted pool output reports the wrong replacement strategy whenever the pool is configured for LFU.",
+   "diff": "--- a/buffer_mgr_stat.c\n+++ b/buffer_mgr_stat.c\n@@ -92,7 +92,7 @@\n \t\tprintf(\"CLOCK\");\n \t\tbreak;\n \tcase RS_LFU:\n-\t\tprintf(\"LFU\");\n+\t\tprintf(\"LRU-K\");\n \t\tbreak;\n \tcase RS_LRU_K:\n \t\tprintf(\"LRU-K\");\n"
+  },
+  {
+   "id": "m92",
+   "function": "closeScan",
+   "reachable_via": "close_scan",
+   "fault_class": "edge_case",
+   "semantic_change": "Closing a null scan handle is now treated as a successful no-op instead of an error. The function no longer distinguishes between a valid scan and the absence of one in that edge case.",
+   "observable_effect": "A caller that double-closes a scan or closes an uninitialised handle will get success back where it used to receive an error.",
+   "diff": "--- a/record_mgr.c\n+++ b/record_mgr.c\n@@ -715,7 +715,7 @@\n }\n \n RC closeScan(RM_ScanHandle *scan) {\n-    if (!scan) return RC_RECORD_NOT_FOUND;\n+    if (!scan) return RC_OK;\n \n     free(scan->mgmtData);\n     scan->mgmtData = NULL;\n"
+  }
+ ]
+}

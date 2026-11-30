@@ -1,0 +1,916 @@
+{
+ "project": "merkle-tree-c",
+ "baseline": "merkle_tree_c",
+ "cbench": "merkle-tree-c",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "cbmt_simple_bubble_sort",
+   "reachable_via": "cbmt_simple_bubble_sort, cbmt_proof_root, cbmt_proof_verify, cbmt_tree_build_proof",
+   "fault_class": "boundary",
+   "semantic_change": "The generic in-place sort compares every pair (i, j) with i < j. The inner scan is now bounded the same way as the outer scan, i.e. it stops before the final element of the array, so the last slot of the array is never compared with anything and never takes part in a swap. The array is otherwise sorted correctly, but whatever value happened to sit in the last position stays there, and the value that belongs there is left somewhere in the middle. The difference is visible for any array of two or more elements whose largest (by the comparator) element is not already in the last position.",
+   "observable_effect": "Sorting [3,1,2] with an ascending comparator yields [1,3,2] instead of [1,2,3]. Downstream, proof verification fails for most leaf sets, because the cloned leaves are sorted with this routine and then paired positionally with the proof's sorted indices; the last leaf ends up matched with the wrong index.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -42,7 +42,7 @@\n }\n void cbmt_simple_bubble_sort(void *base, size_t length, size_t width, cbmt_cmp_fn cmp) {\n   for (size_t i = 0; i < length - 1; i++) {\n-    for (size_t j = i + 1; j < length; j++) {\n+    for (size_t j = i + 1; j < length - 1; j++) {\n       void *left = base + (i * width);\n       void *right = base + (j * width);\n       if (cmp(left, right) > 0) {\n"
+  },
+  {
+   "id": "m02",
+   "function": "cbmt_uint32_reverse_cmp",
+   "reachable_via": "cbmt_uint32_reverse_cmp, cbmt_node_pair_reverse_cmp, cbmt_tree_build_proof, cbmt_build_merkle_proof, cbmt_proof_root, cbmt_proof_verify",
+   "fault_class": "ordering",
+   "semantic_change": "Both comparators that are supposed to impose a descending (largest-first) order now impose an ascending (smallest-first) order: the plain index comparator and the (index, node) pair comparator both return a negative result when the left operand is the smaller one. As a consequence the work queues used to build and to replay a Merkle proof are seeded smallest-tree-index-first instead of largest-first, so nodes are consumed from the top of the tree downwards rather than from the deepest level upwards.",
+   "observable_effect": "The two comparators return values of the opposite sign for any two distinct inputs. Proof construction emits lemmas in a different order (and pairs the wrong siblings), and proof replay computes a different root, so building a proof and verifying it against the real root fails for any tree with more than two leaves.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -55,7 +55,7 @@\n   const uint32_t left = *((const uint32_t *)void_left);\n   const uint32_t right = *((const uint32_t *)void_right);\n   /* reverse order */\n-  return right - left;\n+  return left - right;\n }\n \n typedef struct {\n@@ -209,7 +209,7 @@\n   const cbmt_node_pair *left = (const cbmt_node_pair *)void_left;\n   const cbmt_node_pair *right = (const cbmt_node_pair *)void_right;\n   /* reverse order */\n-  return right->index - left->index;\n+  return left->index - right->index;\n }\n \n \n"
+  },
+  {
+   "id": "m03",
+   "function": "cbmt_queue_init",
+   "reachable_via": "cbmt_queue_init, cbmt_queue_push_back, cbmt_queue_push_front",
+   "fault_class": "memory_bound",
+   "semantic_change": "Queue initialisation is supposed to check that the requested number of slots multiplied by the element size fits into the byte capacity of the supplied buffer. It now compares the requested slot count directly against the buffer's byte capacity, i.e. it treats a size in bytes as a count of elements. Whenever the element width is greater than one byte, a capacity up to `width` times too large is accepted instead of being rejected, and later pushes then write past the end of the backing storage.",
+   "observable_effect": "Initialising a queue of 32-byte elements with 10 slots over a 64-byte buffer returns success instead of the over-capacity error; subsequent pushes store elements beyond the buffer (out-of-bounds write / panic in a bounds-checked port) instead of the caller being told the buffer is too small.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -130,7 +130,7 @@\n                    cbmt_buffer buffer,\n                    size_t width,\n                    size_t capacity) {\n-  if (capacity * width > buffer.capacity) {\n+  if (capacity > buffer.capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n   if (buffer.capacity % width != 0) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "cbmt_queue_push_front",
+   "reachable_via": "cbmt_queue_push_front, cbmt_build_merkle_root",
+   "fault_class": "state_update",
+   "semantic_change": "Pushing an element onto the front of the ring buffer must first step the front cursor back one slot (wrapping) and then write into that newly claimed slot. The mutated order writes the new element into the slot the front cursor currently points at \u2014 which is the slot holding the existing first element \u2014 and only afterwards steps the cursor back. So the element that was at the front is destroyed, and the front cursor is left pointing at a slot that was never written (a stale or uninitialised slot), while the length is still incremented.",
+   "observable_effect": "Push-front onto a non-empty queue silently loses the previous front element and makes the next pop return garbage/stale data. In Merkle root computation over an odd number of leaves (three or more) the leftover leaf overwrites an already-merged node, so the computed root differs from the root produced by building the full tree.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -160,9 +160,9 @@\n   if (queue->length >= queue->capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n-  queue->tail = (queue->tail + queue->capacity - 1) % queue -> capacity;\n   void *tail = queue->buffer.data + (queue->tail * queue->width);\n   memcpy(tail, item, queue->width);\n+  queue->tail = (queue->tail + queue->capacity - 1) % queue -> capacity;\n   queue->length += 1;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m05",
+   "function": "cbmt_build_merkle_root",
+   "reachable_via": "cbmt_build_merkle_root",
+   "fault_class": "ordering",
+   "semantic_change": "When the leaf count is odd, the first leaf has no partner at its level and must be placed at the *front* of the working queue so that it is consumed first (it belongs at the shallowest position of the tree). The mutant appends it to the *back* of the queue instead, so it is consumed last and gets merged at the deepest remaining position, with the operands of the final merge also swapped relative to the correct tree shape.",
+   "observable_effect": "For any odd leaf count of three or more, the returned Merkle root differs from the root obtained by building the full tree and taking its root (e.g. with 3 leaves the mutant computes merge(leaf0, merge(leaf1, leaf2)) instead of merge(merge(leaf1, leaf2), leaf0)). Even leaf counts are unaffected.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -479,7 +479,7 @@\n     }\n   }\n   if (length % 2 == 1) {\n-    ret = cbmt_queue_push_front(&queue, leaves->nodes);\n+    ret = cbmt_queue_push_back(&queue, leaves->nodes);\n     if (ret != 0) {\n       return ret;\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "cbmt_build_merkle_tree",
+   "reachable_via": "cbmt_build_merkle_tree, cbmt_build_merkle_proof, cbmt_tree_root",
+   "fault_class": "alloc_size",
+   "semantic_change": "A complete Merkle tree over n leaves holds 2n-1 nodes (n leaves plus n-1 internal nodes). The builder now records the node count as 2n, i.e. one slot too many. It still writes only 2n-1 nodes, so the final slot is never initialised, and the required-capacity check now demands one extra node of storage. Every consumer that derives the leaf count from the tree's node count (proof construction computes leaf_count = node_count/2 + 1) therefore believes the tree has n+1 leaves and maps every leaf index to a tree position one too low.",
+   "observable_effect": "The tree reports a node count one larger than the number of nodes it actually contains, and a buffer sized for exactly 2n-1 nodes is rejected as too small. Proofs built from such a tree use the wrong tree positions: verification of a proof for any leaf fails, and a proof requesting the last leaf is rejected with the build-proof error because its computed position falls outside the tree.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -518,7 +518,7 @@\n   tree->nodes = (cbmt_node *)nodes_buffer.data;\n   tree->capacity = nodes_buffer.capacity / sizeof(cbmt_node);\n   if (leaves->length > 0) {\n-    size_t length = leaves->length * 2 - 1;\n+    size_t length = leaves->length * 2;\n     if (length > tree->capacity) {\n       return CBMT_ERROR_OVER_CAPACITY;\n     }\n"
+  },
+  {
+   "id": "m07",
+   "function": "cbmt_tree_build_proof",
+   "reachable_via": "cbmt_tree_build_proof, cbmt_build_merkle_proof, cbmt_proof_root, cbmt_proof_verify",
+   "fault_class": "arithmetic",
+   "semantic_change": "Translating a leaf ordinal into a position in the flat tree array must add the number of internal nodes, which is leaf_count - 1. Both places that perform this translation (the one that seeds the work queue and the one that fills the proof's index list) now add leaf_count instead, shifting every leaf position one slot deeper into the array. Sibling and parent relationships are then computed for the wrong nodes, and the position derived for the very last leaf falls outside the tree, tripping the range guard.",
+   "observable_effect": "Building a proof for the last leaf of a tree now returns the build-proof error instead of a valid proof. For any other leaf the returned proof carries shifted indices and lemmas taken from the wrong nodes, so verifying it against the real root fails.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -238,7 +238,7 @@\n     return ret;\n   }\n   for (size_t i = 0; i < leaf_indices->length; i++) {\n-    uint32_t value = leaf_indices->values[i] + (leaves_count - 1);\n+    uint32_t value = leaf_indices->values[i] + leaves_count;\n     ret = cbmt_queue_push_back(&queue, &value);\n     if (ret != 0) {\n       return ret;\n@@ -297,7 +297,7 @@\n   indices.length = leaf_indices->length;\n   indices.capacity = indices_buffer.capacity / sizeof(uint32_t);\n   for (size_t i = 0; i < indices.length; i++) {\n-    indices.values[i] = leaf_indices->values[i] + (leaves_count - 1);\n+    indices.values[i] = leaf_indices->values[i] + leaves_count;\n   }\n \n   for (size_t i = 0; i < indices.length - 1; i++) {\n"
+  },
+  {
+   "id": "m08",
+   "function": "cbmt_proof_root",
+   "reachable_via": "cbmt_proof_root, cbmt_proof_verify, cbmt_build_merkle_proof",
+   "fault_class": "spec_misread",
+   "semantic_change": "When replaying a proof, a node and its sibling are combined by the merge callback, which is order sensitive: the left child must be the first argument. In this layout a node is a left child exactly when its position is odd. The mutant reverses the convention \u2014 it passes the current node second when its position is odd and first when its position is even \u2014 so every merge along the authentication path is performed with its two children swapped.",
+   "observable_effect": "Recomputing the root from a valid proof produces a different value whenever the merge function is not commutative and at least one merge step happens (i.e. any tree with more than one leaf), so proof verification against the correct root fails even for genuine proofs.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -413,8 +413,8 @@\n     }\n     if (sibling != NULL) {\n       cbmt_node parent = cbmt_is_left(index)\n-        ? merge(merge_ctx, node, sibling)\n-        : merge(merge_ctx, sibling, node);\n+        ? merge(merge_ctx, sibling, node)\n+        : merge(merge_ctx, node, sibling);\n       cbmt_node_pair pair_parent;\n       pair_parent.index = cbmt_parent(index);\n       pair_parent.node = parent;\n"
+  },
+  {
+   "id": "m09",
+   "function": "blake2b_update",
+   "reachable_via": "blake2b_update, blake2b, blake2, blake2b_final",
+   "fault_class": "boundary",
+   "semantic_change": "The streaming hash keeps the last block buffered rather than compressing it, because the final block must be processed with the 'last block' flag set. The buffer-flush test now also fires when the incoming data exactly fills the internal block buffer, so that block is compressed immediately as a non-final block and the buffer is left empty; finalisation then compresses an all-zero block instead of the real last block.",
+   "observable_effect": "Hashing any message whose length is an exact positive multiple of the 128-byte block size (or any sequence of updates that exactly fills the buffer) produces a digest different from the reference BLAKE2b value; other message lengths are unaffected.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -358,7 +358,7 @@\n   if (inlen > 0) {\n     size_t left = S->buflen;\n     size_t fill = BLAKE2B_BLOCKBYTES - left;\n-    if (inlen > fill) {\n+    if (inlen >= fill) {\n       S->buflen = 0;\n       memcpy(S->buf + left, in, fill); /* Fill buffer */\n       blake2b_increment_counter(S, BLAKE2B_BLOCKBYTES);\n"
+  },
+  {
+   "id": "m10",
+   "function": "cbmt_proof_verify",
+   "reachable_via": "cbmt_proof_verify",
+   "fault_class": "condition",
+   "semantic_change": "The verification result is inverted: the routine now reports the verification-failed error when the root recomputed from the proof equals the expected root, and reports success when it differs.",
+   "observable_effect": "Verifying a genuine proof against the correct root returns the verify-failed error, while verifying a proof against a wrong root returns success.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -441,7 +441,7 @@\n   if (ret != 0) {\n     return ret;\n   }\n-  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE) != 0) {\n+  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE) == 0) {\n     return CBMT_ERROR_VERIFY_FAILED;\n   }\n   return 0;\n"
+  },
+  {
+   "id": "m100",
+   "function": "cbmt_build_merkle_root",
+   "reachable_via": "cbmt_build_merkle_root",
+   "fault_class": "control_flow",
+   "semantic_change": "The reduction loop stops one round too early, leaving two nodes uncombined at the end.",
+   "observable_effect": "For trees with more than two leaves, the function returns a partial reduction or leaf node instead of the true Merkle root.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -485,7 +485,7 @@\n     }\n   }\n \n-  while (queue.length > 1) {\n+  while (queue.length > 2) {\n     cbmt_node left;\n     cbmt_node right;\n     ret = cbmt_queue_pop_front(&queue, &right);\n"
+  },
+  {
+   "id": "m101",
+   "function": "cbmt_tree_build_proof",
+   "reachable_via": "cbmt_build_merkle_proof",
+   "fault_class": "arithmetic",
+   "semantic_change": "Leaf ordinals are no longer translated into flat-tree positions, so the proof stores raw leaf indexes instead of the internal-node offset required by the tree layout.",
+   "observable_effect": "Proof construction emits indices that point at the wrong nodes, so the reconstructed root does not match the tree root during verification.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -238,7 +238,7 @@\n     return ret;\n   }\n   for (size_t i = 0; i < leaf_indices->length; i++) {\n-    uint32_t value = leaf_indices->values[i] + (leaves_count - 1);\n+    uint32_t value = leaf_indices->values[i];\n     ret = cbmt_queue_push_back(&queue, &value);\n     if (ret != 0) {\n       return ret;\n@@ -297,7 +297,7 @@\n   indices.length = leaf_indices->length;\n   indices.capacity = indices_buffer.capacity / sizeof(uint32_t);\n   for (size_t i = 0; i < indices.length; i++) {\n-    indices.values[i] = leaf_indices->values[i] + (leaves_count - 1);\n+    indices.values[i] = leaf_indices->values[i];\n   }\n \n   for (size_t i = 0; i < indices.length - 1; i++) {\n"
+  },
+  {
+   "id": "m102",
+   "function": "cbmt_proof_verify",
+   "reachable_via": "cbmt_proof_verify",
+   "fault_class": "type_width",
+   "semantic_change": "Verification now compares only the first 31 bytes of the node instead of the full node.",
+   "observable_effect": "Proofs whose last byte is wrong still verify successfully as long as the prefix matches the expected root.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -441,7 +441,7 @@\n   if (ret != 0) {\n     return ret;\n   }\n-  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE) != 0) {\n+  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE - 1) != 0) {\n     return CBMT_ERROR_VERIFY_FAILED;\n   }\n   return 0;\n"
+  },
+  {
+   "id": "m11",
+   "function": "cbmt_node_cmp",
+   "reachable_via": "cbmt_node_cmp",
+   "fault_class": "type_width",
+   "semantic_change": "The node comparison walks the two nodes byte by byte and returns the difference at the first differing byte, but each byte is now interpreted as a *signed* value in the range -128..127 instead of an unsigned value in the range 0..255. Consequently any byte with the high bit set is treated as smaller than any byte with the high bit clear, so the ordering over nodes is no longer plain lexicographic byte order. The difference is visible whenever the first differing byte of two nodes has its high bit set in exactly one of them: the sign of the comparison result is then inverted. Since this comparison is also what orders the cloned leaves before a proof is replayed, leaf ordering (and therefore the pairing of leaves with proof indices) changes for any leaf set containing such bytes.",
+   "observable_effect": "Comparing two nodes whose first differing byte is, say, 0x80 versus 0x01 now reports the 0x80 node as the smaller one (negative result) instead of the larger one (positive result). Through proof verification, a proof over leaves whose leading bytes straddle 0x80 is sorted into a different order than the one the indices were derived from, so recomputing the root yields a different value and verification fails for a proof that should succeed.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -196,7 +196,7 @@\n   return left_value - right_value;\n #else\n   for (int i = 0; i < CBMT_NODE_SIZE; i++) {\n-    int cmp_result = left->bytes[i] - right->bytes[i];\n+    int cmp_result = (int)(int8_t)left->bytes[i] - (int)(int8_t)right->bytes[i];\n     if (cmp_result != 0) {\n       return cmp_result;\n     }\n"
+  },
+  {
+   "id": "m12",
+   "function": "cbmt_queue_push_back",
+   "reachable_via": "cbmt_queue_push_back",
+   "fault_class": "boundary",
+   "semantic_change": "Both queue insertion operations decide whether the ring buffer is full by treating the queue's capacity as the index of the last usable slot rather than as the number of usable slots. A push is therefore accepted when the queue already holds exactly `capacity` elements and is only rejected once it holds more than `capacity`. Because the write cursor is reduced modulo `capacity`, that extra push wraps around and overwrites the element that is currently at the front of the queue (for a back-push) or at the back (for a front-push), while the recorded element count grows to `capacity + 1`. The difference is visible only when a queue is filled to its stated capacity and one more element is inserted.",
+   "observable_effect": "Pushing one element more than the queue's capacity returns success (0) instead of the over-capacity error (-1). The queue then reports a length of capacity+1, and draining it yields capacity+1 elements in which the oldest stored element has been silently replaced by the newly pushed one \u2014 so the sequence popped back out no longer matches the sequence pushed in.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -146,7 +146,7 @@\n }\n \n int cbmt_queue_push_back(cbmt_queue *queue, void *item) {\n-  if (queue->length >= queue->capacity) {\n+  if (queue->length > queue->capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n   void *head = queue->buffer.data + (queue->head * queue->width);\n@@ -157,7 +157,7 @@\n }\n \n int cbmt_queue_push_front(cbmt_queue *queue, void *item) {\n-  if (queue->length >= queue->capacity) {\n+  if (queue->length > queue->capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n   queue->tail = (queue->tail + queue->capacity - 1) % queue -> capacity;\n"
+  },
+  {
+   "id": "m13",
+   "function": "blake2b_init",
+   "reachable_via": "blake2b",
+   "fault_class": "boundary",
+   "semantic_change": "The default personalization string is copied one byte short, so the hash state is initialized with a truncated personalization value instead of the full built-in tag.",
+   "observable_effect": "Any hash computed through the unkeyed initialization path changes, because the personalization incorporated into the initial state no longer matches the expected 16-byte default.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -246,7 +246,7 @@\n   memset(P->reserved, 0, sizeof(P->reserved));\n   memset(P->salt, 0, sizeof(P->salt));\n   memset(P->personal, 0, sizeof(P->personal));\n-  for (int i = 0; i < BLAKE2B_PERSONALBYTES; ++i) {\n+  for (int i = 0; i < BLAKE2B_PERSONALBYTES - 1; ++i) {\n     (P->personal)[i] = DEFAULT_PERSONAL[i];\n   }\n   return blake2b_init_param(S, P);\n"
+  },
+  {
+   "id": "m14",
+   "function": "blake2b_init_key",
+   "reachable_via": "blake2b_init_key",
+   "fault_class": "condition",
+   "semantic_change": "A zero-length key is no longer rejected when a non-null key pointer is supplied, so the keyed initialization path accepts an empty key instead of treating it as invalid input.",
+   "observable_effect": "Calling the keyed initializer with key length zero now succeeds and produces a keyed digest state rather than the expected error.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -258,7 +258,7 @@\n \n   if ((!outlen) || (outlen > BLAKE2B_OUTBYTES)) return -1;\n \n-  if (!key || !keylen || keylen > BLAKE2B_KEYBYTES) return -1;\n+  if (!key || keylen > BLAKE2B_KEYBYTES) return -1;\n \n   P->digest_length = (uint8_t)outlen;\n   P->key_length = (uint8_t)keylen;\n"
+  },
+  {
+   "id": "m15",
+   "function": "blake2b_init_param",
+   "reachable_via": "blake2b_init_param",
+   "fault_class": "return_value",
+   "semantic_change": "The state records the key length as the digest length, so later output truncation follows the key size instead of the requested hash size.",
+   "observable_effect": "Finalization writes the wrong number of bytes: unkeyed initializations can produce an empty digest, and keyed initializations return a digest whose length depends on the key rather than the caller's requested output size.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -224,7 +224,7 @@\n   /* IV XOR ParamBlock */\n   for (i = 0; i < 8; ++i) S->h[i] ^= load64(p + sizeof(S->h[i]) * i);\n \n-  S->outlen = P->digest_length;\n+  S->outlen = P->key_length;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "blake2b_update",
+   "reachable_via": "blake2b_update",
+   "fault_class": "state_update",
+   "semantic_change": "The running byte counter is advanced by the remaining input size instead of by the size of each compressed block, so the internal length state no longer matches the data that has actually been absorbed.",
+   "observable_effect": "Any hash of a message longer than one block changes, because the compression function is fed an incorrect total byte count.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -366,7 +366,7 @@\n       in += fill;\n       inlen -= fill;\n       while (inlen > BLAKE2B_BLOCKBYTES) {\n-        blake2b_increment_counter(S, BLAKE2B_BLOCKBYTES);\n+        blake2b_increment_counter(S, inlen);\n         blake2b_compress(S, in);\n         in += BLAKE2B_BLOCKBYTES;\n         inlen -= BLAKE2B_BLOCKBYTES;\n"
+  },
+  {
+   "id": "m17",
+   "function": "blake2b_final",
+   "reachable_via": "blake2b_final",
+   "fault_class": "boundary",
+   "semantic_change": "The output buffer check now requires the caller to provide more space than the digest actually needs, so an exactly sized destination is treated as too small.",
+   "observable_effect": "Finalization fails for the common case where the caller allocates exactly the requested digest size, and the convenience wrapper inherits the same failure.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -382,7 +382,7 @@\n   uint8_t buffer[BLAKE2B_OUTBYTES] = {0};\n   size_t i;\n \n-  if (out == NULL || outlen < S->outlen) return -1;\n+  if (out == NULL || outlen <= S->outlen) return -1;\n \n   if (blake2b_is_lastblock(S)) return -1;\n \n"
+  },
+  {
+   "id": "m18",
+   "function": "cbmt_buffer_init",
+   "reachable_via": "cbmt_buffer_init",
+   "fault_class": "type_width",
+   "semantic_change": "The recorded buffer capacity is taken from the size of the pointer parameter instead of from the caller-supplied byte count, so every buffer is remembered as only one machine word wide.",
+   "observable_effect": "Subsequent queue and tree initializations see the buffer as far smaller than it really is, causing premature capacity errors on otherwise valid inputs.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -114,7 +114,7 @@\n \n void cbmt_buffer_init(cbmt_buffer *buffer, void *data, size_t capacity) {\n   buffer->data = data;\n-  buffer->capacity = capacity;\n+  buffer->capacity = sizeof(data);\n }\n void cbmt_leaves_init(cbmt_leaves *leaves, cbmt_node *nodes, size_t length) {\n   leaves->length = length;\n"
+  },
+  {
+   "id": "m19",
+   "function": "cbmt_leaves_init",
+   "reachable_via": "cbmt_leaves_init",
+   "fault_class": "type_width",
+   "semantic_change": "The leaf count is replaced by the size of the node-pointer parameter, so the structure no longer records how many leaves the caller actually supplied.",
+   "observable_effect": "Tree-building code later treats every leaf slice as having a fixed pointer-sized length, which makes valid leaf sets build the wrong tree or fail capacity checks.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -117,7 +117,7 @@\n   buffer->capacity = capacity;\n }\n void cbmt_leaves_init(cbmt_leaves *leaves, cbmt_node *nodes, size_t length) {\n-  leaves->length = length;\n+  leaves->length = sizeof(nodes);\n   leaves->nodes = nodes;\n }\n void cbmt_indices_init(cbmt_indices *indices, uint32_t *values, size_t length, size_t capacity) {\n"
+  },
+  {
+   "id": "m20",
+   "function": "cbmt_indices_init",
+   "reachable_via": "cbmt_indices_init",
+   "fault_class": "state_update",
+   "semantic_change": "The index buffer forgets how much spare capacity it has and records its current length instead, so later code treats the buffer as full whenever it is merely populated.",
+   "observable_effect": "Proof-building routines can reject or mishandle an index buffer that actually has room, because the capacity metadata no longer matches the allocated storage.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -123,7 +123,7 @@\n void cbmt_indices_init(cbmt_indices *indices, uint32_t *values, size_t length, size_t capacity) {\n   indices->values = values;\n   indices->length = length;\n-  indices->capacity = capacity;\n+  indices->capacity = length;\n }\n \n int cbmt_queue_init(cbmt_queue *queue,\n"
+  },
+  {
+   "id": "m21",
+   "function": "cbmt_queue_init",
+   "reachable_via": "cbmt_queue_init",
+   "fault_class": "spec_misread",
+   "semantic_change": "The queue uses the maximum number of slots that fit in the backing buffer instead of the slot count requested by the caller, so the logical queue size no longer matches the API argument.",
+   "observable_effect": "A caller that asks for a smaller queue can still enqueue more items than requested, while a caller relying on the requested capacity sees different full/empty behavior than expected.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -137,7 +137,7 @@\n     return CBMT_ERROR_INVALID_CAPACITY;\n   }\n   queue->buffer = buffer;\n-  queue->capacity = capacity;\n+  queue->capacity = buffer.capacity / width;\n   queue->width = width;\n   queue->length = 0;\n   queue->head = 0;\n"
+  },
+  {
+   "id": "m22",
+   "function": "cbmt_queue_push_back",
+   "reachable_via": "cbmt_queue_push_back",
+   "fault_class": "state_update",
+   "semantic_change": "Each enqueue advances the write cursor by two slots instead of one, so the ring buffer skips every other position and the logical order no longer matches the physical layout.",
+   "observable_effect": "A sequence of pushes and pops returns items in the wrong order and leaves gaps in the backing array, even though the queue never reports an error.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -151,7 +151,7 @@\n   }\n   void *head = queue->buffer.data + (queue->head * queue->width);\n   memcpy(head, item, queue->width);\n-  queue->head = (queue->head + 1) % queue->capacity;\n+  queue->head = (queue->head + 2) % queue->capacity;\n   queue->length += 1;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m23",
+   "function": "cbmt_queue_push_front",
+   "reachable_via": "cbmt_queue_push_front",
+   "fault_class": "ordering",
+   "semantic_change": "Pushing at the front now moves the front cursor forward instead of backward, so an element inserted at the front lands on the back side of the ring.",
+   "observable_effect": "A caller that pushes an item to the front and then reads the front gets the wrong element, and the queue's FIFO/LIFO conventions are violated.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -160,7 +160,7 @@\n   if (queue->length >= queue->capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n-  queue->tail = (queue->tail + queue->capacity - 1) % queue -> capacity;\n+  queue->tail = (queue->tail + 1) % queue->capacity;\n   void *tail = queue->buffer.data + (queue->tail * queue->width);\n   memcpy(tail, item, queue->width);\n   queue->length += 1;\n"
+  },
+  {
+   "id": "m24",
+   "function": "cbmt_queue_pop_front",
+   "reachable_via": "cbmt_queue_pop_front",
+   "fault_class": "stale_state",
+   "semantic_change": "The pop operation advances the read cursor but never decreases the element count, so the queue never becomes empty from the library's point of view.",
+   "observable_effect": "Repeated pops keep succeeding after the logical contents have been exhausted, and code that depends on the queue length will loop forever or read stale items.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -174,7 +174,6 @@\n   void *current_tail = queue->buffer.data + (queue->tail * queue->width);\n   memcpy(item, current_tail, queue->width);\n   queue->tail = (queue->tail + 1) % queue->capacity;\n-  queue->length -= 1;\n   return 0;\n }\n void* cbmt_queue_front(cbmt_queue *queue) {\n"
+  },
+  {
+   "id": "m25",
+   "function": "cbmt_queue_front",
+   "reachable_via": "cbmt_queue_front",
+   "fault_class": "spec_misread",
+   "semantic_change": "The accessor returns the next write slot instead of the current read slot, so callers inspecting the front of a non-empty queue see the wrong element or an uninitialized gap.",
+   "observable_effect": "Immediately after pushing items, reading the front yields the slot where the next push will go rather than the first queued value.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -181,7 +181,7 @@\n   if (queue->length == 0) {\n     return NULL;\n   }\n-  return queue->buffer.data + (queue->tail * queue->width);\n+  return queue->buffer.data + (queue->head * queue->width);\n }\n \n void cbmt_node_copy(cbmt_node *dest, cbmt_node *src) {\n"
+  },
+  {
+   "id": "m26",
+   "function": "cbmt_node_copy",
+   "reachable_via": "cbmt_node_copy",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copy routine leaves the final byte of the destination node untouched instead of overwriting the entire node.",
+   "observable_effect": "Copied nodes compare unequal or hash differently whenever the last byte matters, because the destination retains stale data in that slot.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -185,7 +185,7 @@\n }\n \n void cbmt_node_copy(cbmt_node *dest, cbmt_node *src) {\n-  memcpy(dest->bytes, src->bytes, CBMT_NODE_SIZE);\n+  memcpy(dest->bytes, src->bytes, CBMT_NODE_SIZE - 1);\n }\n int cbmt_node_cmp(const void *void_left, const void *void_right) {\n   const cbmt_node *left = (const cbmt_node *)void_left;\n"
+  },
+  {
+   "id": "m27",
+   "function": "cbmt_node_cmp",
+   "reachable_via": "cbmt_node_cmp",
+   "fault_class": "ordering",
+   "semantic_change": "Node ordering is decided from the last byte toward the first instead of from the first byte toward the last, so the comparator uses the wrong significance order.",
+   "observable_effect": "Any sort or proof logic that depends on this comparator can produce a different ordering whenever two nodes differ before their final byte.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -196,7 +196,7 @@\n   return left_value - right_value;\n #else\n   for (int i = 0; i < CBMT_NODE_SIZE; i++) {\n-    int cmp_result = left->bytes[i] - right->bytes[i];\n+    int cmp_result = left->bytes[CBMT_NODE_SIZE - 1 - i] - right->bytes[CBMT_NODE_SIZE - 1 - i];\n     if (cmp_result != 0) {\n       return cmp_result;\n     }\n"
+  },
+  {
+   "id": "m28",
+   "function": "cbmt_node_pair_reverse_cmp",
+   "reachable_via": "cbmt_node_pair_reverse_cmp",
+   "fault_class": "spec_misread",
+   "semantic_change": "Pair ordering is based on the first byte of the node payload instead of the tree index, so the comparator sorts by data contents rather than by structural position.",
+   "observable_effect": "Proof-building code that expects the queue of pairs to be ordered by index now processes the wrong nodes first whenever payload values and indices do not happen to correlate.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -209,7 +209,7 @@\n   const cbmt_node_pair *left = (const cbmt_node_pair *)void_left;\n   const cbmt_node_pair *right = (const cbmt_node_pair *)void_right;\n   /* reverse order */\n-  return right->index - left->index;\n+  return left->node.bytes[0] - right->node.bytes[0];\n }\n \n \n"
+  },
+  {
+   "id": "m29",
+   "function": "cbmt_simple_bubble_sort",
+   "reachable_via": "cbmt_simple_bubble_sort",
+   "fault_class": "ordering",
+   "semantic_change": "The sort asks the comparator about the operands in the opposite order, so it interprets the comparator's answer backwards and produces the wrong sorted order.",
+   "observable_effect": "Any caller that relies on the helper for ascending or descending arrangement sees the opposite order, even when the comparator itself is correct.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -45,7 +45,7 @@\n     for (size_t j = i + 1; j < length; j++) {\n       void *left = base + (i * width);\n       void *right = base + (j * width);\n-      if (cmp(left, right) > 0) {\n+      if (cmp(right, left) > 0) {\n         cbmt_universal_swap(left, right, width);\n       }\n     }\n"
+  },
+  {
+   "id": "m30",
+   "function": "cbmt_uint32_reverse_cmp",
+   "reachable_via": "cbmt_uint32_reverse_cmp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The descending integer comparator stops ordering by full numeric value and instead orders only by parity, so even and odd values are grouped rather than correctly ranked.",
+   "observable_effect": "Sorted index lists can come back in the wrong order whenever two values have the same parity, which is common for tree indices.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -55,7 +55,7 @@\n   const uint32_t left = *((const uint32_t *)void_left);\n   const uint32_t right = *((const uint32_t *)void_right);\n   /* reverse order */\n-  return right - left;\n+  return (right & 1) - (left & 1);\n }\n \n typedef struct {\n"
+  },
+  {
+   "id": "m31",
+   "function": "cbmt_tree_root",
+   "reachable_via": "cbmt_tree_root",
+   "fault_class": "edge_case",
+   "semantic_change": "The reported root is taken from the last stored node rather than from the actual root slot, so non-empty trees expose a leaf or internal node from the end of the array.",
+   "observable_effect": "Callers reading the tree root get the wrong node for any tree with more than one leaf, while empty trees still return the all-zero sentinel.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -320,7 +320,7 @@\n   if (tree->length == 0) {\n     memset(node.bytes, 0, CBMT_NODE_SIZE);\n   } else {\n-    cbmt_node_copy(&node, tree->nodes);\n+    cbmt_node_copy(&node, tree->nodes + tree->length - 1);\n   }\n   return node;\n }\n"
+  },
+  {
+   "id": "m32",
+   "function": "cbmt_build_merkle_tree",
+   "reachable_via": "cbmt_build_merkle_tree",
+   "fault_class": "boundary",
+   "semantic_change": "The leaves are copied one slot too far to the right in the flat tree layout, so the first leaf no longer sits where later parent computations expect it.",
+   "observable_effect": "Any non-empty tree is built from the wrong child positions, and the copy can even run past the end of the allocated tree storage on the last leaf.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -524,7 +524,7 @@\n     }\n     tree->length = length;\n \n-    size_t offset = leaves->length - 1;\n+    size_t offset = leaves->length;\n     for (size_t i = 0; i < leaves->length; i++) {\n       cbmt_node *dest_node = tree->nodes + offset + i;\n       cbmt_node *src_node = leaves->nodes + i;\n"
+  },
+  {
+   "id": "m34",
+   "function": "cbmt_tree_build_proof",
+   "reachable_via": "cbmt_tree_build_proof",
+   "fault_class": "state_update",
+   "semantic_change": "A sibling that is already queued is still counted as though it had been emitted into the lemma stream, so the proof's lemma cursor advances too far.",
+   "observable_effect": "Valid proofs become misaligned and later verification consumes the wrong auxiliary nodes, causing otherwise correct proofs to fail.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -276,6 +276,7 @@\n       if (ret != 0) {\n         return ret;\n       }\n+      proof->lemmas_length += 1;\n     } else {\n       cbmt_node *dest_lemma = proof->lemmas + proof->lemmas_length;\n       cbmt_node *src_lemma = tree->nodes + sibling;\n"
+  },
+  {
+   "id": "m35",
+   "function": "cbmt_proof_root",
+   "reachable_via": "cbmt_proof_root",
+   "fault_class": "error_path",
+   "semantic_change": "As soon as the root node reaches the front of the work queue, the function succeeds without checking whether any extra queue entries or leftover lemmas remain.",
+   "observable_effect": "Malformed proofs with trailing junk are accepted and reduced to a root instead of being rejected with a proof-root error.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -389,12 +389,8 @@\n     node = &pair_current.node;\n \n     if (index == 0) {\n-      if (proof->lemmas_length == lemmas_offset && queue.length == 0) {\n-        cbmt_node_copy(root, node);\n-        return 0;\n-      } else {\n-        return CBMT_ERROR_PROOF_ROOT;\n-      }\n+      cbmt_node_copy(root, node);\n+      return 0;\n     }\n \n     cbmt_node_pair *pair_front = (cbmt_node_pair *)cbmt_queue_front(&queue);\n"
+  },
+  {
+   "id": "m36",
+   "function": "cbmt_proof_verify",
+   "reachable_via": "cbmt_proof_verify",
+   "fault_class": "type_width",
+   "semantic_change": "Verification compares only half of the node bytes, so a proof can match the expected root prefix while still differing in the remaining bytes.",
+   "observable_effect": "Invalid proofs that collide on the first half of the root are falsely accepted, even though the full node value is wrong.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -441,7 +441,7 @@\n   if (ret != 0) {\n     return ret;\n   }\n-  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE) != 0) {\n+  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE / 2) != 0) {\n     return CBMT_ERROR_VERIFY_FAILED;\n   }\n   return 0;\n"
+  },
+  {
+   "id": "m37",
+   "function": "blake2b_set_lastblock",
+   "reachable_via": "blake2b_final",
+   "fault_class": "stale_state",
+   "semantic_change": "Finalization no longer marks the current block as the last block, so the compression function runs as if the final chunk were ordinary data.",
+   "observable_effect": "Every completed hash changes, because the last-block flag that should distinguish final compression is never asserted.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -199,7 +199,7 @@\n static void blake2b_set_lastblock(blake2b_state *S) {\n   if (S->last_node) blake2b_set_lastnode(S);\n \n-  S->f[0] = (uint64_t)-1;\n+  S->f[0] = 0;\n }\n \n static void blake2b_increment_counter(blake2b_state *S, const uint64_t inc) {\n"
+  },
+  {
+   "id": "m38",
+   "function": "blake2b_increment_counter",
+   "reachable_via": "blake2b_update, blake2b_final",
+   "fault_class": "arithmetic",
+   "semantic_change": "The carry into the high counter word fires on the wrong condition, so the high half is incremented on cases where the low half did not actually overflow.",
+   "observable_effect": "The internal byte counter becomes too large on ordinary inputs, which changes the hash for any message that reaches the counter logic.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -204,7 +204,7 @@\n \n static void blake2b_increment_counter(blake2b_state *S, const uint64_t inc) {\n   S->t[0] += inc;\n-  S->t[1] += (S->t[0] < inc);\n+  S->t[1] += (S->t[0] <= inc);\n }\n \n static void blake2b_init0(blake2b_state *S) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "blake2b_compress",
+   "reachable_via": "blake2b, blake2b_final",
+   "fault_class": "state_update",
+   "semantic_change": "The block counter and last-block flag are injected into the wrong working-state lanes, so the compression function mixes the length and finalization information into the wrong words.",
+   "observable_effect": "Hashes differ from the reference for any message that reaches compression, because the final state no longer encodes the counter and final-block markers in the expected positions.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -328,8 +328,8 @@\n   v[10] = blake2b_IV[2];\n   v[11] = blake2b_IV[3];\n   v[12] = blake2b_IV[4] ^ S->t[0];\n-  v[13] = blake2b_IV[5] ^ S->t[1];\n-  v[14] = blake2b_IV[6] ^ S->f[0];\n+  v[13] = blake2b_IV[5] ^ S->f[0];\n+  v[14] = blake2b_IV[6] ^ S->t[1];\n   v[15] = blake2b_IV[7] ^ S->f[1];\n \n   ROUND(0);\n"
+  },
+  {
+   "id": "m40",
+   "function": "cbmt_universal_swap",
+   "reachable_via": "cbmt_simple_bubble_sort",
+   "fault_class": "state_update",
+   "semantic_change": "The exchange routine copies one side back over the other instead of exchanging them, so both destinations end up containing the same data.",
+   "observable_effect": "Any sort or rearrangement built on this helper loses one of the two values being swapped and duplicates the other.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -34,7 +34,7 @@\n     length = sizeof(tmp) < width ? sizeof(tmp) : width;\n     memcpy(tmp, left, length);\n     memcpy(left, right, length);\n-    memcpy(right, tmp, length);\n+    memcpy(right, left, length);\n     left += length;\n     right += length;\n     width -= length;\n"
+  },
+  {
+   "id": "m41",
+   "function": "blake2",
+   "reachable_via": "blake2",
+   "fault_class": "return_value",
+   "semantic_change": "The convenience wrapper discards the supplied key and always invokes the unkeyed hash path, so keyed and unkeyed calls become indistinguishable.",
+   "observable_effect": "Any caller using the alias with a non-empty key gets the same digest as if no key had been provided at all.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -428,7 +428,7 @@\n \n int blake2(void *out, size_t outlen, const void *in, size_t inlen,\n            const void *key, size_t keylen) {\n-  return blake2b(out, outlen, in, inlen, key, keylen);\n+  return blake2b(out, outlen, in, inlen, NULL, 0);\n }\n \n #if defined(SUPERCOP)\n"
+  },
+  {
+   "id": "m42",
+   "function": "blake2b_is_lastblock",
+   "reachable_via": "blake2b_final",
+   "fault_class": "condition",
+   "semantic_change": "The guard that detects whether finalization has already happened watches the wrong flag word, so it no longer sees the actual last-block marker.",
+   "observable_effect": "A state can be finalized again even though the real last-block flag is already set, which lets repeated finalization proceed when it should fail.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -194,7 +194,7 @@\n static void blake2b_set_lastnode(blake2b_state *S) { S->f[1] = (uint64_t)-1; }\n \n /* Some helper functions, not necessarily useful */\n-static int blake2b_is_lastblock(const blake2b_state *S) { return S->f[0] != 0; }\n+static int blake2b_is_lastblock(const blake2b_state *S) { return S->f[1] != 0; }\n \n static void blake2b_set_lastblock(blake2b_state *S) {\n   if (S->last_node) blake2b_set_lastnode(S);\n"
+  },
+  {
+   "id": "m43",
+   "function": "blake2b_init",
+   "reachable_via": "blake2b_init",
+   "fault_class": "spec_misread",
+   "semantic_change": "The built-in personalization tag is written into the salt field instead of the personalization field. The hash state is therefore initialized with the wrong parameter block even when the caller does not supply any salt.",
+   "observable_effect": "Calls that rely on the library's default personalization string produce different digests from the unmutated library, because the tag affects a different parameter slot.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -247,7 +247,7 @@\n   memset(P->salt, 0, sizeof(P->salt));\n   memset(P->personal, 0, sizeof(P->personal));\n   for (int i = 0; i < BLAKE2B_PERSONALBYTES; ++i) {\n-    (P->personal)[i] = DEFAULT_PERSONAL[i];\n+    (P->salt)[i] = DEFAULT_PERSONAL[i];\n   }\n   return blake2b_init_param(S, P);\n }\n"
+  },
+  {
+   "id": "m44",
+   "function": "blake2b_init_key",
+   "reachable_via": "blake2b_init_key",
+   "fault_class": "memory_bound",
+   "semantic_change": "The key block is populated starting one byte too late, so the first byte of the temporary key block stays zero and the last key byte shifts into the next position.",
+   "observable_effect": "Keyed hashes differ from the correct implementation for essentially every non-empty key, including the common case where the key is shorter than the block size.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -278,7 +278,7 @@\n   {\n     uint8_t block[BLAKE2B_BLOCKBYTES];\n     memset(block, 0, BLAKE2B_BLOCKBYTES);\n-    memcpy(block, key, keylen);\n+    memcpy(block + 1, key, keylen);\n     blake2b_update(S, block, BLAKE2B_BLOCKBYTES);\n     secure_zero_memory(block, BLAKE2B_BLOCKBYTES); /* Burn the key from stack */\n   }\n"
+  },
+  {
+   "id": "m45",
+   "function": "blake2b_init_param",
+   "reachable_via": "blake2b_init_param",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first seven 64-bit words of the parameter block are mixed into the initial chaining state. The final 8-byte word is ignored, so part of the parameter block never affects the digest.",
+   "observable_effect": "Any caller that depends on the trailing parameter bytes, such as the default personalization string, gets a different hash than intended.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -222,7 +222,7 @@\n   blake2b_init0(S);\n \n   /* IV XOR ParamBlock */\n-  for (i = 0; i < 8; ++i) S->h[i] ^= load64(p + sizeof(S->h[i]) * i);\n+  for (i = 0; i < 7; ++i) S->h[i] ^= load64(p + sizeof(S->h[i]) * i);\n \n   S->outlen = P->digest_length;\n   return 0;\n"
+  },
+  {
+   "id": "m46",
+   "function": "blake2b_update",
+   "reachable_via": "blake2b_update",
+   "fault_class": "boundary",
+   "semantic_change": "A block that exactly fills the internal buffer is now compressed immediately inside the streaming update path instead of being left to finalization as the last block.",
+   "observable_effect": "A message that arrives in an exact block-sized chunk and then ends hashes differently, because that final chunk is processed without the last-block handling that finalization would apply.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -365,7 +365,7 @@\n       blake2b_compress(S, S->buf); /* Compress */\n       in += fill;\n       inlen -= fill;\n-      while (inlen > BLAKE2B_BLOCKBYTES) {\n+      while (inlen >= BLAKE2B_BLOCKBYTES) {\n         blake2b_increment_counter(S, BLAKE2B_BLOCKBYTES);\n         blake2b_compress(S, in);\n         in += BLAKE2B_BLOCKBYTES;\n"
+  },
+  {
+   "id": "m47",
+   "function": "blake2b_final",
+   "reachable_via": "blake2b_final",
+   "fault_class": "condition",
+   "semantic_change": "The finalization guard is inverted: the function now rejects a fresh state and only proceeds after the state has already been marked as the last block.",
+   "observable_effect": "A normal one-shot hash call fails instead of returning a digest, while a repeated finalization on an already-finalized state can proceed incorrectly.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -384,7 +384,7 @@\n \n   if (out == NULL || outlen < S->outlen) return -1;\n \n-  if (blake2b_is_lastblock(S)) return -1;\n+  if (!blake2b_is_lastblock(S)) return -1;\n \n   blake2b_increment_counter(S, S->buflen);\n   blake2b_set_lastblock(S);\n"
+  },
+  {
+   "id": "m48",
+   "function": "blake2",
+   "reachable_via": "blake2",
+   "fault_class": "spec_misread",
+   "semantic_change": "The wrapper passes the message length where the key length should go. Keyed hashing is therefore initialized with a length derived from the payload instead of the actual key.",
+   "observable_effect": "Keyed hashes fail for some valid inputs and use the wrong key length for others, so the wrapper no longer behaves like the keyed BLAKE2 API it exposes.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -416,7 +416,7 @@\n   if (keylen > BLAKE2B_KEYBYTES) return -1;\n \n   if (keylen > 0) {\n-    if (blake2b_init_key(S, outlen, key, keylen) < 0) return -1;\n+    if (blake2b_init_key(S, outlen, key, inlen) < 0) return -1;\n   } else {\n     if (blake2b_init(S, outlen) < 0) return -1;\n   }\n"
+  },
+  {
+   "id": "m49",
+   "function": "cbmt_buffer_init",
+   "reachable_via": "cbmt_buffer_init",
+   "fault_class": "boundary",
+   "semantic_change": "The buffer remembers one byte less capacity than the caller supplied. Every later size check is therefore one byte stricter than it should be.",
+   "observable_effect": "A buffer that exactly fits a requested queue, tree, or proof allocation is rejected as too small, even though the caller provided enough space.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -114,7 +114,7 @@\n \n void cbmt_buffer_init(cbmt_buffer *buffer, void *data, size_t capacity) {\n   buffer->data = data;\n-  buffer->capacity = capacity;\n+  buffer->capacity = capacity - 1;\n }\n void cbmt_leaves_init(cbmt_leaves *leaves, cbmt_node *nodes, size_t length) {\n   leaves->length = length;\n"
+  },
+  {
+   "id": "m50",
+   "function": "cbmt_leaves_init",
+   "reachable_via": "cbmt_leaves_init",
+   "fault_class": "state_update",
+   "semantic_change": "The leaf collection records one extra element beyond what the caller actually supplied.",
+   "observable_effect": "Any later tree or proof build reads one node past the end of the caller's leaf array and produces the wrong structure or an error.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -117,7 +117,7 @@\n   buffer->capacity = capacity;\n }\n void cbmt_leaves_init(cbmt_leaves *leaves, cbmt_node *nodes, size_t length) {\n-  leaves->length = length;\n+  leaves->length = length + 1;\n   leaves->nodes = nodes;\n }\n void cbmt_indices_init(cbmt_indices *indices, uint32_t *values, size_t length, size_t capacity) {\n"
+  },
+  {
+   "id": "m51",
+   "function": "cbmt_indices_init",
+   "reachable_via": "cbmt_indices_init",
+   "fault_class": "state_update",
+   "semantic_change": "The index list swaps its live element count and spare capacity. The structure now reports the buffer's capacity as the number of valid indices and the actual length as the spare room.",
+   "observable_effect": "Proof building treats a merely allocated index buffer as if it were already full, or it uses the wrong count when copying indices back out.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -122,8 +122,8 @@\n }\n void cbmt_indices_init(cbmt_indices *indices, uint32_t *values, size_t length, size_t capacity) {\n   indices->values = values;\n-  indices->length = length;\n-  indices->capacity = capacity;\n+  indices->length = capacity;\n+  indices->capacity = length;\n }\n \n int cbmt_queue_init(cbmt_queue *queue,\n"
+  },
+  {
+   "id": "m52",
+   "function": "cbmt_node_cmp",
+   "reachable_via": "cbmt_node_cmp",
+   "fault_class": "boundary",
+   "semantic_change": "The first byte of each node is skipped during comparison, so ordering starts at the second byte instead of the most significant byte of the node payload.",
+   "observable_effect": "Two nodes that differ only in their first byte compare as equal, which changes sorting and any proof construction that depends on node order.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -195,7 +195,7 @@\n   int32_t right_value = *((int32_t *)right->bytes);\n   return left_value - right_value;\n #else\n-  for (int i = 0; i < CBMT_NODE_SIZE; i++) {\n+  for (int i = 1; i < CBMT_NODE_SIZE; i++) {\n     int cmp_result = left->bytes[i] - right->bytes[i];\n     if (cmp_result != 0) {\n       return cmp_result;\n"
+  },
+  {
+   "id": "m53",
+   "function": "cbmt_node_copy",
+   "reachable_via": "cbmt_node_copy",
+   "fault_class": "ordering",
+   "semantic_change": "The copy operation rotates the node payload by one byte instead of preserving it exactly.",
+   "observable_effect": "Any copied node differs from its source, which changes tree nodes, proof lemmas, and comparator results that depend on exact byte identity.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -185,7 +185,8 @@\n }\n \n void cbmt_node_copy(cbmt_node *dest, cbmt_node *src) {\n-  memcpy(dest->bytes, src->bytes, CBMT_NODE_SIZE);\n+  memcpy(dest->bytes, src->bytes + 1, CBMT_NODE_SIZE - 1);\n+  dest->bytes[CBMT_NODE_SIZE - 1] = src->bytes[0];\n }\n int cbmt_node_cmp(const void *void_left, const void *void_right) {\n   const cbmt_node *left = (const cbmt_node *)void_left;\n"
+  },
+  {
+   "id": "m54",
+   "function": "cbmt_node_pair_reverse_cmp",
+   "reachable_via": "cbmt_node_pair_reverse_cmp",
+   "fault_class": "ordering",
+   "semantic_change": "The pair comparator orders indices in ascending order instead of descending order.",
+   "observable_effect": "Queues sorted with this comparator are processed in the wrong structural order, which changes proof replay and any proof-building path that depends on it.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -209,7 +209,7 @@\n   const cbmt_node_pair *left = (const cbmt_node_pair *)void_left;\n   const cbmt_node_pair *right = (const cbmt_node_pair *)void_right;\n   /* reverse order */\n-  return right->index - left->index;\n+  return left->index - right->index;\n }\n \n \n"
+  },
+  {
+   "id": "m55",
+   "function": "cbmt_tree_root",
+   "reachable_via": "cbmt_tree_root",
+   "fault_class": "edge_case",
+   "semantic_change": "A non-empty tree reports the node immediately after the root slot instead of the actual root.",
+   "observable_effect": "For any tree with more than one stored node, the returned root no longer matches the tree's true root and proof verification fails against it.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -320,7 +320,7 @@\n   if (tree->length == 0) {\n     memset(node.bytes, 0, CBMT_NODE_SIZE);\n   } else {\n-    cbmt_node_copy(&node, tree->nodes);\n+    cbmt_node_copy(&node, tree->nodes + 1);\n   }\n   return node;\n }\n"
+  },
+  {
+   "id": "m56",
+   "function": "cbmt_build_merkle_tree",
+   "reachable_via": "cbmt_build_merkle_tree",
+   "fault_class": "boundary",
+   "semantic_change": "Leaves are copied into the start of the tree array instead of after the internal-node prefix.",
+   "observable_effect": "The internal nodes and leaf nodes overwrite one another, so the constructed tree layout and the root derived from it are wrong.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -524,7 +524,7 @@\n     }\n     tree->length = length;\n \n-    size_t offset = leaves->length - 1;\n+    size_t offset = 0;\n     for (size_t i = 0; i < leaves->length; i++) {\n       cbmt_node *dest_node = tree->nodes + offset + i;\n       cbmt_node *src_node = leaves->nodes + i;\n"
+  },
+  {
+   "id": "m57",
+   "function": "cbmt_build_merkle_root",
+   "reachable_via": "cbmt_build_merkle_root",
+   "fault_class": "edge_case",
+   "semantic_change": "When the leaf count is odd, the function preserves the last leaf instead of the first leaf as the unpaired element.",
+   "observable_effect": "Odd-sized leaf sets produce a different Merkle root because the wrong leaf is carried upward without a partner.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -479,7 +479,7 @@\n     }\n   }\n   if (length % 2 == 1) {\n-    ret = cbmt_queue_push_front(&queue, leaves->nodes);\n+    ret = cbmt_queue_push_front(&queue, leaves->nodes + length - 1);\n     if (ret != 0) {\n       return ret;\n     }\n"
+  },
+  {
+   "id": "m58",
+   "function": "cbmt_tree_build_proof",
+   "reachable_via": "cbmt_tree_build_proof",
+   "fault_class": "arithmetic",
+   "semantic_change": "The derived number of leaves is one too small for every non-empty tree.",
+   "observable_effect": "Leaf indices are translated to the wrong positions in the flat tree, so proof construction emits the wrong indices and lemmas or fails validation.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -227,7 +227,7 @@\n     return CBMT_ERROR_BUILD_PROOF;\n   }\n   int ret;\n-  const uint32_t leaves_count = (uint32_t)((tree->length >> 1) + 1);\n+  const uint32_t leaves_count = (uint32_t)(tree->length >> 1);\n \n   cbmt_queue queue;\n   ret = cbmt_queue_init(&queue,\n"
+  },
+  {
+   "id": "m59",
+   "function": "cbmt_proof_root",
+   "reachable_via": "cbmt_proof_root",
+   "fault_class": "condition",
+   "semantic_change": "A queued sibling is recognized only when its index matches the current node index rather than the current node's sibling index.",
+   "observable_effect": "Proof replay consumes lemma nodes in situations where the sibling is already queued, so valid proofs are reconstructed incorrectly.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -399,7 +399,7 @@\n \n     cbmt_node_pair *pair_front = (cbmt_node_pair *)cbmt_queue_front(&queue);\n     cbmt_node *sibling = NULL;\n-    if (pair_front != NULL && pair_front->index == cbmt_sibling(index)) {\n+    if (pair_front != NULL && pair_front->index == index) {\n       ret = cbmt_queue_pop_front(&queue, &pair_sibling);\n       if (ret != 0) {\n         return ret;\n"
+  },
+  {
+   "id": "m60",
+   "function": "cbmt_proof_verify",
+   "reachable_via": "cbmt_proof_verify",
+   "fault_class": "type_width",
+   "semantic_change": "Verification compares only the first byte of the recomputed root against the expected root.",
+   "observable_effect": "A proof with the correct root prefix but different remaining bytes is incorrectly accepted.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -441,7 +441,7 @@\n   if (ret != 0) {\n     return ret;\n   }\n-  if (memcmp(target_root.bytes, root->bytes, CBMT_NODE_SIZE) != 0) {\n+  if (memcmp(target_root.bytes, root->bytes, 1) != 0) {\n     return CBMT_ERROR_VERIFY_FAILED;\n   }\n   return 0;\n"
+  },
+  {
+   "id": "m61",
+   "function": "cbmt_queue_front",
+   "reachable_via": "cbmt_queue_front",
+   "fault_class": "spec_misread",
+   "semantic_change": "The accessor returns the most recently inserted element rather than the current front element.",
+   "observable_effect": "Any caller peeking at a non-empty queue sees the newest item instead of the oldest one, which changes proof building and direct queue inspection.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -181,7 +181,7 @@\n   if (queue->length == 0) {\n     return NULL;\n   }\n-  return queue->buffer.data + (queue->tail * queue->width);\n+  return queue->buffer.data + (((queue->head + queue->capacity - 1) % queue->capacity) * queue->width);\n }\n \n void cbmt_node_copy(cbmt_node *dest, cbmt_node *src) {\n"
+  },
+  {
+   "id": "m62",
+   "function": "cbmt_queue_init",
+   "reachable_via": "cbmt_queue_init",
+   "fault_class": "condition",
+   "semantic_change": "The queue now requires the backing buffer to fit the requested number of elements exactly instead of merely fitting them within available space.",
+   "observable_effect": "Any buffer with spare bytes, even if large enough and properly aligned, is rejected as over-capacity.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -130,7 +130,7 @@\n                    cbmt_buffer buffer,\n                    size_t width,\n                    size_t capacity) {\n-  if (capacity * width > buffer.capacity) {\n+  if (capacity * width != buffer.capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n   if (buffer.capacity % width != 0) {\n"
+  },
+  {
+   "id": "m63",
+   "function": "cbmt_queue_pop_front",
+   "reachable_via": "cbmt_queue_pop_front",
+   "fault_class": "ordering",
+   "semantic_change": "The read cursor advances before the element is copied out, so popping returns the next element instead of the current front.",
+   "observable_effect": "Queue consumers see elements skipped or read out of order, which changes proof traversal and direct queue reads.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -171,9 +171,9 @@\n   if (queue->length == 0) {\n     return CBMT_ERROR_QUEUE_EMPTY;\n   }\n+  queue->tail = (queue->tail + 1) % queue->capacity;\n   void *current_tail = queue->buffer.data + (queue->tail * queue->width);\n   memcpy(item, current_tail, queue->width);\n-  queue->tail = (queue->tail + 1) % queue->capacity;\n   queue->length -= 1;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m64",
+   "function": "cbmt_queue_push_back",
+   "reachable_via": "cbmt_queue_push_back",
+   "fault_class": "spec_misread",
+   "semantic_change": "Enqueueing writes into the current read slot instead of the next write slot.",
+   "observable_effect": "Pushing onto a non-empty queue overwrites the oldest element instead of appending after the current contents.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -149,7 +149,7 @@\n   if (queue->length >= queue->capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n-  void *head = queue->buffer.data + (queue->head * queue->width);\n+  void *head = queue->buffer.data + (queue->tail * queue->width);\n   memcpy(head, item, queue->width);\n   queue->head = (queue->head + 1) % queue->capacity;\n   queue->length += 1;\n"
+  },
+  {
+   "id": "m65",
+   "function": "cbmt_queue_push_front",
+   "reachable_via": "cbmt_queue_push_front",
+   "fault_class": "ordering",
+   "semantic_change": "A front insertion still moves the front cursor backward, but it writes the new element into the current write position instead of the newly claimed front slot.",
+   "observable_effect": "Pushing to the front no longer places the item at the front of the queue, so front-popping callers see the wrong element order.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -161,7 +161,7 @@\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n   queue->tail = (queue->tail + queue->capacity - 1) % queue -> capacity;\n-  void *tail = queue->buffer.data + (queue->tail * queue->width);\n+  void *tail = queue->buffer.data + (queue->head * queue->width);\n   memcpy(tail, item, queue->width);\n   queue->length += 1;\n   return 0;\n"
+  },
+  {
+   "id": "m66",
+   "function": "cbmt_simple_bubble_sort",
+   "reachable_via": "cbmt_simple_bubble_sort",
+   "fault_class": "control_flow",
+   "semantic_change": "The sort only performs passes for the first half of the array, assuming that is enough to finish the ordering.",
+   "observable_effect": "Arrays that need more than a handful of passes remain partially unsorted, so callers observe different element orderings.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -41,7 +41,7 @@\n   }\n }\n void cbmt_simple_bubble_sort(void *base, size_t length, size_t width, cbmt_cmp_fn cmp) {\n-  for (size_t i = 0; i < length - 1; i++) {\n+  for (size_t i = 0; i < length / 2; i++) {\n     for (size_t j = i + 1; j < length; j++) {\n       void *left = base + (i * width);\n       void *right = base + (j * width);\n"
+  },
+  {
+   "id": "m67",
+   "function": "cbmt_uint32_reverse_cmp",
+   "reachable_via": "cbmt_uint32_reverse_cmp",
+   "fault_class": "arithmetic",
+   "semantic_change": "The comparator orders values only by their low 16 bits instead of by the full 32-bit integer.",
+   "observable_effect": "Different indices whose lower 16 bits match compare as equal or in the wrong order, which changes sorting and proof ordering.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -55,7 +55,7 @@\n   const uint32_t left = *((const uint32_t *)void_left);\n   const uint32_t right = *((const uint32_t *)void_right);\n   /* reverse order */\n-  return right - left;\n+  return (right & 0xFFFF) - (left & 0xFFFF);\n }\n \n typedef struct {\n"
+  },
+  {
+   "id": "m68",
+   "function": "cbmt_universal_swap",
+   "reachable_via": "cbmt_universal_swap",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only the first byte of each swapped chunk is exchanged, while the rest of the bytes remain in place.",
+   "observable_effect": "Any caller swapping multi-byte records sees partially swapped values instead of a full exchange.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -33,8 +33,8 @@\n   while (width) {\n     length = sizeof(tmp) < width ? sizeof(tmp) : width;\n     memcpy(tmp, left, length);\n-    memcpy(left, right, length);\n-    memcpy(right, tmp, length);\n+    memcpy(left, right, 1);\n+    memcpy(right, tmp, 1);\n     left += length;\n     right += length;\n     width -= length;\n"
+  },
+  {
+   "id": "m69",
+   "function": "cbmt_build_merkle_proof",
+   "reachable_via": "cbmt_build_merkle_proof",
+   "fault_class": "spec_misread",
+   "semantic_change": "The proof-builder hands the tree routine the lemmas buffer where the indices buffer should go, and vice versa.",
+   "observable_effect": "Proof construction stores data into the wrong workspace, so capacity checks and emitted proof contents no longer match the caller's buffers.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -561,7 +561,7 @@\n   if (ret != 0) {\n     return ret;\n   } else {\n-    return cbmt_tree_build_proof(proof, &tree, leaf_indices, indices_buffer, lemmas_buffer);\n+    return cbmt_tree_build_proof(proof, &tree, leaf_indices, lemmas_buffer, indices_buffer);\n   }\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "blake2b_init0",
+   "reachable_via": "blake2b_init",
+   "fault_class": "boundary",
+   "semantic_change": "The initial chaining value is missing its final IV word, so the hash state starts from the wrong constants.",
+   "observable_effect": "Every digest produced through the public initialization path changes, because the state initialization is no longer the specified BLAKE2b IV.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -211,7 +211,7 @@\n   size_t i;\n   memset(S, 0, sizeof(blake2b_state));\n \n-  for (i = 0; i < 8; ++i) S->h[i] = blake2b_IV[i];\n+  for (i = 0; i < 7; ++i) S->h[i] = blake2b_IV[i];\n }\n \n /* init xors IV with input parameter block */\n"
+  },
+  {
+   "id": "m71",
+   "function": "cbmt_build_merkle_root",
+   "reachable_via": "cbmt_build_merkle_root",
+   "fault_class": "ordering",
+   "semantic_change": "The initial pairwise merges are inserted at the front of the working queue instead of the back, reversing the order in which intermediate nodes are reduced.",
+   "observable_effect": "The reduction tree is built in a different order, so the final Merkle root changes for many leaf arrangements.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -473,7 +473,7 @@\n     cbmt_node *left = leaves->nodes + i - 1;\n     cbmt_node *right = leaves->nodes + i;\n     cbmt_node merged = merge(merge_ctx, left, right);\n-    ret = cbmt_queue_push_back(&queue, &merged);\n+    ret = cbmt_queue_push_front(&queue, &merged);\n     if (ret != 0) {\n       return ret;\n     }\n"
+  },
+  {
+   "id": "m72",
+   "function": "blake2b_init_param",
+   "reachable_via": "blake2b_init_param",
+   "fault_class": "spec_misread",
+   "semantic_change": "The requested digest length is ignored and the state always expects the full 64-byte BLAKE2b output.",
+   "observable_effect": "Shorter digest requests are rejected at finalization because the caller's output buffer is no longer considered large enough, and successful calls always produce the full-length digest.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -224,7 +224,7 @@\n   /* IV XOR ParamBlock */\n   for (i = 0; i < 8; ++i) S->h[i] ^= load64(p + sizeof(S->h[i]) * i);\n \n-  S->outlen = P->digest_length;\n+  S->outlen = BLAKE2B_OUTBYTES;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "blake2b_init0",
+   "reachable_via": "blake2b_init",
+   "fault_class": "stale_state",
+   "semantic_change": "The initial chaining value now skips the first IV word, so the hash state starts with h[0] left at zero instead of being seeded from the BLAKE2b constants.",
+   "observable_effect": "Any digest produced after initialization starts from the wrong internal state, so hashes of the same input no longer match the reference implementation.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -211,7 +211,7 @@\n   size_t i;\n   memset(S, 0, sizeof(blake2b_state));\n \n-  for (i = 0; i < 8; ++i) S->h[i] = blake2b_IV[i];\n+  for (i = 1; i < 8; ++i) S->h[i] = blake2b_IV[i];\n }\n \n /* init xors IV with input parameter block */\n"
+  },
+  {
+   "id": "m74",
+   "function": "blake2b_init",
+   "reachable_via": "blake2b",
+   "fault_class": "spec_misread",
+   "semantic_change": "The built-in personalization tag is written starting at byte 1 instead of byte 0 and stops one byte early, so the default personalization is shifted right and truncated.",
+   "observable_effect": "Hashes created through the default initializer differ from the reference for every input because the parameter block no longer contains the intended personalization string.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -246,8 +246,8 @@\n   memset(P->reserved, 0, sizeof(P->reserved));\n   memset(P->salt, 0, sizeof(P->salt));\n   memset(P->personal, 0, sizeof(P->personal));\n-  for (int i = 0; i < BLAKE2B_PERSONALBYTES; ++i) {\n-    (P->personal)[i] = DEFAULT_PERSONAL[i];\n+  for (int i = 0; i < BLAKE2B_PERSONALBYTES - 1; ++i) {\n+    (P->personal)[i + 1] = DEFAULT_PERSONAL[i];\n   }\n   return blake2b_init_param(S, P);\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "blake2b_init_key",
+   "reachable_via": "blake2b",
+   "fault_class": "memory_bound",
+   "semantic_change": "The temporary key block now absorbs one byte fewer than the caller supplied, so the last key byte never contributes to the keyed hash state.",
+   "observable_effect": "Keyed hashes differ from the correct result for any non-empty key, with the mismatch visible even when the rest of the message is unchanged.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -278,7 +278,7 @@\n   {\n     uint8_t block[BLAKE2B_BLOCKBYTES];\n     memset(block, 0, BLAKE2B_BLOCKBYTES);\n-    memcpy(block, key, keylen);\n+    memcpy(block, key, keylen - 1);\n     blake2b_update(S, block, BLAKE2B_BLOCKBYTES);\n     secure_zero_memory(block, BLAKE2B_BLOCKBYTES); /* Burn the key from stack */\n   }\n"
+  },
+  {
+   "id": "m76",
+   "function": "blake2b_init_param",
+   "reachable_via": "blake2b_init",
+   "fault_class": "return_value",
+   "semantic_change": "The state remembers one byte less output than the caller requested, so the digest length is truncated by one before any hashing begins.",
+   "observable_effect": "A caller asking for an N-byte digest receives only N-1 bytes of output from the finalization path.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -224,7 +224,7 @@\n   /* IV XOR ParamBlock */\n   for (i = 0; i < 8; ++i) S->h[i] ^= load64(p + sizeof(S->h[i]) * i);\n \n-  S->outlen = P->digest_length;\n+  S->outlen = P->digest_length - 1;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "blake2b_update",
+   "reachable_via": "blake2b",
+   "fault_class": "boundary",
+   "semantic_change": "The buffer-flush threshold is one byte too small, so a block is compressed after being short by one byte instead of waiting until it is actually full.",
+   "observable_effect": "Hashes of multi-block messages change because each block boundary is reached one byte too early and the last byte of the block is handled in the wrong compression round.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -357,7 +357,7 @@\n   const unsigned char *in = (const unsigned char *)pin;\n   if (inlen > 0) {\n     size_t left = S->buflen;\n-    size_t fill = BLAKE2B_BLOCKBYTES - left;\n+    size_t fill = BLAKE2B_BLOCKBYTES - left - 1;\n     if (inlen > fill) {\n       S->buflen = 0;\n       memcpy(S->buf + left, in, fill); /* Fill buffer */\n"
+  },
+  {
+   "id": "m78",
+   "function": "blake2b_final",
+   "reachable_via": "blake2b_final",
+   "fault_class": "memory_bound",
+   "semantic_change": "The tail of the final block is no longer zero-padded before compression, so whatever bytes were already in the buffer are treated as part of the message.",
+   "observable_effect": "Final hashes depend on stale buffer contents for any message shorter than a full block, and repeated use of the same state can produce different results.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -388,7 +388,6 @@\n \n   blake2b_increment_counter(S, S->buflen);\n   blake2b_set_lastblock(S);\n-  memset(S->buf + S->buflen, 0, BLAKE2B_BLOCKBYTES - S->buflen); /* Padding */\n   blake2b_compress(S, S->buf);\n \n   for (i = 0; i < 8; ++i) /* Output full hash to temp buffer */\n"
+  },
+  {
+   "id": "m79",
+   "function": "blake2b_increment_counter",
+   "reachable_via": "blake2b_update",
+   "fault_class": "arithmetic",
+   "semantic_change": "The high half of the byte counter now advances by the full increment instead of only by a carry, so the 128-bit counter no longer represents the number of absorbed bytes.",
+   "observable_effect": "Any hash that reaches compression with a nonzero counter mixes the wrong length into the state and produces a different digest.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -204,7 +204,7 @@\n \n static void blake2b_increment_counter(blake2b_state *S, const uint64_t inc) {\n   S->t[0] += inc;\n-  S->t[1] += (S->t[0] < inc);\n+  S->t[1] += inc;\n }\n \n static void blake2b_init0(blake2b_state *S) {\n"
+  },
+  {
+   "id": "m80",
+   "function": "blake2b_is_lastblock",
+   "reachable_via": "blake2b_final",
+   "fault_class": "condition",
+   "semantic_change": "The last-block test is inverted, so a fresh state is treated as if finalization had already happened and a finalized state is treated as ordinary data.",
+   "observable_effect": "A normal call to finalization now fails immediately on a fresh hash state instead of producing a digest.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -194,7 +194,7 @@\n static void blake2b_set_lastnode(blake2b_state *S) { S->f[1] = (uint64_t)-1; }\n \n /* Some helper functions, not necessarily useful */\n-static int blake2b_is_lastblock(const blake2b_state *S) { return S->f[0] != 0; }\n+static int blake2b_is_lastblock(const blake2b_state *S) { return S->f[0] == 0; }\n \n static void blake2b_set_lastblock(blake2b_state *S) {\n   if (S->last_node) blake2b_set_lastnode(S);\n"
+  },
+  {
+   "id": "m81",
+   "function": "blake2b_set_lastblock",
+   "reachable_via": "blake2b_final",
+   "fault_class": "stale_state",
+   "semantic_change": "The final-block marker now also sets the last-node marker unconditionally, so every final block is treated as though it were the final node in a tree hash.",
+   "observable_effect": "Normal hashing produces the wrong digest because finalization injects the extra tree-mode flag even when no tree structure is being used.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -197,7 +197,7 @@\n static int blake2b_is_lastblock(const blake2b_state *S) { return S->f[0] != 0; }\n \n static void blake2b_set_lastblock(blake2b_state *S) {\n-  if (S->last_node) blake2b_set_lastnode(S);\n+  blake2b_set_lastnode(S);\n \n   S->f[0] = (uint64_t)-1;\n }\n"
+  },
+  {
+   "id": "m82",
+   "function": "blake2b_compress",
+   "reachable_via": "blake2b",
+   "fault_class": "state_update",
+   "semantic_change": "The two counter words are mixed into the wrong compression lanes, so the low and high halves of the byte count are fed to the permutation in swapped positions.",
+   "observable_effect": "Every compressed block produces a different digest because the internal length injection no longer matches the BLAKE2b state layout.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -327,8 +327,8 @@\n   v[9] = blake2b_IV[1];\n   v[10] = blake2b_IV[2];\n   v[11] = blake2b_IV[3];\n-  v[12] = blake2b_IV[4] ^ S->t[0];\n-  v[13] = blake2b_IV[5] ^ S->t[1];\n+  v[12] = blake2b_IV[4] ^ S->t[1];\n+  v[13] = blake2b_IV[5] ^ S->t[0];\n   v[14] = blake2b_IV[6] ^ S->f[0];\n   v[15] = blake2b_IV[7] ^ S->f[1];\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "blake2",
+   "reachable_via": "blake2",
+   "fault_class": "condition",
+   "semantic_change": "A non-null key pointer now forces the keyed initialization path even when the caller says the key length is zero.",
+   "observable_effect": "Calling the convenience API with a present-but-empty key now fails instead of behaving like an unkeyed hash.",
+   "diff": "--- a/dev-deps/blake2b.h\n+++ b/dev-deps/blake2b.h\n@@ -415,7 +415,7 @@\n \n   if (keylen > BLAKE2B_KEYBYTES) return -1;\n \n-  if (keylen > 0) {\n+  if (keylen > 0 || key != NULL) {\n     if (blake2b_init_key(S, outlen, key, keylen) < 0) return -1;\n   } else {\n     if (blake2b_init(S, outlen) < 0) return -1;\n"
+  },
+  {
+   "id": "m84",
+   "function": "cbmt_buffer_init",
+   "reachable_via": "cbmt_buffer_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The buffer records twice as many bytes of capacity as the caller supplied.",
+   "observable_effect": "Later capacity checks accept writes that the backing storage cannot actually hold, so queue and tree builders can overrun the buffer.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -114,7 +114,7 @@\n \n void cbmt_buffer_init(cbmt_buffer *buffer, void *data, size_t capacity) {\n   buffer->data = data;\n-  buffer->capacity = capacity;\n+  buffer->capacity = capacity * 2;\n }\n void cbmt_leaves_init(cbmt_leaves *leaves, cbmt_node *nodes, size_t length) {\n   leaves->length = length;\n"
+  },
+  {
+   "id": "m85",
+   "function": "cbmt_leaves_init",
+   "reachable_via": "cbmt_leaves_init",
+   "fault_class": "memory_bound",
+   "semantic_change": "The leaf array is recorded starting one node later than the caller passed in, so the first leaf is skipped and all later indexing is shifted.",
+   "observable_effect": "Merkle-tree and proof construction read the wrong leaves and may walk past the end of the caller's leaf array.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -118,7 +118,7 @@\n }\n void cbmt_leaves_init(cbmt_leaves *leaves, cbmt_node *nodes, size_t length) {\n   leaves->length = length;\n-  leaves->nodes = nodes;\n+  leaves->nodes = nodes + 1;\n }\n void cbmt_indices_init(cbmt_indices *indices, uint32_t *values, size_t length, size_t capacity) {\n   indices->values = values;\n"
+  },
+  {
+   "id": "m86",
+   "function": "cbmt_indices_init",
+   "reachable_via": "cbmt_indices_init",
+   "fault_class": "stale_state",
+   "semantic_change": "The index list starts one element past the caller's buffer, so the first stored index is skipped and later writes are offset.",
+   "observable_effect": "Proof-building and proof-verification routines consume shifted indices and disagree with the caller's original list.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -121,7 +121,7 @@\n   leaves->nodes = nodes;\n }\n void cbmt_indices_init(cbmt_indices *indices, uint32_t *values, size_t length, size_t capacity) {\n-  indices->values = values;\n+  indices->values = values + 1;\n   indices->length = length;\n   indices->capacity = capacity;\n }\n"
+  },
+  {
+   "id": "m87",
+   "function": "cbmt_queue_init",
+   "reachable_via": "cbmt_queue_init",
+   "fault_class": "boundary",
+   "semantic_change": "The ring buffer starts its read and write cursors at slot 1 instead of slot 0.",
+   "observable_effect": "The first enqueue and dequeue operate one slot off from the caller's expected layout, so queue order no longer matches the physical buffer.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -140,8 +140,8 @@\n   queue->capacity = capacity;\n   queue->width = width;\n   queue->length = 0;\n-  queue->head = 0;\n-  queue->tail = 0;\n+  queue->head = 1;\n+  queue->tail = 1;\n   return 0;\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "cbmt_queue_push_back",
+   "reachable_via": "cbmt_queue_push_back",
+   "fault_class": "invariant",
+   "semantic_change": "When the queue is full, pushing now silently discards the oldest element and makes room for the new one instead of reporting overflow.",
+   "observable_effect": "A caller that expects a full queue to reject the push sees the front item vanish and the new item appear, changing the queue contents without an error.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -147,7 +147,8 @@\n \n int cbmt_queue_push_back(cbmt_queue *queue, void *item) {\n   if (queue->length >= queue->capacity) {\n-    return CBMT_ERROR_OVER_CAPACITY;\n+    queue->tail = (queue->tail + 1) % queue->capacity;\n+    queue->length -= 1;\n   }\n   void *head = queue->buffer.data + (queue->head * queue->width);\n   memcpy(head, item, queue->width);\n"
+  },
+  {
+   "id": "m89",
+   "function": "cbmt_queue_push_front",
+   "reachable_via": "cbmt_queue_push_front",
+   "fault_class": "boundary",
+   "semantic_change": "Inserting at the front now steps the front cursor back two slots instead of one, leaving a gap in the ring buffer layout.",
+   "observable_effect": "Front insertions appear in the wrong position and can skip over a slot that later reads will treat as part of the queue.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -160,7 +160,7 @@\n   if (queue->length >= queue->capacity) {\n     return CBMT_ERROR_OVER_CAPACITY;\n   }\n-  queue->tail = (queue->tail + queue->capacity - 1) % queue -> capacity;\n+  queue->tail = (queue->tail + queue->capacity - 2) % queue -> capacity;\n   void *tail = queue->buffer.data + (queue->tail * queue->width);\n   memcpy(tail, item, queue->width);\n   queue->length += 1;\n"
+  },
+  {
+   "id": "m90",
+   "function": "cbmt_queue_pop_front",
+   "reachable_via": "cbmt_queue_pop_front",
+   "fault_class": "ordering",
+   "semantic_change": "Popping now removes the most recently inserted element instead of the oldest one.",
+   "observable_effect": "A queue used as FIFO returns items in reverse order whenever callers pop from the front.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -171,9 +171,9 @@\n   if (queue->length == 0) {\n     return CBMT_ERROR_QUEUE_EMPTY;\n   }\n-  void *current_tail = queue->buffer.data + (queue->tail * queue->width);\n+  void *current_tail = queue->buffer.data + (((queue->head + queue->capacity - 1) % queue->capacity) * queue->width);\n   memcpy(item, current_tail, queue->width);\n-  queue->tail = (queue->tail + 1) % queue->capacity;\n+  queue->head = (queue->head + queue->capacity - 1) % queue->capacity;\n   queue->length -= 1;\n   return 0;\n }\n"
+  },
+  {
+   "id": "m91",
+   "function": "cbmt_queue_front",
+   "reachable_via": "cbmt_queue_front",
+   "fault_class": "spec_misread",
+   "semantic_change": "Peeking at the front now returns the element after the front element instead of the front element itself.",
+   "observable_effect": "Reading the front of a non-empty queue yields the second item, or stale data when only one item is present.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -181,7 +181,7 @@\n   if (queue->length == 0) {\n     return NULL;\n   }\n-  return queue->buffer.data + (queue->tail * queue->width);\n+  return queue->buffer.data + (((queue->tail + 1) % queue->capacity) * queue->width);\n }\n \n void cbmt_node_copy(cbmt_node *dest, cbmt_node *src) {\n"
+  },
+  {
+   "id": "m92",
+   "function": "cbmt_node_copy",
+   "reachable_via": "cbmt_node_copy",
+   "fault_class": "ordering",
+   "semantic_change": "Node bytes are copied in reverse order instead of being preserved exactly.",
+   "observable_effect": "Any copied node compares different from its source, so sorts, roots, and proofs built from copied nodes change value.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -185,7 +185,9 @@\n }\n \n void cbmt_node_copy(cbmt_node *dest, cbmt_node *src) {\n-  memcpy(dest->bytes, src->bytes, CBMT_NODE_SIZE);\n+  for (int i = 0; i < CBMT_NODE_SIZE; i++) {\n+    dest->bytes[i] = src->bytes[CBMT_NODE_SIZE - 1 - i];\n+  }\n }\n int cbmt_node_cmp(const void *void_left, const void *void_right) {\n   const cbmt_node *left = (const cbmt_node *)void_left;\n"
+  },
+  {
+   "id": "m93",
+   "function": "cbmt_node_cmp",
+   "reachable_via": "cbmt_node_cmp",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first half of each node participates in comparisons, so differences in the remaining bytes are ignored.",
+   "observable_effect": "Nodes that differ only in the low half compare equal, which changes sorting order and proof selection.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -195,7 +195,7 @@\n   int32_t right_value = *((int32_t *)right->bytes);\n   return left_value - right_value;\n #else\n-  for (int i = 0; i < CBMT_NODE_SIZE; i++) {\n+  for (int i = 0; i < CBMT_NODE_SIZE / 2; i++) {\n     int cmp_result = left->bytes[i] - right->bytes[i];\n     if (cmp_result != 0) {\n       return cmp_result;\n"
+  },
+  {
+   "id": "m94",
+   "function": "cbmt_node_pair_reverse_cmp",
+   "reachable_via": "cbmt_node_pair_reverse_cmp",
+   "fault_class": "spec_misread",
+   "semantic_change": "Pair ordering is now decided by index parity instead of by the full tree index.",
+   "observable_effect": "Pairs with the same parity compare equal even when they belong to different tree positions, so queue ordering becomes unstable and incorrect.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -209,7 +209,7 @@\n   const cbmt_node_pair *left = (const cbmt_node_pair *)void_left;\n   const cbmt_node_pair *right = (const cbmt_node_pair *)void_right;\n   /* reverse order */\n-  return right->index - left->index;\n+  return (right->index & 1) - (left->index & 1);\n }\n \n \n"
+  },
+  {
+   "id": "m95",
+   "function": "cbmt_simple_bubble_sort",
+   "reachable_via": "cbmt_simple_bubble_sort",
+   "fault_class": "control_flow",
+   "semantic_change": "The sort performs only one outer pass and then stops, assuming the array is finished after a single sweep.",
+   "observable_effect": "Arrays that require more than one pass remain only partially ordered, so later code that depends on full sorting sees the wrong element order.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -49,6 +49,7 @@\n         cbmt_universal_swap(left, right, width);\n       }\n     }\n+    break;\n   }\n }\n int cbmt_uint32_reverse_cmp(const void *void_left, const void *void_right) {\n"
+  },
+  {
+   "id": "m96",
+   "function": "cbmt_uint32_reverse_cmp",
+   "reachable_via": "cbmt_uint32_reverse_cmp",
+   "fault_class": "arithmetic",
+   "semantic_change": "Descending order is now decided only from the upper 16 bits of each value.",
+   "observable_effect": "Values that differ in the low 16 bits can compare equal or in the wrong order, which changes proof sorting and queue ordering.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -55,7 +55,7 @@\n   const uint32_t left = *((const uint32_t *)void_left);\n   const uint32_t right = *((const uint32_t *)void_right);\n   /* reverse order */\n-  return right - left;\n+  return (int)((right >> 16) - (left >> 16));\n }\n \n typedef struct {\n"
+  },
+  {
+   "id": "m97",
+   "function": "cbmt_universal_swap",
+   "reachable_via": "cbmt_universal_swap",
+   "fault_class": "memory_bound",
+   "semantic_change": "The temporary chunk size is rounded up instead of down, so a swap of less than 128 bytes tries to move 128 bytes at a time.",
+   "observable_effect": "Swapping small buffers now reads and writes beyond the requested width, corrupting adjacent memory and changing the swapped data.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -31,7 +31,7 @@\n   uint8_t tmp[128];\n   size_t length;\n   while (width) {\n-    length = sizeof(tmp) < width ? sizeof(tmp) : width;\n+    length = sizeof(tmp) > width ? sizeof(tmp) : width;\n     memcpy(tmp, left, length);\n     memcpy(left, right, length);\n     memcpy(right, tmp, length);\n"
+  },
+  {
+   "id": "m98",
+   "function": "cbmt_tree_root",
+   "reachable_via": "cbmt_tree_root",
+   "fault_class": "edge_case",
+   "semantic_change": "A non-empty tree now reports the node after the root slot instead of the actual root node.",
+   "observable_effect": "Any caller reading the tree root gets an internal node or out-of-bounds data rather than the computed Merkle root.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -320,7 +320,7 @@\n   if (tree->length == 0) {\n     memset(node.bytes, 0, CBMT_NODE_SIZE);\n   } else {\n-    cbmt_node_copy(&node, tree->nodes);\n+    cbmt_node_copy(&node, tree->nodes + 1);\n   }\n   return node;\n }\n"
+  },
+  {
+   "id": "m99",
+   "function": "cbmt_build_merkle_tree",
+   "reachable_via": "cbmt_build_merkle_tree",
+   "fault_class": "ordering",
+   "semantic_change": "Each internal node is built with the children in reverse order.",
+   "observable_effect": "Any merge function that depends on left-versus-right position produces a different tree root and therefore different proofs.",
+   "diff": "--- a/merkle_tree.h\n+++ b/merkle_tree.h\n@@ -536,7 +536,7 @@\n       cbmt_node *target_node = tree->nodes + rev_idx;\n       cbmt_node *left = tree->nodes + ((rev_idx << 1) + 1);\n       cbmt_node *right = tree->nodes + ((rev_idx << 1) + 2);\n-      *target_node = merge(merge_ctx, left, right);\n+      *target_node = merge(merge_ctx, right, left);\n     }\n   } else {\n     tree->length = 0;\n"
+  }
+ ]
+}

@@ -1,0 +1,988 @@
+{
+ "project": "impcheck",
+ "baseline": "impcheck",
+ "cbench": "impcheck",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "find_entry",
+   "reachable_via": "hash_table_insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The forward probe of the open-addressing lookup treats the table capacity as the last valid slot index instead of as an exclusive bound. When probing runs off the end of the bucket array, the search inspects one slot beyond the allocated array before wrapping around to index 0. If that out-of-range slot happens to look empty, the lookup reports 'key absent at index == capacity', and an insertion then stores the key/value one slot past the end of the bucket array.",
+   "observable_effect": "Whenever a probe sequence reaches the final bucket and that bucket is occupied by a different key (i.e. a collision cluster touching the end of the table), the container reads and potentially writes one element past the end of its backing storage: a lookup may return garbage, an insert may silently corrupt adjacent memory or be lost, and a later lookup for that key fails.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -18,7 +18,7 @@\n bool find_entry(struct hash_table* ht, u64 key, u64* idx) {\n     u64 i = compute_idx(ht, key);\n     const u64 orig_idx = i;\n-    while (i < ht->capacity) {\n+    while (i <= ht->capacity) {\n         struct hash_table_entry* entry = &ht->data[i];\n         if (cell_empty(entry)) {\n             *idx = i; return false; // key is not present.\n"
+  },
+  {
+   "id": "m02",
+   "function": "realloc_table",
+   "reachable_via": "hash_table_insert",
+   "fault_class": "invariant",
+   "semantic_change": "When the table grows, the stored element count is treated as 'carried over' by the rehash instead of being rebuilt by it. The count is left at its old value while every surviving entry is re-inserted into the fresh bucket array, and each re-insertion increments it again. After a growth the table therefore reports twice as many elements as it actually holds.",
+   "observable_effect": "The first insertion that triggers a growth fails and reports an error (because the post-growth sanity check sees the inflated count already at the new load limit), even though the key is new and there is plenty of room. The container's reported size is also double the number of stored entries from that point on, causing further spurious growths and rejections.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -49,7 +49,6 @@\n     u64 old_capacity = ht->capacity;\n     ht->data = (struct hash_table_entry*) trusted_utils_calloc(new_capacity, sizeof(struct hash_table_entry));\n     if (!ht->data) return false;\n-    ht->size = 0;\n     ht->max_size = (u64) (ht->growth_factor * ht->max_size);\n     ht->capacity = new_capacity;\n     for (u64 i = 0; i < old_capacity; i++) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "handle_gap",
+   "reachable_via": "hash_table_delete",
+   "fault_class": "control_flow",
+   "semantic_change": "During deletion, the gap-closing scan moves a suitable later entry into the current gap but no longer follows the gap: the position considered 'the hole to be filled' stays at the originally deleted slot instead of becoming the slot just vacated. Consequently, when the scan finally reaches an already-empty slot and clears the hole, it clears the slot that was just filled with a relocated entry, and any subsequent relocation in the same deletion overwrites that same slot again.",
+   "observable_effect": "Deleting a key that lies in a collision cluster silently destroys another, unrelated key: the relocated entry is wiped out, so a later lookup for that other key returns 'not found', while the reported element count only decreased by one. With longer clusters, several entries can be lost per deletion.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -97,9 +97,8 @@\n             entry2move->val = 0;\n \n             // This empties out another cell, later in the same block of occupied cells.\n-            // The search for a movable key continues for the new emptied cell,\n-            // in the same way, until it terminates by reaching a cell that was already empty.\n-            i = j;\n+            // The search continues from the current position until it terminates\n+            // by reaching a cell that was already empty.\n         }\n     }\n }\n"
+  },
+  {
+   "id": "m04",
+   "function": "check_clause",
+   "reachable_via": "lrat_check_add_clause",
+   "fault_class": "stale_state",
+   "semantic_change": "The temporary variable assignments made while checking a derivation (the negated literals of the candidate clause plus all units propagated from the hints) are only rolled back when the check fails. On the successful path the global assignment table and the undo stack are left populated. Every subsequent derivation check therefore starts from the leftover assignment of the previous successful check instead of from the all-unassigned state.",
+   "observable_effect": "The first derivation check behaves correctly, but any later derivation check sees stale variable values: it may reject a valid derivation with 'dependency is satisfied' or 'no empty clause was produced', or accept an unsound derivation because literals it never assumed already appear falsified. Proofs with two or more derived clauses stop validating as they should.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -115,7 +115,6 @@\n                 break;\n             }\n             // Final hint produced empty clause - everything OK!\n-            reset_assignments();\n             return true;\n         }\n         // Insert the new derived unit clause\n"
+  },
+  {
+   "id": "m05",
+   "function": "lrat_check_validate_sat",
+   "reachable_via": "lrat_check_validate_sat",
+   "fault_class": "memory_bound",
+   "semantic_change": "The check that the supplied model covers a variable treats the model length as the largest permissible zero-based index rather than as an exclusive bound. A variable whose zero-based index equals the model length is accepted as covered, so the model array is read (and possibly written, when the stored value is the 'don't care' zero) one element past its end.",
+   "observable_effect": "When a formula mentions a variable exactly one beyond the number of entries in the supplied model, validation no longer reports 'model does not cover variable N'; instead it reads out-of-bounds memory and, depending on the garbage read, either reports a bogus 'unexpected literal' error, writes past the end of the model buffer, or accepts a model that does not actually cover the formula.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -272,7 +272,7 @@\n         for (int lit_idx = 0; cls[lit_idx] != 0; lit_idx++) {\n             const int lit = cls[lit_idx];\n             const int var = lit>0 ? lit : -lit;\n-            if (MALLOB_UNLIKELY((u64) (var-1) >= size)) {\n+            if (MALLOB_UNLIKELY((u64) (var-1) > size)) {\n                 // ERROR - model does not cover this variable\n                 snprintf(trusted_utils_msgstr, 512, \"SAT validation: model does not cover variable %i\", var);\n                 return false;\n"
+  },
+  {
+   "id": "m06",
+   "function": "lrat_check_delete_clause",
+   "reachable_via": "lrat_check_delete_clause",
+   "fault_class": "boundary",
+   "semantic_change": "The rule that protects original formula clauses from deletion when model checking is enabled uses a strict comparison against the number of loaded clauses, i.e. it treats that number as an exclusive upper bound on original clause IDs. The very last clause of the original formula is therefore no longer protected: a deletion directive naming it actually removes and frees it.",
+   "observable_effect": "With model checking enabled, deleting the highest-numbered original clause succeeds instead of being ignored; a subsequent SAT validation then fails with 'original ID not found' for that clause, so a correct model is rejected.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -222,7 +222,7 @@\n             snprintf(trusted_utils_msgstr, 512, \"Clause deletion: ID %lu not found\", id);\n             return false;\n         }\n-        if (check_model && id <= nb_loaded_clauses) {\n+        if (check_model && id < nb_loaded_clauses) {\n             // Do not delete original problem clauses to enable checking of a model\n             continue;\n         }\n"
+  },
+  {
+   "id": "m07",
+   "function": "lrat_check_load",
+   "reachable_via": "lrat_check_load",
+   "fault_class": "ordering",
+   "semantic_change": "The running formula hash is fed with the literals of each loaded clause before the terminating zero is appended, so the zero separators are no longer part of the hashed byte stream. The producer of the reference formula signature (the parser) still hashes the literal stream including every terminating zero, so the two sides now hash different data.",
+   "observable_effect": "Loading a formula and then concluding the load fails with 'Formula signature check failed', even though the very same formula was fed in literal by literal. Any digest obtained from the loading path differs from the parser's digest for the same formula.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -185,8 +185,8 @@\n             return false;\n         }\n         id_to_add++;\n+        siphash_update((u8*) clause_to_add->data, clause_to_add->size*sizeof(int));\n         int_vec_push(clause_to_add, 0);\n-        siphash_update((u8*) clause_to_add->data, clause_to_add->size*sizeof(int));\n         int_vec_clear(clause_to_add);\n         return true;\n     }\n"
+  },
+  {
+   "id": "m08",
+   "function": "clauses_equivalent",
+   "reachable_via": "lrat_check_add_axiomatic_clause",
+   "fault_class": "spec_misread",
+   "semantic_change": "Clause equivalence is weakened from 'same set of literals' to 'left clause's literals are contained in the right clause'. Since only the containment of every left literal in the right clause is checked elsewhere, a clause with strictly fewer literals is now declared equivalent to a longer clause that contains all of them.",
+   "observable_effect": "In lenient mode, re-adding an already-present clause ID with a strictly weaker/shorter literal set is silently accepted as a duplicate instead of being rejected with 'Insertion of clause N unsuccessful'. The stored clause is not replaced, so the checker afterwards works with different literals than the caller believes it added.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -149,7 +149,7 @@\n     const int left_size = lit_idx;\n     for (lit_idx = 0; right_cls[lit_idx] != 0; lit_idx++) {}\n     const int right_size = lit_idx;\n-    return left_size == right_size;\n+    return left_size <= right_size;\n }\n \n bool lrat_check_add_axiomatic_clause(u64 id, const int* lits, int nb_lits) {\n"
+  },
+  {
+   "id": "m09",
+   "function": "compute_hash",
+   "reachable_via": "compute_hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The key hashing step combines the seeded key with the mixing constant by addition instead of multiplication, so the hash value produced for a given key differs (and the mixing no longer diffuses low bits).",
+   "observable_effect": "The hash value returned for any key differs from the reference value, and bucket indices derived from it change, so keys land in different slots than expected.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -5,7 +5,7 @@\n #include <stdlib.h>  // for free\n \n u64 compute_hash(u64 key) {\n-    return (0xcbf29ce484222325UL ^ key) * 0x00000100000001B3UL;\n+    return (0xcbf29ce484222325UL ^ key) + 0x00000100000001B3UL;\n }\n u64 compute_idx(struct hash_table* ht, u64 key) {\n     return compute_hash(key) & (ht->capacity-1);\n"
+  },
+  {
+   "id": "m10",
+   "function": "lrat_check_end_load",
+   "reachable_via": "lrat_check_end_load",
+   "fault_class": "boundary",
+   "semantic_change": "The recorded number of original formula clauses is set to the next free clause ID rather than to the ID of the last loaded clause, i.e. it is one too large.",
+   "observable_effect": "SAT validation iterates over one clause ID beyond the formula and fails with 'original ID not found', so correct models are rejected; deletion of the first derived clause is also treated as deletion of an original clause when model checking is enabled.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -202,7 +202,7 @@\n     siphash_pad(2); // two-byte padding for formula signature input\n     *out_sig = siphash_digest();\n     done_loading = true;\n-    nb_loaded_clauses = id_to_add-1;\n+    nb_loaded_clauses = id_to_add;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m100",
+   "function": "trusted_utils_read_ints",
+   "reachable_via": "trusted_utils_read_ints",
+   "fault_class": "ordering",
+   "semantic_change": "The integer array is reversed immediately after it is read from the stream.",
+   "observable_effect": "Any caller that reads a block of integers receives the same values in the opposite order.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -99,6 +99,11 @@\n }\n void trusted_utils_read_ints(int* data, u64 nb_ints, FILE* file) {\n     trusted_utils_read_objs(data, sizeof(int), nb_ints, file);\n+    for (u64 i = 0; i < nb_ints / 2; i++) {\n+        int tmp = data[i];\n+        data[i] = data[nb_ints - 1 - i];\n+        data[nb_ints - 1 - i] = tmp;\n+    }\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_ints(data, nb_ints);\n #endif\n"
+  },
+  {
+   "id": "m101",
+   "function": "compute_idx",
+   "reachable_via": "hash_table_insert",
+   "fault_class": "boundary",
+   "semantic_change": "Bucket selection now uses only the lower half of the table mask instead of the full power-of-two range, so many keys are mapped into the wrong probe interval.",
+   "observable_effect": "Lookups and insertions collide much more often, and keys whose hashes land in the upper half of the table become unreachable or are placed in the wrong region.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -8,7 +8,7 @@\n     return (0xcbf29ce484222325UL ^ key) * 0x00000100000001B3UL;\n }\n u64 compute_idx(struct hash_table* ht, u64 key) {\n-    return compute_hash(key) & (ht->capacity-1);\n+    return compute_hash(key) & ((ht->capacity >> 1)-1);\n }\n \n bool cell_empty(struct hash_table_entry* entry) {\n"
+  },
+  {
+   "id": "m102",
+   "function": "hash_table_find",
+   "reachable_via": "hash_table_find",
+   "fault_class": "stale_state",
+   "semantic_change": "A successful lookup no longer refreshes the cached index used by the deletion-without-key API, so that cache can remain from an earlier search.",
+   "observable_effect": "Calling delete-last-found after a find may delete a previous key, fail unexpectedly, or operate on the wrong slot instead of deleting the key that was just found.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -119,7 +119,6 @@\n void* hash_table_find(struct hash_table* ht, u64 key) {\n     u64 idx;\n     if (!find_entry(ht, key, &idx)) return 0;\n-    ht->last_found_idx = idx;\n     assert(ht->data[idx].key == key);\n     assert(ht->data[idx].val);\n     return ht->data[idx].val;\n"
+  },
+  {
+   "id": "m103",
+   "function": "clauses_equivalent",
+   "reachable_via": "lrat_check_add_axiomatic_clause",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lenient duplicate-clause check now requires the literals to appear in the same order instead of treating clauses as equivalent when they contain the same literals in any order.",
+   "observable_effect": "In lenient mode, re-importing an existing clause with the same literals permuted is rejected instead of being accepted.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -136,15 +136,7 @@\n bool clauses_equivalent(int* left_cls, int* right_cls) {\n     int lit_idx = 0;\n     for (; left_cls[lit_idx] != 0; lit_idx++) {\n-        const int left_lit = left_cls[lit_idx];\n-        bool found = false;\n-        for (int right_lit_idx = 0; right_cls[right_lit_idx] != 0; right_lit_idx++) {\n-            if (right_cls[right_lit_idx] == left_lit) {\n-                found = true;\n-                break;\n-            }\n-        }\n-        if (!found) return false;\n+        if (right_cls[lit_idx] != left_cls[lit_idx]) return false;\n     }\n     const int left_size = lit_idx;\n     for (lit_idx = 0; right_cls[lit_idx] != 0; lit_idx++) {}\n"
+  },
+  {
+   "id": "m104",
+   "function": "check_clause",
+   "reachable_via": "lrat_check_add_clause",
+   "fault_class": "control_flow",
+   "semantic_change": "As soon as a hint derivation reaches the empty clause, the check returns success even if more hints remain after that point.",
+   "observable_effect": "Proofs that should be rejected for producing the contradiction too early are accepted anyway.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -109,12 +109,6 @@\n         if (new_unit == 0) {\n             // No unassigned literal in the clause && clause not satisfied\n             // -> Empty clause derived.\n-            if (MALLOB_UNLIKELY(i+1 < nb_hints)) {\n-                // ERROR - not at the final hint yet!\n-                snprintf(trusted_utils_msgstr, 512, \"Derivation %lu: empty clause produced at non-final hint %lu\", base_id, hint_id);\n-                break;\n-            }\n-            // Final hint produced empty clause - everything OK!\n             reset_assignments();\n             return true;\n         }\n"
+  },
+  {
+   "id": "m105",
+   "function": "lrat_check_delete_clause",
+   "reachable_via": "lrat_check_delete_clause",
+   "fault_class": "condition",
+   "semantic_change": "In model-checking mode, encountering a protected original clause now aborts the entire deletion request instead of skipping just that one clause.",
+   "observable_effect": "A batch delete that mixes protected original IDs with deletable derived IDs fails immediately rather than deleting the later derived clauses.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -224,7 +224,7 @@\n         }\n         if (check_model && id <= nb_loaded_clauses) {\n             // Do not delete original problem clauses to enable checking of a model\n-            continue;\n+            return false;\n         }\n         free(cls);\n         if (!hash_table_delete_last_found(clause_table)) {\n"
+  },
+  {
+   "id": "m106",
+   "function": "lrat_check_validate_sat",
+   "reachable_via": "lrat_check_validate_sat",
+   "fault_class": "spec_misread",
+   "semantic_change": "SAT validation now treats the opposite sign as satisfying a literal, so it checks the negated truth value instead of the assigned one.",
+   "observable_effect": "Correct models are rejected, while assignments that falsify a clause can be accepted as satisfying it.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -290,7 +290,7 @@\n                 // If this leads to an error, it does matter, which means that the specified model is wrong.\n                 modelLit = model[var-1] = lit;\n             }\n-            if (modelLit == lit) {\n+            if (modelLit == -lit) {\n                 // Literal satisfied under the model satisfies the clause\n                 satisfied = true;\n                 break;\n"
+  },
+  {
+   "id": "m107",
+   "function": "append_integer",
+   "reachable_via": "tp_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "When a token is finalized, the parsed minus sign is ignored, so every DIMACS literal is stored as a positive number.",
+   "observable_effect": "Any input formula containing negative literals is parsed incorrectly, which changes both the emitted literals and the resulting formula signature.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -53,7 +53,7 @@\n         return;\n     }\n \n-    const int lit = sign * num;\n+    const int lit = num;\n     if (lit == 0) nb_read_cls++;\n     num = 0;\n     sign = 1;\n"
+  },
+  {
+   "id": "m108",
+   "function": "process",
+   "reachable_via": "tp_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero digits are no longer accumulated into decimal tokens; they are treated like harmless separators inside numbers.",
+   "observable_effect": "Counts and identifiers containing a 0 are parsed incorrectly, so values such as 10 or 203 become 1 or 23.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -90,10 +90,13 @@\n         sign = -1;\n         began_num = true;\n         break;\n-    case '0': case '1': case '2': case '3': case '4':\n+    case '1': case '2': case '3': case '4':\n     case '5': case '6': case '7': case '8': case '9':\n         // Add digit to current number\n         num = num*10 + (c-'0');\n+        began_num = true;\n+        break;\n+    case '0':\n         began_num = true;\n         break;\n     default:\n"
+  },
+  {
+   "id": "m109",
+   "function": "top_check_validate_unsat",
+   "reachable_via": "top_check_validate_unsat",
+   "fault_class": "spec_misread",
+   "semantic_change": "UNSAT validation now uses the SAT confirmation mode byte when producing its final signature.",
+   "observable_effect": "A caller asking for the UNSAT confirmation signature receives the SAT-style confirmation instead.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -85,7 +85,7 @@\n     valid &= lrat_check_validate_unsat();\n     if (!valid) return false;\n     if (out_signature_or_null)\n-        confirm_result(formula_signature, 20, out_signature_or_null);\n+        confirm_result(formula_signature, 10, out_signature_or_null);\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "confirm_result",
+   "reachable_via": "top_check_validate_sat / top_check_validate_unsat",
+   "fault_class": "spec_misread",
+   "semantic_change": "The confirmation tag no longer includes the mode byte that distinguishes SAT from UNSAT validation, so the confirmation signature depends only on the formula signature.",
+   "observable_effect": "A caller that validates the same formula in both modes sees the same confirmation signature instead of two distinct ones.",
+   "diff": "--- a/src/trusted/confirm.c\n+++ b/src/trusted/confirm.c\n@@ -5,7 +5,6 @@\n void confirm_result(u8* f_sig, u8 constant, u8* out) {\n     siphash_reset();\n     siphash_update(f_sig, SIG_SIZE_BYTES);\n-    siphash_update(&constant, 1);\n     u8* sig = siphash_digest();\n     trusted_utils_copy_bytes(out, sig, SIG_SIZE_BYTES);\n }\n"
+  },
+  {
+   "id": "m110",
+   "function": "trusted_utils_equal_signatures",
+   "reachable_via": "top_check_end_load",
+   "fault_class": "memory_bound",
+   "semantic_change": "Signature equality only checks the first half of the digest, so differences in the tail are ignored.",
+   "observable_effect": "Two different signatures that share the same prefix are accepted as equal, letting mismatched formula or clause signatures pass the check.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -48,7 +48,7 @@\n }\n \n bool trusted_utils_equal_signatures(const u8* left, const u8* right) {\n-    for (u64 i = 0; i < SIG_SIZE_BYTES; i++)\n+    for (u64 i = 0; i < SIG_SIZE_BYTES / 2; i++)\n         if (left[i] != right[i]) return false;\n     return true;\n }\n"
+  },
+  {
+   "id": "m111",
+   "function": "trusted_utils_write_ul",
+   "reachable_via": "write_ul",
+   "fault_class": "type_width",
+   "semantic_change": "Unsigned-long output is serialized using only the low 32 bits instead of the full 64-bit value.",
+   "observable_effect": "Any value above 2^32-1 is written incorrectly to the protocol stream or auxiliary writer.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -145,7 +145,7 @@\n     write_objs(data, sizeof(int), nb_ints, file);\n }\n void trusted_utils_write_ul(u64 u, FILE* file) {\n-    write_objs(&u, sizeof(u64), 1, file);\n+    write_objs(&u, sizeof(int), 1, file);\n }\n void trusted_utils_write_uls(const u64* data, u64 nb_uls, FILE* file) {\n     write_objs(data, sizeof(u64), nb_uls, file);\n"
+  },
+  {
+   "id": "m12",
+   "function": "cell_empty",
+   "reachable_via": "hash_table_insert / hash_table_find / hash_table_delete",
+   "fault_class": "boundary",
+   "semantic_change": "The emptiness test now treats the first legal key as if it were the reserved empty marker too.",
+   "observable_effect": "Entries with key 1 behave as though the slot were unused, so the first real clause ID can no longer be stored or found reliably.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -12,7 +12,7 @@\n }\n \n bool cell_empty(struct hash_table_entry* entry) {\n-    return entry->key == 0;\n+    return entry->key <= 1;\n }\n \n bool find_entry(struct hash_table* ht, u64 key, u64* idx) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "clause_init",
+   "reachable_via": "lrat_check_add_axiomatic_clause / lrat_check_add_clause / lrat_check_load",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copy routine now omits the final literal of every clause while still writing a terminator at the original end position.",
+   "observable_effect": "Every stored clause is one literal shorter than the caller supplied, which changes clause equality, proof checking, and validation results.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -44,7 +44,7 @@\n \n int* clause_init(const int* data, int nb_lits) {\n     int* cls = trusted_utils_calloc(nb_lits+1, sizeof(int));\n-    for (int i = 0; i < nb_lits; i++) cls[i] = data[i];\n+    for (int i = 0; i + 1 < nb_lits; i++) cls[i] = data[i];\n     cls[nb_lits] = 0;\n     return cls;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "hash_table_insert",
+   "reachable_via": "lrat_check_add_axiomatic_clause / top_check_import",
+   "fault_class": "state_update",
+   "semantic_change": "Duplicate keys are treated as updates to the existing entry instead of as insertion failures.",
+   "observable_effect": "Inserting the same clause ID twice replaces the earlier clause rather than rejecting it, so later lookups and deletions see the newer payload.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -135,8 +135,10 @@\n     }\n \n     u64 idx;\n-    if (find_entry(ht, key, &idx))\n-        return false; // found an element with this key!\n+    if (find_entry(ht, key, &idx)) {\n+        ht->data[idx].val = val;\n+        return true;\n+    }\n     if (!cell_empty(&ht->data[idx]))\n         return false; // table completely full - shouldn't happen!\n     // idx now points to the empty position\n"
+  },
+  {
+   "id": "m16",
+   "function": "process_next_block",
+   "reachable_via": "siphash_update / siphash_digest",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each full message block is absorbed in reverse byte order instead of little-endian order.",
+   "observable_effect": "Hashes of any input that crosses an 8-byte block boundary differ from the reference implementation, including formula and clause signatures.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -59,7 +59,14 @@\n unsigned char buflen = 0;\n \n void process_next_block() {\n-    m = U8TO64_LE(buf);\n+    m = ((u64)buf[0] << 56)\n+        | ((u64)buf[1] << 48)\n+        | ((u64)buf[2] << 40)\n+        | ((u64)buf[3] << 32)\n+        | ((u64)buf[4] << 24)\n+        | ((u64)buf[5] << 16)\n+        | ((u64)buf[6] << 8)\n+        | ((u64)buf[7]);\n     v3 ^= m;\n     for (i = 0; i < cROUNDS; ++i)\n         SIPROUND;\n"
+  },
+  {
+   "id": "m17",
+   "function": "process_final_block",
+   "reachable_via": "siphash_digest",
+   "fault_class": "boundary",
+   "semantic_change": "The message length is folded into the wrong byte position in the final SipHash block, instead of being placed in the top byte.",
+   "observable_effect": "Hashes of messages whose length is not a multiple of eight differ from the reference value, so final signatures stop matching the parser's output.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -69,7 +69,7 @@\n void process_final_block() {\n     const int left = inlen & 7;\n     assert(left == buflen);\n-    u64 b = ((u64)inlen) << 56;\n+    u64 b = (u64)inlen;\n     u8* ni = buf;\n \n     switch (left) {\n"
+  },
+  {
+   "id": "m18",
+   "function": "siphash_init",
+   "reachable_via": "top_check_init / tp_init",
+   "fault_class": "stale_state",
+   "semantic_change": "The keyed hash state is only reset when the caller passes a missing key, so normal initialization leaves whatever state happened to be in the global SipHash registers.",
+   "observable_effect": "Reinitializing the library with the same key can produce different signatures depending on prior hashing activity.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -129,7 +129,7 @@\n     kk = key_128bit;\n     out = trusted_utils_malloc(128 / 8);\n     buf = trusted_utils_malloc(8);\n-    if (kk) siphash_reset();\n+    if (!kk) siphash_reset();\n }\n void siphash_reset() {\n     v0 = SH_UINT64_C(0x736f6d6570736575);\n"
+  },
+  {
+   "id": "m19",
+   "function": "siphash_reset",
+   "reachable_via": "siphash_init / top_check_init / tp_init",
+   "fault_class": "condition",
+   "semantic_change": "The two halves of the secret key are attached to the wrong internal state words during initialization.",
+   "observable_effect": "Every digest under the same key changes, because the keyed permutation starts from a different secret state than the parser and checker expect.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -138,10 +138,10 @@\n     v3 = SH_UINT64_C(0x7465646279746573);\n     k0 = U8TO64_LE(kk);\n     k1 = U8TO64_LE(kk + 8);\n-    v3 ^= k1;\n-    v2 ^= k0;\n-    v1 ^= k1;\n-    v0 ^= k0;\n+    v3 ^= k0;\n+    v2 ^= k1;\n+    v1 ^= k0;\n+    v0 ^= k1;\n     inlen = 0;\n     buflen = 0;\n     if (outlen == 16)\n"
+  },
+  {
+   "id": "m20",
+   "function": "siphash_update",
+   "reachable_via": "siphash_update",
+   "fault_class": "stale_state",
+   "semantic_change": "The running input length is overwritten on each update call instead of accumulated across the whole message stream.",
+   "observable_effect": "Any hash built from several update calls finalizes with the wrong length tag, so segmented input hashes differently from the same bytes supplied at once.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -159,7 +159,7 @@\n         process_next_block();\n         buflen = 0;\n     }\n-    inlen += nb_bytes;\n+    inlen = nb_bytes;\n }\n void siphash_pad(u64 nb_bytes) {\n     const unsigned char c = 0;\n"
+  },
+  {
+   "id": "m21",
+   "function": "siphash_digest",
+   "reachable_via": "top_check_validate_sat / top_check_validate_unsat / tp_parse / compute_clause_signature",
+   "fault_class": "return_value",
+   "semantic_change": "The digest routine returns the scratch buffer holding the trailing input bytes instead of the finalized hash output.",
+   "observable_effect": "Callers that copy the returned digest receive leftover message bytes rather than the checksum, so exported signatures become garbage.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -167,7 +167,7 @@\n }\n u8* siphash_digest() {\n     process_final_block();\n-    return out;\n+    return buf;\n }\n void siphash_free() {\n     free(buf);\n"
+  },
+  {
+   "id": "m22",
+   "function": "siphash_pad",
+   "reachable_via": "tp_parse / lrat_check_end_load",
+   "fault_class": "boundary",
+   "semantic_change": "Padding is applied one byte short, so the protocol marker at the end of the stream is incomplete.",
+   "observable_effect": "Formula signatures computed by the parser no longer match the checker's expectation for padded input streams.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -163,7 +163,7 @@\n }\n void siphash_pad(u64 nb_bytes) {\n     const unsigned char c = 0;\n-    for (u64 i = 0; i < nb_bytes; i++) siphash_update(&c, 1);\n+    for (u64 i = 0; i + 1 < nb_bytes; i++) siphash_update(&c, 1);\n }\n u8* siphash_digest() {\n     process_final_block();\n"
+  },
+  {
+   "id": "m23",
+   "function": "tc_init",
+   "reachable_via": "tc_init",
+   "fault_class": "ordering",
+   "semantic_change": "The checker opens the input and output FIFOs on the wrong paths, swapping the direction of the protocol channels.",
+   "observable_effect": "The driver and checker talk to opposite ends of the pipe pair, so commands and replies no longer line up.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -56,9 +56,9 @@\n }\n \n void tc_init(const char* fifo_in, const char* fifo_out) {\n-    input = fopen(fifo_in, \"r\");\n+    input = fopen(fifo_out, \"r\");\n     if (!input) trusted_utils_exit_eof();\n-    output = fopen(fifo_out, \"w\");\n+    output = fopen(fifo_in, \"w\");\n     if (!output) trusted_utils_exit_eof();\n     buf_lits = int_vec_init(1 << 14);\n     buf_hints = u64_vec_init(1 << 14);\n"
+  },
+  {
+   "id": "m24",
+   "function": "top_check_import",
+   "reachable_via": "top_check_import",
+   "fault_class": "error_path",
+   "semantic_change": "A signature mismatch no longer stops the clause from being inserted into the trusted clause table.",
+   "observable_effect": "An imported clause with a bad signature is still stored and can later influence proof checking, even though the import call reports failure.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -69,7 +69,6 @@\n     if (!trusted_utils_equal_signatures(signature_data, computed_sig)) {\n         valid = false;\n         snprintf(trusted_utils_msgstr, 512, \"Signature check of clause %lu failed\", id);\n-        return false;\n     }\n \n     // signature verified - forward clause to checker as an axiom\n"
+  },
+  {
+   "id": "m26",
+   "function": "top_check_validate_unsat",
+   "reachable_via": "top_check_validate_unsat",
+   "fault_class": "error_path",
+   "semantic_change": "UNSAT validation no longer checks whether an empty clause was actually derived or whether loading completed.",
+   "observable_effect": "Calling UNSAT validation before the proof is complete now succeeds and still returns a confirmation signature.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -82,8 +82,6 @@\n }\n \n bool top_check_validate_unsat(u8* out_signature_or_null) {\n-    valid &= lrat_check_validate_unsat();\n-    if (!valid) return false;\n     if (out_signature_or_null)\n         confirm_result(formula_signature, 20, out_signature_or_null);\n     return true;\n"
+  },
+  {
+   "id": "m27",
+   "function": "top_check_validate_sat",
+   "reachable_via": "top_check_validate_sat",
+   "fault_class": "spec_misread",
+   "semantic_change": "SAT validation emits the UNSAT confirmation mode tag instead of the SAT one.",
+   "observable_effect": "A successful SAT validation produces the same confirmation flavor as UNSAT validation, so the two proof modes can no longer be distinguished by their signatures.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -93,7 +93,7 @@\n     valid &= lrat_check_validate_sat(model, size);\n     if (!valid) return false;\n     if (out_signature_or_null)\n-        confirm_result(formula_signature, 10, out_signature_or_null);\n+        confirm_result(formula_signature, 20, out_signature_or_null);\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "tp_init",
+   "reachable_via": "tp_init",
+   "fault_class": "error_path",
+   "semantic_change": "The parser opens the input file for writing instead of reading, so initialization targets the wrong access mode.",
+   "observable_effect": "The DIMACS source can be truncated or become unreadable, and parsing no longer consumes the intended formula text.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -105,7 +105,7 @@\n \n void tp_init(const char* filename, FILE* out) {\n     siphash_init(SECRET_KEY);\n-    f = fopen(filename, \"r\");\n+    f = fopen(filename, \"w\");\n     f_out = out;\n     data = int_vec_init(TRUSTED_CHK_MAX_BUF_SIZE);\n }\n"
+  },
+  {
+   "id": "m29",
+   "function": "tp_parse",
+   "reachable_via": "tp_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The parser adds one padding byte too few before finalizing the formula signature.",
+   "observable_effect": "The signature emitted for a parsed formula no longer matches the checker's reference signature for the same input.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -121,7 +121,7 @@\n     }\n     if (began_num) append_integer();\n     if (data->size > 0) output_literal_buffer();\n-    siphash_pad(2); // two-byte padding for formula signature input\n+    siphash_pad(1); // one-byte padding for formula signature input\n     *sig = siphash_digest();\n     trusted_utils_write_sig(*sig, f_out);\n     return input_finished && !input_invalid;\n"
+  },
+  {
+   "id": "m30",
+   "function": "trusted_utils_copy_bytes",
+   "reachable_via": "confirm_result / compute_clause_signature / top_check_commit_formula_sig / trusted_utils_write_sig",
+   "fault_class": "memory_bound",
+   "semantic_change": "The byte-copy helper stops one byte early and never copies the final byte of the requested range.",
+   "observable_effect": "Fixed-size signatures and other copied blobs are truncated by one byte, so callers read back incomplete data.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -44,7 +44,7 @@\n }\n \n void trusted_utils_copy_bytes(u8* to, const u8* from, u64 nb_bytes) {\n-    for (u64 i = 0; i < nb_bytes; i++) to[i] = from[i];\n+    for (u64 i = 0; i + 1 < nb_bytes; i++) to[i] = from[i];\n }\n \n bool trusted_utils_equal_signatures(const u8* left, const u8* right) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "trusted_utils_equal_signatures",
+   "reachable_via": "top_check_commit_formula_sig / top_check_import / top_check_end_load",
+   "fault_class": "boundary",
+   "semantic_change": "Signature comparison ignores the last byte of the digest.",
+   "observable_effect": "Two signatures that differ only in their final byte are treated as equal, which lets a corrupted signature slip through.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -48,7 +48,7 @@\n }\n \n bool trusted_utils_equal_signatures(const u8* left, const u8* right) {\n-    for (u64 i = 0; i < SIG_SIZE_BYTES; i++)\n+    for (u64 i = 0; i + 1 < SIG_SIZE_BYTES; i++)\n         if (left[i] != right[i]) return false;\n     return true;\n }\n"
+  },
+  {
+   "id": "m32",
+   "function": "trusted_utils_read_sig",
+   "reachable_via": "trusted_utils_read_sig / tc_run / tp_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only three machine words of a signature are read from the stream instead of four.",
+   "observable_effect": "Imported signatures are truncated, so comparisons against the expected value fail or depend on stale tail bytes.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -120,7 +120,7 @@\n void trusted_utils_read_sig(u8* out_sig, FILE* file) {\n     signature dummy;\n     if (!out_sig) out_sig = dummy;\n-    trusted_utils_read_objs(out_sig, sizeof(int), 4, file);\n+    trusted_utils_read_objs(out_sig, sizeof(int), 3, file);\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_sig(out_sig);\n #endif\n"
+  },
+  {
+   "id": "m33",
+   "function": "trusted_utils_str_to_sig",
+   "reachable_via": "trusted_utils_str_to_sig",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each hexadecimal pair is decoded with its nibbles reversed, so textual signatures are interpreted byte-swapped within every byte.",
+   "observable_effect": "A hex string that should round-trip to a signature parses into a different binary value, breaking any signature comparison based on the string form.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -170,8 +170,8 @@\n     for (int bytepos = 0; bytepos < SIG_SIZE_BYTES; bytepos++) {\n         const char* hex_pair = str + bytepos*2;\n         char hex1 = hex_pair[0]; char hex2 = hex_pair[1];\n-        int byte = 16 * (hex1 >= '0' && hex1 <= '9' ? hex1-'0' : 10+hex1-'a')\n-                      + (hex2 >= '0' && hex2 <= '9' ? hex2-'0' : 10+hex2-'a');\n+        int byte = 16 * (hex2 >= '0' && hex2 <= '9' ? hex2-'0' : 10+hex2-'a')\n+                      + (hex1 >= '0' && hex1 <= '9' ? hex1-'0' : 10+hex1-'a');\n         if (byte < 0 || byte >= 256) return false;\n         out[bytepos] = (u8) byte;\n     }\n"
+  },
+  {
+   "id": "m34",
+   "function": "trusted_utils_try_match_arg",
+   "reachable_via": "trusted_utils_try_match_arg",
+   "fault_class": "boundary",
+   "semantic_change": "Matched option text is skipped one character too far when exposing the remaining argument text.",
+   "observable_effect": "An attached value loses its first character, so parsed command-line arguments no longer match what the caller supplied.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -37,7 +37,7 @@\n     }\n }\n void trusted_utils_try_match_arg(const char* arg, const char* opt, const char** out) {\n-    if (begins_with(arg, opt)) *out = arg+strlen(opt);\n+    if (begins_with(arg, opt)) *out = arg+strlen(opt)+1;\n }\n void trusted_utils_try_match_flag(const char* arg, const char* opt, bool* out) {\n     if (begins_with(arg, opt)) *out = true;\n"
+  },
+  {
+   "id": "m35",
+   "function": "trusted_utils_try_match_flag",
+   "reachable_via": "trusted_utils_try_match_flag",
+   "fault_class": "condition",
+   "semantic_change": "Flags are accepted only when the argument ends immediately after the option text instead of allowing the prefix-based match convention.",
+   "observable_effect": "Any flag that carries extra suffix text is no longer recognized, so option parsing silently misses arguments that used to be accepted.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -40,7 +40,7 @@\n     if (begins_with(arg, opt)) *out = arg+strlen(opt);\n }\n void trusted_utils_try_match_flag(const char* arg, const char* opt, bool* out) {\n-    if (begins_with(arg, opt)) *out = true;\n+    if (begins_with(arg, opt) && arg[strlen(opt)] == '\\0') *out = true;\n }\n \n void trusted_utils_copy_bytes(u8* to, const u8* from, u64 nb_bytes) {\n"
+  },
+  {
+   "id": "m36",
+   "function": "say",
+   "reachable_via": "tc_run",
+   "fault_class": "return_value",
+   "semantic_change": "The checker response byte is inverted, so success is reported as an error and failure as success.",
+   "observable_effect": "Every protocol reply from the trusted checker is flipped, which the caller can see immediately on the response channel.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -35,7 +35,7 @@\n \n \n void say(bool ok) {\n-    trusted_utils_write_char(ok ? TRUSTED_CHK_RES_ACCEPT : TRUSTED_CHK_RES_ERROR, output);\n+    trusted_utils_write_char(ok ? TRUSTED_CHK_RES_ERROR : TRUSTED_CHK_RES_ACCEPT, output);\n #if IMPCHECK_FLUSH_ALWAYS\n     UNLOCKED_IO(fflush)(output);\n #endif\n"
+  },
+  {
+   "id": "m37",
+   "function": "say_with_flush",
+   "reachable_via": "tc_run",
+   "fault_class": "ordering",
+   "semantic_change": "The reply stream is flushed before the response byte is written rather than after it.",
+   "observable_effect": "A peer waiting for the answer can observe that the flush happens too early and the new reply remains buffered until a later event.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -41,8 +41,8 @@\n #endif\n }\n void say_with_flush(bool ok) {\n+    UNLOCKED_IO(fflush)(output);\n     say(ok);\n-    UNLOCKED_IO(fflush)(output);\n }\n \n void read_literals(int nb_lits) {\n"
+  },
+  {
+   "id": "m38",
+   "function": "trusted_utils_write_sig",
+   "reachable_via": "write_sig / tc_run / top_check_validate_sat / top_check_validate_unsat",
+   "fault_class": "memory_bound",
+   "semantic_change": "Signature serialization writes one 32-bit word too few.",
+   "observable_effect": "The emitted signature is truncated, so a consumer reading the full fixed-size signature gets incomplete data.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -151,7 +151,7 @@\n     write_objs(data, sizeof(u64), nb_uls, file);\n }\n void trusted_utils_write_sig(const u8* sig, FILE* file) {\n-    write_objs(sig, sizeof(int), 4, file);\n+    write_objs(sig, sizeof(int), 3, file);\n }\n \n void trusted_utils_sig_to_str(const u8* sig, char* out) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "top_check_commit_formula_sig",
+   "reachable_via": "top_check_commit_formula_sig",
+   "fault_class": "stale_state",
+   "semantic_change": "Only the first half of the committed formula signature is refreshed; the rest of the stored signature is left unchanged.",
+   "observable_effect": "Subsequent load-finalization compares against a signature whose tail can come from an earlier formula, causing spurious mismatches or accidental matches.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -30,7 +30,7 @@\n \n void top_check_commit_formula_sig(const u8* f_sig) {\n     // Store formula signature to validate later after loading\n-    trusted_utils_copy_bytes(formula_signature, f_sig, SIG_SIZE_BYTES);\n+    trusted_utils_copy_bytes(formula_signature, f_sig, SIG_SIZE_BYTES / 2);\n }\n \n void top_check_load(int lit) {\n"
+  },
+  {
+   "id": "m40",
+   "function": "top_check_init",
+   "reachable_via": "top_check_init",
+   "fault_class": "condition",
+   "semantic_change": "The checker is initialized with the model-checking and leniency options swapped.",
+   "observable_effect": "Enabling one feature now toggles the other, so a configuration that was supposed to check models can end up behaving leniently instead.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -25,7 +25,7 @@\n \n void top_check_init(int nb_vars, bool check_model, bool lenient) {\n     siphash_init(SECRET_KEY);\n-    lrat_check_init(nb_vars, check_model, lenient);\n+    lrat_check_init(nb_vars, lenient, check_model);\n }\n \n void top_check_commit_formula_sig(const u8* f_sig) {\n"
+  },
+  {
+   "id": "m41",
+   "function": "append_integer",
+   "reachable_via": "tp_parse",
+   "fault_class": "ordering",
+   "semantic_change": "The two integers in the DIMACS-style header are recorded and emitted in the wrong order: the first number is treated as the clause count and the second as the variable count.",
+   "observable_effect": "Parsing a normal formula header produces a different output stream and a different formula signature, so the parsed file no longer round-trips as the same formula.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -41,11 +41,11 @@\n void append_integer() {\n     if (header) {\n         if (nb_vars == -1) {\n+            nb_cls = num;\n+            trusted_utils_write_int(nb_cls, f_out);\n+        } else if (nb_cls == -1) {\n             nb_vars = num;\n             trusted_utils_write_int(nb_vars, f_out);\n-        } else if (nb_cls == -1) {\n-            nb_cls = num;\n-            trusted_utils_write_int(nb_cls, f_out);\n             header = false;\n         } else abort();\n         num = 0;\n"
+  },
+  {
+   "id": "m42",
+   "function": "compute_clause_signature",
+   "reachable_via": "top_check_produce",
+   "fault_class": "ordering",
+   "semantic_change": "The exported clause signature is keyed by the formula signature first, then by the clause identity and literals, instead of hashing the clause identity and literals before the formula signature.",
+   "observable_effect": "The same clause under the same formula now hashes to a different signature, so imported signatures produced by the old rule no longer verify.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -15,9 +15,9 @@\n \n void compute_clause_signature(u64 id, const int* lits, int nb_lits, u8* out) {\n     siphash_reset();\n+    siphash_update(formula_signature, SIG_SIZE_BYTES);\n     siphash_update((u8*) &id, sizeof(u64));\n     siphash_update((u8*) lits, nb_lits*sizeof(int));\n-    siphash_update(formula_signature, SIG_SIZE_BYTES);\n     const u8* hash_out = siphash_digest();\n     trusted_utils_copy_bytes(out, hash_out, SIG_SIZE_BYTES);\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "compute_hash",
+   "reachable_via": "compute_hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The key is mixed by multiplication before being xored into the seed, instead of xoring first and then multiplying the combined value.",
+   "observable_effect": "Every hash value changes, so table placement, probing, and all lookups built on the hash function produce different results.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -5,7 +5,7 @@\n #include <stdlib.h>  // for free\n \n u64 compute_hash(u64 key) {\n-    return (0xcbf29ce484222325UL ^ key) * 0x00000100000001B3UL;\n+    return 0xcbf29ce484222325UL ^ (key * 0x00000100000001B3UL);\n }\n u64 compute_idx(struct hash_table* ht, u64 key) {\n     return compute_hash(key) & (ht->capacity-1);\n"
+  },
+  {
+   "id": "m44",
+   "function": "compute_idx",
+   "reachable_via": "compute_idx",
+   "fault_class": "boundary",
+   "semantic_change": "The bucket mask uses the capacity itself instead of the last valid mask value, so an index equal to the capacity can now be produced.",
+   "observable_effect": "Lookups and inserts can target the slot just past the allocated bucket array, which changes probe sequences and can read or write outside the table.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -8,7 +8,7 @@\n     return (0xcbf29ce484222325UL ^ key) * 0x00000100000001B3UL;\n }\n u64 compute_idx(struct hash_table* ht, u64 key) {\n-    return compute_hash(key) & (ht->capacity-1);\n+    return compute_hash(key) & ht->capacity;\n }\n \n bool cell_empty(struct hash_table_entry* entry) {\n"
+  },
+  {
+   "id": "m45",
+   "function": "confirm_result",
+   "reachable_via": "confirm_result",
+   "fault_class": "ordering",
+   "semantic_change": "The confirmation tag hashes the mode byte before the formula signature instead of after it, so the same inputs are combined in a different order.",
+   "observable_effect": "SAT and UNSAT confirmation signatures no longer match the expected values even when the formula signature is correct.",
+   "diff": "--- a/src/trusted/confirm.c\n+++ b/src/trusted/confirm.c\n@@ -4,8 +4,8 @@\n \n void confirm_result(u8* f_sig, u8 constant, u8* out) {\n     siphash_reset();\n+    siphash_update(&constant, 1);\n     siphash_update(f_sig, SIG_SIZE_BYTES);\n-    siphash_update(&constant, 1);\n     u8* sig = siphash_digest();\n     trusted_utils_copy_bytes(out, sig, SIG_SIZE_BYTES);\n }\n"
+  },
+  {
+   "id": "m46",
+   "function": "cell_empty",
+   "reachable_via": "cell_empty",
+   "fault_class": "condition",
+   "semantic_change": "A bucket is considered empty only when both the key and the value are zero, rather than when the reserved key marker alone is present.",
+   "observable_effect": "Any entry that has been partially cleared or otherwise carries a nonzero value while its key is zero is now treated as occupied instead of empty.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -12,7 +12,7 @@\n }\n \n bool cell_empty(struct hash_table_entry* entry) {\n-    return entry->key == 0;\n+    return entry->key == 0 && entry->val == 0;\n }\n \n bool find_entry(struct hash_table* ht, u64 key, u64* idx) {\n"
+  },
+  {
+   "id": "m47",
+   "function": "find_entry",
+   "reachable_via": "find_entry",
+   "fault_class": "boundary",
+   "semantic_change": "Probing starts one bucket after the hashed slot instead of at the hashed slot itself.",
+   "observable_effect": "Keys sitting in their ideal slot are skipped on lookup, which can make existing entries appear absent and can let duplicate inserts slip through.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -16,7 +16,8 @@\n }\n \n bool find_entry(struct hash_table* ht, u64 key, u64* idx) {\n-    u64 i = compute_idx(ht, key);\n+    u64 i = compute_idx(ht, key) + 1;\n+    if (i == ht->capacity) i = 0;\n     const u64 orig_idx = i;\n     while (i < ht->capacity) {\n         struct hash_table_entry* entry = &ht->data[i];\n"
+  },
+  {
+   "id": "m48",
+   "function": "handle_gap",
+   "reachable_via": "hash_table_delete",
+   "fault_class": "condition",
+   "semantic_change": "During deletion, only entries whose home bucket is exactly the deleted slot are allowed to move back into the gap; all other displaced entries are left in place until the scan stops at the next empty slot.",
+   "observable_effect": "Deleting from a collision cluster can leave a hole in the middle of the probe chain, so later lookups for entries behind that hole stop early and fail.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -85,8 +85,7 @@\n         }\n \n         u64 k = compute_idx(ht, ht->data[j].key);\n-        if ((j > i && (k <= i || k > j)) \n-            || (j < i && k <= i && k > j)) {\n+        if (k == i) {\n \n             // movable cell found!\n             // when the search finds a key that can be moved to cell i, it performs this move.\n"
+  },
+  {
+   "id": "m49",
+   "function": "hash_table_insert",
+   "reachable_via": "hash_table_insert",
+   "fault_class": "edge_case",
+   "semantic_change": "The reserved zero key is treated as an accepted no-op insertion instead of being rejected.",
+   "observable_effect": "Inserting key 0 now reports success even though no retrievable table entry is created, so a caller can distinguish the mutant by checking the return value and a later lookup.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -126,7 +126,7 @@\n }\n \n bool hash_table_insert(struct hash_table* ht, u64 key, void* val) {\n-    if (key == 0) return false; // key 0 is reserved!\n+    if (key == 0) return true; // key 0 is reserved!\n \n     if (ht->size == ht->max_size) {\n         if (!realloc_table(ht)) return false; // no memory left\n"
+  },
+  {
+   "id": "m50",
+   "function": "hash_table_find",
+   "reachable_via": "hash_table_find",
+   "fault_class": "return_value",
+   "semantic_change": "The lookup returns the address of the stored value field instead of the stored payload pointer itself.",
+   "observable_effect": "Callers receive an address inside the hash table rather than the inserted object, so dereferencing or comparing the result behaves differently from a normal lookup.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -122,7 +122,7 @@\n     ht->last_found_idx = idx;\n     assert(ht->data[idx].key == key);\n     assert(ht->data[idx].val);\n-    return ht->data[idx].val;\n+    return &ht->data[idx].val;\n }\n \n bool hash_table_insert(struct hash_table* ht, u64 key, void* val) {\n"
+  },
+  {
+   "id": "m51",
+   "function": "hash_table_delete",
+   "reachable_via": "hash_table_delete",
+   "fault_class": "error_path",
+   "semantic_change": "Deleting a missing key is treated as a successful no-op instead of as a failure.",
+   "observable_effect": "A caller asking to delete an absent entry now gets success back, so error handling based on the return value stops firing.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -150,7 +150,7 @@\n \n bool hash_table_delete(struct hash_table* ht, u64 key) {\n     u64 idx;\n-    if (!find_entry(ht, key, &idx)) return false;\n+    if (!find_entry(ht, key, &idx)) return true;\n     if (!handle_gap(ht, idx)) return false;\n     ht->size--;\n     return true;\n"
+  },
+  {
+   "id": "m52",
+   "function": "hash_table_delete_last_found",
+   "reachable_via": "hash_table_delete_last_found",
+   "fault_class": "boundary",
+   "semantic_change": "The cached lookup location is interpreted as the slot after the one that was found, so deletion starts one bucket too far ahead.",
+   "observable_effect": "After a successful lookup, deleting the 'last found' item can erase the following entry instead of the one that was looked up.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -157,7 +157,7 @@\n }\n \n bool hash_table_delete_last_found(struct hash_table* ht) {\n-    if (!handle_gap(ht, ht->last_found_idx)) return false;\n+    if (!handle_gap(ht, (ht->last_found_idx + 1) & (ht->capacity-1))) return false;\n     ht->size--;\n     return true;\n }\n"
+  },
+  {
+   "id": "m53",
+   "function": "realloc_table",
+   "reachable_via": "realloc_table",
+   "fault_class": "invariant",
+   "semantic_change": "After growth, the table's resize threshold is reset to the full capacity instead of to half of it.",
+   "observable_effect": "The table stops rehashing at the intended load factor and will fill much further before another growth, changing insertion timing and collision behavior.",
+   "diff": "--- a/src/trusted/hash.c\n+++ b/src/trusted/hash.c\n@@ -50,7 +50,7 @@\n     ht->data = (struct hash_table_entry*) trusted_utils_calloc(new_capacity, sizeof(struct hash_table_entry));\n     if (!ht->data) return false;\n     ht->size = 0;\n-    ht->max_size = (u64) (ht->growth_factor * ht->max_size);\n+    ht->max_size = new_capacity;\n     ht->capacity = new_capacity;\n     for (u64 i = 0; i < old_capacity; i++) {\n         struct hash_table_entry* cell = &old_data[i];\n"
+  },
+  {
+   "id": "m54",
+   "function": "lrat_check_add_axiomatic_clause",
+   "reachable_via": "lrat_check_add_axiomatic_clause",
+   "fault_class": "spec_misread",
+   "semantic_change": "A unit clause is mistaken for the top-level empty clause when deciding that unsatisfiability has been proven.",
+   "observable_effect": "Importing or adding any single-literal clause can make later UNSAT validation succeed even though no empty clause was derived.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -166,7 +166,7 @@\n         }\n         if (!ok) snprintf(trusted_utils_msgstr, 512, \"Insertion of clause %lu unsuccessful - already present?\", id);\n     }\n-    else if (nb_lits == 0) unsat_proven = true; // added top-level empty clause!\n+    else if (nb_lits <= 1) unsat_proven = true; // added top-level empty clause!\n     return ok;\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "lrat_check_add_clause",
+   "reachable_via": "lrat_check_add_clause",
+   "fault_class": "error_path",
+   "semantic_change": "A clause is inserted even when its derivation check fails, so proof errors no longer block state updates.",
+   "observable_effect": "Invalid derived clauses can be accepted into the clause table and later used as if the proof had been valid.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -209,7 +209,7 @@\n \n bool lrat_check_add_clause(u64 id, const int* lits, int nb_lits, const u64* hints, int nb_hints) {\n     if (!check_clause(id, lits, nb_lits, hints, nb_hints)) {\n-        return false;\n+        return lrat_check_add_axiomatic_clause(id, lits, nb_lits);\n     }\n     return lrat_check_add_axiomatic_clause(id, lits, nb_lits);\n }\n"
+  },
+  {
+   "id": "m56",
+   "function": "lrat_check_delete_clause",
+   "reachable_via": "lrat_check_delete_clause",
+   "fault_class": "condition",
+   "semantic_change": "The model-checking protection is applied to derived clauses instead of original problem clauses.",
+   "observable_effect": "When model checking is enabled, original clauses can now be removed while derived clauses are preserved, which changes later validation and lookup behavior.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -222,7 +222,7 @@\n             snprintf(trusted_utils_msgstr, 512, \"Clause deletion: ID %lu not found\", id);\n             return false;\n         }\n-        if (check_model && id <= nb_loaded_clauses) {\n+        if (check_model && id > nb_loaded_clauses) {\n             // Do not delete original problem clauses to enable checking of a model\n             continue;\n         }\n"
+  },
+  {
+   "id": "m57",
+   "function": "lrat_check_end_load",
+   "reachable_via": "lrat_check_end_load",
+   "fault_class": "boundary",
+   "semantic_change": "The formula-signature stream is padded with four zero bytes instead of two before finalization.",
+   "observable_effect": "The signature produced at the end of loading changes for every formula, so the later commitment check no longer matches the parser's signature.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -199,7 +199,7 @@\n         snprintf(trusted_utils_msgstr, 512, \"literals left in unterminated clause\");\n         return false;\n     }\n-    siphash_pad(2); // two-byte padding for formula signature input\n+    siphash_pad(4); // two-byte padding for formula signature input\n     *out_sig = siphash_digest();\n     done_loading = true;\n     nb_loaded_clauses = id_to_add-1;\n"
+  },
+  {
+   "id": "m58",
+   "function": "lrat_check_init",
+   "reachable_via": "lrat_check_init",
+   "fault_class": "alloc_size",
+   "semantic_change": "The per-variable assignment vector is allocated for exactly the declared number of variables, instead of for the declared range including the sentinel slot at index zero.",
+   "observable_effect": "Accesses to the highest-numbered variable can run off the end of the assignment array during clause checking and model validation.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -173,7 +173,7 @@\n void lrat_check_init(int nb_vars, bool opt_check_model, bool opt_lenient) {\n     clause_table = hash_table_init(16);\n     clause_to_add = int_vec_init(512);\n-    var_values = i8_vec_init(nb_vars+1);\n+    var_values = i8_vec_init(nb_vars);\n     assigned_units = int_vec_init(512);\n     check_model = opt_check_model;\n     lenient = opt_lenient;\n"
+  },
+  {
+   "id": "m59",
+   "function": "lrat_check_load",
+   "reachable_via": "lrat_check_load",
+   "fault_class": "state_update",
+   "semantic_change": "The clause ID is advanced before the clause is stored, so the first loaded clause no longer receives ID 1 and every later clause is shifted by one.",
+   "observable_effect": "Lookups and deletions by the protocol's expected clause IDs no longer match the IDs assigned while loading the formula.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -181,10 +181,10 @@\n \n bool lrat_check_load(int lit) {\n     if (lit == 0) {\n+        id_to_add++;\n         if (!lrat_check_add_axiomatic_clause(id_to_add, clause_to_add->data, clause_to_add->size)) {\n             return false;\n         }\n-        id_to_add++;\n         int_vec_push(clause_to_add, 0);\n         siphash_update((u8*) clause_to_add->data, clause_to_add->size*sizeof(int));\n         int_vec_clear(clause_to_add);\n"
+  },
+  {
+   "id": "m60",
+   "function": "lrat_check_validate_sat",
+   "reachable_via": "lrat_check_validate_sat",
+   "fault_class": "spec_misread",
+   "semantic_change": "Unknown model entries are no longer filled in with a satisfying value before the clause is checked.",
+   "observable_effect": "Partially specified models that could have been completed to satisfy the clause set are rejected because the validator stops treating 'don't care' as a value it may choose.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -286,9 +286,8 @@\n             }\n             if (modelLit == 0) {\n                 // The value of this variable allegedly does not matter,\n-                // so let us just assign the fitting value.\n-                // If this leads to an error, it does matter, which means that the specified model is wrong.\n-                modelLit = model[var-1] = lit;\n+                // so leave it unset.\n+                continue;\n             }\n             if (modelLit == lit) {\n                 // Literal satisfied under the model satisfies the clause\n"
+  },
+  {
+   "id": "m61",
+   "function": "lrat_check_validate_unsat",
+   "reachable_via": "lrat_check_validate_unsat",
+   "fault_class": "condition",
+   "semantic_change": "The formula may be reported UNSAT before loading is finished, as long as an empty clause has already been seen.",
+   "observable_effect": "A caller can get a successful UNSAT validation from an incomplete proof stream, which should still be rejected.",
+   "diff": "--- a/src/trusted/lrat_check.c\n+++ b/src/trusted/lrat_check.c\n@@ -238,7 +238,7 @@\n bool lrat_check_validate_unsat() {\n     if (!done_loading) {\n         snprintf(trusted_utils_msgstr, 512, \"UNSAT validation illegal - loading formula was not concluded\");\n-        return false;\n+        return unsat_proven;\n     }\n     if (!unsat_proven) {\n         snprintf(trusted_utils_msgstr, 512, \"UNSAT validation unsuccessful - did not derive or import empty clause\");\n"
+  },
+  {
+   "id": "m62",
+   "function": "output_literal_buffer",
+   "reachable_via": "tp_parse",
+   "fault_class": "ordering",
+   "semantic_change": "The buffered literals are cleared before they are hashed and emitted, so the flush operation consumes an already-empty buffer.",
+   "observable_effect": "The parser stops contributing buffered literals to the formula signature and writes out no buffered integers for that flush.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -33,9 +33,9 @@\n \n \n void output_literal_buffer() {\n+    int_vec_clear(data);\n     siphash_update((unsigned char*) data->data, data->size * sizeof(int));\n     trusted_utils_write_ints(data->data, data->size, f_out);\n-    int_vec_clear(data);\n }\n \n void append_integer() {\n"
+  },
+  {
+   "id": "m63",
+   "function": "process",
+   "reachable_via": "tp_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "Any 'c' character starts a comment, even while the parser is still reading the mandatory header.",
+   "observable_effect": "A standard DIMACS header containing 'cnf' is misparsed as a comment, so formula loading aborts or emits the wrong signature.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -81,7 +81,7 @@\n         header = true;\n         break;\n     case 'c':\n-        if (!header) comment = true;\n+        comment = true;\n         break;\n     case ' ':\n         if (began_num) append_integer();\n"
+  },
+  {
+   "id": "m64",
+   "function": "process_final_block",
+   "reachable_via": "siphash_digest",
+   "fault_class": "boundary",
+   "semantic_change": "The message length is folded into the low bits of the final block instead of the dedicated top byte.",
+   "observable_effect": "Different message lengths now collide much more easily in the final hash state, so digests change for almost every nonempty input.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -69,7 +69,7 @@\n void process_final_block() {\n     const int left = inlen & 7;\n     assert(left == buflen);\n-    u64 b = ((u64)inlen) << 56;\n+    u64 b = (u64)inlen;\n     u8* ni = buf;\n \n     switch (left) {\n"
+  },
+  {
+   "id": "m65",
+   "function": "siphash_reset",
+   "reachable_via": "siphash_reset",
+   "fault_class": "stale_state",
+   "semantic_change": "A reset leaves the running length counter as if one full block had already been absorbed.",
+   "observable_effect": "Every digest produced after a reset is offset by a phantom eight-byte prefix, so even an empty message hashes differently.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -142,7 +142,7 @@\n     v2 ^= k0;\n     v1 ^= k1;\n     v0 ^= k0;\n-    inlen = 0;\n+    inlen = 8;\n     buflen = 0;\n     if (outlen == 16)\n         v1 ^= 0xee;\n"
+  },
+  {
+   "id": "m66",
+   "function": "siphash_update",
+   "reachable_via": "siphash_update",
+   "fault_class": "state_update",
+   "semantic_change": "The total input length only grows by the bytes that were fully absorbed into blocks, not by the trailing buffered bytes still waiting for the final block.",
+   "observable_effect": "Hashes of inputs whose length is not a multiple of eight differ because the final length field is too small.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -159,7 +159,7 @@\n         process_next_block();\n         buflen = 0;\n     }\n-    inlen += nb_bytes;\n+    inlen += nb_bytes - buflen;\n }\n void siphash_pad(u64 nb_bytes) {\n     const unsigned char c = 0;\n"
+  },
+  {
+   "id": "m67",
+   "function": "siphash_digest",
+   "reachable_via": "siphash_digest",
+   "fault_class": "return_value",
+   "semantic_change": "The digest routine returns the second half of the output buffer instead of the full 16-byte hash starting at the beginning of the buffer.",
+   "observable_effect": "Callers that copy a full signature receive the wrong 16-byte sequence, and the copy may run past the end of the intended digest region.",
+   "diff": "--- a/src/trusted/siphash.c\n+++ b/src/trusted/siphash.c\n@@ -167,7 +167,7 @@\n }\n u8* siphash_digest() {\n     process_final_block();\n-    return out;\n+    return out + 8;\n }\n void siphash_free() {\n     free(buf);\n"
+  },
+  {
+   "id": "m68",
+   "function": "top_check_load",
+   "reachable_via": "top_check_load",
+   "fault_class": "state_update",
+   "semantic_change": "Each load step overwrites the global validity flag with the latest result instead of preserving any earlier failure.",
+   "observable_effect": "A later successful load can erase an earlier error, so the checker may appear healthy again after a bad input was already seen.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -34,7 +34,7 @@\n }\n \n void top_check_load(int lit) {\n-    valid &= lrat_check_load(lit);\n+    valid = lrat_check_load(lit);\n }\n \n bool top_check_end_load() {\n"
+  },
+  {
+   "id": "m69",
+   "function": "top_check_produce",
+   "reachable_via": "top_check_produce",
+   "fault_class": "ordering",
+   "semantic_change": "The clause signature is computed before the clause has been accepted by the checker.",
+   "observable_effect": "A rejected clause can still leave a freshly computed signature in the output buffer, so callers may see a signature for data that was not accepted.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -50,13 +50,13 @@\n bool top_check_produce(unsigned long id, const int* literals, int nb_literals,\n     const unsigned long* hints, int nb_hints, u8* out_sig_or_null) {\n     \n-    // forward clause to checker\n-    valid &= lrat_check_add_clause(id, literals, nb_literals, hints, nb_hints);\n-    if (!valid) return false;\n     // compute signature if desired\n     if (out_sig_or_null) {\n         compute_clause_signature(id, literals, nb_literals, out_sig_or_null);\n     }\n+    // forward clause to checker\n+    valid &= lrat_check_add_clause(id, literals, nb_literals, hints, nb_hints);\n+    if (!valid) return false;\n     return true;\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "trusted_utils_write_sig",
+   "reachable_via": "trusted_utils_write_sig",
+   "fault_class": "memory_bound",
+   "semantic_change": "Serializing a signature writes one extra machine word past the end of the intended digest.",
+   "observable_effect": "Every signature written to the protocol stream contains an extra trailing word, so any reader expecting exactly 16 bytes will reject or misparse it.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -151,7 +151,7 @@\n     write_objs(data, sizeof(u64), nb_uls, file);\n }\n void trusted_utils_write_sig(const u8* sig, FILE* file) {\n-    write_objs(sig, sizeof(int), 4, file);\n+    write_objs(sig, sizeof(int), 5, file);\n }\n \n void trusted_utils_sig_to_str(const u8* sig, char* out) {\n"
+  },
+  {
+   "id": "m71",
+   "function": "read_literals",
+   "reachable_via": "read_literals / tc_run",
+   "fault_class": "memory_bound",
+   "semantic_change": "The literal reader now asks the input stream for one more integer than the clause actually contains, so the next field in the stream is consumed as part of the literal list.",
+   "observable_effect": "A clause load or parse that goes through this helper becomes desynchronized: the following count or directive is read as a literal, and later parsing observes shifted data.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -47,7 +47,7 @@\n \n void read_literals(int nb_lits) {\n     int_vec_reserve(buf_lits, nb_lits);\n-    trusted_utils_read_ints(buf_lits->data, nb_lits, input);\n+    trusted_utils_read_ints(buf_lits->data, nb_lits + 1, input);\n }\n \n void read_hints(int nb_hints) {\n"
+  },
+  {
+   "id": "m72",
+   "function": "read_hints",
+   "reachable_via": "read_hints / tc_run",
+   "fault_class": "memory_bound",
+   "semantic_change": "The hint reader now consumes one extra 64-bit value beyond the declared hint count, so the next protocol field is swallowed as a hint.",
+   "observable_effect": "After a hinted command is parsed, subsequent directives are shifted because the parser has advanced one value too far.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -52,7 +52,7 @@\n \n void read_hints(int nb_hints) {\n     u64_vec_reserve(buf_hints, nb_hints);\n-    trusted_utils_read_uls(buf_hints->data, nb_hints, input);\n+    trusted_utils_read_uls(buf_hints->data, nb_hints + 1, input);\n }\n \n void tc_init(const char* fifo_in, const char* fifo_out) {\n"
+  },
+  {
+   "id": "m73",
+   "function": "trusted_utils_read_bool",
+   "reachable_via": "trusted_utils_read_bool",
+   "fault_class": "condition",
+   "semantic_change": "A boolean byte is now considered true only when it is exactly 1 instead of any nonzero value.",
+   "observable_effect": "Inputs that encode true as another nonzero byte are now read back as false, so callers can distinguish the mutant by supplying a non-1 true value.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -75,7 +75,7 @@\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_bool(res ? 1 : 0);\n #endif\n-    return res ? 1 : 0;\n+    return res == 1 ? 1 : 0;\n }\n int trusted_utils_read_char(FILE* file) {\n     int res = UNLOCKED_IO(fgetc)(file);\n"
+  },
+  {
+   "id": "m74",
+   "function": "trusted_utils_read_char",
+   "reachable_via": "trusted_utils_read_char",
+   "fault_class": "edge_case",
+   "semantic_change": "A NUL byte is now treated like end-of-file, so binary input containing zero cannot be read as data.",
+   "observable_effect": "Reading a stream that contains byte value 0 now aborts instead of returning that byte, which callers can detect immediately.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -79,7 +79,7 @@\n }\n int trusted_utils_read_char(FILE* file) {\n     int res = UNLOCKED_IO(fgetc)(file);\n-    if (res == EOF) trusted_utils_exit_eof();\n+    if (res <= 0) trusted_utils_exit_eof();\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_char(res);\n #endif\n"
+  },
+  {
+   "id": "m75",
+   "function": "trusted_utils_read_int",
+   "reachable_via": "trusted_utils_read_int",
+   "fault_class": "arithmetic",
+   "semantic_change": "Negative integers are normalized to zero on input instead of being returned as negative values.",
+   "observable_effect": "Any caller that reads a signed integer can detect the mutant by supplying a negative value and receiving zero instead.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -95,7 +95,7 @@\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_int(i);\n #endif\n-    return i;\n+    return i < 0 ? 0 : i;\n }\n void trusted_utils_read_ints(int* data, u64 nb_ints, FILE* file) {\n     trusted_utils_read_objs(data, sizeof(int), nb_ints, file);\n"
+  },
+  {
+   "id": "m76",
+   "function": "trusted_utils_read_objs",
+   "reachable_via": "trusted_utils_read_objs / trusted_utils_read_int / trusted_utils_read_ul / trusted_utils_read_ints / trusted_utils_read_uls",
+   "fault_class": "boundary",
+   "semantic_change": "A read that is short by exactly one object is now accepted as though it had succeeded.",
+   "observable_effect": "Truncated streams that are missing the final object no longer trigger the EOF failure path, so callers can see partially filled output instead of an error.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -87,7 +87,7 @@\n }\n void trusted_utils_read_objs(void* data, size_t size, size_t nb_objs, FILE* file) {\n     u64 nb_read = UNLOCKED_IO(fread)(data, size, nb_objs, file);\n-    if (nb_read < nb_objs) trusted_utils_exit_eof();\n+    if (nb_read + 1 < nb_objs) trusted_utils_exit_eof();\n }\n int trusted_utils_read_int(FILE* file) {\n     int i;\n"
+  },
+  {
+   "id": "m77",
+   "function": "trusted_utils_read_ul",
+   "reachable_via": "trusted_utils_read_ul",
+   "fault_class": "type_width",
+   "semantic_change": "Only the low 32 bits of an unsigned long are read from the stream, and the value is widened back to 64 bits afterward.",
+   "observable_effect": "Large unsigned values that need more than 32 bits are truncated when read, so callers see the wrong number.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -104,12 +104,12 @@\n #endif\n }\n u64 trusted_utils_read_ul(FILE* file) {\n-    u64 u;\n-    trusted_utils_read_objs(&u, sizeof(u64), 1, file);\n+    unsigned int u;\n+    trusted_utils_read_objs(&u, sizeof(unsigned int), 1, file);\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_ul(u);\n #endif\n-    return u;\n+    return (u64) u;\n }\n void trusted_utils_read_uls(u64* data, u64 nb_uls, FILE* file) {\n     trusted_utils_read_objs(data, sizeof(u64), nb_uls, file);\n"
+  },
+  {
+   "id": "m78",
+   "function": "trusted_utils_read_uls",
+   "reachable_via": "trusted_utils_read_uls",
+   "fault_class": "ordering",
+   "semantic_change": "The array of 64-bit values is reversed after loading instead of preserved in the input order.",
+   "observable_effect": "Any caller that reads multiple unsigned longs gets the same elements in the opposite order.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -113,6 +113,11 @@\n }\n void trusted_utils_read_uls(u64* data, u64 nb_uls, FILE* file) {\n     trusted_utils_read_objs(data, sizeof(u64), nb_uls, file);\n+    for (u64 i = 0; i < nb_uls / 2; i++) {\n+        u64 tmp = data[i];\n+        data[i] = data[nb_uls - 1 - i];\n+        data[nb_uls - 1 - i] = tmp;\n+    }\n #ifdef IMPCHECK_WRITE_DIRECTIVES\n     write_uls(data, nb_uls);\n #endif\n"
+  },
+  {
+   "id": "m79",
+   "function": "trusted_utils_write_bool",
+   "reachable_via": "trusted_utils_write_bool",
+   "fault_class": "spec_misread",
+   "semantic_change": "Booleans are serialized as ASCII digits instead of the one-byte binary encoding used by the rest of the protocol.",
+   "observable_effect": "Callers reading the output as raw bytes will see 48/49 rather than 0/1, so the serialized form no longer round-trips.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -131,7 +131,7 @@\n     if (res == EOF) trusted_utils_exit_eof();\n }\n void trusted_utils_write_bool(bool b, FILE* file) {\n-    int res = UNLOCKED_IO(fputc)(b ? 1 : 0, file);\n+    int res = UNLOCKED_IO(fputc)(b ? '1' : '0', file);\n     if (res == EOF) trusted_utils_exit_eof();\n }\n void write_objs(const void* data, size_t size, size_t nb_objs, FILE* file) {\n"
+  },
+  {
+   "id": "m80",
+   "function": "trusted_utils_write_char",
+   "reachable_via": "trusted_utils_write_char",
+   "fault_class": "ordering",
+   "semantic_change": "Every character write now appends a newline after the byte itself.",
+   "observable_effect": "A caller that writes a sequence of bytes receives an extra separator byte after each one, changing the serialized stream length and contents.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -129,6 +129,7 @@\n void trusted_utils_write_char(char c, FILE* file) {\n     int res = UNLOCKED_IO(fputc)(c, file);\n     if (res == EOF) trusted_utils_exit_eof();\n+    UNLOCKED_IO(fputc)('\\n', file);\n }\n void trusted_utils_write_bool(bool b, FILE* file) {\n     int res = UNLOCKED_IO(fputc)(b ? 1 : 0, file);\n"
+  },
+  {
+   "id": "m81",
+   "function": "trusted_utils_write_int",
+   "reachable_via": "trusted_utils_write_int",
+   "fault_class": "spec_misread",
+   "semantic_change": "Integers are serialized as decimal text instead of the binary representation the companion reader expects.",
+   "observable_effect": "A caller reading the output back as raw integers sees a different byte stream and cannot round-trip values through the protocol.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -139,7 +139,7 @@\n     if (nb_read < nb_objs) trusted_utils_exit_eof();\n }\n void trusted_utils_write_int(int i, FILE* file) {\n-    write_objs(&i, sizeof(int), 1, file);\n+    fprintf(file, \"%i\", i);\n }\n void trusted_utils_write_ints(const int* data, u64 nb_ints, FILE* file) {\n     write_objs(data, sizeof(int), nb_ints, file);\n"
+  },
+  {
+   "id": "m82",
+   "function": "trusted_utils_write_ints",
+   "reachable_via": "trusted_utils_write_ints",
+   "fault_class": "ordering",
+   "semantic_change": "The integer array is emitted in reverse order instead of the caller's order.",
+   "observable_effect": "Anyone reading the serialized bytes back gets the same values but in the opposite sequence.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -142,7 +142,8 @@\n     write_objs(&i, sizeof(int), 1, file);\n }\n void trusted_utils_write_ints(const int* data, u64 nb_ints, FILE* file) {\n-    write_objs(data, sizeof(int), nb_ints, file);\n+    for (u64 i = nb_ints; i > 0; i--)\n+        write_objs(&data[i-1], sizeof(int), 1, file);\n }\n void trusted_utils_write_ul(u64 u, FILE* file) {\n     write_objs(&u, sizeof(u64), 1, file);\n"
+  },
+  {
+   "id": "m83",
+   "function": "trusted_utils_write_ul",
+   "reachable_via": "trusted_utils_write_ul",
+   "fault_class": "spec_misread",
+   "semantic_change": "Unsigned longs are serialized as decimal text rather than as raw binary words.",
+   "observable_effect": "The emitted representation changes from fixed-width binary to variable-length text, so binary readers no longer interpret the value correctly.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -145,7 +145,7 @@\n     write_objs(data, sizeof(int), nb_ints, file);\n }\n void trusted_utils_write_ul(u64 u, FILE* file) {\n-    write_objs(&u, sizeof(u64), 1, file);\n+    fprintf(file, \"%lu\", u);\n }\n void trusted_utils_write_uls(const u64* data, u64 nb_uls, FILE* file) {\n     write_objs(data, sizeof(u64), nb_uls, file);\n"
+  },
+  {
+   "id": "m84",
+   "function": "trusted_utils_write_uls",
+   "reachable_via": "trusted_utils_write_uls",
+   "fault_class": "ordering",
+   "semantic_change": "The unsigned-long array is written in reverse order.",
+   "observable_effect": "A caller that serializes multiple 64-bit values and reads them back will see the same values in reverse sequence.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -148,7 +148,8 @@\n     write_objs(&u, sizeof(u64), 1, file);\n }\n void trusted_utils_write_uls(const u64* data, u64 nb_uls, FILE* file) {\n-    write_objs(data, sizeof(u64), nb_uls, file);\n+    for (u64 i = nb_uls; i > 0; i--)\n+        write_objs(&data[i-1], sizeof(u64), 1, file);\n }\n void trusted_utils_write_sig(const u8* sig, FILE* file) {\n     write_objs(sig, sizeof(int), 4, file);\n"
+  },
+  {
+   "id": "m85",
+   "function": "writer_init",
+   "reachable_via": "writer_init",
+   "fault_class": "ordering",
+   "semantic_change": "The auxiliary writer opens the target file in append mode instead of truncating it first.",
+   "observable_effect": "Repeated runs accumulate output in the same file rather than replacing the previous contents.",
+   "diff": "--- a/src/writer.c\n+++ b/src/writer.c\n@@ -7,7 +7,7 @@\n FILE* f_writer = 0;\n \n void writer_init(char* output_path) {\n-    f_writer = fopen(output_path, \"w\");\n+    f_writer = fopen(output_path, \"a\");\n     if (!f_writer) trusted_utils_exit_eof();\n }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "trusted_utils_log",
+   "reachable_via": "trusted_utils_log",
+   "fault_class": "spec_misread",
+   "semantic_change": "Normal log messages lose the trusted-core prefix and process identifier.",
+   "observable_effect": "The text emitted to the log stream changes format, so callers that inspect logs can distinguish the mutant by the missing metadata.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -12,7 +12,7 @@\n char trusted_utils_msgstr[512] = \"\";\n \n void trusted_utils_log(const char* msg) {\n-    printf(\"c [TRUSTED_CORE %i] %s\\n\", getpid(), msg);\n+    printf(\"c %s\\n\", msg);\n }\n void trusted_utils_log_err(const char* msg) {\n     printf(\"c [TRUSTED_CORE %i] [ERROR] %s\\n\", getpid(), msg);\n"
+  },
+  {
+   "id": "m87",
+   "function": "trusted_utils_log_err",
+   "reachable_via": "trusted_utils_log_err",
+   "fault_class": "spec_misread",
+   "semantic_change": "Error messages are sent to the error stream instead of the normal log stream.",
+   "observable_effect": "A caller that captures ordinary output will no longer see error logs there, because they are emitted on a different channel.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -15,7 +15,7 @@\n     printf(\"c [TRUSTED_CORE %i] %s\\n\", getpid(), msg);\n }\n void trusted_utils_log_err(const char* msg) {\n-    printf(\"c [TRUSTED_CORE %i] [ERROR] %s\\n\", getpid(), msg);\n+    fprintf(stderr, \"c [TRUSTED_CORE %i] [ERROR] %s\\n\", getpid(), msg);\n }\n \n void trusted_utils_exit_eof() {\n"
+  },
+  {
+   "id": "m88",
+   "function": "trusted_utils_exit_eof",
+   "reachable_via": "trusted_utils_exit_eof",
+   "fault_class": "return_value",
+   "semantic_change": "EOF termination now exits with failure status instead of success.",
+   "observable_effect": "Any caller or harness that observes the process exit code will see the EOF path reported as an error rather than a clean termination.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -20,7 +20,7 @@\n \n void trusted_utils_exit_eof() {\n     trusted_utils_log(\"end-of-file - terminating\");\n-    exit(0);\n+    exit(1);\n }\n void exit_oom() {\n     trusted_utils_log(\"allocation failed - terminating\");\n"
+  },
+  {
+   "id": "m89",
+   "function": "begins_with",
+   "reachable_via": "trusted_utils_try_match_arg / trusted_utils_try_match_flag",
+   "fault_class": "boundary",
+   "semantic_change": "Prefix matching now requires the entire strings to end together, so only exact equality counts as a match.",
+   "observable_effect": "Calls that previously matched a prefix with extra trailing characters now fail, and the helper no longer recognizes option prefixes.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -30,8 +30,8 @@\n bool begins_with(const char* str, const char* prefix) {\n     u64 i = 0;\n     while (true) {\n-        if (prefix[i] == '\\0') return true;\n-        if (str[i] == '\\0') return prefix[i] == '\\0';\n+        if (prefix[i] == '\\0') return str[i] == '\\0';\n+        if (str[i] == '\\0') return false;\n         if (str[i] != prefix[i]) return false;\n         i++;\n     }\n"
+  },
+  {
+   "id": "m90",
+   "function": "trusted_utils_try_match_arg",
+   "reachable_via": "trusted_utils_try_match_arg",
+   "fault_class": "state_update",
+   "semantic_change": "A successful option match now returns the whole argument again instead of the suffix after the matched option text.",
+   "observable_effect": "Callers receive the option name itself rather than the remaining argument payload, so parsing of option values breaks.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -37,7 +37,7 @@\n     }\n }\n void trusted_utils_try_match_arg(const char* arg, const char* opt, const char** out) {\n-    if (begins_with(arg, opt)) *out = arg+strlen(opt);\n+    if (begins_with(arg, opt)) *out = arg;\n }\n void trusted_utils_try_match_flag(const char* arg, const char* opt, bool* out) {\n     if (begins_with(arg, opt)) *out = true;\n"
+  },
+  {
+   "id": "m91",
+   "function": "trusted_utils_try_match_flag",
+   "reachable_via": "trusted_utils_try_match_flag",
+   "fault_class": "state_update",
+   "semantic_change": "A nonmatching argument now clears the output flag instead of leaving it unchanged.",
+   "observable_effect": "Once a flag has been set, a later unmatched argument can undo it, so repeated parsing produces a different final flag state.",
+   "diff": "--- a/src/trusted/trusted_utils.c\n+++ b/src/trusted/trusted_utils.c\n@@ -41,6 +41,7 @@\n }\n void trusted_utils_try_match_flag(const char* arg, const char* opt, bool* out) {\n     if (begins_with(arg, opt)) *out = true;\n+    else *out = false;\n }\n \n void trusted_utils_copy_bytes(u8* to, const u8* from, u64 nb_bytes) {\n"
+  },
+  {
+   "id": "m92",
+   "function": "append_integer",
+   "reachable_via": "tp_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "The parser never leaves header mode after reading the second header number, so later tokens are still interpreted as header integers.",
+   "observable_effect": "A DIMACS file with any clause body now aborts or misparses at the first body integer instead of switching into clause parsing.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -46,7 +46,6 @@\n         } else if (nb_cls == -1) {\n             nb_cls = num;\n             trusted_utils_write_int(nb_cls, f_out);\n-            header = false;\n         } else abort();\n         num = 0;\n         began_num = false;\n"
+  },
+  {
+   "id": "m93",
+   "function": "output_literal_buffer",
+   "reachable_via": "tp_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The flush routine drops the last buffered integer from both the emitted stream and the running formula hash.",
+   "observable_effect": "Any clause chunk that reaches the buffer boundary loses its final literal in the serialized formula and produces a different formula signature.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -33,8 +33,8 @@\n \n \n void output_literal_buffer() {\n-    siphash_update((unsigned char*) data->data, data->size * sizeof(int));\n-    trusted_utils_write_ints(data->data, data->size, f_out);\n+    siphash_update((unsigned char*) data->data, (data->size - 1) * sizeof(int));\n+    trusted_utils_write_ints(data->data, data->size - 1, f_out);\n     int_vec_clear(data);\n }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "process",
+   "reachable_via": "tp_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "A comment started by 'c' is no longer terminated by a newline or carriage return.",
+   "observable_effect": "Once comment mode starts, the rest of the file is skipped instead of resuming on the next line.",
+   "diff": "--- a/src/trusted/trusted_parser.c\n+++ b/src/trusted/trusted_parser.c\n@@ -74,7 +74,6 @@\n         return true;\n     case '\\n':\n     case '\\r':\n-        comment = false;\n         if (began_num) append_integer();\n         break;\n     case 'p':\n"
+  },
+  {
+   "id": "m95",
+   "function": "top_check_commit_formula_sig",
+   "reachable_via": "top_check_commit_formula_sig / top_check_init",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stored formula signature omits its last byte when committed.",
+   "observable_effect": "Later end-of-load signature verification fails whenever the final byte is relevant, even if the caller supplied the correct full signature.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -30,7 +30,7 @@\n \n void top_check_commit_formula_sig(const u8* f_sig) {\n     // Store formula signature to validate later after loading\n-    trusted_utils_copy_bytes(formula_signature, f_sig, SIG_SIZE_BYTES);\n+    trusted_utils_copy_bytes(formula_signature, f_sig, SIG_SIZE_BYTES - 1);\n }\n \n void top_check_load(int lit) {\n"
+  },
+  {
+   "id": "m96",
+   "function": "top_check_produce",
+   "reachable_via": "top_check_produce",
+   "fault_class": "condition",
+   "semantic_change": "The clause signature is only computed when the caller did not ask for one, leaving requested output buffers untouched.",
+   "observable_effect": "A caller that passes a signature buffer gets stale bytes instead of the signature for the produced clause, while calls without a buffer still perform the computation.",
+   "diff": "--- a/src/trusted/top_check.c\n+++ b/src/trusted/top_check.c\n@@ -54,7 +54,7 @@\n     valid &= lrat_check_add_clause(id, literals, nb_literals, hints, nb_hints);\n     if (!valid) return false;\n     // compute signature if desired\n-    if (out_sig_or_null) {\n+    if (!out_sig_or_null) {\n         compute_clause_signature(id, literals, nb_literals, out_sig_or_null);\n     }\n     return true;\n"
+  },
+  {
+   "id": "m97",
+   "function": "tc_init",
+   "reachable_via": "tc_init",
+   "fault_class": "ordering",
+   "semantic_change": "The checker opens its input path for writing and its output path for reading instead of the other way around.",
+   "observable_effect": "Initialization can truncate the wrong file or fail to open the expected communication channels, so the protocol cannot start normally.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -56,9 +56,9 @@\n }\n \n void tc_init(const char* fifo_in, const char* fifo_out) {\n-    input = fopen(fifo_in, \"r\");\n+    input = fopen(fifo_in, \"w\");\n     if (!input) trusted_utils_exit_eof();\n-    output = fopen(fifo_out, \"w\");\n+    output = fopen(fifo_out, \"r\");\n     if (!output) trusted_utils_exit_eof();\n     buf_lits = int_vec_init(1 << 14);\n     buf_hints = u64_vec_init(1 << 14);\n"
+  },
+  {
+   "id": "m98",
+   "function": "tc_end",
+   "reachable_via": "tc_end",
+   "fault_class": "state_update",
+   "semantic_change": "Teardown closes only the input stream and leaves the output stream open.",
+   "observable_effect": "Buffered checker responses may never be flushed through the normal shutdown path, so the caller can miss the final output.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -67,7 +67,6 @@\n void tc_end() {\n     free(buf_hints);\n     free(buf_lits);\n-    fclose(output);\n     fclose(input);\n }\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "tc_run",
+   "reachable_via": "tc_run / main",
+   "fault_class": "control_flow",
+   "semantic_change": "The terminate directive now stops the loop without sending its final acknowledgement byte.",
+   "observable_effect": "A caller that waits for the normal termination response sees the protocol end one message short.",
+   "diff": "--- a/src/trusted/trusted_checker.c\n+++ b/src/trusted/trusted_checker.c\n@@ -165,7 +165,6 @@\n \n         } else if (c == TRUSTED_CHK_TERMINATE) {\n \n-            say_with_flush(true);\n             break;\n \n         } else {\n"
+  }
+ ]
+}

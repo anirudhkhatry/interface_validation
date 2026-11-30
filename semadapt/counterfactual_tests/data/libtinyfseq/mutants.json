@@ -1,0 +1,934 @@
+{
+ "project": "libtinyfseq",
+ "baseline": "libtinyfseq",
+ "cbench": "libtinyfseq",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The human-readable description lookup for error codes swaps the two size-related errors: asking for the description of the 'invalid buffer size' error yields the text describing 'invalid variable size in header', and asking for the description of the 'invalid variable size' error yields the text describing the undersized decoding buffer. All other error descriptions are unchanged.",
+   "observable_effect": "Converting the buffer-size error to a string returns the variable-size error text (and vice versa); e.g. a decode that fails because the input slice was too short reports a message naming the variable size field instead.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -144,10 +144,10 @@\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n         case TF_EINVALID_BUFFER_SIZE:\n+            return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n+        case TF_EINVALID_VAR_SIZE:\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n-        case TF_EINVALID_VAR_SIZE:\n-            return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n         default:\n             return \"unknown TFError value\";\n     }\n"
+  },
+  {
+   "id": "m02",
+   "function": "TFCompressionType_valid",
+   "reachable_via": "tf_header_read",
+   "fault_class": "boundary",
+   "semantic_change": "The validity test for the compression-type identifier now accepts four identifiers (0, 1, 2 and 3) instead of the three defined ones (0 = none, 1 = zstd, 2 = zlib). The number of known compression types has been mistaken for the largest legal identifier. A header whose compression-type field decodes to 3 is therefore accepted and stored as the compression type instead of being rejected as an unknown compression identifier.",
+   "observable_effect": "Reading a header whose compression byte has low nibble 3 succeeds (returning a header carrying an out-of-range/undefined compression type) where it previously failed with the 'invalid compression type' error.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -158,6 +158,7 @@\n         case TF_COMPRESSION_NONE:\n         case TF_COMPRESSION_ZSTD:\n         case TF_COMPRESSION_ZLIB:\n+        case 3:\n             return 1;\n         default:\n             return 0;\n"
+  },
+  {
+   "id": "m03",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The packed byte at header offset 20 holds the compression type in its low 4 bits and extra compression-block-count bits in its high 4 bits. The reader now extracts the high 4 bits as the compression type and ignores the low 4 bits. Any header where the two nibbles differ decodes to the wrong compression type, and headers whose high nibble exceeds the largest known identifier are rejected as having an unknown compression type even though their real compression type is valid.",
+   "observable_effect": "For a header byte such as 0x21 the decoded compression type becomes 2 (zlib) instead of 1 (zstd); for a byte such as 0x51 the read fails with the invalid-compression-type error instead of succeeding.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -193,7 +193,7 @@\n \n     // upper 4 bits contain additional compression block count data that is ignored by tinyfseq\n     // mask to lower 4 bits to filter only the compression type field\n-    const uint8_t compressionType = bd[20] & 0xF;\n+    const uint8_t compressionType = bd[20] >> 4;\n \n     if (!TFCompressionType_valid(compressionType))\n         return TF_EINVALID_COMPRESSION_TYPE;\n"
+  },
+  {
+   "id": "m04",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two 32-bit header counters are read from swapped positions: the value stored at header byte offset 10 is reported as the frame count and the value at offset 14 is reported as the channel count, whereas offset 10 holds the channel count and offset 14 holds the frame count. Every other header field, the return value and the end offset are unchanged.",
+   "observable_effect": "For any header where the channel count and frame count differ, the decoded header reports them exchanged (e.g. a file with 48 channels and 1000 frames decodes as 1000 channels and 48 frames).",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -185,9 +185,9 @@\n \n     __builtin_memcpy(&header->variableDataOffset, &bd[8],\n                      sizeof(header->variableDataOffset));\n-    __builtin_memcpy(&header->channelCount, &bd[10],\n+    __builtin_memcpy(&header->frameCount, &bd[10], sizeof(header->frameCount));\n+    __builtin_memcpy(&header->channelCount, &bd[14],\n                      sizeof(header->channelCount));\n-    __builtin_memcpy(&header->frameCount, &bd[14], sizeof(header->frameCount));\n \n     header->frameStepTimeMillis = bd[18];\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "A compression block record is a fixed 8 bytes describing a first frame id and the byte length of a compressed payload stored elsewhere in the file. The end position reported after a successful read now advances by 8 plus the block's size field, as though the payload immediately followed the record and belonged to it, instead of always advancing exactly 8 bytes. The decoded first frame id, size and return status are unchanged.",
+   "observable_effect": "After reading a compression block, the reported end position is `size` bytes too far; a caller walking the compression block table with the returned end position skips into unrelated data (or straight past the end of its buffer) instead of landing on the next 8-byte block, so only blocks with size 0 behave correctly.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -221,7 +221,7 @@\n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n \n-    if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n+    if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE + block->size;\n \n     return TF_OK;\n }\n"
+  },
+  {
+   "id": "m06",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The variable's `size` field is reinterpreted as counting only the value bytes that follow the 4-byte header, instead of the total record length including that header. Consequently: (a) the sanity check on the size field only rejects zero, so a size of 1..4 is now accepted rather than rejected as an invalid variable size; (b) the required input length becomes 4 + size instead of size; (c) the number of value bytes copied into the destination buffer becomes size instead of size - 4, so 4 bytes too many are copied and the destination-capacity check demands 4 more bytes than the value really needs; (d) the reported end position advances 4 + size bytes from the record start instead of size bytes.",
+   "observable_effect": "For a well-formed variable record with size 6 (a 2-byte value), the reader now demands at least 10 input bytes and at least 6 destination bytes, copies 6 bytes (the 2 real value bytes plus 4 bytes of whatever follows the record) into the caller's buffer, and reports an end position 4 bytes beyond the record. Records with size 1..4 that should be rejected are accepted, and iterating the variable table with the returned end position desynchronises after the first variable.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -240,24 +240,24 @@\n \n     __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n \n-    if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n+    if (varHeader->size == 0) return TF_EINVALID_VAR_SIZE;\n \n     __builtin_memcpy(varHeader->id, &bd[2], sizeof(varHeader->id));\n \n     // only attempt to read variable value if a decoding buffer (`vd`) is provided\n-    // `.size` already includes the 4 bytes the header consumes\n+    // `.size` counts only the value bytes that follow the 4 byte header\n     if (vd) {\n         // ensure the source buffer has enough data to read the variable value\n-        if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n+        if (bs < VAR_HEADER_SIZE + varHeader->size) return TF_EINVALID_VAR_SIZE;\n \n         // ensure the destination buffer is large enough to store the variable value\n-        const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n+        const int valueSize = varHeader->size;\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n     }\n \n-    if (ep) *ep = (uint8_t *) bd + varHeader->size;\n+    if (ep) *ep = (uint8_t *) bd + VAR_HEADER_SIZE + varHeader->size;\n \n     return TF_OK;\n }\n"
+  },
+  {
+   "id": "m07",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "When copying a variable's value into the caller-supplied destination buffer, one byte more than the computed value length is transferred, on the belief that a trailing terminator byte must be included. The capacity check on the destination buffer and the length check on the input buffer are still made against the un-incremented value length, so the copy can write one byte past the space the caller was required to provide and can read one byte past the end of the variable record (and past the end of the input buffer when the input is exactly the record length).",
+   "observable_effect": "With a destination buffer sized exactly to the value length, the read succeeds but writes one byte beyond it (in a memory-safe port: an out-of-bounds write/panic or a corrupted neighbouring byte). With a larger destination, the byte immediately after the value in the destination is overwritten with the input byte following the record rather than left untouched.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -254,7 +254,8 @@\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n-        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n+        // the variable value is NULL terminated, copy the terminator too\n+        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize + 1);\n     }\n \n     if (ep) *ep = (uint8_t *) bd + varHeader->size;\n"
+  },
+  {
+   "id": "m08",
+   "function": "TFUint24_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "type_width",
+   "semantic_change": "The helper that assembles a 24-bit little-endian integer from three bytes now treats the bytes as big-endian: the first byte becomes the most significant instead of the least significant. Both 24-bit fields of a channel range are affected.",
+   "observable_effect": "A channel range encoded as bytes 01 00 00 / 0A 00 00 decodes to first channel 65536 and count 655360 instead of first channel 1 and count 10; only values whose three bytes are palindromic decode unchanged.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -263,7 +263,7 @@\n }\n \n static uint32_t TFUint24_read(const uint8_t *const bd) {\n-    return bd[0] | bd[1] << 8 | bd[2] << 16;\n+    return bd[0] << 16 | bd[1] << 8 | bd[2];\n }\n \n TFError TFChannelRange_read(const uint8_t *const bd,\n"
+  },
+  {
+   "id": "m09",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum-input-length guard for reading a channel range now rejects an input of exactly the record length (6 bytes) as too small, requiring at least 7 bytes. Inputs of 7 or more bytes behave as before.",
+   "observable_effect": "Decoding a channel range from a buffer that is exactly 6 bytes long returns the invalid-buffer-size error instead of successfully decoding the range; this is the normal case for the last channel range in a file.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -272,7 +272,7 @@\n                             uint8_t **const ep) {\n     const int CHANNEL_RANGE_SIZE = 6;\n \n-    if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs <= CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n"
+  },
+  {
+   "id": "m10",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The 32-bit size field of a compression block is read starting one byte earlier than it should be (from byte offset 3 instead of 4 of the 8-byte record), so it is assembled from the last byte of the first-frame-id field plus the first three bytes of the size field. The first frame id and the reported end position are unchanged.",
+   "observable_effect": "The decoded block size is wrong for essentially any input: e.g. record 00 00 00 00 2C 01 00 00 decodes size 0x00012C00 (76800... shifted) instead of 0x0000012C (300).",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -219,7 +219,7 @@\n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n-    __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    __builtin_memcpy(&block->size, &bd[3], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m100",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The decoded count is reduced by one, as if the encoded value were a one-based endpoint rather than a length.",
+   "observable_effect": "A one-channel range becomes empty and every other range is reported one channel too short.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[3]) - 1;\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "TFUint24_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "type_width",
+   "semantic_change": "The 24-bit decoder now sign-extends values whose top bit is set, instead of keeping them in the unsigned 24-bit range.",
+   "observable_effect": "Channel numbers at or above 0x800000 become much larger 32-bit values after decoding.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -263,7 +263,7 @@\n }\n \n static uint32_t TFUint24_read(const uint8_t *const bd) {\n-    return bd[0] | bd[1] << 8 | bd[2] << 16;\n+    uint32_t v = bd[0] | bd[1] << 8 | bd[2] << 16; if (bd[2] & 0x80) v |= 0xFF000000u; return v;\n }\n \n TFError TFChannelRange_read(const uint8_t *const bd,\n"
+  },
+  {
+   "id": "m102",
+   "function": "TFUint24_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "type_width",
+   "semantic_change": "The 24-bit value is shifted up by one byte, so the low byte is discarded and every decoded number is multiplied by 256.",
+   "observable_effect": "Parsed channel numbers are consistently too large whenever the low byte is non-zero.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -263,7 +263,7 @@\n }\n \n static uint32_t TFUint24_read(const uint8_t *const bd) {\n-    return bd[0] | bd[1] << 8 | bd[2] << 16;\n+    return ((uint32_t) bd[0] << 8) | ((uint32_t) bd[1] << 16) | ((uint32_t) bd[2] << 24);\n }\n \n TFError TFChannelRange_read(const uint8_t *const bd,\n"
+  },
+  {
+   "id": "m103",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The header-length guard now treats a valid header as one byte longer than it really is, so a normal 32-byte header prefix that used to decode successfully is rejected, and larger buffers are rejected too instead of being accepted as valid prefixes.",
+   "observable_effect": "A caller passing a correct 32-byte header no longer gets a parsed result; only a 33-byte slice succeeds, so valid inputs are rejected and headers embedded at the front of a larger buffer are no longer accepted.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -172,7 +172,7 @@\n     // https://github.com/Cryptkeeper/fseq-file-format#header\n     const int HEADER_SIZE = 32;\n \n-    if (bs < HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs != HEADER_SIZE + 1) return TF_EINVALID_BUFFER_SIZE;\n \n     if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[3] != 'Q')\n         return TF_EINVALID_MAGIC;\n"
+  },
+  {
+   "id": "m104",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The value-copy step now starts one byte after the real payload start, so successful variable reads return the payload shifted left by one byte and pull the final byte from just past the encoded record.",
+   "observable_effect": "When a caller requests the decoded value, the bytes written into the destination buffer are wrong even though the header fields still parse; tightly packed records can also read one byte beyond the intended payload.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -254,7 +254,7 @@\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n-        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n+        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE + 1], valueSize);\n     }\n \n     if (ep) *ep = (uint8_t *) bd + varHeader->size;\n"
+  },
+  {
+   "id": "m105",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The compression-type error is now rendered with the variable-size diagnostic instead of its own message, so converting that enum to text produces the wrong failure reason while the other enum values stay unchanged.",
+   "observable_effect": "Calling to_string on TF_EINVALID_COMPRESSION_TYPE yields the variable-size message rather than the compression-type message, so callers can distinguish the mutant by its incorrect diagnostic text.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -141,8 +141,8 @@\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n-            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n-                   \"identifier)\";\n+            return \"TF_EINVALID_VAR_SIZE (invalid variable size in \"\n+                   \"header)\";\n         case TF_EINVALID_BUFFER_SIZE:\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n"
+  },
+  {
+   "id": "m11",
+   "function": "TFHeader_read,TFCompressionBlock_read,TFVarHeader_read,TFChannelRange_read",
+   "reachable_via": "tf_header_read, tf_compression_block_read, tf_var_header_read, tf_channel_range_read",
+   "fault_class": "boundary",
+   "semantic_change": "Every one of the four record readers reports the optional 'end position' of the record it just decoded as the position of the record's LAST consumed byte instead of the position one past it. The half-open convention (end = start + record length, i.e. the first byte not belonging to the record) is replaced by a closed-interval convention (end = start + record length - 1). Concretely: the header reader reports an end 31 bytes after the start rather than 32; the compression-block reader reports 7 rather than 8; the channel-range reader reports 5 rather than 6; the variable-header reader reports (size - 1) rather than size bytes consumed. The decoded field values themselves and all returned error codes are unchanged; only the reported end position / remaining-input slice differs, and only when the caller asks for it.",
+   "observable_effect": "A caller that uses the returned end position (or the returned 'rest of the input' slice) to continue parsing sees it point one byte too early: the remaining slice is one byte longer than it should be and begins with the final byte of the record just parsed. Chaining reads \u2014 e.g. reading a header and then the first compression block, or walking a list of variables or channel ranges \u2014 therefore decodes every subsequent record from a position shifted one byte back, producing garbage field values, and the shift accumulates by one byte per record parsed.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -205,7 +205,7 @@\n \n     __builtin_memcpy(&header->sequenceUid, &bd[24], sizeof(header->sequenceUid));\n \n-    if (ep) *ep = (uint8_t *) bd + HEADER_SIZE;\n+    if (ep) *ep = (uint8_t *) bd + HEADER_SIZE - 1;\n \n     return TF_OK;\n }\n@@ -221,7 +221,7 @@\n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n \n-    if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n+    if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE - 1;\n \n     return TF_OK;\n }\n@@ -257,7 +257,7 @@\n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n     }\n \n-    if (ep) *ep = (uint8_t *) bd + varHeader->size;\n+    if (ep) *ep = (uint8_t *) bd + varHeader->size - 1;\n \n     return TF_OK;\n }\n@@ -277,7 +277,7 @@\n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n \n-    if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n+    if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE - 1;\n \n     return TF_OK;\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a destination buffer is supplied for the variable's value, the capacity check now compares the destination capacity against the variable's total record length (the 4 header bytes plus the value bytes) instead of against the value length alone. The amount actually copied is unchanged \u2014 still the value bytes only, i.e. record length minus 4. So a destination buffer whose capacity is at least the value length but fewer than four bytes larger is now rejected with the 'invalid buffer size' error even though it is large enough to hold the value.",
+   "observable_effect": "Calling the variable-header read with a destination buffer sized exactly to the variable's value (or up to three bytes larger) returns the buffer-size error and leaves the destination untouched, where previously the value was copied and success returned. Callers that size their scratch buffer from the value length \u2014 the natural thing to do \u2014 never decode any variable value; only callers with at least four bytes of slack still succeed, and for those nothing changes.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -252,7 +252,7 @@\n \n         // ensure the destination buffer is large enough to store the variable value\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n-        if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n+        if (vs < varHeader->size) return TF_EINVALID_BUFFER_SIZE;\n \n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n     }\n"
+  },
+  {
+   "id": "m13",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The success code is formatted using the text for an invalid file signature instead of the success text. Any caller that asks for the string form of a successful result now sees a failure description.",
+   "observable_effect": "Formatting TF_OK returns an error message about magic bytes rather than \"TF_OK (ok)\".",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -137,7 +137,7 @@\n const char *TFError_string(const TFError err) {\n     switch (err) {\n         case TF_OK:\n-            return \"TF_OK (ok)\";\n+            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n"
+  },
+  {
+   "id": "m14",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The invalid-magic code is now formatted as if it were success. A caller converting that error to text will get an approval message instead of a diagnostic.",
+   "observable_effect": "Formatting TF_EINVALID_MAGIC returns the success string instead of an invalid-magic explanation.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -139,7 +139,7 @@\n         case TF_OK:\n             return \"TF_OK (ok)\";\n         case TF_EINVALID_MAGIC:\n-            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n+            return \"TF_OK (ok)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n"
+  },
+  {
+   "id": "m15",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The compression-type error no longer has a dedicated description and is instead treated like an unrecognised value. Callers lose the specific reason for the failure.",
+   "observable_effect": "Formatting TF_EINVALID_COMPRESSION_TYPE now produces the generic unknown-value text instead of the compression-specific message.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -141,8 +141,7 @@\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n-            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n-                   \"identifier)\";\n+            return \"unknown TFError value\";\n         case TF_EINVALID_BUFFER_SIZE:\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n"
+  },
+  {
+   "id": "m16",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The buffer-size error is described as a magic-signature failure instead of a size problem. The returned text points callers at the wrong part of the input.",
+   "observable_effect": "Formatting TF_EINVALID_BUFFER_SIZE returns the invalid-magic message rather than the buffer-size message.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -144,8 +144,7 @@\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n         case TF_EINVALID_BUFFER_SIZE:\n-            return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n-                   \"argument)\";\n+            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_VAR_SIZE:\n             return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n         default:\n"
+  },
+  {
+   "id": "m17",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The variable-size error is now reported with the compression-type explanation. A caller sees the wrong diagnostic even though the enum value itself is unchanged.",
+   "observable_effect": "Formatting TF_EINVALID_VAR_SIZE returns the compression-type message instead of the variable-size message.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -147,7 +147,7 @@\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n         case TF_EINVALID_VAR_SIZE:\n-            return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n+            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression identifier)\";\n         default:\n             return \"unknown TFError value\";\n     }\n"
+  },
+  {
+   "id": "m18",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "Unrecognised error codes are no longer reported as unknown; they are described as buffer-size failures. Callers that pass a non-enumerated value receive a misleading but valid-looking error string.",
+   "observable_effect": "Formatting an out-of-range TFError value returns the buffer-size text instead of the unknown-value text.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -149,7 +149,7 @@\n         case TF_EINVALID_VAR_SIZE:\n             return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n         default:\n-            return \"unknown TFError value\";\n+            return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer argument)\";\n     }\n }\n \n"
+  },
+  {
+   "id": "m19",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The header reader now demands a buffer whose length is exactly the header size instead of merely at least that large. Any valid header prefix embedded in a larger buffer is rejected.",
+   "observable_effect": "A call with a correct 32-byte header at the start of a larger buffer now returns a buffer-size error instead of succeeding.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -172,7 +172,7 @@\n     // https://github.com/Cryptkeeper/fseq-file-format#header\n     const int HEADER_SIZE = 32;\n \n-    if (bs < HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs != HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[3] != 'Q')\n         return TF_EINVALID_MAGIC;\n"
+  },
+  {
+   "id": "m20",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "condition",
+   "semantic_change": "The compression selector is validated using the entire header byte instead of only its low four bits. A header that uses reserved high bits but otherwise encodes a legal compression type is rejected.",
+   "observable_effect": "Headers whose compression byte has a valid low nibble and nonzero high nibble now fail with an invalid-compression error.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -193,7 +193,7 @@\n \n     // upper 4 bits contain additional compression block count data that is ignored by tinyfseq\n     // mask to lower 4 bits to filter only the compression type field\n-    const uint8_t compressionType = bd[20] & 0xF;\n+    const uint8_t compressionType = bd[20];\n \n     if (!TFCompressionType_valid(compressionType))\n         return TF_EINVALID_COMPRESSION_TYPE;\n"
+  },
+  {
+   "id": "m21",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two 16-bit offsets in the header are read from each other's byte ranges. Files with distinct channel and variable sections now report those offsets reversed.",
+   "observable_effect": "A parsed header shows the channel-data offset where the variable-data offset should be and vice versa.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -177,13 +177,13 @@\n     if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[3] != 'Q')\n         return TF_EINVALID_MAGIC;\n \n-    __builtin_memcpy(&header->channelDataOffset, &bd[4],\n+    __builtin_memcpy(&header->channelDataOffset, &bd[8],\n                      sizeof(header->channelDataOffset));\n \n     header->minorVersion = bd[6];\n     header->majorVersion = bd[7];\n \n-    __builtin_memcpy(&header->variableDataOffset, &bd[8],\n+    __builtin_memcpy(&header->variableDataOffset, &bd[4],\n                      sizeof(header->variableDataOffset));\n     __builtin_memcpy(&header->channelCount, &bd[10],\n                      sizeof(header->channelCount));\n"
+  },
+  {
+   "id": "m22",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The frame-step duration is read from the next byte instead of the byte that actually stores it. The parsed cadence is now taken from a neighbouring field or padding byte.",
+   "observable_effect": "Headers with different values in bytes 18 and 19 now decode to the wrong frame-step time.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -189,7 +189,7 @@\n                      sizeof(header->channelCount));\n     __builtin_memcpy(&header->frameCount, &bd[14], sizeof(header->frameCount));\n \n-    header->frameStepTimeMillis = bd[18];\n+    header->frameStepTimeMillis = bd[19];\n \n     // upper 4 bits contain additional compression block count data that is ignored by tinyfseq\n     // mask to lower 4 bits to filter only the compression type field\n"
+  },
+  {
+   "id": "m23",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The count of compression blocks and the count of channel ranges are stored in each other's fields. Callers inspecting the parsed header see the two counters reversed.",
+   "observable_effect": "A header with different block and range counts decodes with those counts swapped.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -199,9 +199,9 @@\n         return TF_EINVALID_COMPRESSION_TYPE;\n \n     header->compressionType       = (TFCompressionType) compressionType;\n-    header->compressionBlockCount = bd[21];\n-\n-    header->channelRangeCount = bd[22];\n+    header->compressionBlockCount = bd[22];\n+\n+    header->channelRangeCount = bd[21];\n \n     __builtin_memcpy(&header->sequenceUid, &bd[24], sizeof(header->sequenceUid));\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The 64-bit sequence identifier starts one byte too early, so the parsed identifier is assembled from the wrong eight-byte window.",
+   "observable_effect": "The reported sequence UID changes whenever byte 23 differs from byte 24, even though the header is otherwise valid.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -203,7 +203,7 @@\n \n     header->channelRangeCount = bd[22];\n \n-    __builtin_memcpy(&header->sequenceUid, &bd[24], sizeof(header->sequenceUid));\n+    __builtin_memcpy(&header->sequenceUid, &bd[23], sizeof(header->sequenceUid));\n \n     if (ep) *ep = (uint8_t *) bd + HEADER_SIZE;\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "boundary",
+   "semantic_change": "The compression-block reader now accepts only buffers whose length is exactly the encoded block size. Any larger buffer is rejected even though its prefix contains a complete block.",
+   "observable_effect": "A valid 8-byte block embedded in a longer buffer now produces a buffer-size error instead of decoding successfully.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -216,7 +216,7 @@\n                                 uint8_t **const ep) {\n     const int COMPRESSION_BLOCK_SIZE = 8;\n \n-    if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs != COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n"
+  },
+  {
+   "id": "m26",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two 32-bit fields in a compression block are read from each other's byte ranges. The block's starting frame and payload length are therefore reported in the wrong members.",
+   "observable_effect": "Parsed blocks show the first-frame id where the size belongs and the size where the first-frame id belongs.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -218,8 +218,8 @@\n \n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n-    __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    __builtin_memcpy(&block->firstFrameId, &bd[4], sizeof(block->firstFrameId));\n+    __builtin_memcpy(&block->size, &bd[0], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "type_width",
+   "semantic_change": "The first frame identifier is byte-swapped after being read, so the block interprets the encoded 32-bit number in the opposite byte order.",
+   "observable_effect": "Any block whose first-frame id is not symmetric across bytes decodes to a different value than the one encoded.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -219,6 +219,7 @@\n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n+    block->firstFrameId = __builtin_bswap32(block->firstFrameId);\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n"
+  },
+  {
+   "id": "m28",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "type_width",
+   "semantic_change": "The stored block size is byte-swapped after decoding, so the numeric length is interpreted in the opposite endianness.",
+   "observable_effect": "Blocks with a non-palindromic 32-bit size field report the wrong length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -220,6 +220,7 @@\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size = __builtin_bswap32(block->size);\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "stale_state",
+   "semantic_change": "The size field is no longer read from the encoded record and is instead copied from the already-decoded first-frame id. A block now reports a payload length derived from unrelated state.",
+   "observable_effect": "Whenever the first-frame id and block size differ, the parsed size matches the id instead of the encoded length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -219,7 +219,7 @@\n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n-    __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size = block->firstFrameId;\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "A four-byte source buffer is now accepted as if it were a complete variable header, rather than being rejected as too small. The caller can obtain a parsed header from a truncated record when no value buffer is requested.",
+   "observable_effect": "A 4-byte buffer with a size field larger than 4 no longer fails immediately when the value output is omitted; the call succeeds with a header that claims more data than was present.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -236,7 +236,7 @@\n \n     // variable header requires 4 bytes and is NULL terminated\n     // an empty variable should be at least 5 bytes\n-    if (bs <= VAR_HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs < VAR_HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "type_width",
+   "semantic_change": "The variable-header length is byte-swapped after reading, so the two-byte size field is interpreted in the opposite endianness.",
+   "observable_effect": "Any variable whose encoded size is not byte-symmetric decodes to a different length, which then affects validation and value copying.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -239,6 +239,7 @@\n     if (bs <= VAR_HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n+    varHeader->size = __builtin_bswap16(varHeader->size);\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two-byte variable identifier is stored in reverse order. Callers reading the parsed header see the tag backwards relative to the encoding.",
+   "observable_effect": "A variable whose id bytes are distinct decodes to the opposite byte order.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -242,7 +242,8 @@\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n-    __builtin_memcpy(varHeader->id, &bd[2], sizeof(varHeader->id));\n+    varHeader->id[0] = bd[3];\n+    varHeader->id[1] = bd[2];\n \n     // only attempt to read variable value if a decoding buffer (`vd`) is provided\n     // `.size` already includes the 4 bytes the header consumes\n"
+  },
+  {
+   "id": "m34",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "boundary",
+   "semantic_change": "When a value buffer is requested, a source buffer whose length exactly matches the encoded record is now rejected. Only records with extra trailing bytes are accepted for value decoding.",
+   "observable_effect": "A variable record that fits the input buffer exactly now returns an invalid-variable-size error instead of decoding successfully.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -248,7 +248,7 @@\n     // `.size` already includes the 4 bytes the header consumes\n     if (vd) {\n         // ensure the source buffer has enough data to read the variable value\n-        if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n+        if (bs <= varHeader->size) return TF_EINVALID_VAR_SIZE;\n \n         // ensure the destination buffer is large enough to store the variable value\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n"
+  },
+  {
+   "id": "m35",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "error_path",
+   "semantic_change": "The source-length check is enforced even when the caller only wants the header fields. A truncated record that used to be acceptable for metadata-only reads now fails before any optional value copy is attempted.",
+   "observable_effect": "Calling the reader with a NULL destination buffer now rejects shorter records that previously decoded their header successfully.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -246,6 +246,8 @@\n \n     // only attempt to read variable value if a decoding buffer (`vd`) is provided\n     // `.size` already includes the 4 bytes the header consumes\n+    if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n+\n     if (vd) {\n         // ensure the source buffer has enough data to read the variable value\n         if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n"
+  },
+  {
+   "id": "m36",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "One byte fewer than the encoded value length is copied into the caller's destination buffer. The decoded payload is truncated even though the source and destination sizes are otherwise valid.",
+   "observable_effect": "A variable value copied into a buffer loses its final byte whenever the value length is at least one.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -254,7 +254,7 @@\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n-        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n+        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize - 1);\n     }\n \n     if (ep) *ep = (uint8_t *) bd + varHeader->size;\n"
+  },
+  {
+   "id": "m37",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The starting channel and the count are written into each other's struct members. The parsed range reports the wrong field in each slot.",
+   "observable_effect": "A channel-range record decodes with its first-channel number and count swapped.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -274,8 +274,8 @@\n \n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[0]);\n+    channelRange->firstChannelNumber = TFUint24_read(&bd[3]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first 24-bit field starts one byte late, so the parser ignores the first byte of the encoded channel number and pulls in the next byte from the record.",
+   "observable_effect": "Any range whose first-channel bytes are not all equal decodes to the wrong starting channel.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -274,7 +274,7 @@\n \n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n+    channelRange->firstChannelNumber = TFUint24_read(&bd[1]);\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n"
+  },
+  {
+   "id": "m39",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The count field is assembled starting one byte too early, so it mixes the tail of the first number with the head of the second. The parsed count no longer matches the encoded record.",
+   "observable_effect": "A channel range with distinct adjacent bytes decodes to the wrong count value.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[2]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "type_width",
+   "semantic_change": "The 24-bit fields are truncated to 16 bits. Any encoded value that uses its third byte loses that high byte during decoding.",
+   "observable_effect": "Channel ranges with values above 65535 decode with the top byte missing from both fields.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -274,8 +274,8 @@\n \n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->firstChannelNumber = bd[0] | bd[1] << 8;\n+    channelRange->channelCount       = bd[3] | bd[4] << 8;\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "boundary",
+   "semantic_change": "Channel numbering becomes one-based instead of preserving the encoded starting channel. Every decoded range starts one higher than the value stored in the file.",
+   "observable_effect": "A range that should begin at N is reported as beginning at N+1.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -274,7 +274,7 @@\n \n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n+    channelRange->firstChannelNumber = TFUint24_read(&bd[0]) + 1;\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n"
+  },
+  {
+   "id": "m42",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "stale_state",
+   "semantic_change": "The range length is copied from the starting channel rather than from the encoded count field. The second output member now depends on stale state from the first read.",
+   "observable_effect": "Any channel range whose start and length differ decodes with the length equal to the start value instead of the stored count.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = channelRange->firstChannelNumber;\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The success code is formatted with the text for a compression-type failure instead of the success text, so the textual form of a successful result now reads like an error.",
+   "observable_effect": "Calling the string conversion on TF_OK returns a failure description, so callers that print or log the result see a spurious error message.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -137,7 +137,7 @@\n const char *TFError_string(const TFError err) {\n     switch (err) {\n         case TF_OK:\n-            return \"TF_OK (ok)\";\n+            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression identifier)\";\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n"
+  },
+  {
+   "id": "m44",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The invalid-magic code is formatted as a success result instead of a failure result, so a bad file signature is described as if decoding had succeeded.",
+   "observable_effect": "A caller converting TF_EINVALID_MAGIC to text gets an approval message rather than an error explanation.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -139,7 +139,7 @@\n         case TF_OK:\n             return \"TF_OK (ok)\";\n         case TF_EINVALID_MAGIC:\n-            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n+            return \"TF_OK (ok)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n"
+  },
+  {
+   "id": "m45",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The compression-type error is reported with the magic-signature text, so a malformed compression selector is diagnosed as though the file header itself were corrupt.",
+   "observable_effect": "Converting TF_EINVALID_COMPRESSION_TYPE to a string yields a message about an invalid file signature instead of the compression field.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -141,8 +141,7 @@\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n-            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n-                   \"identifier)\";\n+            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_BUFFER_SIZE:\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n"
+  },
+  {
+   "id": "m46",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The undersized-buffer error is formatted as a successful result instead of a failure, so a size problem is described as if no error occurred.",
+   "observable_effect": "A caller printing TF_EINVALID_BUFFER_SIZE sees a success string, which hides the real cause of the failure.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -144,8 +144,7 @@\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n         case TF_EINVALID_BUFFER_SIZE:\n-            return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n-                   \"argument)\";\n+            return \"TF_OK (ok)\";\n         case TF_EINVALID_VAR_SIZE:\n             return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n         default:\n"
+  },
+  {
+   "id": "m47",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The variable-size error is described as a magic-signature failure, so a bad length field is explained as if the file header were malformed.",
+   "observable_effect": "Converting TF_EINVALID_VAR_SIZE to text produces the wrong diagnostic, which points callers at the wrong part of the input.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -147,7 +147,7 @@\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n         case TF_EINVALID_VAR_SIZE:\n-            return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n+            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         default:\n             return \"unknown TFError value\";\n     }\n"
+  },
+  {
+   "id": "m48",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The magic check reads the final signature byte from the next field instead of the last magic byte, so headers are accepted or rejected based on unrelated data at byte 4.",
+   "observable_effect": "A valid header can be rejected when byte 4 is not Q, and an invalid header can slip through if byte 4 happens to match Q.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -174,7 +174,7 @@\n \n     if (bs < HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[3] != 'Q')\n+    if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[4] != 'Q')\n         return TF_EINVALID_MAGIC;\n \n     __builtin_memcpy(&header->channelDataOffset, &bd[4],\n"
+  },
+  {
+   "id": "m49",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The channel-data offset is decoded starting one byte late, so the reported offset is assembled from bytes 5 and 6 instead of bytes 4 and 5.",
+   "observable_effect": "Callers reading the header get the wrong channel-data offset whenever those two adjacent bytes differ.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -177,7 +177,7 @@\n     if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[3] != 'Q')\n         return TF_EINVALID_MAGIC;\n \n-    __builtin_memcpy(&header->channelDataOffset, &bd[4],\n+    __builtin_memcpy(&header->channelDataOffset, &bd[5],\n                      sizeof(header->channelDataOffset));\n \n     header->minorVersion = bd[6];\n"
+  },
+  {
+   "id": "m50",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The variable-data offset is decoded from the wrong starting byte, so the returned offset is shifted by one and no longer matches the encoded header.",
+   "observable_effect": "Any header whose bytes 8 and 9 differ produces a different variable-data offset than the one stored in the file.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -183,7 +183,7 @@\n     header->minorVersion = bd[6];\n     header->majorVersion = bd[7];\n \n-    __builtin_memcpy(&header->variableDataOffset, &bd[8],\n+    __builtin_memcpy(&header->variableDataOffset, &bd[9],\n                      sizeof(header->variableDataOffset));\n     __builtin_memcpy(&header->channelCount, &bd[10],\n                      sizeof(header->channelCount));\n"
+  },
+  {
+   "id": "m51",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The channel count is assembled from the wrong four-byte window, starting one byte too late and mixing in part of the next field.",
+   "observable_effect": "Headers with different bytes at positions 10 and 11 decode to the wrong number of channels.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -185,7 +185,7 @@\n \n     __builtin_memcpy(&header->variableDataOffset, &bd[8],\n                      sizeof(header->variableDataOffset));\n-    __builtin_memcpy(&header->channelCount, &bd[10],\n+    __builtin_memcpy(&header->channelCount, &bd[11],\n                      sizeof(header->channelCount));\n     __builtin_memcpy(&header->frameCount, &bd[14], sizeof(header->frameCount));\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The frame count is read starting one byte early, so the decoded count is built from the tail of the channel-count field plus three bytes of the real frame-count field.",
+   "observable_effect": "Any header with nonzero data around byte 13 will report a frame count different from the one encoded in the file.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -187,7 +187,7 @@\n                      sizeof(header->variableDataOffset));\n     __builtin_memcpy(&header->channelCount, &bd[10],\n                      sizeof(header->channelCount));\n-    __builtin_memcpy(&header->frameCount, &bd[14], sizeof(header->frameCount));\n+    __builtin_memcpy(&header->frameCount, &bd[13], sizeof(header->frameCount));\n \n     header->frameStepTimeMillis = bd[18];\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The minor version is read from the previous header byte instead of its own slot, so the reported version number depends on unrelated offset data.",
+   "observable_effect": "Headers with different bytes at positions 5 and 6 yield different minor-version values even though only byte 6 should matter.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -180,7 +180,7 @@\n     __builtin_memcpy(&header->channelDataOffset, &bd[4],\n                      sizeof(header->channelDataOffset));\n \n-    header->minorVersion = bd[6];\n+    header->minorVersion = bd[5];\n     header->majorVersion = bd[7];\n \n     __builtin_memcpy(&header->variableDataOffset, &bd[8],\n"
+  },
+  {
+   "id": "m54",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The compression-block count is read from the packed compression selector byte instead of from its dedicated count byte, so the count now varies with compression settings.",
+   "observable_effect": "Two headers that differ only in compression type can report different compression-block counts even when the real count byte is unchanged.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -199,7 +199,7 @@\n         return TF_EINVALID_COMPRESSION_TYPE;\n \n     header->compressionType       = (TFCompressionType) compressionType;\n-    header->compressionBlockCount = bd[21];\n+    header->compressionBlockCount = bd[20];\n \n     header->channelRangeCount = bd[22];\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The channel-range count is taken from the padding byte just before the sequence identifier instead of from its own field, shifting the decoded count by one byte.",
+   "observable_effect": "Headers with a nonzero byte at position 23 report the wrong number of channel ranges.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -201,7 +201,7 @@\n     header->compressionType       = (TFCompressionType) compressionType;\n     header->compressionBlockCount = bd[21];\n \n-    header->channelRangeCount = bd[22];\n+    header->channelRangeCount = bd[23];\n \n     __builtin_memcpy(&header->sequenceUid, &bd[24], sizeof(header->sequenceUid));\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "edge_case",
+   "semantic_change": "A compression block with an encoded payload size of zero is now treated as invalid instead of being accepted as a legitimate empty block.",
+   "observable_effect": "Callers parsing a block whose size field is zero get an error where the original code would return a decoded block.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -220,6 +220,7 @@\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    if (block->size == 0) return TF_EINVALID_BUFFER_SIZE;\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first frame id is decoded from the wrong four-byte window, starting two bytes late, so the returned id is assembled from bytes 2 through 5 instead of 0 through 3.",
+   "observable_effect": "Blocks whose high and low bytes differ report a different first frame id than the one encoded in the record.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -218,7 +218,7 @@\n \n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n+    __builtin_memcpy(&block->firstFrameId, &bd[2], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n"
+  },
+  {
+   "id": "m58",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The block size is assembled from the wrong four-byte window, so it now includes one byte from the frame id and loses the final byte of the actual size field.",
+   "observable_effect": "Any compression block whose size field is not aligned with the frame id bytes is decoded with the wrong payload length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -219,7 +219,7 @@\n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n-    __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    __builtin_memcpy(&block->size, &bd[1], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "type_width",
+   "semantic_change": "The first-frame id is narrowed to 24 bits, so any value that uses the top byte is silently truncated after decoding.",
+   "observable_effect": "Blocks whose first frame id exceeds 24 bits report a smaller id than the encoded one.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -219,6 +219,7 @@\n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n+    block->firstFrameId &= 0x00FFFFFFu;\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n"
+  },
+  {
+   "id": "m60",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "type_width",
+   "semantic_change": "The block size is narrowed to 24 bits, so large payload lengths lose their top byte when exposed to callers.",
+   "observable_effect": "Compression blocks whose size is above 16 megabytes are reported with a truncated payload length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -220,6 +220,7 @@\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size &= 0x00FFFFFFu;\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decoded size is treated as a count of 2-byte units instead of bytes, so every reported payload length is halved after reading.",
+   "observable_effect": "A block whose encoded size is N bytes is reported as roughly N/2 bytes, with odd lengths rounded down.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -220,6 +220,7 @@\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size /= 2;\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum accepted variable size is raised by one byte, so a one-byte value that should be valid is now rejected as too small.",
+   "observable_effect": "Variable records whose total encoded size is exactly 5 bytes fail with TF_EINVALID_VAR_SIZE instead of being decoded.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -240,7 +240,7 @@\n \n     __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n \n-    if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n+    if (varHeader->size <= VAR_HEADER_SIZE + 1) return TF_EINVALID_VAR_SIZE;\n \n     __builtin_memcpy(varHeader->id, &bd[2], sizeof(varHeader->id));\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two-byte size field is read starting one byte late, so the decoded record length is built from the low byte of the size and the first byte of the identifier.",
+   "observable_effect": "Any variable header whose first size byte differs from the next byte is decoded with the wrong length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -238,7 +238,7 @@\n     // an empty variable should be at least 5 bytes\n     if (bs <= VAR_HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n+    __builtin_memcpy(&varHeader->size, &bd[1], sizeof(varHeader->size));\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The variable identifier is copied from the wrong position, so the returned two-byte tag is shifted into the payload instead of coming from the encoded id bytes.",
+   "observable_effect": "Callers reading the parsed variable header see a different identifier whenever the first payload byte differs from the second id byte.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -242,7 +242,7 @@\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n-    __builtin_memcpy(varHeader->id, &bd[2], sizeof(varHeader->id));\n+    __builtin_memcpy(varHeader->id, &bd[3], sizeof(varHeader->id));\n \n     // only attempt to read variable value if a decoding buffer (`vd`) is provided\n     // `.size` already includes the 4 bytes the header consumes\n"
+  },
+  {
+   "id": "m65",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "error_path",
+   "semantic_change": "A non-empty variable now requires a destination buffer even when the caller only wants the parsed header, so metadata-only reads fail where they used to succeed.",
+   "observable_effect": "Passing a null value buffer for a normal variable record now returns TF_EINVALID_BUFFER_SIZE instead of yielding the header fields.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -246,6 +246,8 @@\n \n     // only attempt to read variable value if a decoding buffer (`vd`) is provided\n     // `.size` already includes the 4 bytes the header consumes\n+    if (!vd && varHeader->size > VAR_HEADER_SIZE)\n+        return TF_EINVALID_BUFFER_SIZE;\n     if (vd) {\n         // ensure the source buffer has enough data to read the variable value\n         if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n"
+  },
+  {
+   "id": "m66",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "boundary",
+   "semantic_change": "A value buffer must now be larger than the decoded value rather than merely large enough, so an exactly fitting destination is rejected.",
+   "observable_effect": "Supplying a destination buffer whose length matches the variable value exactly now yields TF_EINVALID_BUFFER_SIZE.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -252,7 +252,7 @@\n \n         // ensure the destination buffer is large enough to store the variable value\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n-        if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n+        if (vs <= valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n     }\n"
+  },
+  {
+   "id": "m67",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "error_path",
+   "semantic_change": "The source-length check now treats any trailing slack as an error instead of allowing a larger slice that contains a complete record at its front.",
+   "observable_effect": "Parsing a valid variable record from a buffer that has extra bytes after it now fails with TF_EINVALID_VAR_SIZE.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -248,7 +248,7 @@\n     // `.size` already includes the 4 bytes the header consumes\n     if (vd) {\n         // ensure the source buffer has enough data to read the variable value\n-        if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n+        if (bs > varHeader->size) return TF_EINVALID_VAR_SIZE;\n \n         // ensure the destination buffer is large enough to store the variable value\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n"
+  },
+  {
+   "id": "m68",
+   "function": "TFUint24_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "type_width",
+   "semantic_change": "The 24-bit decoder discards the top bit of the most significant byte, so values using that bit are silently truncated.",
+   "observable_effect": "Large channel-range values that need all 24 bits are reported with a smaller number whenever bit 23 is set.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -263,7 +263,7 @@\n }\n \n static uint32_t TFUint24_read(const uint8_t *const bd) {\n-    return bd[0] | bd[1] << 8 | bd[2] << 16;\n+    return bd[0] | bd[1] << 8 | (bd[2] & 0x7F) << 16;\n }\n \n TFError TFChannelRange_read(const uint8_t *const bd,\n"
+  },
+  {
+   "id": "m69",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The starting channel number is decoded from the wrong 24-bit window, so the reported first channel is shifted two bytes into the record.",
+   "observable_effect": "Channel ranges whose first bytes differ from bytes 2 through 4 are decoded with the wrong starting channel number.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -274,7 +274,7 @@\n \n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n+    channelRange->firstChannelNumber = TFUint24_read(&bd[2]);\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n"
+  },
+  {
+   "id": "m70",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The range length is decoded from the wrong 24-bit window, so the count now depends on the tail of the starting-channel field instead of the encoded count field.",
+   "observable_effect": "Any channel range whose first and second fields differ produces a decoded count that does not match the file.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[1]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "boundary",
+   "semantic_change": "The decoded channel count is treated as if it were an inclusive endpoint rather than a count, so every range length is inflated by one.",
+   "observable_effect": "A range encoded with count N is reported as having N+1 channels, which is visible for every nonzero count.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[3]) + 1;\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m72",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The decoded count is interpreted as if it were a number of two-channel pairs, so the reported length is halved and rounded down.",
+   "observable_effect": "Any channel range with an odd count is reported too small, and even counts are cut in half.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[3]) / 2;\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "A successful result is now formatted with the variable-size error text instead of the normal success text.",
+   "observable_effect": "Calling to_string on TF_OK yields an invalid-variable-size diagnostic instead of the library's success message.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -137,7 +137,7 @@\n const char *TFError_string(const TFError err) {\n     switch (err) {\n         case TF_OK:\n-            return \"TF_OK (ok)\";\n+            return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n"
+  },
+  {
+   "id": "m74",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The invalid-magic error is now rendered with the undersized-buffer explanation instead of its own message.",
+   "observable_effect": "Calling to_string on TF_EINVALID_MAGIC returns a size-related diagnostic rather than a bad-signature diagnostic.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -139,7 +139,7 @@\n         case TF_OK:\n             return \"TF_OK (ok)\";\n         case TF_EINVALID_MAGIC:\n-            return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n+            return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer argument)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n"
+  },
+  {
+   "id": "m75",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The compression-type error is now formatted as if parsing had succeeded.",
+   "observable_effect": "Calling to_string on TF_EINVALID_COMPRESSION_TYPE yields the success message instead of an error description.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -141,8 +141,7 @@\n         case TF_EINVALID_MAGIC:\n             return \"TF_EINVALID_MAGIC (invalid magic file signature)\";\n         case TF_EINVALID_COMPRESSION_TYPE:\n-            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n-                   \"identifier)\";\n+            return \"TF_OK (ok)\";\n         case TF_EINVALID_BUFFER_SIZE:\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n"
+  },
+  {
+   "id": "m76",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The buffer-size error is now described as a compression-type failure instead of a sizing problem.",
+   "observable_effect": "Calling to_string on TF_EINVALID_BUFFER_SIZE points callers at the compression field even when the real problem is a short buffer.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -144,8 +144,7 @@\n             return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression \"\n                    \"identifier)\";\n         case TF_EINVALID_BUFFER_SIZE:\n-            return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n-                   \"argument)\";\n+            return \"TF_EINVALID_COMPRESSION_TYPE (unknown compression identifier)\";\n         case TF_EINVALID_VAR_SIZE:\n             return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n         default:\n"
+  },
+  {
+   "id": "m77",
+   "function": "TFError_string",
+   "reachable_via": "to_string",
+   "fault_class": "return_value",
+   "semantic_change": "The variable-size error is now rendered as an undersized-buffer error instead of a bad-length error.",
+   "observable_effect": "Calling to_string on TF_EINVALID_VAR_SIZE produces a capacity diagnostic rather than a variable-length diagnostic.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -147,7 +147,7 @@\n             return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer \"\n                    \"argument)\";\n         case TF_EINVALID_VAR_SIZE:\n-            return \"TF_EINVALID_VAR_SIZE (invalid variable size in header)\";\n+            return \"TF_EINVALID_BUFFER_SIZE (undersized data decoding buffer argument)\";\n         default:\n             return \"unknown TFError value\";\n     }\n"
+  },
+  {
+   "id": "m78",
+   "function": "TFCompressionType_valid",
+   "reachable_via": "tf_header_read",
+   "fault_class": "condition",
+   "semantic_change": "The validator now recognises only two of the three declared compression identifiers, so the zlib mode is treated as invalid.",
+   "observable_effect": "Parsing a header that explicitly selects zlib now fails with an invalid-compression error instead of succeeding.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -157,7 +157,6 @@\n     switch (b) {\n         case TF_COMPRESSION_NONE:\n         case TF_COMPRESSION_ZSTD:\n-        case TF_COMPRESSION_ZLIB:\n             return 1;\n         default:\n             return 0;\n"
+  },
+  {
+   "id": "m79",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two version bytes are read in the wrong order, so major and minor version numbers are swapped in the parsed header.",
+   "observable_effect": "A header with different major and minor version bytes reports those version numbers reversed.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -180,8 +180,8 @@\n     __builtin_memcpy(&header->channelDataOffset, &bd[4],\n                      sizeof(header->channelDataOffset));\n \n-    header->minorVersion = bd[6];\n-    header->majorVersion = bd[7];\n+    header->minorVersion = bd[7];\n+    header->majorVersion = bd[6];\n \n     __builtin_memcpy(&header->variableDataOffset, &bd[8],\n                      sizeof(header->variableDataOffset));\n"
+  },
+  {
+   "id": "m81",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "type_width",
+   "semantic_change": "The two-byte channel-data offset is decoded in the opposite byte order, so mixed-byte values become the wrong offset.",
+   "observable_effect": "A header whose offset bytes differ reports a different channel-data position than the file encoded.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -177,8 +177,7 @@\n     if (bd[0] != 'P' || bd[1] != 'S' || bd[2] != 'E' || bd[3] != 'Q')\n         return TF_EINVALID_MAGIC;\n \n-    __builtin_memcpy(&header->channelDataOffset, &bd[4],\n-                     sizeof(header->channelDataOffset));\n+    header->channelDataOffset = (uint16_t) (((uint16_t) bd[4] << 8) | bd[5]);\n \n     header->minorVersion = bd[6];\n     header->majorVersion = bd[7];\n"
+  },
+  {
+   "id": "m82",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "type_width",
+   "semantic_change": "The variable-data offset is decoded high-byte-first instead of in the file's native order.",
+   "observable_effect": "Headers with a non-symmetric variable-data offset report the wrong start position for the variable section.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -183,8 +183,7 @@\n     header->minorVersion = bd[6];\n     header->majorVersion = bd[7];\n \n-    __builtin_memcpy(&header->variableDataOffset, &bd[8],\n-                     sizeof(header->variableDataOffset));\n+    header->variableDataOffset = (uint16_t) (((uint16_t) bd[8] << 8) | bd[9]);\n     __builtin_memcpy(&header->channelCount, &bd[10],\n                      sizeof(header->channelCount));\n     __builtin_memcpy(&header->frameCount, &bd[14], sizeof(header->frameCount));\n"
+  },
+  {
+   "id": "m83",
+   "function": "TFHeader_read",
+   "reachable_via": "tf_header_read",
+   "fault_class": "type_width",
+   "semantic_change": "The 64-bit sequence identifier is decoded in reverse byte order instead of the file's stored order.",
+   "observable_effect": "A header whose sequence UID is not byte-symmetric reports a byte-swapped identifier.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -203,7 +203,7 @@\n \n     header->channelRangeCount = bd[22];\n \n-    __builtin_memcpy(&header->sequenceUid, &bd[24], sizeof(header->sequenceUid));\n+    header->sequenceUid = ((uint64_t) bd[24] << 56) | ((uint64_t) bd[25] << 48) | ((uint64_t) bd[26] << 40) | ((uint64_t) bd[27] << 32) | ((uint64_t) bd[28] << 24) | ((uint64_t) bd[29] << 16) | ((uint64_t) bd[30] << 8) | (uint64_t) bd[31];\n \n     if (ep) *ep = (uint8_t *) bd + HEADER_SIZE;\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "boundary",
+   "semantic_change": "The reader now insists that the input slice be exactly one block long instead of merely containing a complete block at the front.",
+   "observable_effect": "Any compression-block parse given a larger buffer than 8 bytes is rejected even though the prefix is valid.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -216,7 +216,7 @@\n                                 uint8_t **const ep) {\n     const int COMPRESSION_BLOCK_SIZE = 8;\n \n-    if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs != COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n"
+  },
+  {
+   "id": "m85",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "type_width",
+   "semantic_change": "Only the low 16 bits of the first-frame id are preserved, so higher-order bytes are silently dropped.",
+   "observable_effect": "A block whose starting frame id needs more than 16 bits is reported with a wrapped or truncated id.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -218,7 +218,7 @@\n \n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n+    block->firstFrameId = (uint32_t) bd[0] | ((uint32_t) bd[1] << 8);\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n"
+  },
+  {
+   "id": "m86",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The payload length is now reported as though it included the eight-byte block header itself.",
+   "observable_effect": "Every parsed compression block reports a size that is eight bytes larger than the encoded payload length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -220,6 +220,7 @@\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size += COMPRESSION_BLOCK_SIZE;\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The block length is treated as a count of four-byte units instead of bytes and is multiplied by four on output.",
+   "observable_effect": "Parsed compression blocks report payload lengths that are four times the encoded size.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -220,6 +220,7 @@\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n     __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size *= 4;\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "TFCompressionBlock_read",
+   "reachable_via": "tf_compression_block_read",
+   "fault_class": "type_width",
+   "semantic_change": "The block-size field is narrowed to 16 bits, so the high two bytes of large sizes are discarded.",
+   "observable_effect": "Compression blocks whose payload length needs more than 16 bits are reported with a truncated size.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -219,7 +219,7 @@\n     if (bs < COMPRESSION_BLOCK_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     __builtin_memcpy(&block->firstFrameId, &bd[0], sizeof(block->firstFrameId));\n-    __builtin_memcpy(&block->size, &bd[4], sizeof(block->size));\n+    block->size = (uint32_t) bd[4] | ((uint32_t) bd[5] << 8);\n \n     if (ep) *ep = (uint8_t *) bd + COMPRESSION_BLOCK_SIZE;\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "type_width",
+   "semantic_change": "The variable header's size field is decoded with reversed byte order, so the total record length is wrong whenever the bytes differ.",
+   "observable_effect": "A variable record with distinct size bytes is accepted or rejected using the wrong length value.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -238,7 +238,7 @@\n     // an empty variable should be at least 5 bytes\n     if (bs <= VAR_HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n+    varHeader->size = (uint16_t) (((uint16_t) bd[0] << 8) | bd[1]);\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The size field is read from the wrong starting byte, so it is assembled from the tail of the identifier and the first value byte instead of the actual length bytes.",
+   "observable_effect": "Parsed variable headers report a bogus size and may accept or reject records based on the wrong bytes.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -238,7 +238,7 @@\n     // an empty variable should be at least 5 bytes\n     if (bs <= VAR_HEADER_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    __builtin_memcpy(&varHeader->size, &bd[0], sizeof(varHeader->size));\n+    __builtin_memcpy(&varHeader->size, &bd[3], sizeof(varHeader->size));\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two-byte variable identifier is shifted forward by one byte and now includes the first byte of the value payload.",
+   "observable_effect": "Callers reading the decoded variable header see the tag byte pair change whenever the value bytes change.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -242,7 +242,7 @@\n \n     if (varHeader->size <= VAR_HEADER_SIZE) return TF_EINVALID_VAR_SIZE;\n \n-    __builtin_memcpy(varHeader->id, &bd[2], sizeof(varHeader->id));\n+    __builtin_memcpy(varHeader->id, &bd[3], sizeof(varHeader->id));\n \n     // only attempt to read variable value if a decoding buffer (`vd`) is provided\n     // `.size` already includes the 4 bytes the header consumes\n"
+  },
+  {
+   "id": "m92",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The payload length is computed as if the header were one byte shorter than it really is, so one extra byte is expected and copied for every variable.",
+   "observable_effect": "Exactly fitting destination buffers are too small for a variable's value, and decoded values are one byte longer than the file actually stores.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -251,7 +251,7 @@\n         if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n \n         // ensure the destination buffer is large enough to store the variable value\n-        const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n+        const int valueSize = varHeader->size - (VAR_HEADER_SIZE - 1);\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n"
+  },
+  {
+   "id": "m93",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The payload length is computed as if the header were one byte longer than it really is, so the copied value is always one byte too short.",
+   "observable_effect": "Decoded variable payloads lose their final byte even when the caller provides a buffer large enough for the true value length.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -251,7 +251,7 @@\n         if (bs < varHeader->size) return TF_EINVALID_VAR_SIZE;\n \n         // ensure the destination buffer is large enough to store the variable value\n-        const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n+        const int valueSize = varHeader->size - (VAR_HEADER_SIZE + 1);\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n"
+  },
+  {
+   "id": "m94",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The value copy starts one byte too early, so the last identifier byte is treated as payload and the final payload byte is lost.",
+   "observable_effect": "A decoded variable value begins with the wrong byte whenever the caller requests the payload copy.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -254,7 +254,7 @@\n         const int valueSize = varHeader->size - VAR_HEADER_SIZE;\n         if (vs < valueSize) return TF_EINVALID_BUFFER_SIZE;\n \n-        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n+        __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE - 1], valueSize);\n     }\n \n     if (ep) *ep = (uint8_t *) bd + varHeader->size;\n"
+  },
+  {
+   "id": "m95",
+   "function": "TFVarHeader_read",
+   "reachable_via": "tf_var_header_read",
+   "fault_class": "boundary",
+   "semantic_change": "The returned end position now stops after the fixed header instead of after the entire variable record.",
+   "observable_effect": "Callers that rely on the end pointer treat the value bytes as leftover input instead of part of the decoded record.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -257,7 +257,7 @@\n         __builtin_memcpy(vd, &bd[VAR_HEADER_SIZE], valueSize);\n     }\n \n-    if (ep) *ep = (uint8_t *) bd + varHeader->size;\n+    if (ep) *ep = (uint8_t *) bd + VAR_HEADER_SIZE;\n \n     return TF_OK;\n }\n"
+  },
+  {
+   "id": "m96",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "boundary",
+   "semantic_change": "The reader now rejects any slice longer than one encoded channel-range record instead of accepting a valid prefix inside a larger buffer.",
+   "observable_effect": "Parsing a channel range from a buffer with trailing bytes now fails even though the first six bytes are valid.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -272,7 +272,7 @@\n                             uint8_t **const ep) {\n     const int CHANNEL_RANGE_SIZE = 6;\n \n-    if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n+    if (bs != CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n"
+  },
+  {
+   "id": "m97",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "spec_misread",
+   "semantic_change": "The start-channel field swaps its middle and high bytes while keeping the same three-byte window.",
+   "observable_effect": "Channel ranges whose start value uses more than one byte decode to the wrong first channel number.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -274,7 +274,7 @@\n \n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n-    channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n+    channelRange->firstChannelNumber = (uint32_t) bd[0] | ((uint32_t) bd[2] << 8) | ((uint32_t) bd[1] << 16);\n     channelRange->channelCount       = TFUint24_read(&bd[3]);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n"
+  },
+  {
+   "id": "m98",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The channel-count field is assembled with its upper two bytes swapped, so the parsed length no longer matches the file encoding.",
+   "observable_effect": "A range whose count uses more than one byte reports the wrong number of channels.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = (uint32_t) bd[3] | ((uint32_t) bd[5] << 8) | ((uint32_t) bd[4] << 16);\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "TFChannelRange_read",
+   "reachable_via": "tf_channel_range_read",
+   "fault_class": "arithmetic",
+   "semantic_change": "The encoded channel count is treated as though each unit represented two channels, so the decoded length is doubled.",
+   "observable_effect": "Every parsed channel range reports twice as many channels as the file actually encodes.",
+   "diff": "--- a/tinyfseq.h\n+++ b/tinyfseq.h\n@@ -275,7 +275,7 @@\n     if (bs < CHANNEL_RANGE_SIZE) return TF_EINVALID_BUFFER_SIZE;\n \n     channelRange->firstChannelNumber = TFUint24_read(&bd[0]);\n-    channelRange->channelCount       = TFUint24_read(&bd[3]);\n+    channelRange->channelCount       = TFUint24_read(&bd[3]) * 2;\n \n     if (ep) *ep = (uint8_t *) bd + CHANNEL_RANGE_SIZE;\n \n"
+  }
+ ]
+}

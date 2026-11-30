@@ -1,0 +1,1042 @@
+{
+ "project": "Simple-Sparsehash",
+ "baseline": "Simple_Sparsehash",
+ "cbench": "Simple-Sparsehash",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "position_to_offset",
+   "reachable_via": "sparse_array_set / sparse_array_get / sparse_dict_set / sparse_dict_get",
+   "fault_class": "memory_bound",
+   "semantic_change": "A sparse group maps a user-visible slot number to a dense storage index by counting how many occupied slots come strictly before it. The counting range is now treated as closed instead of half-open: the target slot's own occupancy bit is included in the count. While a slot is still empty the two agree, so writes to fresh slots land correctly; but once a slot is marked occupied, every later lookup or overwrite of that slot computes a dense index one too large and therefore addresses the *next* stored element (or one element past the end of the group's storage when the slot is the last occupied one in its group).",
+   "observable_effect": "Reading back a value that was just stored returns the neighbouring element's bytes/length, or garbage/absence for the highest occupied index in a group; dictionary lookups of keys that were successfully inserted return the wrong value or nothing, and overwriting an existing key writes past the end of the group's element storage.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -80,7 +80,7 @@\n \t * is to say, it grabs the last 0 - 7 bits and adds the number of 1s in it to\n \t * retval.\n \t */\n-\treturn retval + popcount_32(bitmap[bitmap_iter] & (((uint32_t)1 << pos) - 1u));\n+\treturn retval + popcount_32(bitmap[bitmap_iter] & ((((uint32_t)1 << pos) << 1) - 1u));\n }\n \n /* Simple check to see whether a slot in the array is occupied or not. */\n"
+  },
+  {
+   "id": "m02",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set / sparse_array_get / sparse_dict_set / sparse_dict_get",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a new element is inserted into the middle of a group's dense storage, the elements that must be shifted up by one place are taken to be those strictly after the insertion index instead of those at and after it. The element currently sitting at the insertion index is therefore never moved: the new element overwrites it, and the element immediately after it ends up duplicated. Appending at the end of a group (the common case) is unaffected, so the fault only appears when a slot is filled whose index is lower than some already-occupied slot in the same group.",
+   "observable_effect": "After storing at an index that precedes an already-stored index within the same 32/48-slot group, the previously stored neighbour's value is lost \u2014 reading it back yields the value of the element after it \u2014 while the newly stored value reads back correctly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -113,7 +113,8 @@\n \n \toffset = position_to_offset(arr->bitmap, i);\n \tif (!is_position_occupied(arr->bitmap, i)) {\n-\t\tconst size_t to_move_siz = (arr->count - offset) * FULL_ELEM_SIZE;\n+\t\tconst size_t to_move_siz = (arr->count > offset) ?\n+\t\t\t\t(arr->count - offset - 1) * FULL_ELEM_SIZE : 0;\n \t\t/* Reallocate the array to hold the new item */\n \t\tvoid *new_group = realloc(arr->group, (arr->count + 1) * FULL_ELEM_SIZE);\n \t\tif (new_group == NULL)\n@@ -121,8 +122,8 @@\n \n \t\t/* Now take all of the old items and move them up a slot: */\n \t\tif (to_move_siz > 0) {\n-\t\t\tmemmove((unsigned char *)(new_group) + ((offset + 1) * FULL_ELEM_SIZE),\n-\t\t\t\t\t(unsigned char *)(new_group) + (offset * FULL_ELEM_SIZE),\n+\t\t\tmemmove((unsigned char *)(new_group) + ((offset + 2) * FULL_ELEM_SIZE),\n+\t\t\t\t\t(unsigned char *)(new_group) + ((offset + 1) * FULL_ELEM_SIZE),\n \t\t\t\t\tto_move_siz);\n \t\t}\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get / sparse_dict_set / sparse_dict_get",
+   "fault_class": "condition",
+   "semantic_change": "Presence of a value at a slot is decided from the dense storage index rather than from the occupancy bitmap: a slot is now considered present whenever the number of occupied slots before it is less than the number of elements the group actually stores. Any empty slot that lies below the highest occupied slot of its group therefore reports as present and returns the bytes (and length) of the next stored element instead of reporting absence. Empty slots above the last occupied one still report absence correctly.",
+   "observable_effect": "Reading an index that was never written, but which sits below some written index in the same group, returns another element's value instead of 'not found'. In the dictionary this makes empty hash slots look occupied, so lookups of missing keys probe uselessly and insertions of new keys can fail with 'no open slot' or be placed far from their home slot.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -154,7 +154,7 @@\n \tconst unsigned char *item_siz = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n \tconst void *item = item_siz + sizeof(size_t);\n \n-\tif (!is_position_occupied(arr->bitmap, i))\n+\tif (offset >= arr->count)\n \t\treturn NULL;\n \n \t/* In a perfect world you could store 0 sized items and have that mean\n"
+  },
+  {
+   "id": "m04",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init / sparse_array_set / sparse_array_get / sparse_array_free",
+   "fault_class": "boundary",
+   "semantic_change": "The number of fixed-size groups needed to cover a requested capacity is computed by rounding the division down instead of up. When the capacity is an exact multiple of the group size nothing changes, but for any capacity that is not a multiple the array is built with one group too few (and with a capacity smaller than the group size, with no groups at all), while index-to-group mapping still assumes the full range is covered. The same undercount is used when releasing the array, so the missing group is also never visited on teardown.",
+   "observable_effect": "For an array created with a capacity that is not a whole number of groups, storing or reading the highest indices (those belonging to the final partial group) accesses a group that does not exist \u2014 in a checked implementation this fails or panics; the array behaves as if its capacity had been truncated down to a whole number of groups.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -5,7 +5,7 @@\n #include \"simple_sparsehash.h\"\n \n #define FULL_ELEM_SIZE (arr->elem_size + sizeof(size_t))\n-#define MAX_ARR_SIZE ((arr->maximum - 1)/GROUP_SIZE + 1)\n+#define MAX_ARR_SIZE (arr->maximum/GROUP_SIZE)\n #define QUADRATIC_PROBE(maximum) (key_hash + num_probes * num_probes) & (maximum - 1)\n \n /* One of the simplest hashing functions, FNV-1a. See the wikipedia article for more info:\n"
+  },
+  {
+   "id": "m05",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set / sparse_dict_get",
+   "fault_class": "spec_misread",
+   "semantic_change": "The growth trigger, which is specified as a load factor (grow when the number of entries reaches RESIZE_PERCENT percent of the current capacity), is applied as an absolute entry count: the table now grows only when it holds at least RESIZE_PERCENT entries, regardless of its capacity. A table whose capacity is below that count fills up completely without ever rehashing, and a table whose capacity is far above it grows far too eagerly on the wrong schedule.",
+   "observable_effect": "Inserting more distinct keys than the initial capacity no longer grows the table; once every slot is taken, further insertions fail (returning failure instead of succeeding), and insertions near the fill point become very slow due to long probe sequences.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -419,7 +419,7 @@\n \tdict->bucket_count++;\n \n \t/* See if we've hit our 'we should rehash the table' occupancy number: */\n-\tif (dict->bucket_count / (float)dict->bucket_max >= RESIZE_PERCENT/100.0f)\n+\tif (dict->bucket_count >= (unsigned int)RESIZE_PERCENT)\n \t\treturn _rehash_and_grow_table(dict);\n \n \treturn 1;\n"
+  },
+  {
+   "id": "m06",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "sparse_dict_set / sparse_dict_get / sparse_dict_free",
+   "fault_class": "stale_state",
+   "semantic_change": "After the table is rehashed into a larger backing array, the dictionary's recorded capacity is not updated to the new one: the entries were re-placed using the new (doubled) modulus, but every later probe sequence is computed with the old, smaller modulus. Entries that were rehashed into slots at or beyond the old capacity become unreachable, and the next growth step doubles from the stale capacity, producing an array no larger than the one already in use.",
+   "observable_effect": "Roughly half of the keys inserted before the first growth can no longer be found afterwards (lookup returns 'missing'), and re-inserting such a key creates a second, duplicate entry; the table also stops growing effectively, so it eventually reports insertion failure.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -348,7 +348,6 @@\n \t/* Finally, swap out the old array with the new one: */\n \tsparse_array_free(dict->buckets);\n \tdict->buckets = new_buckets;\n-\tdict->bucket_max = new_bucket_max;\n \n \treturn 1;\n \n"
+  },
+  {
+   "id": "m07",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup reports the length of the entry's *key* as the length of the returned value. The returned data pointer/slice still starts at the value, but its advertised length is the key length, so callers see the value truncated when the key is shorter than the value and see extra trailing bytes (the beginning of the stored key) when the key is longer.",
+   "observable_effect": "Looking up a key whose length differs from its value's length returns a value of the wrong size: e.g. key \"abc\" with value \"hello world\" comes back as a 3-byte value \"hel\"; comparing the retrieved value with the inserted one fails, though lookups where key and value happen to be the same length still look correct.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -447,7 +447,7 @@\n \t\t\t\t\texisting_bucket->klen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n \t\t\t\tif (outsize)\n-\t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n+\t\t\t\t\tmemcpy(outsize, &existing_bucket->klen, sizeof(existing_bucket->klen));\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n"
+  },
+  {
+   "id": "m08",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "sparse_dict_set / sparse_dict_get",
+   "fault_class": "memory_bound",
+   "semantic_change": "When a new entry is built, the key and the value are laid out in the entry's shared record in the opposite order from what the entry's value reference assumes: the key is written where the value belongs, and the value is written after it, while the entry keeps pointing at the front of the record as its value. The entry's key is still stored and compared correctly, and the recorded value length is still the real value length \u2014 so the entry is found, but the bytes it hands back as the value are the key's bytes (padded with the start of the real value when the key is shorter than the value).",
+   "observable_effect": "Every lookup finds the right entry but returns the key's bytes as the value: inserting key \"name\" with value \"alice\" and then looking up \"name\" yields 5 bytes beginning with \"name\" rather than \"alice\".",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -273,10 +273,10 @@\n \tcopied_value = malloc(vlen + klen);\n \tif (copied_value == NULL)\n \t\tgoto error;\n-\tmemcpy(copied_value, value, vlen);\n-\n-\tcopied_key = copied_value + vlen;\n+\tcopied_key = copied_value;\n \tstrncpy(copied_key, key, klen);\n+\n+\tmemcpy((char *)copied_value + klen, value, vlen);\n \n \tstruct sparse_bucket bct = {\n \t\t.key = copied_key,\n"
+  },
+  {
+   "id": "m09",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set / sparse_array_get / sparse_dict_set / sparse_dict_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "On the store path only, the slot's index within its group is computed with division by the group size instead of remainder, while the read path still uses the remainder. Writer and reader therefore disagree about where inside a group an index lives: all indices within a group are written to one or two low in-group slots, overwriting each other, and reads look at the slot the value was never written to.",
+   "observable_effect": "Almost every value read back after being stored is missing or is some other index's value; dictionary insertions appear to succeed but lookups return 'missing' and entries silently overwrite one another.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -219,7 +219,7 @@\n \t * relevant to `i` in this case:\n \t */\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = i / GROUP_SIZE;\n \treturn _sparse_array_group_set(operating_group, position, val, vlen);\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "set_position",
+   "reachable_via": "sparse_array_set / sparse_array_get / sparse_dict_set / sparse_dict_get",
+   "fault_class": "state_update",
+   "semantic_change": "Marking a slot occupied replaces the whole occupancy word for that block of slots instead of adding the one bit to it, so recording a new occupied slot clears the occupancy marks of all previously occupied slots in the same 32-slot block. The stored element count is still incremented, so the occupancy map and the actual stored elements go out of sync.",
+   "observable_effect": "As soon as a second index in the same 32-slot block is written, the first one reports as absent on read-back, and dense-index computation for the surviving indices points at the wrong stored elements; dictionary entries vanish after subsequent insertions collide into the same block.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -90,7 +90,7 @@\n }\n \n static void set_position(uint32_t *bitmap, const uint32_t position) {\n-\tbitmap[charbit(position)] |= modbit(position);\n+\tbitmap[charbit(position)] = modbit(position);\n }\n \n /* Sparse Array */\n"
+  },
+  {
+   "id": "m100",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "invariant",
+   "semantic_change": "The resize check is skipped entirely after a successful insert, so the table never grows in response to load factor.",
+   "observable_effect": "As more items are inserted, collisions get worse and eventually inserts fail where the original code would have rehashed and kept working.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -418,10 +418,6 @@\n \n \tdict->bucket_count++;\n \n-\t/* See if we've hit our 'we should rehash the table' occupancy number: */\n-\tif (dict->bucket_count / (float)dict->bucket_max >= RESIZE_PERCENT/100.0f)\n-\t\treturn _rehash_and_grow_table(dict);\n-\n \treturn 1;\n \n error:\n"
+  },
+  {
+   "id": "m101",
+   "function": "sparse_dict_free",
+   "reachable_via": "sparse_dict_free",
+   "fault_class": "return_value",
+   "semantic_change": "Freeing a null dictionary is now treated as a successful no-op.",
+   "observable_effect": "Callers that pass a null dictionary pointer get success instead of the original invalid-call behavior.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -466,6 +466,8 @@\n }\n \n const int sparse_dict_free(struct sparse_dict *dict) {\n+\tif (dict == NULL)\n+\t\treturn 1;\n \tunsigned int i = 0;\n \tfor (i = 0; i < dict->bucket_max; i++) {\n \t\tsize_t current_value_siz = 0;\n"
+  },
+  {
+   "id": "m102",
+   "function": "sparse_array_free",
+   "reachable_via": "sparse_array_free",
+   "fault_class": "return_value",
+   "semantic_change": "The array teardown routine now reports failure even though it successfully releases the storage.",
+   "observable_effect": "Callers that inspect the return code see an error from a successful free.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -239,7 +239,7 @@\n \t}\n \tfree(arr->groups);\n \tfree(arr);\n-\treturn 1;\n+\treturn 0;\n }\n \n /* Sparse Dictionary */\n"
+  },
+  {
+   "id": "m103",
+   "function": "sparse_array_init",
+   "reachable_via": "init",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each sparse-array group now records an element size one byte smaller than the caller requested, so the array treats exact-size payloads as too large.",
+   "observable_effect": "Storing a value whose length exactly matches the declared element size now fails, while smaller payloads still succeed.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -204,7 +204,7 @@\n \n \tfor (i = 0; i < MAX_ARR_SIZE; i++) {\n \t\tstruct sparse_array_group *sag = &arr->groups[i];\n-\t\tsag->elem_size = element_size;\n+\t\tsag->elem_size = element_size ? element_size - 1 : 0;\n \t}\n \n \treturn arr;\n"
+  },
+  {
+   "id": "m104",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "return_value",
+   "semantic_change": "The stored length header is written one byte larger than the actual payload length, so later reads advertise more bytes than were written.",
+   "observable_effect": "Reading the array with an outsize pointer reports a length that is one byte too large, and callers that trust it can read past the real data.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -136,8 +136,9 @@\n \t/* Copy the size into the position, fighting -pedantic the whole\n \t * time.\n \t */\n+\tsize_t stored_vlen = vlen + 1;\n \tdestination = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n-\tmemcpy(destination, &vlen, sizeof(vlen));\n+\tmemcpy(destination, &stored_vlen, sizeof(stored_vlen));\n \n \t/* Here we mutate a variable because we're writing C and we don't respect\n \t * anything.\n"
+  },
+  {
+   "id": "m105",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only the first vlen-1 bytes of a stored payload are copied into the element, so the last byte of every non-empty value is left stale.",
+   "observable_effect": "Retrieving a value after storing it returns a payload missing its final byte, with the remaining byte coming from whatever was already in memory.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -143,7 +143,8 @@\n \t * anything.\n \t */\n \tdestination = (unsigned char *)destination + sizeof(vlen);\n-\tmemcpy(destination, val, vlen);\n+\tif (vlen > 0)\n+\t\tmemcpy(destination, val, vlen - 1);\n \n \treturn 1;\n }\n"
+  },
+  {
+   "id": "m106",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "A sparse-array entry is now considered readable only when its stored length exactly matches the declared element size, instead of any positive length up to that size.",
+   "observable_effect": "Values shorter than the declared element size are inserted successfully but come back as missing on lookup.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -160,7 +160,7 @@\n \t/* In a perfect world you could store 0 sized items and have that mean\n \t * something, but I'll tolerate none of that right now.\n \t */\n-\tif (*(size_t *)item_siz == 0)\n+\tif (*(size_t *)item_siz != arr->elem_size)\n \t\treturn NULL;\n \n \t/* If the user wants to know the size (outsize is non-null), write it\n"
+  },
+  {
+   "id": "m108",
+   "function": "sparse_array_free",
+   "reachable_via": "free",
+   "fault_class": "return_value",
+   "semantic_change": "The array destructor reports how many groups it processed instead of a fixed success code.",
+   "observable_effect": "Callers that check the return value now see the group count rather than the documented success value.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -239,7 +239,7 @@\n \t}\n \tfree(arr->groups);\n \tfree(arr);\n-\treturn 1;\n+\treturn i;\n }\n \n /* Sparse Dictionary */\n"
+  },
+  {
+   "id": "m109",
+   "function": "sparse_dict_init",
+   "reachable_via": "init",
+   "fault_class": "state_update",
+   "semantic_change": "A fresh dictionary starts life as though it already contains one entry.",
+   "observable_effect": "Load-factor checks and probe limits are off by one from the very first insertion, so resizing and collision handling happen earlier than expected.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -250,7 +250,7 @@\n \t\treturn NULL;\n \n \tnew->bucket_max = STARTING_SIZE;\n-\tnew->bucket_count = 0;\n+\tnew->bucket_count = 1;\n \tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n \tif (new->buckets == NULL)\n \t\tgoto error;\n"
+  },
+  {
+   "id": "m11",
+   "function": "sparse_dict_init",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "alloc_size",
+   "semantic_change": "A freshly created dictionary records its slot count (the modulus used for every probe of the hash table) as the full starting capacity, but the backing sparse storage it creates to hold the entries is built with only half that many slots. Probing still produces slot numbers spread over the whole range 0..capacity-1, so any key whose probe sequence lands in the upper half of the range refers to a slot the backing storage does not have: the store is rejected by the backing array's bounds check and the insertion is reported as a failure, and a lookup for such a key finds nothing. Roughly half of all keys are affected, chosen by their hash; the other half behave normally.",
+   "observable_effect": "On a brand-new dictionary, inserting a set of keys makes about half of the insertions return failure instead of success, and those keys are then absent from lookups (lookup returns not-found) even though the caller was never told they were rejected for any legitimate reason. Which keys fail depends only on their hash, so the same key fails reproducibly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -251,7 +251,10 @@\n \n \tnew->bucket_max = STARTING_SIZE;\n \tnew->bucket_count = 0;\n-\tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n+\t/* We rehash long before the table fills up, so we only ever need room\n+\t * for a fraction of the slots.\n+\t */\n+\tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE / 2);\n \tif (new->buckets == NULL)\n \t\tgoto error;\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copied key begins one byte before the end of the copied value, so the first key byte overwrites the value's last byte.",
+   "observable_effect": "Reading back an inserted dictionary entry can show a corrupted payload, especially in the final byte of the stored value.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -275,7 +275,7 @@\n \t\tgoto error;\n \tmemcpy(copied_value, value, vlen);\n \n-\tcopied_key = copied_value + vlen;\n+\tcopied_key = (char *)copied_value + (vlen ? vlen - 1 : 0);\n \tstrncpy(copied_key, key, klen);\n \n \tstruct sparse_bucket bct = {\n"
+  },
+  {
+   "id": "m111",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "insert",
+   "fault_class": "stale_state",
+   "semantic_change": "After a resize, the dictionary records the number of moved entries as its new table width instead of the number of available slots.",
+   "observable_effect": "Once rehashing happens, later lookups and inserts use the wrong probe modulus, so previously stored keys can stop being found and new insertions may fail unexpectedly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -348,7 +348,7 @@\n \t/* Finally, swap out the old array with the new one: */\n \tsparse_array_free(dict->buckets);\n \tdict->buckets = new_buckets;\n-\tdict->bucket_max = new_bucket_max;\n+\tdict->bucket_max = buckets_rehashed;\n \n \treturn 1;\n \n"
+  },
+  {
+   "id": "m112",
+   "function": "sparse_dict_set",
+   "reachable_via": "insert",
+   "fault_class": "return_value",
+   "semantic_change": "Updating an existing key still replaces the stored entry, but the function now reports failure instead of success.",
+   "observable_effect": "A caller that checks the return code will think the update failed even though a later lookup sees the new value.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -398,7 +398,7 @@\n \t\t\t\t\t */\n \t\t\t\t\tfree(existing_key);\n \t\t\t\t\tfree(existing_val);\n-\t\t\t\t\treturn 1;\n+\t\t\t\t\treturn 0;\n \t\t\t\t} else {\n \t\t\t\t\tgoto error;\n \t\t\t\t}\n"
+  },
+  {
+   "id": "m113",
+   "function": "sparse_dict_set",
+   "reachable_via": "insert",
+   "fault_class": "error_path",
+   "semantic_change": "The collision counter trips one probe too early, so insertion gives up before the last permitted probe step.",
+   "observable_effect": "An insertion that should succeed after one more collision now returns failure even though an empty slot still exists later in the probe sequence.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -407,7 +407,7 @@\n \n \t\tnum_probes++;\n \n-\t\tif (num_probes > dict->bucket_count) {\n+\t\tif (num_probes >= dict->bucket_count) {\n \t\t\t/* If this ever happens something has gone very, very wrong.\n \t\t\t * The hash table is full.\n \t\t\t */\n"
+  },
+  {
+   "id": "m114",
+   "function": "sparse_dict_get",
+   "reachable_via": "lookup",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup now reports the combined key length and value length instead of the stored value length.",
+   "observable_effect": "Callers that ask for the size receive a length that is too large, so they may read past the end of the actual value.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -446,8 +446,10 @@\n \t\t\tif (existing_bucket->hash == key_hash &&\n \t\t\t\t\texisting_bucket->klen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n-\t\t\t\tif (outsize)\n-\t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n+\t\t\t\tif (outsize) {\n+\t\t\t\t\tconst size_t reported_siz = existing_bucket->vlen + existing_bucket->klen;\n+\t\t\t\t\tmemcpy(outsize, &reported_siz, sizeof(reported_siz));\n+\t\t\t\t}\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n"
+  },
+  {
+   "id": "m115",
+   "function": "sparse_dict_get",
+   "reachable_via": "lookup",
+   "fault_class": "control_flow",
+   "semantic_change": "Any occupied bucket encountered during lookup is now treated as the answer even when its key does not match the query.",
+   "observable_effect": "A lookup for a missing key that collides with an existing entry returns some other entry's value instead of NULL.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -451,6 +451,7 @@\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n+\t\t\treturn existing_bucket->val;\n \t\t} else {\n \t\t\t/* We found nothing where we expected something. */\n \t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m116",
+   "function": "sparse_dict_free",
+   "reachable_via": "free",
+   "fault_class": "return_value",
+   "semantic_change": "The dictionary destructor reports the number of stored entries instead of a fixed success code.",
+   "observable_effect": "Code that checks the return value now sees a count rather than the expected success indicator.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -466,6 +466,7 @@\n }\n \n const int sparse_dict_free(struct sparse_dict *dict) {\n+\tunsigned int freed = dict->bucket_count;\n \tunsigned int i = 0;\n \tfor (i = 0; i < dict->bucket_max; i++) {\n \t\tsize_t current_value_siz = 0;\n@@ -478,5 +479,5 @@\n \t}\n \tsparse_array_free(dict->buckets);\n \tfree(dict);\n-\treturn 1;\n-}\n+\treturn freed;\n+}\n"
+  },
+  {
+   "id": "m117",
+   "function": "charbit",
+   "reachable_via": "set/get",
+   "fault_class": "boundary",
+   "semantic_change": "Odd-numbered slots are now mapped into the next bitmap word, while even-numbered slots keep using their original word.",
+   "observable_effect": "Storing or reading values at odd positions can hit the wrong occupancy word, so those slots appear to vanish or collide with unrelated slots.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -31,7 +31,7 @@\n /* TODO: Figure out better names for charbit/modbit */\n static const uint32_t charbit(const uint32_t position) {\n \t/* Get enough bits to store 0 - 31. */\n-\treturn position >> 5;\n+\treturn (position >> 5) + (position & 1u);\n }\n \n static const uint32_t modbit(const uint32_t position) {\n"
+  },
+  {
+   "id": "m118",
+   "function": "modbit",
+   "reachable_via": "set/get",
+   "fault_class": "arithmetic",
+   "semantic_change": "Within each 32-bit bitmap word, the low and high 16-bit halves are swapped when choosing which occupancy bit to use.",
+   "observable_effect": "A slot that is marked occupied is tested against a different bit than the one it set, so lookups and inserts disagree about which positions are in use.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -38,7 +38,7 @@\n \t/* Get the number of bits of this number that are 0 - 31,\n \t * or something like that.\n \t */\n-\treturn 1 << (position & 31);\n+\treturn 1 << (((position & 31) + 16) & 31);\n }\n \n /* This is one of the popcount implementations from Wikipedia.\n"
+  },
+  {
+   "id": "m119",
+   "function": "popcount_32",
+   "reachable_via": "set/get",
+   "fault_class": "edge_case",
+   "semantic_change": "The final reduction step uses the wrong shift amount, so bit counts become inaccurate once several bytes of the word contain set bits.",
+   "observable_effect": "Dense bitmap words are miscounted, which shifts dense offsets and makes later array lookups land on the wrong stored element.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -52,7 +52,7 @@\n \tx = (x & m2) + ((x >> 2) & m2);\n \tx = (x + (x >> 4)) & m4;\n \tx += x >>  8;\n-\treturn (x + (x >> 16)) & 0x3f;\n+\treturn (x + (x >> 8)) & 0x3f;\n }\n \n /* This function is used to map an item's 'position' (the user-facing index\n"
+  },
+  {
+   "id": "m12",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the dictionary grows and re-places every existing entry into the larger table, the sweep over the old table is bounded by the number of entries stored rather than by the number of slots the old table has. Because entries are scattered over the whole slot range by hashing, the sweep stops before reaching the higher slots: every entry that happened to live at a slot index greater than or equal to the entry count is silently dropped and never re-inserted into the new table. The dictionary's recorded entry count is left unchanged, so it now claims more entries than the table actually holds.",
+   "observable_effect": "Insert keys one at a time until the table crosses its growth threshold and doubles. After that insertion, a subset of the previously inserted keys \u2014 those that had been placed in the upper slots of the old table \u2014 are no longer found: lookups for them return not-found, while the remaining keys and the newly inserted key still resolve correctly. Before the growth all keys were present, so the loss appears abruptly at the resize.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -309,7 +309,7 @@\n \t\tgoto error;\n \n \t/* Loop through each bucket and stick it into the new array. */\n-\tfor (i = 0; i < dict->bucket_max; i++) {\n+\tfor (i = 0; i < dict->bucket_count; i++) {\n \t\tsize_t bucket_siz = 0;\n \t\tconst struct sparse_bucket *bucket = sparse_array_get(dict->buckets, i, &bucket_siz);\n \n"
+  },
+  {
+   "id": "m120",
+   "function": "position_to_offset",
+   "reachable_via": "set/get",
+   "fault_class": "boundary",
+   "semantic_change": "The remainder calculation only looks at the low three bits of the position inside the final partial chunk, so positions 8 and above in that chunk are counted as if they were near the beginning.",
+   "observable_effect": "Once a position falls beyond the first eight slots of a partial bitmap chunk, dense-offset calculations become wrong and later array entries move to the wrong storage slot.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -80,7 +80,7 @@\n \t * is to say, it grabs the last 0 - 7 bits and adds the number of 1s in it to\n \t * retval.\n \t */\n-\treturn retval + popcount_32(bitmap[bitmap_iter] & (((uint32_t)1 << pos) - 1u));\n+\treturn retval + popcount_32(bitmap[bitmap_iter] & (((uint32_t)1 << (pos & 7u)) - 1u));\n }\n \n /* Simple check to see whether a slot in the array is occupied or not. */\n"
+  },
+  {
+   "id": "m121",
+   "function": "sparse_array_get",
+   "reachable_via": "get",
+   "fault_class": "memory_bound",
+   "semantic_change": "A successful array lookup returns a pointer one byte into the stored payload instead of a pointer to the payload start.",
+   "observable_effect": "Callers that read the returned bytes see the value missing its first byte and shifted left by one position.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -152,7 +152,7 @@\n \t\t\t\t\t\t\t const uint32_t i, size_t *outsize) {\n \tconst uint32_t offset = position_to_offset(arr->bitmap, i);\n \tconst unsigned char *item_siz = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n-\tconst void *item = item_siz + sizeof(size_t);\n+\tconst void *item = item_siz + sizeof(size_t) + 1;\n \n \tif (!is_position_occupied(arr->bitmap, i))\n \t\treturn NULL;\n"
+  },
+  {
+   "id": "m122",
+   "function": "sparse_array_set",
+   "reachable_via": "set",
+   "fault_class": "arithmetic",
+   "semantic_change": "Within each group, the last slot is treated as if it wrapped back to the first slot because the group index is taken modulo one less than the real group size.",
+   "observable_effect": "Writing to the final position in a 32-slot block stores the value in slot 0 of that block instead, so later reads from the intended slot return the wrong data.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -219,7 +219,7 @@\n \t * relevant to `i` in this case:\n \t */\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = i % (GROUP_SIZE - 1);\n \treturn _sparse_array_group_set(operating_group, position, val, vlen);\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "hash_fnv1a",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "boundary",
+   "semantic_change": "The hash no longer incorporates the first byte of the key. Keys that differ only in their first character now follow the same probe sequence and can collide much more often.",
+   "observable_effect": "After inserting two keys with the same suffix but different first byte, a lookup can return the wrong entry or fail to find the one that was inserted.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -20,7 +20,7 @@\n \tuint8_t i;\n \tuint64_t hash = fnv_offset_bias;\n \n-\tfor(i = 0; i < iterations; i++) {\n+\tfor(i = 1; i < iterations; i++) {\n \t\thash = hash ^ key[i];\n \t\thash = hash * fnv_prime;\n \t}\n"
+  },
+  {
+   "id": "m14",
+   "function": "hash_fnv1a",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "boundary",
+   "semantic_change": "The hash stops one byte early, so the final byte of every non-empty key is ignored when deciding where to store or find the entry.",
+   "observable_effect": "Keys that only differ in their last byte become indistinguishable to the dictionary, so later inserts and lookups can hit the wrong bucket.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -15,7 +15,7 @@\n \tstatic const uint64_t fnv_prime = 1099511628211ULL;\n \tstatic const uint64_t fnv_offset_bias = 14695981039346656037ULL;\n \n-\tconst int iterations = klen;\n+\tconst int iterations = klen - 1;\n \n \tuint8_t i;\n \tuint64_t hash = fnv_offset_bias;\n"
+  },
+  {
+   "id": "m15",
+   "function": "charbit",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "arithmetic",
+   "semantic_change": "The occupancy bitmap is treated as if each word covered 16 slots instead of 32.",
+   "observable_effect": "Setting or reading slots at and beyond the 16th position in a block consults the wrong bitmap word, so some indices appear empty or occupied incorrectly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -31,7 +31,7 @@\n /* TODO: Figure out better names for charbit/modbit */\n static const uint32_t charbit(const uint32_t position) {\n \t/* Get enough bits to store 0 - 31. */\n-\treturn position >> 5;\n+\treturn position >> 4;\n }\n \n static const uint32_t modbit(const uint32_t position) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "modbit",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bit mask now only addresses the lower 16 positions within a bitmap word.",
+   "observable_effect": "Slots 16 through 31 in each bitmap word alias the lower half, so marking one slot occupied can make a different slot appear occupied instead.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -38,7 +38,7 @@\n \t/* Get the number of bits of this number that are 0 - 31,\n \t * or something like that.\n \t */\n-\treturn 1 << (position & 31);\n+\treturn 1 << (position & 15);\n }\n \n /* This is one of the popcount implementations from Wikipedia.\n"
+  },
+  {
+   "id": "m17",
+   "function": "popcount_32",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "edge_case",
+   "semantic_change": "A full 32-bit word of set bits now wraps around to zero in the bit counter instead of being reported as 32.",
+   "observable_effect": "Once a bitmap chunk becomes completely full, offset calculations undercount earlier occupied slots and new inserts or lookups land in the wrong dense position.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -52,7 +52,7 @@\n \tx = (x & m2) + ((x >> 2) & m2);\n \tx = (x + (x >> 4)) & m4;\n \tx += x >>  8;\n-\treturn (x + (x >> 16)) & 0x3f;\n+\treturn (x + (x >> 16)) & 0x1f;\n }\n \n /* This function is used to map an item's 'position' (the user-facing index\n"
+  },
+  {
+   "id": "m18",
+   "function": "position_to_offset",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "boundary",
+   "semantic_change": "The bitmap scan stops one chunk too early when the requested position lands exactly on a 32-slot boundary.",
+   "observable_effect": "Indices 32, 64, and so on are mapped as if the preceding full bitmap word did not exist, so values at those boundaries are stored and retrieved from the wrong dense offset.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -72,7 +72,7 @@\n \t/* Here we loop through the bitmap a uint32_t at a time, and count the number\n \t * of 1s in that chunk.\n \t */\n-\tfor (; pos >= BITCHUNK_SIZE; pos -= BITCHUNK_SIZE)\n+\tfor (; pos > BITCHUNK_SIZE; pos -= BITCHUNK_SIZE)\n \t\tretval += popcount_32(bitmap[bitmap_iter++]);\n \n \t/* This last bit does the same thing as above, but takes care of the\n"
+  },
+  {
+   "id": "m19",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "condition",
+   "semantic_change": "The insert path and the overwrite path are reversed: fresh slots skip the bookkeeping that marks them occupied, while already-occupied slots take the insertion path.",
+   "observable_effect": "A newly inserted array element can be written into dense storage but still read back as absent because its occupancy bit was never set.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -112,7 +112,7 @@\n \t */\n \n \toffset = position_to_offset(arr->bitmap, i);\n-\tif (!is_position_occupied(arr->bitmap, i)) {\n+\tif (is_position_occupied(arr->bitmap, i)) {\n \t\tconst size_t to_move_siz = (arr->count - offset) * FULL_ELEM_SIZE;\n \t\t/* Reallocate the array to hold the new item */\n \t\tvoid *new_group = realloc(arr->group, (arr->count + 1) * FULL_ELEM_SIZE);\n"
+  },
+  {
+   "id": "m20",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "invariant",
+   "semantic_change": "The element count is incremented before the allocation succeeds, so a failed growth attempt leaves the group reporting one more element than it actually contains.",
+   "observable_effect": "After an allocation failure during insertion, later operations compute offsets from an inflated count and can read or write the wrong slot.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -115,6 +115,7 @@\n \tif (!is_position_occupied(arr->bitmap, i)) {\n \t\tconst size_t to_move_siz = (arr->count - offset) * FULL_ELEM_SIZE;\n \t\t/* Reallocate the array to hold the new item */\n+\t\tarr->count++;\n \t\tvoid *new_group = realloc(arr->group, (arr->count + 1) * FULL_ELEM_SIZE);\n \t\tif (new_group == NULL)\n \t\t\treturn 0;\n"
+  },
+  {
+   "id": "m21",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero-length array entries are no longer treated as invalid and now come back as if they were normal stored values.",
+   "observable_effect": "A caller that stores an empty element gets a non-NULL result back instead of the lookup failing.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -161,7 +161,7 @@\n \t * something, but I'll tolerate none of that right now.\n \t */\n \tif (*(size_t *)item_siz == 0)\n-\t\treturn NULL;\n+\t\treturn item;\n \n \t/* If the user wants to know the size (outsize is non-null), write it\n \t * out.\n"
+  },
+  {
+   "id": "m22",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful array lookup now reports a size of zero instead of the stored element length.",
+   "observable_effect": "Callers that read back the size through the API see an empty slice even when the stored element is non-empty.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -163,11 +163,8 @@\n \tif (*(size_t *)item_siz == 0)\n \t\treturn NULL;\n \n-\t/* If the user wants to know the size (outsize is non-null), write it\n-\t * out.\n-\t */\n \tif (outsize)\n-\t\tmemcpy(outsize, item_siz, sizeof(size_t));\n+\t\t*outsize = 0;\n \n \treturn item;\n }\n"
+  },
+  {
+   "id": "m23",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init",
+   "fault_class": "boundary",
+   "semantic_change": "The requested maximum index is stored one higher than the caller asked for, so the array accepts one extra slot past its intended end.",
+   "observable_effect": "An index equal to the original maximum is treated as still in-bounds when the public array API checks its limits.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -192,7 +192,7 @@\n \t * do this.\n \t */\n \tstruct sparse_array stack_array = {\n-\t\t.maximum = maximum,\n+\t\t.maximum = maximum + 1,\n \t};\n \n \tmemcpy(arr, &stack_array, sizeof(struct sparse_array));\n"
+  },
+  {
+   "id": "m24",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "boundary",
+   "semantic_change": "The last valid array index is now rejected instead of being accepted.",
+   "observable_effect": "Writing to exactly the highest permitted index fails even though the caller is still within the advertised range.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -213,7 +213,7 @@\n const int sparse_array_set(struct sparse_array *arr, const uint32_t i,\n \t\t\t\t\t\t   const void *val, const size_t vlen) {\n \t/* Don't let users set outside the bounds of the array. */\n-\tif (i > arr->maximum)\n+\tif (i >= arr->maximum)\n \t\treturn 0;\n \t/* Since our hashtable is divided into many arrays, we need to pick the one\n \t * relevant to `i` in this case:\n"
+  },
+  {
+   "id": "m25",
+   "function": "sparse_array_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "The highest in-range array index is now treated as out of range on reads.",
+   "observable_effect": "A value written to the maximum valid index can no longer be retrieved through the public getter.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -224,7 +224,7 @@\n }\n \n const void *sparse_array_get(struct sparse_array *arr, const uint32_t i, size_t *outsize) {\n-\tif (i > arr->maximum)\n+\tif (i >= arr->maximum)\n \t\treturn NULL;\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n \tconst int position = i % GROUP_SIZE;\n"
+  },
+  {
+   "id": "m26",
+   "function": "sparse_array_free",
+   "reachable_via": "sparse_array_free",
+   "fault_class": "return_value",
+   "semantic_change": "The free routine now reports failure even when it has successfully released the array.",
+   "observable_effect": "Callers that check the return value see an error from a normal teardown.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -239,7 +239,7 @@\n \t}\n \tfree(arr->groups);\n \tfree(arr);\n-\treturn 1;\n+\treturn 0;\n }\n \n /* Sparse Dictionary */\n"
+  },
+  {
+   "id": "m27",
+   "function": "sparse_dict_init",
+   "reachable_via": "sparse_dict_init",
+   "fault_class": "boundary",
+   "semantic_change": "The dictionary records one more hash-table slot than it was asked to create, so the probe modulus is larger than the intended starting size.",
+   "observable_effect": "Insertions and lookups can target an extra probe position that should not exist yet, changing where collisions land.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -249,7 +249,7 @@\n \tif (new == NULL)\n \t\treturn NULL;\n \n-\tnew->bucket_max = STARTING_SIZE;\n+\tnew->bucket_max = STARTING_SIZE + 1;\n \tnew->bucket_count = 0;\n \tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n \tif (new->buckets == NULL)\n"
+  },
+  {
+   "id": "m28",
+   "function": "sparse_dict_init",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "state_update",
+   "semantic_change": "A fresh dictionary now starts life as though it already contained a full starting table of entries.",
+   "observable_effect": "The first insert can trigger the table-growth logic much earlier than expected because the load factor starts out inflated.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -250,7 +250,7 @@\n \t\treturn NULL;\n \n \tnew->bucket_max = STARTING_SIZE;\n-\tnew->bucket_count = 0;\n+\tnew->bucket_count = STARTING_SIZE;\n \tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n \tif (new->buckets == NULL)\n \t\tgoto error;\n"
+  },
+  {
+   "id": "m29",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "edge_case",
+   "semantic_change": "The stored key is truncated one byte early, so the dictionary keeps a shortened version of the caller's key.",
+   "observable_effect": "Lookups using a non-empty key whose last byte is not zero stop matching the entry that was just inserted.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -277,6 +277,8 @@\n \n \tcopied_key = copied_value + vlen;\n \tstrncpy(copied_key, key, klen);\n+\tif (klen > 0)\n+\t\tcopied_key[klen - 1] = '\\0';\n \n \tstruct sparse_bucket bct = {\n \t\t.key = copied_key,\n"
+  },
+  {
+   "id": "m30",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "The record stores the value length where the key length belongs and the key length where the value length belongs.",
+   "observable_effect": "Successful inserts carry the wrong metadata, so later lookups and size reports compare and report against the wrong lengths.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -280,9 +280,9 @@\n \n \tstruct sparse_bucket bct = {\n \t\t.key = copied_key,\n-\t\t.klen = klen,\n+\t\t.klen = vlen,\n \t\t.val = copied_value,\n-\t\t.vlen = vlen,\n+\t\t.vlen = klen,\n \t\t.hash = key_hash\n \t};\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "stale_state",
+   "semantic_change": "The rehash step keeps probing with the old table width instead of the enlarged one.",
+   "observable_effect": "After a resize, entries are placed according to the old modulus and can no longer be found by the probe sequence computed from the new capacity.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -319,7 +319,7 @@\n \t\t\tuint64_t key_hash = bucket->hash;\n \t\t\twhile (1) {\n \t\t\t\t/* Quadratically probe along the hash table for an empty slot. */\n-\t\t\t\tprobed_val = QUADRATIC_PROBE(new_bucket_max);\n+\t\t\t\tprobed_val = QUADRATIC_PROBE(dict->bucket_max);\n \t\t\t\tsize_t current_value_siz = 0;\n \t\t\t\tconst void *current_value = sparse_array_get(new_buckets, probed_val, &current_value_siz);\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "invariant",
+   "semantic_change": "Replacing an existing key no longer exits the insert path early; it falls through as though a new entry had been added.",
+   "observable_effect": "Updating a key inflates the dictionary's entry count and can trigger resizing even though the set of keys did not grow.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -398,7 +398,7 @@\n \t\t\t\t\t */\n \t\t\t\t\tfree(existing_key);\n \t\t\t\t\tfree(existing_val);\n-\t\t\t\t\treturn 1;\n+\t\t\t\t\tbreak;\n \t\t\t\t} else {\n \t\t\t\t\tgoto error;\n \t\t\t\t}\n"
+  },
+  {
+   "id": "m34",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "state_update",
+   "semantic_change": "A successful fresh insert now exits before the dictionary's entry count is incremented.",
+   "observable_effect": "The table keeps accepting inserts but its recorded size stays too small, so resize and probe-limit decisions are made as if the table were emptier than it really is.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -378,7 +378,7 @@\n \t\tif (current_value_siz == 0 && current_value == NULL) {\n \t\t\t/* Awesome, the slot we want is empty. Insert as normal. */\n \t\t\tif (_create_and_insert_new_bucket(dict->buckets, probed_val, key, klen, value, vlen, key_hash))\n-\t\t\t\tbreak;\n+\t\t\t\treturn 1;\n \t\t\telse\n \t\t\t\tgoto error;\n \t\t} else {\n"
+  },
+  {
+   "id": "m35",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "boundary",
+   "semantic_change": "The dictionary now waits until the load factor is strictly above the resize threshold instead of resizing as soon as it reaches it.",
+   "observable_effect": "A table that is exactly at the configured fill percentage no longer grows when the next insertion is made.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -419,7 +419,7 @@\n \tdict->bucket_count++;\n \n \t/* See if we've hit our 'we should rehash the table' occupancy number: */\n-\tif (dict->bucket_count / (float)dict->bucket_max >= RESIZE_PERCENT/100.0f)\n+\tif (dict->bucket_count / (float)dict->bucket_max > RESIZE_PERCENT/100.0f)\n \t\treturn _rehash_and_grow_table(dict);\n \n \treturn 1;\n"
+  },
+  {
+   "id": "m36",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup now returns the stored key bytes instead of the stored value bytes.",
+   "observable_effect": "Callers that read back a dictionary entry see the key payload where the value should be.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -449,7 +449,7 @@\n \t\t\t\tif (outsize)\n \t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n \n-\t\t\t\treturn existing_bucket->val;\n+\t\t\t\treturn existing_bucket->key;\n \t\t\t}\n \t\t} else {\n \t\t\t/* We found nothing where we expected something. */\n"
+  },
+  {
+   "id": "m37",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "control_flow",
+   "semantic_change": "An occupied but nonmatching bucket now terminates the search immediately instead of letting probing continue past the collision.",
+   "observable_effect": "Any lookup that has to step past a collision chain can fail even when the requested key is present later in the probe sequence.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -451,6 +451,7 @@\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n+\t\t\treturn NULL;\n \t\t} else {\n \t\t\t/* We found nothing where we expected something. */\n \t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m38",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "boundary",
+   "semantic_change": "The lookup gives up one probe earlier than before, so the last permissible collision step is no longer attempted.",
+   "observable_effect": "A key that sits at the last slot in its probe chain becomes unreachable even though the table is not actually exhausted.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -458,7 +458,7 @@\n \n \t\tnum_probes++;\n \n-\t\tif (num_probes > dict->bucket_count)\n+\t\tif (num_probes >= dict->bucket_count)\n \t\t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "arithmetic",
+   "semantic_change": "Every array index is shifted to the next slot inside its 32-slot group, with the final slot wrapping back to the first.",
+   "observable_effect": "Writing index 0 stores the data where index 1 would normally live, and reading the original index back through the getter does not find what was just written.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -219,7 +219,7 @@\n \t * relevant to `i` in this case:\n \t */\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = (i % GROUP_SIZE + 1) % GROUP_SIZE;\n \treturn _sparse_array_group_set(operating_group, position, val, vlen);\n }\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "sparse_dict_free",
+   "reachable_via": "sparse_dict_free",
+   "fault_class": "return_value",
+   "semantic_change": "The dictionary teardown routine now reports failure even when it has successfully freed its resources.",
+   "observable_effect": "Code that checks the free function's return value sees an error on a normal cleanup path.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -478,5 +478,5 @@\n \t}\n \tsparse_array_free(dict->buckets);\n \tfree(dict);\n-\treturn 1;\n-}\n+\treturn 0;\n+}\n"
+  },
+  {
+   "id": "m41",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init",
+   "fault_class": "boundary",
+   "semantic_change": "The final group in the array is never initialised with the requested element size.",
+   "observable_effect": "Indices that fall into the last group reject normal-sized inserts or behave as though that group has zero-sized elements.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -202,7 +202,7 @@\n \t\treturn NULL;\n \t}\n \n-\tfor (i = 0; i < MAX_ARR_SIZE; i++) {\n+\tfor (i = 0; i < MAX_ARR_SIZE - 1; i++) {\n \t\tstruct sparse_array_group *sag = &arr->groups[i];\n \t\tsag->elem_size = element_size;\n \t}\n"
+  },
+  {
+   "id": "m42",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful dictionary lookup now always reports a zero-length value even when the stored entry is non-empty.",
+   "observable_effect": "The returned pointer still points at the stored value, but the length observed through the API is always zero.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -447,7 +447,7 @@\n \t\t\t\t\texisting_bucket->klen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n \t\t\t\tif (outsize)\n-\t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n+\t\t\t\t\t*outsize = 0;\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n"
+  },
+  {
+   "id": "m43",
+   "function": "charbit",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "The bitmap-word calculation rounds slot 31 up into the next word instead of keeping it in the first word. Any array access at a 32-slot boundary is recorded and probed in the wrong bitmap word.",
+   "observable_effect": "Writing or reading slot 31 in a sparse array now affects the next 32-slot block rather than the block containing slot 31.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -31,7 +31,7 @@\n /* TODO: Figure out better names for charbit/modbit */\n static const uint32_t charbit(const uint32_t position) {\n \t/* Get enough bits to store 0 - 31. */\n-\treturn position >> 5;\n+\treturn (position + 31) >> 5;\n }\n \n static const uint32_t modbit(const uint32_t position) {\n"
+  },
+  {
+   "id": "m44",
+   "function": "modbit",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "The occupancy bit for a slot is shifted one place forward within its bitmap word. Each slot now marks and tests the next bit instead of its own bit.",
+   "observable_effect": "Sparse-array occupancy tracking becomes offset by one bit, so values appear to move to a neighbouring slot within each 32-slot block.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -38,7 +38,7 @@\n \t/* Get the number of bits of this number that are 0 - 31,\n \t * or something like that.\n \t */\n-\treturn 1 << (position & 31);\n+\treturn 1 << ((position + 1) & 31);\n }\n \n /* This is one of the popcount implementations from Wikipedia.\n"
+  },
+  {
+   "id": "m45",
+   "function": "popcount_32",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "edge_case",
+   "semantic_change": "The bit counter skips one of the reduction steps, so words with many set bits are undercounted. Offset calculations that depend on the number of occupied slots before a position become wrong once a bitmap word is dense enough.",
+   "observable_effect": "Sparse-array inserts and reads in heavily occupied 32-slot blocks land at the wrong dense offset, causing values to be returned from the wrong slot.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -51,7 +51,6 @@\n \tx -= (x >> 1) & m1;\n \tx = (x & m2) + ((x >> 2) & m2);\n \tx = (x + (x >> 4)) & m4;\n-\tx += x >>  8;\n \treturn (x + (x >> 16)) & 0x3f;\n }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "position_to_offset",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "The dense-offset calculation stops one slot too early for every nonzero position. Every position after the first is mapped as though one fewer occupied slot existed before it.",
+   "observable_effect": "Sparse-array reads and writes inside a partially filled block pick the wrong dense storage index, so values are retrieved from the wrong place.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -80,7 +80,7 @@\n \t * is to say, it grabs the last 0 - 7 bits and adds the number of 1s in it to\n \t * retval.\n \t */\n-\treturn retval + popcount_32(bitmap[bitmap_iter] & (((uint32_t)1 << pos) - 1u));\n+\treturn retval + (pos == 0 ? 0 : popcount_32(bitmap[bitmap_iter] & (((uint32_t)1 << (pos - 1)) - 1u)));\n }\n \n /* Simple check to see whether a slot in the array is occupied or not. */\n"
+  },
+  {
+   "id": "m48",
+   "function": "set_position",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "state_update",
+   "semantic_change": "Marking a slot occupied toggles the bit instead of setting it. Re-marking the same slot clears it back to empty rather than leaving it occupied.",
+   "observable_effect": "Repeated writes to the same sparse-array index can make the slot disappear, so a value inserted twice may be reported as absent on the second write.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -90,7 +90,7 @@\n }\n \n static void set_position(uint32_t *bitmap, const uint32_t position) {\n-\tbitmap[charbit(position)] |= modbit(position);\n+\tbitmap[charbit(position)] ^= modbit(position);\n }\n \n /* Sparse Array */\n"
+  },
+  {
+   "id": "m49",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "ordering",
+   "semantic_change": "A newly written element is copied into the slot before the one that was requested. The array now stores each insert one position early inside the dense backing store.",
+   "observable_effect": "Writing slot N updates slot N-1 instead for every nonzero N, so reading the requested slot returns the old value or nothing while the previous slot changes unexpectedly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -136,7 +136,7 @@\n \t/* Copy the size into the position, fighting -pedantic the whole\n \t * time.\n \t */\n-\tdestination = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n+\tdestination = (unsigned char *)(arr->group) + ((offset ? offset - 1 : 0) * FULL_ELEM_SIZE);\n \tmemcpy(destination, &vlen, sizeof(vlen));\n \n \t/* Here we mutate a variable because we're writing C and we don't respect\n"
+  },
+  {
+   "id": "m50",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "return_value",
+   "semantic_change": "The per-element size header stores the slot capacity instead of the caller's actual value length. Every stored element now advertises the same length regardless of how many bytes were written.",
+   "observable_effect": "A sparse-array read reports the declared element size for every item, so short writes come back with an inflated length.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -137,7 +137,7 @@\n \t * time.\n \t */\n \tdestination = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n-\tmemcpy(destination, &vlen, sizeof(vlen));\n+\tmemcpy(destination, &arr->elem_size, sizeof(vlen));\n \n \t/* Here we mutate a variable because we're writing C and we don't respect\n \t * anything.\n"
+  },
+  {
+   "id": "m51",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful read returns the stored size header itself instead of the value bytes that follow it. The caller sees the encoded length bytes rather than the element payload.",
+   "observable_effect": "Sparse-array reads return the wrong data pointer, so callers receive the length prefix in place of the stored item bytes.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -152,7 +152,7 @@\n \t\t\t\t\t\t\t const uint32_t i, size_t *outsize) {\n \tconst uint32_t offset = position_to_offset(arr->bitmap, i);\n \tconst unsigned char *item_siz = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n-\tconst void *item = item_siz + sizeof(size_t);\n+\tconst void *item = item_siz;\n \n \tif (!is_position_occupied(arr->bitmap, i))\n \t\treturn NULL;\n"
+  },
+  {
+   "id": "m52",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "return_value",
+   "semantic_change": "When the caller asks for the element length, the array reports the slot's capacity instead of the stored value's actual length.",
+   "observable_effect": "A read from a sparse array returns the correct bytes but advertises the wrong length to the caller.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -167,7 +167,7 @@\n \t * out.\n \t */\n \tif (outsize)\n-\t\tmemcpy(outsize, item_siz, sizeof(size_t));\n+\t\tmemcpy(outsize, &arr->elem_size, sizeof(size_t));\n \n \treturn item;\n }\n"
+  },
+  {
+   "id": "m53",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init, sparse_array_set",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each group records an element size that is one byte larger than the caller requested. The array therefore accepts values that are a byte too large for the declared element size.",
+   "observable_effect": "A caller can store and retrieve one more byte than the API advertised for each sparse-array element.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -204,7 +204,7 @@\n \n \tfor (i = 0; i < MAX_ARR_SIZE; i++) {\n \t\tstruct sparse_array_group *sag = &arr->groups[i];\n-\t\tsag->elem_size = element_size;\n+\t\tsag->elem_size = element_size + 1;\n \t}\n \n \treturn arr;\n"
+  },
+  {
+   "id": "m54",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init, sparse_array_set, sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "The configured upper index is stored one lower than the caller requested. The last intended slot is therefore outside the array's accepted range.",
+   "observable_effect": "Attempts to read or write the highest legal sparse-array index are rejected as out of range.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -192,7 +192,7 @@\n \t * do this.\n \t */\n \tstruct sparse_array stack_array = {\n-\t\t.maximum = maximum,\n+\t\t.maximum = maximum ? maximum - 1 : 0,\n \t};\n \n \tmemcpy(arr, &stack_array, sizeof(struct sparse_array));\n"
+  },
+  {
+   "id": "m55",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "arithmetic",
+   "semantic_change": "Writes are placed one position ahead within each 32-slot block. A value requested for slot N is stored in slot N+1, wrapping within the group.",
+   "observable_effect": "After writing a sparse-array slot, reading the same index returns the previous contents while the next slot appears changed.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -219,7 +219,7 @@\n \t * relevant to `i` in this case:\n \t */\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = (i + 1) % GROUP_SIZE;\n \treturn _sparse_array_group_set(operating_group, position, val, vlen);\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "sparse_array_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "Reads are taken from the next slot within each 32-slot block rather than the requested one. The array and its reader now disagree about intra-group positions.",
+   "observable_effect": "Reading slot N returns the element stored at N+1, wrapping within the group.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -227,7 +227,7 @@\n \tif (i > arr->maximum)\n \t\treturn NULL;\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = (i + 1) % GROUP_SIZE;\n \treturn _sparse_array_group_get(operating_group, position, outsize);\n }\n \n"
+  },
+  {
+   "id": "m57",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "boundary",
+   "semantic_change": "A value whose length exactly matches the declared element size is now rejected. Only strictly smaller payloads can be stored.",
+   "observable_effect": "A caller that writes an element of the advertised size gets a failure result instead of success.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -98,7 +98,7 @@\n \t\t\t\t\t\t   const void *val, const size_t vlen) {\n \tuint32_t offset = 0;\n \tvoid *destination = NULL;\n-\tif (vlen > arr->elem_size)\n+\tif (vlen >= arr->elem_size)\n \t\treturn 0;\n \t/* So what needs to happen in this function:\n \t * 1. Convert the position (i) to the 'offset'\n"
+  },
+  {
+   "id": "m58",
+   "function": "sparse_array_free",
+   "reachable_via": "sparse_array_free",
+   "fault_class": "return_value",
+   "semantic_change": "The array is still released, but the function reports failure instead of success.",
+   "observable_effect": "A caller that checks the return value sees an error even though the array teardown completed normally.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -239,7 +239,7 @@\n \t}\n \tfree(arr->groups);\n \tfree(arr);\n-\treturn 1;\n+\treturn 0;\n }\n \n /* Sparse Dictionary */\n"
+  },
+  {
+   "id": "m59",
+   "function": "sparse_dict_init",
+   "reachable_via": "sparse_dict_init, sparse_dict_set",
+   "fault_class": "alloc_size",
+   "semantic_change": "The dictionary builds its bucket array with one byte too little space per bucket record. Bucket creation then fails when it tries to store a full bucket structure.",
+   "observable_effect": "Dictionary insertion fails even though initialization succeeded, because the bucket storage is too small for the advertised record type.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -251,7 +251,7 @@\n \n \tnew->bucket_max = STARTING_SIZE;\n \tnew->bucket_count = 0;\n-\tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n+\tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket) - 1, STARTING_SIZE);\n \tif (new->buckets == NULL)\n \t\tgoto error;\n \n"
+  },
+  {
+   "id": "m60",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "The stored key length is recorded one byte longer than the caller supplied. Later key comparisons require an extra byte that was never part of the inserted key.",
+   "observable_effect": "A key that was just inserted can no longer be found again using its original length, because the stored length no longer matches.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -280,7 +280,7 @@\n \n \tstruct sparse_bucket bct = {\n \t\t.key = copied_key,\n-\t\t.klen = klen,\n+\t\t.klen = klen + 1,\n \t\t.val = copied_value,\n \t\t.vlen = vlen,\n \t\t.hash = key_hash\n"
+  },
+  {
+   "id": "m61",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "sparse_dict_set, sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "The stored value length is recorded as one byte larger than the actual payload. Lookup callers are told the value is longer than it really is.",
+   "observable_effect": "A dictionary lookup returns the right pointer but advertises a length that is too large, so callers can read one byte past the true value.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -282,7 +282,7 @@\n \t\t.key = copied_key,\n \t\t.klen = klen,\n \t\t.val = copied_value,\n-\t\t.vlen = vlen,\n+\t\t.vlen = vlen + 1,\n \t\t.hash = key_hash\n \t};\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "state_update",
+   "semantic_change": "After rehashing, the dictionary counts the moved entries a second time. The occupancy count becomes larger than the number of live entries.",
+   "observable_effect": "Subsequent inserts and probe-limit checks behave as though the dictionary were much fuller than it really is, so resizing and failure happen too early.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -349,6 +349,7 @@\n \tsparse_array_free(dict->buckets);\n \tdict->buckets = new_buckets;\n \tdict->bucket_max = new_bucket_max;\n+\tdict->bucket_count += buckets_rehashed;\n \n \treturn 1;\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "The resize test is evaluated with integer arithmetic instead of a fractional load factor. The threshold collapses to a coarse step rather than the intended percentage of capacity.",
+   "observable_effect": "The dictionary grows at the wrong time, typically far too early once the ratio calculation truncates.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -419,7 +419,7 @@\n \tdict->bucket_count++;\n \n \t/* See if we've hit our 'we should rehash the table' occupancy number: */\n-\tif (dict->bucket_count / (float)dict->bucket_max >= RESIZE_PERCENT/100.0f)\n+\tif (dict->bucket_count / dict->bucket_max >= RESIZE_PERCENT/100)\n \t\treturn _rehash_and_grow_table(dict);\n \n \treturn 1;\n"
+  },
+  {
+   "id": "m65",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup reports the size of the stored bucket record instead of the payload length. The caller is given a length that is much larger than the actual value.",
+   "observable_effect": "Dictionary lookups return the correct pointer but the outsize parameter is inflated to the bucket structure size.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -447,7 +447,7 @@\n \t\t\t\t\texisting_bucket->klen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n \t\t\t\tif (outsize)\n-\t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n+\t\t\t\t\tmemcpy(outsize, &current_value_siz, sizeof(current_value_siz));\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n"
+  },
+  {
+   "id": "m66",
+   "function": "sparse_dict_free",
+   "reachable_via": "sparse_dict_free",
+   "fault_class": "return_value",
+   "semantic_change": "The dictionary is still torn down, but the API reports failure instead of success.",
+   "observable_effect": "A caller that checks the return value sees an error after a successful free.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -478,5 +478,5 @@\n \t}\n \tsparse_array_free(dict->buckets);\n \tfree(dict);\n-\treturn 1;\n-}\n+\treturn 0;\n+}\n"
+  },
+  {
+   "id": "m67",
+   "function": "charbit",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "The word index advances one step too early at the 32-slot boundary. Slot 31 is treated as if it belonged to the next bitmap word.",
+   "observable_effect": "Boundary slots at the end of each bitmap word are recorded in the wrong 32-slot block.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -31,7 +31,7 @@\n /* TODO: Figure out better names for charbit/modbit */\n static const uint32_t charbit(const uint32_t position) {\n \t/* Get enough bits to store 0 - 31. */\n-\treturn position >> 5;\n+\treturn (position + 1) >> 5;\n }\n \n static const uint32_t modbit(const uint32_t position) {\n"
+  },
+  {
+   "id": "m68",
+   "function": "modbit",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "Adjacent slot numbers now share the same bit mask because the low bit of the slot number is ignored. Two neighbouring positions can no longer be represented independently in the bitmap.",
+   "observable_effect": "Writing one sparse-array slot can make a neighbouring slot look occupied or clear it unexpectedly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -38,7 +38,7 @@\n \t/* Get the number of bits of this number that are 0 - 31,\n \t * or something like that.\n \t */\n-\treturn 1 << (position & 31);\n+\treturn 1 << (position & 30);\n }\n \n /* This is one of the popcount implementations from Wikipedia.\n"
+  },
+  {
+   "id": "m69",
+   "function": "popcount_32",
+   "reachable_via": "sparse_array_set, sparse_array_get",
+   "fault_class": "edge_case",
+   "semantic_change": "The popcount result is capped at 31, so a full 32-bit word of set bits is reported as zero. Dense blocks only become miscounted once they are completely full.",
+   "observable_effect": "When a bitmap word fills up, sparse-array offset calculations suddenly undercount by one full slot group.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -52,7 +52,7 @@\n \tx = (x & m2) + ((x >> 2) & m2);\n \tx = (x + (x >> 4)) & m4;\n \tx += x >>  8;\n-\treturn (x + (x >> 16)) & 0x3f;\n+\treturn (x + (x >> 16)) & 0x1f;\n }\n \n /* This function is used to map an item's 'position' (the user-facing index\n"
+  },
+  {
+   "id": "m70",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "arithmetic",
+   "semantic_change": "A write wraps each group one slot backward instead of landing on the requested position. Slot 0 receives slot 31's data and every other slot shifts back by one.",
+   "observable_effect": "Writing a sparse-array index stores the value in the previous slot within the same 32-slot block.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -219,7 +219,7 @@\n \t * relevant to `i` in this case:\n \t */\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = (i + GROUP_SIZE - 1) % GROUP_SIZE;\n \treturn _sparse_array_group_set(operating_group, position, val, vlen);\n }\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "sparse_array_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "A read looks one slot backward within each 32-slot block instead of at the requested slot. The array now returns the previous position's data for every lookup.",
+   "observable_effect": "Reading slot N returns the value stored at N-1 within the same group, with slot 0 wrapping to slot 31.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -227,7 +227,7 @@\n \tif (i > arr->maximum)\n \t\treturn NULL;\n \tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n-\tconst int position = i % GROUP_SIZE;\n+\tconst int position = (i + GROUP_SIZE - 1) % GROUP_SIZE;\n \treturn _sparse_array_group_get(operating_group, position, outsize);\n }\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "hash_fnv1a",
+   "reachable_via": "sparse_dict_set/sparse_dict_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only the first half of each key now contributes to the hash, so long keys that differ only in their later bytes are much more likely to land in the same probe sequence.",
+   "observable_effect": "Dictionary inserts and lookups start colliding for distinct keys that share a prefix longer than half the key length, causing the wrong entry to be found or an insertion to fail.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -20,7 +20,7 @@\n \tuint8_t i;\n \tuint64_t hash = fnv_offset_bias;\n \n-\tfor(i = 0; i < iterations; i++) {\n+\tfor(i = 0; i < iterations / 2; i++) {\n \t\thash = hash ^ key[i];\n \t\thash = hash * fnv_prime;\n \t}\n"
+  },
+  {
+   "id": "m74",
+   "function": "hash_fnv1a",
+   "reachable_via": "sparse_dict_set/sparse_dict_get",
+   "fault_class": "boundary",
+   "semantic_change": "The hash now processes key bytes in reverse order instead of forward order.",
+   "observable_effect": "Two keys with the same bytes in a different order no longer map the same way as before, so dictionary placement and lookup results change for order-sensitive keys.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -21,7 +21,7 @@\n \tuint64_t hash = fnv_offset_bias;\n \n \tfor(i = 0; i < iterations; i++) {\n-\t\thash = hash ^ key[i];\n+\t\thash = hash ^ key[iterations - 1 - i];\n \t\thash = hash * fnv_prime;\n \t}\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "charbit",
+   "reachable_via": "sparse_array_set/sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "Every slot is mapped to the next bitmap word instead of the word that actually owns it.",
+   "observable_effect": "Reads and writes consult the wrong occupancy word, so values appear missing or land in the wrong dense group as soon as any slot is used.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -31,7 +31,7 @@\n /* TODO: Figure out better names for charbit/modbit */\n static const uint32_t charbit(const uint32_t position) {\n \t/* Get enough bits to store 0 - 31. */\n-\treturn position >> 5;\n+\treturn (position >> 5) + 1;\n }\n \n static const uint32_t modbit(const uint32_t position) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "modbit",
+   "reachable_via": "sparse_array_set/sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bitmap bit chosen for a slot is based on half the slot number, so two adjacent slots can no longer be represented independently.",
+   "observable_effect": "Marking one slot occupied can make a neighbouring slot look occupied as well, or make one overwrite the other in the occupancy bitmap.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -38,7 +38,7 @@\n \t/* Get the number of bits of this number that are 0 - 31,\n \t * or something like that.\n \t */\n-\treturn 1 << (position & 31);\n+\treturn 1 << ((position / 2) & 31);\n }\n \n /* This is one of the popcount implementations from Wikipedia.\n"
+  },
+  {
+   "id": "m77",
+   "function": "popcount_32",
+   "reachable_via": "sparse_array_set/sparse_array_get",
+   "fault_class": "edge_case",
+   "semantic_change": "The bit counter now ignores the upper half of each 32-bit bitmap word.",
+   "observable_effect": "Array positions whose occupancy bits fall in the upper 16 bits of a word are counted incorrectly, so dense groups get the wrong dense offset and reads or writes land in the wrong slot.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -48,6 +48,7 @@\n \tconst uint32_t m1 = 0x55555555;\n \tconst uint32_t m2 = 0x33333333;\n \tconst uint32_t m4 = 0x0f0f0f0f;\n+\tx &= 0x0000ffff;\n \tx -= (x >> 1) & m1;\n \tx = (x & m2) + ((x >> 2) & m2);\n \tx = (x + (x >> 4)) & m4;\n"
+  },
+  {
+   "id": "m78",
+   "function": "position_to_offset",
+   "reachable_via": "sparse_array_set/sparse_array_get",
+   "fault_class": "boundary",
+   "semantic_change": "The offset calculation counts occupied slots at and after the requested position instead of only the occupied slots before it.",
+   "observable_effect": "Any read or write in a non-empty group is mapped to the wrong dense index, so items appear to shift as soon as there is at least one occupied slot before the target.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -80,7 +80,7 @@\n \t * is to say, it grabs the last 0 - 7 bits and adds the number of 1s in it to\n \t * retval.\n \t */\n-\treturn retval + popcount_32(bitmap[bitmap_iter] & (((uint32_t)1 << pos) - 1u));\n+\treturn retval + popcount_32(bitmap[bitmap_iter] & ~(((uint32_t)1 << pos) - 1u));\n }\n \n /* Simple check to see whether a slot in the array is occupied or not. */\n"
+  },
+  {
+   "id": "m79",
+   "function": "_sparse_array_group_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "memory_bound",
+   "semantic_change": "When inserting into the middle of a dense group, the code now shifts one element too few, so the tail element is not moved out of the way.",
+   "observable_effect": "An insert before an occupied tail slot overwrites or duplicates the final existing element instead of preserving the full ordered sequence.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -113,7 +113,7 @@\n \n \toffset = position_to_offset(arr->bitmap, i);\n \tif (!is_position_occupied(arr->bitmap, i)) {\n-\t\tconst size_t to_move_siz = (arr->count - offset) * FULL_ELEM_SIZE;\n+\t\tconst size_t to_move_siz = (arr->count > offset + 1) ? (arr->count - offset - 1) * FULL_ELEM_SIZE : 0;\n \t\t/* Reallocate the array to hold the new item */\n \t\tvoid *new_group = realloc(arr->group, (arr->count + 1) * FULL_ELEM_SIZE);\n \t\tif (new_group == NULL)\n"
+  },
+  {
+   "id": "m80",
+   "function": "_sparse_array_group_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful array lookup now returns the next dense element instead of the element at the requested position.",
+   "observable_effect": "Reading index i yields the bytes from index i+1, so callers see shifted data and the last element becomes unreachable.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -152,7 +152,7 @@\n \t\t\t\t\t\t\t const uint32_t i, size_t *outsize) {\n \tconst uint32_t offset = position_to_offset(arr->bitmap, i);\n \tconst unsigned char *item_siz = (unsigned char *)(arr->group) + (offset * FULL_ELEM_SIZE);\n-\tconst void *item = item_siz + sizeof(size_t);\n+\tconst void *item = item_siz + FULL_ELEM_SIZE;\n \n \tif (!is_position_occupied(arr->bitmap, i))\n \t\treturn NULL;\n"
+  },
+  {
+   "id": "m81",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init/sparse_array_set",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each group is configured to accept payloads larger than the caller requested, by folding the per-element header size into the advertised element size.",
+   "observable_effect": "A write that should be rejected for being too large is accepted and stored, so callers can place oversized values into the array.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -204,7 +204,7 @@\n \n \tfor (i = 0; i < MAX_ARR_SIZE; i++) {\n \t\tstruct sparse_array_group *sag = &arr->groups[i];\n-\t\tsag->elem_size = element_size;\n+\t\tsag->elem_size = element_size + sizeof(size_t);\n \t}\n \n \treturn arr;\n"
+  },
+  {
+   "id": "m82",
+   "function": "sparse_array_set",
+   "reachable_via": "sparse_array_set",
+   "fault_class": "arithmetic",
+   "semantic_change": "Indices are now grouped into blocks twice as large before being mapped to a backing group.",
+   "observable_effect": "Values written to later groups are stored in earlier groups instead, so reads from the intended index see the wrong slot or nothing at all.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -218,7 +218,7 @@\n \t/* Since our hashtable is divided into many arrays, we need to pick the one\n \t * relevant to `i` in this case:\n \t */\n-\tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n+\tstruct sparse_array_group *operating_group = &arr->groups[i / (GROUP_SIZE * 2)];\n \tconst int position = i % GROUP_SIZE;\n \treturn _sparse_array_group_set(operating_group, position, val, vlen);\n }\n"
+  },
+  {
+   "id": "m83",
+   "function": "sparse_array_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "Reads now choose from a group that is too coarse, so the retrieval side disagrees with the intended group mapping.",
+   "observable_effect": "Lookups in later parts of the array return data from the wrong group, even when the element was stored correctly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -226,7 +226,7 @@\n const void *sparse_array_get(struct sparse_array *arr, const uint32_t i, size_t *outsize) {\n \tif (i > arr->maximum)\n \t\treturn NULL;\n-\tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n+\tstruct sparse_array_group *operating_group = &arr->groups[i / (GROUP_SIZE * 2)];\n \tconst int position = i % GROUP_SIZE;\n \treturn _sparse_array_group_get(operating_group, position, outsize);\n }\n"
+  },
+  {
+   "id": "m84",
+   "function": "sparse_array_free",
+   "reachable_via": "sparse_array_free",
+   "fault_class": "return_value",
+   "semantic_change": "Freeing a null array is now treated as a successful no-op instead of being left to fail like an invalid call.",
+   "observable_effect": "Callers that pass a null array pointer get a success result instead of the original failure/crash behavior.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -232,6 +232,8 @@\n }\n \n const int sparse_array_free(struct sparse_array *arr) {\n+\tif (arr == NULL)\n+\t\treturn 1;\n \tunsigned int i = 0;\n \tfor (; i < MAX_ARR_SIZE; i++) {\n \t\tstruct sparse_array_group *sag = &arr->groups[i];\n"
+  },
+  {
+   "id": "m85",
+   "function": "sparse_dict_init",
+   "reachable_via": "sparse_dict_init/sparse_dict_set/sparse_dict_get",
+   "fault_class": "boundary",
+   "semantic_change": "The dictionary starts with only half the intended probe range, even though the backing store is still created at the original size.",
+   "observable_effect": "Collisions become much more frequent and the table reaches its resize threshold much earlier than expected.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -249,7 +249,7 @@\n \tif (new == NULL)\n \t\treturn NULL;\n \n-\tnew->bucket_max = STARTING_SIZE;\n+\tnew->bucket_max = STARTING_SIZE / 2;\n \tnew->bucket_count = 0;\n \tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n \tif (new->buckets == NULL)\n"
+  },
+  {
+   "id": "m86",
+   "function": "sparse_dict_init",
+   "reachable_via": "sparse_dict_init/sparse_dict_set",
+   "fault_class": "state_update",
+   "semantic_change": "A fresh dictionary is marked as already full before any entries are inserted.",
+   "observable_effect": "The first few inserts immediately behave as though the table were at capacity, forcing premature resize-related behavior.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -250,7 +250,7 @@\n \t\treturn NULL;\n \n \tnew->bucket_max = STARTING_SIZE;\n-\tnew->bucket_count = 0;\n+\tnew->bucket_count = new->bucket_max;\n \tnew->buckets = sparse_array_init(sizeof(struct sparse_bucket), STARTING_SIZE);\n \tif (new->buckets == NULL)\n \t\tgoto error;\n"
+  },
+  {
+   "id": "m87",
+   "function": "_create_and_insert_new_bucket",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "The shared record is populated with the key bytes in the value area and the value bytes in the key area, so the two payloads are effectively swapped inside the stored bucket.",
+   "observable_effect": "A lookup returns the caller's key bytes when it should return the value bytes, and the stored key no longer matches the original lookup key.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -273,10 +273,10 @@\n \tcopied_value = malloc(vlen + klen);\n \tif (copied_value == NULL)\n \t\tgoto error;\n-\tmemcpy(copied_value, value, vlen);\n-\n-\tcopied_key = copied_value + vlen;\n-\tstrncpy(copied_key, key, klen);\n+\tmemcpy(copied_value, key, klen);\n+\n+\tcopied_key = copied_value + klen;\n+\tmemcpy(copied_key, value, vlen);\n \n \tstruct sparse_bucket bct = {\n \t\t.key = copied_key,\n"
+  },
+  {
+   "id": "m88",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "boundary",
+   "semantic_change": "The rehash sweep stops one slot before the end of the old table.",
+   "observable_effect": "When a resize happens, the bucket stored at the highest old slot is silently dropped and becomes unreachable afterward.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -309,7 +309,7 @@\n \t\tgoto error;\n \n \t/* Loop through each bucket and stick it into the new array. */\n-\tfor (i = 0; i < dict->bucket_max; i++) {\n+\tfor (i = 0; i + 1 < dict->bucket_max; i++) {\n \t\tsize_t bucket_siz = 0;\n \t\tconst struct sparse_bucket *bucket = sparse_array_get(dict->buckets, i, &bucket_siz);\n \n"
+  },
+  {
+   "id": "m89",
+   "function": "_rehash_and_grow_table",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "spec_misread",
+   "semantic_change": "Rehashed entries are placed using the key length as if it were the hash value.",
+   "observable_effect": "After a resize, lookups that used to work no longer find the moved entries because their probe positions are computed from the real hash, not the key length.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -316,7 +316,7 @@\n \t\tif (bucket_siz != 0 && bucket != NULL) {\n \t\t\t/* We found a bucket. */\n \t\t\tunsigned int probed_val = 0, num_probes = 0;\n-\t\t\tuint64_t key_hash = bucket->hash;\n+\t\t\tuint64_t key_hash = bucket->klen;\n \t\t\twhile (1) {\n \t\t\t\t/* Quadratically probe along the hash table for an empty slot. */\n \t\t\t\tprobed_val = QUADRATIC_PROBE(new_bucket_max);\n"
+  },
+  {
+   "id": "m90",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "control_flow",
+   "semantic_change": "When a key already exists, insertion now reports success without replacing the stored value.",
+   "observable_effect": "Updating an existing dictionary entry leaves the old value visible to later lookups, so callers cannot overwrite entries.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -387,21 +387,7 @@\n \t\t\tif (existing_bucket->hash == key_hash &&\n \t\t\t\t\texisting_bucket->klen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n-\t\t\t\t/* Great, we probed along the hashtable and found a bucket with the same key as\n-\t\t\t\t * the key we want to insert. Replace it. */\n-\t\t\t\tchar *existing_key = existing_bucket->key;\n-\t\t\t\tvoid *existing_val = existing_bucket->val;\n-\t\t\t\tif (_create_and_insert_new_bucket(dict->buckets, probed_val, key, klen, value, vlen, key_hash)) {\n-\t\t\t\t\t/* We return here because we don't want to execute the 'resize the table'\n-\t\t\t\t\t * logic. We overwrote a bucket instead of adding a new one, so we know\n-\t\t\t\t\t * we don't need to resize anything.\n-\t\t\t\t\t */\n-\t\t\t\t\tfree(existing_key);\n-\t\t\t\t\tfree(existing_val);\n-\t\t\t\t\treturn 1;\n-\t\t\t\t} else {\n-\t\t\t\t\tgoto error;\n-\t\t\t\t}\n+\t\t\t\treturn 1;\n \t\t\t}\n \t\t}\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "sparse_dict_set",
+   "reachable_via": "sparse_dict_set",
+   "fault_class": "state_update",
+   "semantic_change": "Each successful insertion now counts as two stored buckets instead of one.",
+   "observable_effect": "The dictionary reaches its resize threshold much sooner than it should, so growth happens after fewer actual entries.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -416,7 +416,7 @@\n \t\t}\n \t}\n \n-\tdict->bucket_count++;\n+\tdict->bucket_count += 2;\n \n \t/* See if we've hit our 'we should rehash the table' occupancy number: */\n \tif (dict->bucket_count / (float)dict->bucket_max >= RESIZE_PERCENT/100.0f)\n"
+  },
+  {
+   "id": "m92",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup now returns the value buffer one byte past its real start.",
+   "observable_effect": "Callers see the stored value with its first byte missing, and short values may appear empty or truncated.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -449,7 +449,7 @@\n \t\t\t\tif (outsize)\n \t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n \n-\t\t\t\treturn existing_bucket->val;\n+\t\t\t\treturn existing_bucket->val + 1;\n \t\t\t}\n \t\t} else {\n \t\t\t/* We found nothing where we expected something. */\n"
+  },
+  {
+   "id": "m93",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "condition",
+   "semantic_change": "Key matching now requires the queried key length to equal the stored value length instead of the stored key length.",
+   "observable_effect": "Many legitimate lookups fail unless the key happens to be the same length as the value, even when the bytes match exactly.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -444,7 +444,7 @@\n \t\t\t */\n \t\t\tstruct sparse_bucket *existing_bucket = (struct sparse_bucket *)current_value;\n \t\t\tif (existing_bucket->hash == key_hash &&\n-\t\t\t\t\texisting_bucket->klen == klen &&\n+\t\t\t\t\texisting_bucket->vlen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n \t\t\t\tif (outsize)\n \t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n"
+  },
+  {
+   "id": "m94",
+   "function": "sparse_dict_get",
+   "reachable_via": "sparse_dict_get",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup now reports the hash code as the value length instead of the stored payload length.",
+   "observable_effect": "Callers that ask for the output size get a meaningless large number rather than the actual value length.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -447,7 +447,7 @@\n \t\t\t\t\texisting_bucket->klen == klen &&\n \t\t\t\t\tstrncmp(existing_bucket->key, key, klen) == 0) {\n \t\t\t\tif (outsize)\n-\t\t\t\t\tmemcpy(outsize, &existing_bucket->vlen, sizeof(existing_bucket->vlen));\n+\t\t\t\t\tmemcpy(outsize, &existing_bucket->hash, sizeof(existing_bucket->vlen));\n \n \t\t\t\treturn existing_bucket->val;\n \t\t\t}\n"
+  },
+  {
+   "id": "m95",
+   "function": "sparse_dict_free",
+   "reachable_via": "sparse_dict_free",
+   "fault_class": "return_value",
+   "semantic_change": "The dictionary teardown routine now reports failure even after successfully freeing its resources.",
+   "observable_effect": "Callers that check the return code see an error from a successful free operation.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -478,5 +478,5 @@\n \t}\n \tsparse_array_free(dict->buckets);\n \tfree(dict);\n-\treturn 1;\n-}\n+\treturn 0;\n+}\n"
+  },
+  {
+   "id": "m96",
+   "function": "sparse_array_init",
+   "reachable_via": "sparse_array_init/sparse_array_set",
+   "fault_class": "state_update",
+   "semantic_change": "The first sparse-array group is never initialized with the caller's element size.",
+   "observable_effect": "Values stored in the first group are rejected as too large or behave inconsistently because that group's size metadata remains zero.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -202,7 +202,7 @@\n \t\treturn NULL;\n \t}\n \n-\tfor (i = 0; i < MAX_ARR_SIZE; i++) {\n+\tfor (i = 1; i < MAX_ARR_SIZE; i++) {\n \t\tstruct sparse_array_group *sag = &arr->groups[i];\n \t\tsag->elem_size = element_size;\n \t}\n"
+  },
+  {
+   "id": "m98",
+   "function": "sparse_array_get",
+   "reachable_via": "sparse_array_get",
+   "fault_class": "arithmetic",
+   "semantic_change": "The read path now uses a coarser group mapping than the write path.",
+   "observable_effect": "Values are fetched from the wrong backing group for many indices, so data written successfully cannot be read back from the same index.",
+   "diff": "--- a/src/simple_sparsehash.c\n+++ b/src/simple_sparsehash.c\n@@ -226,7 +226,7 @@\n const void *sparse_array_get(struct sparse_array *arr, const uint32_t i, size_t *outsize) {\n \tif (i > arr->maximum)\n \t\treturn NULL;\n-\tstruct sparse_array_group *operating_group = &arr->groups[i / GROUP_SIZE];\n+\tstruct sparse_array_group *operating_group = &arr->groups[i / (GROUP_SIZE * 2)];\n \tconst int position = i % GROUP_SIZE;\n \treturn _sparse_array_group_get(operating_group, position, outsize);\n }\n"
+  }
+ ]
+}

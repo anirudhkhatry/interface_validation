@@ -1,0 +1,1015 @@
+{
+ "project": "libqueue",
+ "baseline": "libqueue",
+ "cbench": "libqueue",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "Constructing a fresh queue initialises its element count to one instead of zero, while both the front and back links are still empty. A newly created queue therefore claims to hold one element that does not exist.",
+   "observable_effect": "Immediately after construction, the emptiness query reports non-empty; asking for the front or back element, or removing an element, follows the non-empty path and yields a missing/absent link (returning nothing or aborting) instead of the well-defined empty behaviour. The first insertion is also treated as an append onto a non-existent last node.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 1;\n }\n \n bool\n"
+  },
+  {
+   "id": "m02",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "invariant",
+   "semantic_change": "Emptiness is decided by comparing the front link with the back link instead of by testing the stored element count against zero. In this structure the front and back links coincide whenever the queue holds exactly one element as well as when it holds none, so a one-element queue is classified as empty. Because insertion and removal both consult this same emptiness test to decide how to relink, the misclassification propagates: inserting into a one-element queue takes the 'initialise from empty' path and overwrites the front link (losing the existing element and its node), and removing from a one-element queue reports there is nothing to remove.",
+   "observable_effect": "After exactly one insertion, the emptiness query returns true, removal returns nothing, and the front/back queries return nothing; a second insertion silently discards the first element while the reported count keeps growing.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->head == queue->tail;\n }\n \n void\n"
+  },
+  {
+   "id": "m03",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "alloc_size",
+   "semantic_change": "The storage reserved for each new list node is sized as one pointer rather than as a whole node record (which holds both the stored value and the link to the following node). Every insertion therefore writes the value and the successor link into a block that is only large enough for one of them, so each node overruns its own allocation.",
+   "observable_effect": "Values stored in the queue and the links between nodes overlap adjacent allocations: elements come back corrupted or in the wrong order, traversal during release can wander off the chain, and the heap is corrupted after a handful of insertions.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -20,7 +20,7 @@\n void\n queue_push(queue_t *queue, void *value)\n {\n-\tqueue_node_t *new_node = malloc(sizeof(queue_node_t));\n+\tqueue_node_t *new_node = malloc(sizeof(queue_node_t *));\n \tnew_node->value = value;\n \tnew_node->next = NULL;\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "spec_misread",
+   "semantic_change": "Insertion links the new element at the front of the chain instead of appending it at the back: the new node's successor becomes the current front and the front link is repointed at it, while the back link is left pointing at whatever was inserted first. The container therefore behaves as a last-in-first-out stack instead of a first-in-first-out queue.",
+   "observable_effect": "With elements inserted in the order A, B, C, the front query returns C instead of A, the back query returns A instead of C, and successive removals yield C, B, A instead of A, B, C. The reported length stays correct.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -28,8 +28,8 @@\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n \t} else {\n-\t\tqueue->tail->next = new_node;\n-\t\tqueue->tail = new_node;\n+\t\tnew_node->next = queue->head;\n+\t\tqueue->head = new_node;\n \t}\n \n \tqueue->size++;\n"
+  },
+  {
+   "id": "m05",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "The stored element count is only bumped when the new element is appended onto an existing chain; when the insertion is the one that initialises an empty queue, the count is left untouched. The count therefore under-reports by one for the very first element (and for the first element after the queue has been drained).",
+   "observable_effect": "After a single insertion into an empty queue the container still reports length zero and reports itself empty, so the front/back queries and removal all behave as if nothing was inserted. Because the emptiness test drives the insertion path, the next insertion also takes the 'initialise from empty' path and discards the previously inserted element, so the queue can never hold more than the last element inserted after a drain.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -30,9 +30,8 @@\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n+\t\tqueue->size++;\n \t}\n-\n-\tqueue->size++;\n }\n \n void *\n"
+  },
+  {
+   "id": "m06",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "ordering",
+   "semantic_change": "The test that decides whether the removal has emptied the queue is now made against the already-decremented count instead of the count before removal. Consequently the back link is cleared when exactly one element remains, rather than when no elements remain, and it is never cleared when the queue actually becomes empty.",
+   "observable_effect": "Remove one element from a two-element queue: the queue reports length one and the front query still works, but the back query finds no last element (returns nothing / aborts), and a subsequent insertion tries to append after a non-existent last node. Symmetrically, after removing the final element the back link still refers to the released node.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -46,11 +46,11 @@\n \tqueue->head = queue->head->next;\n \tvoid *value = elem->value;\n \n+\tqueue->size--;\n+\n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n \t}\n-\n-\tqueue->size--;\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m07",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "spec_misread",
+   "semantic_change": "Removal still unlinks and releases the correct (front) node and still decrements the count, but the value it hands back is read from the node that has just become the new front rather than from the node that was removed. Removing from a one-element queue therefore hands back nothing at all even though an element was consumed.",
+   "observable_effect": "With elements inserted A, B, C, successive removals return B, C, and then nothing, while the length still counts down 3, 2, 1, 0 \u2014 the first element inserted is never observed and the last removal reports absence despite having consumed an element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -44,7 +44,7 @@\n \n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tvoid *value = queue->head ? queue->head->value : NULL;\n \n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n"
+  },
+  {
+   "id": "m08",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "condition",
+   "semantic_change": "The guard on removal now requires both the queue handle to be absent and the queue to be empty before reporting 'nothing to remove'; an existing but empty queue no longer satisfies the guard and falls through into the unlinking code.",
+   "observable_effect": "Removing from an empty (but validly constructed) queue no longer returns 'nothing'; it dereferences the missing front node and aborts/panics, and would corrupt the count if it survived.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -38,7 +38,7 @@\n void *\n queue_pop(queue_t *queue)\n {\n-\tif(!queue || queue_empty(queue)) {\n+\tif(!queue && queue_empty(queue)) {\n \t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "return_value",
+   "semantic_change": "The two peek operations are wired to the opposite ends of the queue: the query that should report the element that would be removed next reports the most recently inserted element, and the query that should report the most recently inserted element reports the one at the removal end. Their emptiness handling is unchanged.",
+   "observable_effect": "With elements inserted A, B, C, the front query returns C and the back query returns A; removal still yields A first, so the peeked front disagrees with what removal actually produces. On a one-element queue and on an empty queue the two mutants' results are indistinguishable from correct behaviour.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn queue->tail->value;\n }\n \n void *\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->head->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m10",
+   "function": "queue_free",
+   "reachable_via": "free",
+   "fault_class": "edge_case",
+   "semantic_change": "The release loop stops when the current node has no successor rather than when there is no current node. Two things follow: the final node of the chain is never released, and the loop inspects the successor of the front link before checking that a front node exists at all, so releasing a queue that holds nothing touches a missing node.",
+   "observable_effect": "Releasing a non-empty queue leaks exactly one node (the last one) every time; releasing an empty or already-drained queue dereferences an absent front node and aborts/panics instead of doing nothing.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -90,7 +90,7 @@\n {\n \tqueue_node_t *temp = queue->head;\n \tqueue_node_t *temp2;\n-\twhile(temp) {\n+\twhile(temp->next) {\n \t\ttemp2 = temp;\n \t\ttemp = temp->next;\n \t\tfree(temp2);\n"
+  },
+  {
+   "id": "m100",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "condition",
+   "semantic_change": "A six-element queue is handled as if it were empty by the back-peek operation.",
+   "observable_effect": "Back returns no value on a queue that still has six elements.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 6) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor seeds the logical length with seven instead of zero, so a freshly created queue starts out looking as if it already contained items.",
+   "observable_effect": "A brand-new queue is reported as non-empty by is_empty, and later operations that depend on the recorded length behave as though seven elements were already present.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 7;\n }\n \n bool\n"
+  },
+  {
+   "id": "m102",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor seeds the logical length with eight instead of zero, so a fresh queue is treated as already populated.",
+   "observable_effect": "Calling is_empty immediately after new reports false on an empty queue, and size-sensitive operations see an inflated occupancy from the start.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 8;\n }\n \n bool\n"
+  },
+  {
+   "id": "m103",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "The empty test now treats queues with up to three stored elements as empty instead of only the truly empty queue.",
+   "observable_effect": "Singleton, two-element, and three-element queues are all reported as empty, so front, back, and pop refuse to operate on them.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size <= 3;\n }\n \n void\n"
+  },
+  {
+   "id": "m104",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "invariant",
+   "semantic_change": "When inserting the second element into a singleton queue, the new node is linked from the old tail but the cached tail pointer is not advanced to it.",
+   "observable_effect": "After two pushes, back still reports the first value instead of the second, and later pushes reuse the stale tail link rather than extending the queue correctly.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -27,6 +27,8 @@\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n+\t} else if(queue->size == 1) {\n+\t\tqueue->tail->next = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m105",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the queue already holds three items, the next push is spliced after the second element instead of being appended at the back.",
+   "observable_effect": "After four pushes, the newest value sits in the middle of the queue and back still returns the older third value instead of the item that was just pushed.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -27,6 +27,10 @@\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n+\t} else if(queue->size == 3) {\n+\t\tqueue_node_t *second = queue->head->next;\n+\t\tnew_node->next = second->next;\n+\t\tsecond->next = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m106",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "arithmetic",
+   "semantic_change": "From the fourth push onward, each insertion adds two to the recorded length instead of one.",
+   "observable_effect": "Once the queue has at least three elements, its reported size starts running ahead of the actual number of nodes, so size-based checks overstate occupancy.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -32,7 +32,11 @@\n \t\tqueue->tail = new_node;\n \t}\n \n-\tqueue->size++;\n+\tif(queue->size >= 3) {\n+\t\tqueue->size += 2;\n+\t} else {\n+\t\tqueue->size++;\n+\t}\n }\n \n void *\n"
+  },
+  {
+   "id": "m107",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "arithmetic",
+   "semantic_change": "Removing an item from a queue that still has more than three elements now reduces the recorded length by two instead of one.",
+   "observable_effect": "After popping from a four-or-more-element queue, the reported size drops too far and the queue can appear smaller than it really is.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,7 +50,11 @@\n \t\tqueue->tail = NULL;\n \t}\n \n-\tqueue->size--;\n+\tif(queue->size > 3) {\n+\t\tqueue->size -= 2;\n+\t} else {\n+\t\tqueue->size--;\n+\t}\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "condition",
+   "semantic_change": "The removal guard now treats a five-element queue as if it were empty, so pop refuses to remove anything from that exact length.",
+   "observable_effect": "On a five-element queue, pop returns no value and leaves the queue unchanged instead of removing the front element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -38,7 +38,7 @@\n void *\n queue_pop(queue_t *queue)\n {\n-\tif(!queue || queue_empty(queue)) {\n+\tif(!queue || queue_empty(queue) || queue->size == 5) {\n \t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "return_value",
+   "semantic_change": "On even-sized queues, the front peek reports the tail element instead of the head element.",
+   "observable_effect": "For two-, four-, six-, and other even-length queues, front returns the most recently inserted value rather than the value that would be removed next.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size % 2 == 0) {\n+\t\treturn queue->tail->value;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor seeds the length with the byte size of one node instead of zero, so a freshly created queue already carries a non-zero element count.",
+   "observable_effect": "Calling is_empty on a new queue now reports false, and later push/pop logic starts from a bogus count.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = sizeof(queue_node_t);\n }\n \n bool\n"
+  },
+  {
+   "id": "m110",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "return_value",
+   "semantic_change": "A three-element queue now peeks from the second node instead of the first.",
+   "observable_effect": "Calling front on exactly three items returns the middle element rather than the oldest element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 3) {\n+\t\treturn queue->head->next->value;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m111",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "return_value",
+   "semantic_change": "On even-sized queues, the back peek reports the head element instead of the tail element.",
+   "observable_effect": "For two-, four-, six-, and other even-length queues, back returns the oldest value rather than the newest value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size % 2 == 0) {\n+\t\treturn queue->head->value;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m112",
+   "function": "queue_free",
+   "reachable_via": "free",
+   "fault_class": "stale_state",
+   "semantic_change": "After releasing all nodes, the destructor clears only the recorded length and leaves the head and tail links dangling.",
+   "observable_effect": "Immediately after free, is_empty reports true even though the queue still retains stale pointers to freed storage, so later reuse of the handle starts from inconsistent metadata.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -95,4 +95,5 @@\n \t\ttemp = temp->next;\n \t\tfree(temp2);\n \t}\n+\tqueue->size = 0;\n }"
+  },
+  {
+   "id": "m12",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor stores the byte size of the whole container in the length field instead of starting from zero.",
+   "observable_effect": "A new queue reports itself as non-empty immediately, so is_empty is wrong before any push has happened.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = sizeof(queue_t);\n }\n \n bool\n"
+  },
+  {
+   "id": "m13",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor initialises the length to the machine pointer size rather than to zero elements.",
+   "observable_effect": "A newly created queue is reported as non-empty, and subsequent operations start from a spurious positive length.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = sizeof(void *);\n }\n \n bool\n"
+  },
+  {
+   "id": "m14",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor seeds the length with two node-sized units instead of zero logical elements.",
+   "observable_effect": "A new queue is immediately classified as populated, so emptiness checks fail before any insertion.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = sizeof(queue_node_t) * 2;\n }\n \n bool\n"
+  },
+  {
+   "id": "m15",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The emptiness test now treats exactly one stored element as the empty state.",
+   "observable_effect": "A singleton queue reports empty even though front, back, and pop can still see a value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size == 1;\n }\n \n void\n"
+  },
+  {
+   "id": "m16",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The emptiness test now classifies both empty queues and singleton queues as empty.",
+   "observable_effect": "After one push, is_empty still returns true, and push/pop logic that depends on it follows the wrong branch.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size <= 1;\n }\n \n void\n"
+  },
+  {
+   "id": "m17",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The emptiness test now treats queues of size zero, one, or two as empty.",
+   "observable_effect": "A queue with two inserted elements is still reported as empty, so later operations skip the normal non-empty path.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size <= 2;\n }\n \n void\n"
+  },
+  {
+   "id": "m18",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "The emptiness test now accepts only the two-element case as empty and rejects every other size.",
+   "observable_effect": "A queue of size two is misreported as empty, while genuinely empty and larger queues are misreported as non-empty.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size == 2;\n }\n \n void\n"
+  },
+  {
+   "id": "m19",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "When inserting into an empty queue, only the front link is initialised and the back link is left unchanged.",
+   "observable_effect": "After the first push, back still behaves as if the queue were empty even though front and pop can see one value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -25,7 +25,6 @@\n \tnew_node->next = NULL;\n \n \tif(queue_empty(queue)) {\n-\t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n"
+  },
+  {
+   "id": "m20",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "When inserting into an empty queue, only the back link is initialised and the front link is left null.",
+   "observable_effect": "After the first push, front still behaves as if the queue were empty even though back can see the inserted value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -26,7 +26,6 @@\n \n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n-\t\tqueue->head = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m21",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "spec_misread",
+   "semantic_change": "For non-empty queues, the new item is linked after the first node instead of after the current last node.",
+   "observable_effect": "Pushing a third item overwrites the second link, so the middle of the queue disappears and later pops skip data.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -28,7 +28,7 @@\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n \t} else {\n-\t\tqueue->tail->next = new_node;\n+\t\tqueue->head->next = new_node;\n \t\tqueue->tail = new_node;\n \t}\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "stale_state",
+   "semantic_change": "After linking a new item onto a non-empty queue, the cached back pointer is left pointing at the old front instead of the new last element.",
+   "observable_effect": "Back starts returning the first inserted value rather than the most recent one once the queue has more than one item.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -29,7 +29,7 @@\n \t\tqueue->head = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n-\t\tqueue->tail = new_node;\n+\t\tqueue->tail = queue->head;\n \t}\n \n \tqueue->size++;\n"
+  },
+  {
+   "id": "m23",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "state_update",
+   "semantic_change": "The length counter is incremented only for the first insertion into an empty queue, so later pushes do not increase the reported size.",
+   "observable_effect": "After two or more pushes, is_empty and any size-dependent removal logic think the queue is shorter than it really is.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -27,12 +27,11 @@\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n+\t\tqueue->size++;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n \t}\n-\n-\tqueue->size++;\n }\n \n void *\n"
+  },
+  {
+   "id": "m24",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "type_width",
+   "semantic_change": "Each insertion adds the byte size of a node to the length field instead of adding one logical element.",
+   "observable_effect": "The queue reports an inflated length after every push, so emptiness and last-element checks stop matching the actual number of items.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -32,7 +32,7 @@\n \t\tqueue->tail = new_node;\n \t}\n \n-\tqueue->size++;\n+\tqueue->size += sizeof(queue_node_t);\n }\n \n void *\n"
+  },
+  {
+   "id": "m25",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "spec_misread",
+   "semantic_change": "Removal takes the last node in the chain instead of the first, turning the queue into a stack.",
+   "observable_effect": "Popping after multiple pushes returns the newest value first, and the remaining order is reversed relative to FIFO.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -43,10 +43,18 @@\n \t}\n \n \tqueue_node_t *elem = queue->head;\n-\tqueue->head = queue->head->next;\n+\tqueue_node_t *prev = NULL;\n+\twhile(elem->next) {\n+\t\tprev = elem;\n+\t\telem = elem->next;\n+\t}\n \tvoid *value = elem->value;\n \n-\tif(queue->size == 1) {\n+\tif(prev) {\n+\t\tprev->next = NULL;\n+\t\tqueue->tail = prev;\n+\t} else {\n+\t\tqueue->head = NULL;\n \t\tqueue->tail = NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m26",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "state_update",
+   "semantic_change": "The length counter is decremented only when more than one element was present, so removing the last item leaves the count unchanged.",
+   "observable_effect": "After popping a singleton queue, is_empty still reports false and later peeks try to read a queue that is actually empty.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,7 +50,9 @@\n \t\tqueue->tail = NULL;\n \t}\n \n-\tqueue->size--;\n+\tif(queue->size > 1) {\n+\t\tqueue->size--;\n+\t}\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "invariant",
+   "semantic_change": "The tail is cleared only for queues larger than two items, so a two-element queue keeps a back pointer to a removed node.",
+   "observable_effect": "Popping from a two-element queue leaves back in an inconsistent state even though one live element remains.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -46,7 +46,7 @@\n \tqueue->head = queue->head->next;\n \tvoid *value = elem->value;\n \n-\tif(queue->size == 1) {\n+\tif(queue->size > 2) {\n \t\tqueue->tail = NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "boundary",
+   "semantic_change": "The head advances one node too far whenever a successor exists, so each removal skips an extra item.",
+   "observable_effect": "Repeated pops return every other inserted value, and the skipped values vanish from the queue without being returned.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -44,6 +44,9 @@\n \n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n+\tif(queue->head && queue->head->next) {\n+\t\tqueue->head = queue->head->next;\n+\t}\n \tvoid *value = elem->value;\n \n \tif(queue->size == 1) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "edge_case",
+   "semantic_change": "Removing the final element no longer returns its stored value; it returns nothing instead.",
+   "observable_effect": "Popping the last item of a queue yields null even though the queue did contain a value just before becoming empty.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -45,6 +45,10 @@\n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n \tvoid *value = elem->value;\n+\n+\tif(queue->size == 1) {\n+\t\tvalue = NULL;\n+\t}\n \n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n"
+  },
+  {
+   "id": "m30",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "stale_state",
+   "semantic_change": "After each removal, the cached tail is repointed at the new front instead of staying at the true last node.",
+   "observable_effect": "back starts mirroring front after a pop, so the last-element query reports the oldest remaining value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -48,6 +48,8 @@\n \n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n+\t} else {\n+\t\tqueue->tail = queue->head;\n \t}\n \n \tqueue->size--;\n"
+  },
+  {
+   "id": "m31",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "edge_case",
+   "semantic_change": "A singleton queue is treated as if it were empty by the front query.",
+   "observable_effect": "front returns null when exactly one item is queued, even though the item is still present.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -64,7 +64,7 @@\n \t\treturn NULL;\n \t}\n \n-\tif(queue_empty(queue)) {\n+\tif(queue->size == 1) {\n \t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "boundary",
+   "semantic_change": "The front query refuses to report any queue of size two or less.",
+   "observable_effect": "front returns null for one- and two-element queues, and only starts returning values once a third item has been pushed.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -64,7 +64,7 @@\n \t\treturn NULL;\n \t}\n \n-\tif(queue_empty(queue)) {\n+\tif(queue->size <= 2) {\n \t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "return_value",
+   "semantic_change": "For queues with more than one item, front reports the second node instead of the first.",
+   "observable_effect": "On multi-element queues, front returns the value that would be returned on the second pop rather than the next pop.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size > 1) {\n+\t\treturn queue->head->next->value;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "condition",
+   "semantic_change": "Exactly two queued items are treated as empty by the front query.",
+   "observable_effect": "front returns null on a two-element queue even though the same queue is not empty and back still has a value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 2) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "control_flow",
+   "semantic_change": "The front query only accepts the singleton case and rejects larger queues.",
+   "observable_effect": "front works on a one-element queue but returns null once a second item is added.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size > 1) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "edge_case",
+   "semantic_change": "A singleton queue is treated as empty by the back query.",
+   "observable_effect": "back returns null when exactly one item is queued, even though the item is present.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -78,7 +78,7 @@\n \t\treturn NULL;\n \t}\n \n-\tif(queue_empty(queue)) {\n+\tif(queue->size == 1) {\n \t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "The back query refuses to report any queue of size two or less.",
+   "observable_effect": "back returns null for one- and two-element queues, and only starts returning values once a third item has been pushed.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -78,7 +78,7 @@\n \t\treturn NULL;\n \t}\n \n-\tif(queue_empty(queue)) {\n+\tif(queue->size <= 2) {\n \t\treturn NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "return_value",
+   "semantic_change": "For queues with more than one item, back reports the node before the last one instead of the true tail.",
+   "observable_effect": "On multi-element queues, back returns the penultimate value rather than the newest value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,14 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size > 1) {\n+\t\tqueue_node_t *elem = queue->head;\n+\t\twhile(elem->next && elem->next->next) {\n+\t\t\telem = elem->next;\n+\t\t}\n+\t\treturn elem->value;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "condition",
+   "semantic_change": "Exactly two queued items are treated as empty by the back query.",
+   "observable_effect": "back returns null on a two-element queue even though the queue still has a valid tail element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 2) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "return_value",
+   "semantic_change": "For queues with more than one item, back reports the second node rather than the final node.",
+   "observable_effect": "On longer queues, back returns an interior value instead of the newest item at the end.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size > 1) {\n+\t\treturn queue->head->next->value;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A freshly constructed queue now starts with a phantom length of three instead of zero, so it is treated as already populated even though it holds no nodes.",
+   "observable_effect": "Immediately after construction, is_empty reports false, and later front/back/pop calls take the non-empty path on a queue with no real elements.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 3;\n }\n \n bool\n"
+  },
+  {
+   "id": "m42",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "Emptiness is decided by parity instead of by checking for zero elements, so every even-sized queue is reported empty and every odd-sized queue is reported non-empty.",
+   "observable_effect": "After two pushes, is_empty incorrectly returns true; after three pushes, it incorrectly returns false only because the count is odd.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size % 2 == 0;\n }\n \n void\n"
+  },
+  {
+   "id": "m43",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "Emptiness is decided by divisibility by three, so every third population level is mistaken for an empty queue.",
+   "observable_effect": "A queue with exactly three elements is reported empty, while two or four elements are not.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size % 3 == 0;\n }\n \n void\n"
+  },
+  {
+   "id": "m44",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "The emptiness test is inverted to mean 'has at least one item', so the empty queue is reported non-empty and every populated queue is reported empty.",
+   "observable_effect": "A brand-new queue reports non-empty, while any queue after a push is reported empty.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size > 0;\n }\n \n void\n"
+  },
+  {
+   "id": "m45",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "stale_state",
+   "semantic_change": "Appending no longer refreshes the cached tail pointer, so after pushing onto a non-empty queue the back of the queue still points to the previous last element.",
+   "observable_effect": "After a second push, back still reports the first inserted value instead of the most recently inserted one.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -29,7 +29,6 @@\n \t\tqueue->head = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n-\t\tqueue->tail = new_node;\n \t}\n \n \tqueue->size++;\n"
+  },
+  {
+   "id": "m46",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "control_flow",
+   "semantic_change": "Each inserted node points back to the previous tail instead of terminating the list, so once a second element is appended the structure becomes cyclic.",
+   "observable_effect": "A later traversal such as free or repeated pop can loop forever or revisit nodes instead of terminating after the last element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -22,7 +22,7 @@\n {\n \tqueue_node_t *new_node = malloc(sizeof(queue_node_t));\n \tnew_node->value = value;\n-\tnew_node->next = NULL;\n+\tnew_node->next = queue->tail;\n \n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m47",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each push counts as two logical elements instead of one, so the stored length grows too quickly.",
+   "observable_effect": "After one push, is_empty still reports false as expected, but later pops and emptiness checks reach the wrong state transitions because the count is inflated.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -32,7 +32,7 @@\n \t\tqueue->tail = new_node;\n \t}\n \n-\tqueue->size++;\n+\tqueue->size += 2;\n }\n \n void *\n"
+  },
+  {
+   "id": "m48",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "stale_state",
+   "semantic_change": "After appending to a non-empty queue, the cached tail is advanced to the new node's successor instead of to the new node itself, leaving the back pointer null.",
+   "observable_effect": "After pushing onto a non-empty queue, back may crash or return nothing because the tail pointer no longer points at a real element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -29,7 +29,7 @@\n \t\tqueue->head = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n-\t\tqueue->tail = new_node;\n+\t\tqueue->tail = new_node->next;\n \t}\n \n \tqueue->size++;\n"
+  },
+  {
+   "id": "m49",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "return_value",
+   "semantic_change": "Removal now returns the value from the new front node rather than from the node that was actually removed.",
+   "observable_effect": "Popping a queue with more than one element returns the next item instead of the item that left the queue.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -44,7 +44,7 @@\n \n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tvoid *value = queue->head->value;\n \n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n"
+  },
+  {
+   "id": "m50",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "boundary",
+   "semantic_change": "The tail is cleared when the queue shrinks to two items instead of when it becomes empty.",
+   "observable_effect": "After popping from a two-element queue, the one remaining item is still counted but the back pointer has already been erased.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -46,7 +46,7 @@\n \tqueue->head = queue->head->next;\n \tvoid *value = elem->value;\n \n-\tif(queue->size == 1) {\n+\tif(queue->size == 2) {\n \t\tqueue->tail = NULL;\n \t}\n \n"
+  },
+  {
+   "id": "m51",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "invariant",
+   "semantic_change": "When removing from a two-element queue, the front link is dropped completely instead of advancing to the surviving node.",
+   "observable_effect": "After popping once from a two-element queue, the queue still claims to contain one item but front can no longer see it.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -43,7 +43,11 @@\n \t}\n \n \tqueue_node_t *elem = queue->head;\n-\tqueue->head = queue->head->next;\n+\tif(queue->size == 2) {\n+\t\tqueue->head = NULL;\n+\t} else {\n+\t\tqueue->head = queue->head->next;\n+\t}\n \tvoid *value = elem->value;\n \n \tif(queue->size == 1) {\n"
+  },
+  {
+   "id": "m52",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "return_value",
+   "semantic_change": "Pop returns the removed node itself rather than the stored payload.",
+   "observable_effect": "The caller receives an internal queue-node pointer instead of the value that was inserted.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -44,7 +44,7 @@\n \n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tvoid *value = elem;\n \n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n"
+  },
+  {
+   "id": "m53",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "arithmetic",
+   "semantic_change": "A single removal subtracts two from the stored length instead of one.",
+   "observable_effect": "After one pop, the queue can report empty one step too early and later operations take the wrong branch because the count is too small.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,7 +50,7 @@\n \t\tqueue->tail = NULL;\n \t}\n \n-\tqueue->size--;\n+\tqueue->size -= 2;\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m54",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "control_flow",
+   "semantic_change": "A three-element queue advances the front twice during removal, so one pop skips over an extra live item.",
+   "observable_effect": "Popping from a queue of three elements removes two items from the visible chain even though only one removal was requested.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -44,6 +44,9 @@\n \n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n+\tif(queue->size == 3) {\n+\t\tqueue->head = queue->head->next;\n+\t}\n \tvoid *value = elem->value;\n \n \tif(queue->size == 1) {\n"
+  },
+  {
+   "id": "m55",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "state_update",
+   "semantic_change": "Removing the last item no longer reduces the stored length.",
+   "observable_effect": "After popping the only element, the queue still reports one item and later is_empty/front/back checks behave as if data remained.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,7 +50,9 @@\n \t\tqueue->tail = NULL;\n \t}\n \n-\tqueue->size--;\n+\tif(queue->size > 1) {\n+\t\tqueue->size--;\n+\t}\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "return_value",
+   "semantic_change": "For queues larger than two elements, pop returns the payload from a later node instead of the payload from the removed node.",
+   "observable_effect": "On a three-element queue, the first pop returns the third item's value rather than the first item's value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -44,7 +44,7 @@\n \n \tqueue_node_t *elem = queue->head;\n \tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tvoid *value = queue->head->next ? queue->head->next->value : elem->value;\n \n \tif(queue->size == 1) {\n \t\tqueue->tail = NULL;\n"
+  },
+  {
+   "id": "m57",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "return_value",
+   "semantic_change": "The front query starts returning the third node's payload once at least three items are present.",
+   "observable_effect": "Peeking a queue of three or more items yields a later element instead of the item that would be removed next.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn queue->head->next && queue->head->next->next ? queue->head->next->next->value : queue->head->value;\n }\n \n void *\n"
+  },
+  {
+   "id": "m58",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "return_value",
+   "semantic_change": "The front query returns the node itself rather than the stored payload.",
+   "observable_effect": "Callers receive an internal queue-node address instead of the value that was inserted first.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn queue->head;\n }\n \n void *\n"
+  },
+  {
+   "id": "m59",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "boundary",
+   "semantic_change": "A three-element queue is treated as if the front were the tail.",
+   "observable_effect": "Exactly three queued items cause front to report the newest value instead of the oldest one.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn queue->size == 3 ? queue->tail->value : queue->head->value;\n }\n \n void *\n"
+  },
+  {
+   "id": "m60",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "boundary",
+   "semantic_change": "Only queues longer than three items are peeked from the second node.",
+   "observable_effect": "Four or more elements expose the wrong front value while shorter queues still look correct.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn queue->size > 3 ? queue->head->next->value : queue->head->value;\n }\n \n void *\n"
+  },
+  {
+   "id": "m61",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "condition",
+   "semantic_change": "Odd-sized queues are peeked from the tail instead of the head.",
+   "observable_effect": "Queues with three, five, and other odd numbers of items report their newest element when front is queried.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn (queue->size % 2) ? queue->tail->value : queue->head->value;\n }\n \n void *\n"
+  },
+  {
+   "id": "m62",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "boundary",
+   "semantic_change": "A queue of exactly four items is peeked from the third node instead of the first.",
+   "observable_effect": "Exactly four queued items make front return a middle value rather than the oldest value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,7 +68,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->head->value;\n+\treturn queue->size == 4 ? queue->head->next->next->value : queue->head->value;\n }\n \n void *\n"
+  },
+  {
+   "id": "m63",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "return_value",
+   "semantic_change": "The back query returns the front node itself instead of the stored tail payload.",
+   "observable_effect": "Callers get an internal node address rather than the value at the back of the queue.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->head;\n }\n \n void\n"
+  },
+  {
+   "id": "m64",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "A two-element queue is backed from the front node instead of the tail.",
+   "observable_effect": "Exactly two queued items make back return the oldest value rather than the newest one.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->size == 2 ? queue->head->value : queue->tail->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m65",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "Only queues longer than three items are backed by the third node from the front instead of by the true tail.",
+   "observable_effect": "Four or more items make back return a middle value instead of the last inserted value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->size > 3 ? queue->head->next->next->value : queue->tail->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m66",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "A three-element queue is reported from the front node rather than from the tail.",
+   "observable_effect": "Exactly three queued items cause back to return the oldest value when the newest value should be returned.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->size == 3 ? queue->head->value : queue->tail->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m67",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "condition",
+   "semantic_change": "Odd-sized queues with more than one item are backed by the front node.",
+   "observable_effect": "Queues with three, five, and other odd numbers of items report the oldest value when back is queried.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn (queue->size % 2) && queue->size > 1 ? queue->head->value : queue->tail->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m68",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "A queue of exactly four items is backed by the third node instead of the last one.",
+   "observable_effect": "Exactly four queued items make back return a middle value rather than the newest value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->size == 4 ? queue->head->next->next->value : queue->tail->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m69",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "For queues larger than four items, the back query steps one node too far inward and returns the fourth node from the front instead of the tail.",
+   "observable_effect": "On five or more items, back lags behind the true tail and returns a middle value instead of the newest value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,7 +82,7 @@\n \t\treturn NULL;\n \t}\n \n-\treturn queue->tail->value;\n+\treturn queue->size > 4 ? queue->head->next->next->next->value : queue->tail->value;\n }\n \n void\n"
+  },
+  {
+   "id": "m70",
+   "function": "queue_free",
+   "reachable_via": "free",
+   "fault_class": "stale_state",
+   "semantic_change": "After all nodes are released, the queue handle is reset to an empty state instead of left with dangling links and a stale count.",
+   "observable_effect": "A caller that inspects or reuses the queue after free sees an empty queue rather than stale pointers and a non-zero state.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -95,4 +95,7 @@\n \t\ttemp = temp->next;\n \t\tfree(temp2);\n \t}\n+\tqueue->head = NULL;\n+\tqueue->tail = NULL;\n+\tqueue->size = 0;\n }"
+  },
+  {
+   "id": "m71",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A freshly constructed queue starts with a phantom count of four elements instead of zero, so it is treated as already populated.",
+   "observable_effect": "Right after construction, `is_empty` reports false, and the first push no longer follows the empty-queue path.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 4;\n }\n \n bool\n"
+  },
+  {
+   "id": "m72",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A newly created queue is seeded with five phantom elements instead of none, so the size starts non-zero.",
+   "observable_effect": "A caller sees a brand-new queue as non-empty and later operations that rely on the empty case take the wrong branch.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 5;\n }\n \n bool\n"
+  },
+  {
+   "id": "m73",
+   "function": "queue_new",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor initializes the logical element count to six instead of zero, so an empty queue is reported as already containing items.",
+   "observable_effect": "Immediately after `new`, `is_empty` is false, and the first insertion behaves as if the queue had been prefilled.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -8,7 +8,7 @@\n {\n \tqueue->head = NULL;\n \tqueue->tail = NULL;\n-\tqueue->size = 0;\n+\tqueue->size = 6;\n }\n \n bool\n"
+  },
+  {
+   "id": "m74",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "Emptiness is now reported only for a two-element queue instead of for a queue with no elements.",
+   "observable_effect": "An actually empty queue is reported as non-empty, while a two-element queue is reported as empty.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size == 2;\n }\n \n void\n"
+  },
+  {
+   "id": "m75",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The empty predicate now treats exactly three stored elements as the empty state.",
+   "observable_effect": "A three-element queue is misreported as empty, while a genuinely empty queue is not.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size == 3;\n }\n \n void\n"
+  },
+  {
+   "id": "m76",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "The queue is considered empty only when it contains four elements.",
+   "observable_effect": "A four-element queue is treated as empty, and a real empty queue is not.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size == 4;\n }\n \n void\n"
+  },
+  {
+   "id": "m77",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "boundary",
+   "semantic_change": "Emptiness is now keyed to a queue size of five instead of zero.",
+   "observable_effect": "A queue with five items is reported as empty, while the actual empty queue is reported as non-empty.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size == 5;\n }\n \n void\n"
+  },
+  {
+   "id": "m78",
+   "function": "queue_empty",
+   "reachable_via": "is_empty",
+   "fault_class": "condition",
+   "semantic_change": "The empty test now uses divisibility by four instead of checking for zero elements.",
+   "observable_effect": "Queues with four, eight, or any other multiple-of-four size are reported empty even though they contain elements.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -14,7 +14,7 @@\n bool\n queue_empty(queue_t *queue)\n {\n-\treturn queue->size == 0;\n+\treturn queue->size % 4 == 0;\n }\n \n void\n"
+  },
+  {
+   "id": "m79",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "ordering",
+   "semantic_change": "The size is incremented before the empty check, so the first insertion is evaluated as if the queue were already non-empty.",
+   "observable_effect": "Pushing into a freshly created queue no longer takes the empty-queue branch, so the first insert can fail or corrupt state instead of creating a one-element queue.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -24,6 +24,8 @@\n \tnew_node->value = value;\n \tnew_node->next = NULL;\n \n+\tqueue->size++;\n+\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n@@ -31,8 +33,6 @@\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n \t}\n-\n-\tqueue->size++;\n }\n \n void *\n"
+  },
+  {
+   "id": "m80",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only pushes performed when the pre-insert size is even increase the recorded length, so every other insertion is not counted.",
+   "observable_effect": "After alternating pushes, the reported size stops matching the actual number of stored elements, which affects later emptiness checks and removals.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -32,7 +32,9 @@\n \t\tqueue->tail = new_node;\n \t}\n \n-\tqueue->size++;\n+\tif(queue->size % 2 == 0) {\n+\t\tqueue->size++;\n+\t}\n }\n \n void *\n"
+  },
+  {
+   "id": "m81",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "A queue that already has exactly two elements inserts the new item after the first node instead of at the tail.",
+   "observable_effect": "Pushing onto a two-element queue produces the order first, new, old-second, so later front/back operations see the wrong element order.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -27,6 +27,9 @@\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n+\t} else if(queue->size == 2) {\n+\t\tnew_node->next = queue->head->next;\n+\t\tqueue->head->next = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m82",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "When four items are already present, the new item is spliced after the second node instead of being appended at the end.",
+   "observable_effect": "A push onto a four-element queue makes the newest value appear in the middle of the queue while the tail still points at the old last element.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -27,6 +27,10 @@\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n+\t} else if(queue->size == 4) {\n+\t\tqueue_node_t *second = queue->head->next;\n+\t\tnew_node->next = second->next;\n+\t\tsecond->next = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m83",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "boundary",
+   "semantic_change": "Once the queue has at least five elements, pushes are inserted after the second node rather than at the back.",
+   "observable_effect": "From that point on, new pushes no longer appear at the tail, so back() and pop() stop matching insertion order.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -27,6 +27,10 @@\n \tif(queue_empty(queue)) {\n \t\tqueue->tail = new_node;\n \t\tqueue->head = new_node;\n+\t} else if(queue->size >= 5) {\n+\t\tqueue_node_t *second = queue->head->next;\n+\t\tnew_node->next = second->next;\n+\t\tsecond->next = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n \t\tqueue->tail = new_node;\n"
+  },
+  {
+   "id": "m84",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "stale_state",
+   "semantic_change": "The cached tail pointer is refreshed only on pushes performed when the pre-insert size is even.",
+   "observable_effect": "After pushes from odd-sized queues, back() continues to return the old tail instead of the newly inserted value.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -29,7 +29,9 @@\n \t\tqueue->head = new_node;\n \t} else {\n \t\tqueue->tail->next = new_node;\n-\t\tqueue->tail = new_node;\n+\t\tif(queue->size % 2 == 0) {\n+\t\t\tqueue->tail = new_node;\n+\t\t}\n \t}\n \n \tqueue->size++;\n"
+  },
+  {
+   "id": "m85",
+   "function": "queue_push",
+   "reachable_via": "push",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only odd pre-insert sizes increase the recorded length, so pushes onto even-sized queues do not change the count.",
+   "observable_effect": "After pushing onto an even-sized queue, the queue still reports its old length, so later emptiness and removal checks become wrong.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -32,7 +32,9 @@\n \t\tqueue->tail = new_node;\n \t}\n \n-\tqueue->size++;\n+\tif(queue->size % 2 == 1) {\n+\t\tqueue->size++;\n+\t}\n }\n \n void *\n"
+  },
+  {
+   "id": "m86",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "spec_misread",
+   "semantic_change": "A two-element queue drops the tail element instead of the head element.",
+   "observable_effect": "Popping a two-item queue returns the second value and leaves the first value behind for the next pop, reversing the expected order for that case.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -42,12 +42,22 @@\n \t\treturn NULL;\n \t}\n \n-\tqueue_node_t *elem = queue->head;\n-\tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tqueue_node_t *elem;\n+\tvoid *value;\n \n-\tif(queue->size == 1) {\n-\t\tqueue->tail = NULL;\n+\tif(queue->size == 2) {\n+\t\telem = queue->tail;\n+\t\tvalue = elem->value;\n+\t\tqueue->head->next = NULL;\n+\t\tqueue->tail = queue->head;\n+\t} else {\n+\t\telem = queue->head;\n+\t\tqueue->head = queue->head->next;\n+\t\tvalue = elem->value;\n+\n+\t\tif(queue->size == 1) {\n+\t\t\tqueue->tail = NULL;\n+\t\t}\n \t}\n \n \tqueue->size--;\n"
+  },
+  {
+   "id": "m87",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "spec_misread",
+   "semantic_change": "A three-element queue removes the middle element instead of the front element.",
+   "observable_effect": "Popping from a three-item queue returns the second payload and leaves the first and third items in the queue.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -42,12 +42,21 @@\n \t\treturn NULL;\n \t}\n \n-\tqueue_node_t *elem = queue->head;\n-\tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tqueue_node_t *elem;\n+\tvoid *value;\n \n-\tif(queue->size == 1) {\n-\t\tqueue->tail = NULL;\n+\tif(queue->size == 3) {\n+\t\telem = queue->head->next;\n+\t\tvalue = elem->value;\n+\t\tqueue->head->next = elem->next;\n+\t} else {\n+\t\telem = queue->head;\n+\t\tqueue->head = queue->head->next;\n+\t\tvalue = elem->value;\n+\n+\t\tif(queue->size == 1) {\n+\t\t\tqueue->tail = NULL;\n+\t\t}\n \t}\n \n \tqueue->size--;\n"
+  },
+  {
+   "id": "m88",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "boundary",
+   "semantic_change": "A four-element queue removes the second element instead of the front element.",
+   "observable_effect": "On a four-item queue, pop returns the second payload and the original head remains in place.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -42,12 +42,21 @@\n \t\treturn NULL;\n \t}\n \n-\tqueue_node_t *elem = queue->head;\n-\tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tqueue_node_t *elem;\n+\tvoid *value;\n \n-\tif(queue->size == 1) {\n-\t\tqueue->tail = NULL;\n+\tif(queue->size == 4) {\n+\t\telem = queue->head->next;\n+\t\tvalue = elem->value;\n+\t\tqueue->head->next = elem->next;\n+\t} else {\n+\t\telem = queue->head;\n+\t\tqueue->head = queue->head->next;\n+\t\tvalue = elem->value;\n+\n+\t\tif(queue->size == 1) {\n+\t\t\tqueue->tail = NULL;\n+\t\t}\n \t}\n \n \tqueue->size--;\n"
+  },
+  {
+   "id": "m89",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "condition",
+   "semantic_change": "Even-sized queues are popped from the back while odd-sized queues still pop from the front.",
+   "observable_effect": "Removing from a two-item queue returns the second value instead of the first, while odd-sized queues keep the normal order.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -42,12 +42,26 @@\n \t\treturn NULL;\n \t}\n \n-\tqueue_node_t *elem = queue->head;\n-\tqueue->head = queue->head->next;\n-\tvoid *value = elem->value;\n+\tqueue_node_t *elem;\n+\tvoid *value;\n \n-\tif(queue->size == 1) {\n-\t\tqueue->tail = NULL;\n+\tif(queue->size % 2 == 0) {\n+\t\tqueue_node_t *prev = queue->head;\n+\t\twhile(prev->next != queue->tail) {\n+\t\t\tprev = prev->next;\n+\t\t}\n+\t\telem = queue->tail;\n+\t\tvalue = elem->value;\n+\t\tprev->next = NULL;\n+\t\tqueue->tail = prev;\n+\t} else {\n+\t\telem = queue->head;\n+\t\tqueue->head = queue->head->next;\n+\t\tvalue = elem->value;\n+\n+\t\tif(queue->size == 1) {\n+\t\t\tqueue->tail = NULL;\n+\t\t}\n \t}\n \n \tqueue->size--;\n"
+  },
+  {
+   "id": "m90",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "state_update",
+   "semantic_change": "The recorded length is only decremented after pops from even-sized queues, so removals from odd-sized queues leave the count unchanged.",
+   "observable_effect": "Popping the last item from a singleton queue leaves the queue reporting non-empty even though it has no nodes left.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,7 +50,9 @@\n \t\tqueue->tail = NULL;\n \t}\n \n-\tqueue->size--;\n+\tif(queue->size % 2 == 0) {\n+\t\tqueue->size--;\n+\t}\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "arithmetic",
+   "semantic_change": "Even-sized removals subtract two from the recorded length instead of one.",
+   "observable_effect": "Popping once from a two-item queue makes the queue report size zero even though one element is still present.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,7 +50,11 @@\n \t\tqueue->tail = NULL;\n \t}\n \n-\tqueue->size--;\n+\tif(queue->size % 2 == 0) {\n+\t\tqueue->size -= 2;\n+\t} else {\n+\t\tqueue->size--;\n+\t}\n \n \tfree(elem);\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "queue_pop",
+   "reachable_via": "pop",
+   "fault_class": "return_value",
+   "semantic_change": "When the queue has five elements, pop returns the payload from the fourth node instead of the payload from the removed node.",
+   "observable_effect": "Removing from a five-item queue yields the wrong value even though the front node is the one that is actually unlinked.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -50,6 +50,10 @@\n \t\tqueue->tail = NULL;\n \t}\n \n+\tif(queue->size == 5) {\n+\t\tvalue = queue->head->next->next->value;\n+\t}\n+\n \tqueue->size--;\n \n \tfree(elem);\n"
+  },
+  {
+   "id": "m93",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "edge_case",
+   "semantic_change": "A queue of exactly three elements is treated as if it were empty by the front-peek operation.",
+   "observable_effect": "Calling front on a three-item queue returns no value even though the queue contains data.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 3) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "boundary",
+   "semantic_change": "A four-element queue is rejected by the front-peek operation as though it were empty.",
+   "observable_effect": "Front returns no value on a queue that still has four live elements.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 4) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "edge_case",
+   "semantic_change": "A queue with five items is treated as empty by front even though it still contains elements.",
+   "observable_effect": "Front returns no value on a five-element queue, so the caller cannot inspect the next item to be removed.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 5) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "queue_front",
+   "reachable_via": "front",
+   "fault_class": "condition",
+   "semantic_change": "A six-element queue is now rejected by the front-peek check as if it were empty.",
+   "observable_effect": "Front returns no value for a non-empty queue of size six.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -68,6 +68,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 6) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->head->value;\n }\n \n"
+  },
+  {
+   "id": "m97",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "edge_case",
+   "semantic_change": "A two-element queue is now treated as if it had no back element.",
+   "observable_effect": "Back returns no value on a queue that still has two live nodes.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 2) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "boundary",
+   "semantic_change": "A four-element queue is rejected by the back-peek operation as though it were empty.",
+   "observable_effect": "Back returns no value for a queue that still contains four elements.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 4) {\n+\t\treturn NULL;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "queue_back",
+   "reachable_via": "back",
+   "fault_class": "return_value",
+   "semantic_change": "A five-element queue reports the second node from the front as the back element instead of the true tail.",
+   "observable_effect": "Back on a five-item queue returns the wrong payload even though the tail node still exists.",
+   "diff": "--- a/src/queue.c\n+++ b/src/queue.c\n@@ -82,6 +82,10 @@\n \t\treturn NULL;\n \t}\n \n+\tif(queue->size == 5) {\n+\t\treturn queue->head->next->value;\n+\t}\n+\n \treturn queue->tail->value;\n }\n \n"
+  }
+ ]
+}

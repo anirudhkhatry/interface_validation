@@ -1,0 +1,943 @@
+{
+ "project": "libfor",
+ "baseline": "libfor",
+ "cbench": "libfor",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "required_bits",
+   "reachable_via": "required_bits, for_compressed_size_unsorted, for_compress_unsorted, for_compress_sorted, for_append_unsorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The helper that reports how many bits are needed to represent an unsigned value now returns the zero-based position of the value's highest set bit instead of the count of significant bits, i.e. one less than before for every non-zero value (0 still maps to 0). Every caller therefore picks a bit width one bit too narrow for the range max-min: the size estimate is one bit per element too small, and compression packs each delta into a field that cannot hold its top bit.",
+   "observable_effect": "Compressing any sequence whose (max - min) is not zero produces data that decompresses incorrectly: each element loses its most significant delta bit (e.g. a range of exactly 1 is encoded with 0 bits, so every element decompresses to the minimum). The reported/computed compressed sizes also shrink by roughly one bit per element.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -60,7 +60,7 @@\n static INLINE uint32_t\n required_bits(const uint32_t v)\n {\n-  return v == 0 ? 0 : 32 - CLZ(v);\n+  return v == 0 ? 0 : 31 - CLZ(v);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m02",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits, for_compressed_size_sorted, for_compressed_size_unsorted",
+   "fault_class": "arithmetic",
+   "semantic_change": "The size of the final, partial block (the fewer-than-8 elements that do not fill a whole block) is converted from bits to bytes by truncating instead of rounding up to the next whole byte. Whenever the leftover element count times the bit width is not an exact multiple of 8, the reported compressed size is one byte smaller than the number of bytes compression actually writes.",
+   "observable_effect": "For lengths that are not multiples of 8 (with a non-zero bit width whose product with the leftover count is not divisible by 8), the size query under-reports by one byte; a caller sizing an output buffer from it and then compressing writes one byte past the end of that buffer.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -90,7 +90,7 @@\n     length %= 8;\n   }\n \n-  return c + ((length * bits) + 7) / 8;\n+  return c + (length * bits) / 8;\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m03",
+   "function": "for_compressed_size_unsorted / for_compress_unsorted",
+   "reachable_via": "for_compressed_size_unsorted, for_compress_unsorted, for_append_unsorted",
+   "fault_class": "boundary",
+   "semantic_change": "The scan that determines the minimum and maximum of an unsorted sequence treats the length as the index of the last element rather than as a count, so it stops one element early and never inspects the final element. Both the size estimator and the compressor make the same mistake, so they still agree with each other, but the chosen base (minimum) and bit width are wrong whenever the sequence's extreme value is its last element.",
+   "observable_effect": "Compressing an unsorted sequence whose maximum is the last element stores that element truncated to too few bits, so decompression returns a different value for it (and possibly for others encoded with the too-small width); if the minimum is the last element, the stored base is too large and the last element's delta wraps, decompressing to a huge unrelated value. Sequences whose extremes are not at the last position are unaffected.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -105,7 +105,7 @@\n   m = in[0];\n   M = m;\n \n-  for (i = 1; i < length; i++) {\n+  for (i = 1; i < length - 1; i++) {\n     if (in[i] < m)\n       m = in[i];\n     if (in[i] > M)\n@@ -169,7 +169,7 @@\n   m = in[0];\n   M = m;\n \n-  for (i = 1; i < length; i++) {\n+  for (i = 1; i < length - 1; i++) {\n     if (in[i] < m)\n       m = in[i];\n     if (in[i] > M)\n"
+  },
+  {
+   "id": "m04",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits, for_compress_sorted, for_compress_unsorted, for_append_unsorted",
+   "fault_class": "memory_bound",
+   "semantic_change": "After the 32-, 16- and 8-element block loops have consumed a prefix of the input, the variable-size tail packer is handed the total element count instead of the number of elements still left. Since the input cursor has already been advanced past the consumed prefix, the tail packer reads that many elements starting from the leftover position and writes that many packed values, running past the end of both the input sequence and the output buffer.",
+   "observable_effect": "For any sequence of 8 or more elements the compressed output is far longer than the size query predicts (and the returned byte count is too large), the bytes after the true payload contain garbage read from beyond the input, and the caller's output buffer is overrun; for sequences whose length is an exact multiple of 8 the tail should write nothing at all but instead re-encodes the whole sequence again.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -154,7 +154,7 @@\n   for (; i + 8 <= length; i += 8, in += 8)\n     written += for_pack8[bits](base, in, out + written);\n \n-  return written + for_packx[bits](base, in, out + written, length - i);\n+  return written + for_packx[bits](base, in, out + written, length);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m05",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits, for_append_sorted, for_append_unsorted (then observed via for_select / for_uncompress)",
+   "fault_class": "arithmetic",
+   "semantic_change": "When an appended value's bit field straddles a 32-bit word boundary, the part that must go into the second word is obtained by shifting the value right by the bit offset at which the field starts, instead of by the number of bits that actually fit into the first word (32 minus that offset). The low part written into the first word is unchanged, so the encoded value keeps its low bits but gets the wrong high bits.",
+   "observable_effect": "Appending to a compressed sequence corrupts the appended element whenever its encoding crosses a word boundary (start offset non-zero and start + bit width >= 32): reading that element back with select, or decompressing the sequence, yields a value whose upper bits are wrong, while the returned byte length is unchanged and the neighbouring elements are intact.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -303,7 +303,7 @@\n     *(in32 + 0) &= ~(mask1 << start);\n     *(in32 + 0) |= (value & mask1) << start;\n     *(in32 + 1) &= ~mask2;\n-    *(in32 + 1) |= value >> (32 - start);\n+    *(in32 + 1) |= value >> start;\n   }\n \n   return (in - initin) + ((start + bits) + 7) / 8;\n"
+  },
+  {
+   "id": "m06",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_sorted, for_append_unsorted",
+   "fault_class": "alloc_size",
+   "semantic_change": "On the re-encoding path of append (taken when the new value does not fit the existing base/bit width), the temporary buffer that must hold the decoded existing elements *plus* the new one is allocated with room for the existing elements only. The code still decodes `length` elements into it and then stores the appended value at index `length`, i.e. one element past the end of the allocation, and afterwards re-compresses `length + 1` elements from that buffer.",
+   "observable_effect": "Appending a value that requires a wider encoding (or that is smaller than the current minimum) writes four bytes beyond the temporary buffer; the re-compressed sequence may contain a corrupted last element or the operation may abort/crash, whereas appends that fit the existing width behave normally.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -328,7 +328,7 @@\n    * sequence */\n   bnew = required_bits(value - m);\n   if (m > value || bnew > b) {\n-    uint32_t *tmp = (uint32_t *)malloc(sizeof(uint32_t) * (length + 1));\n+    uint32_t *tmp = (uint32_t *)malloc(sizeof(uint32_t) * length);\n     if (!tmp)\n       return 0;\n     for_uncompress(in, tmp, length);\n"
+  },
+  {
+   "id": "m07",
+   "function": "for_select_bits",
+   "reachable_via": "for_select, for_select_bits, for_lower_bound_search",
+   "fault_class": "arithmetic",
+   "semantic_change": "In the common case where an element's bit field lies entirely inside one 32-bit word, the extraction mask is off by one: instead of a mask of `bits` low ones it becomes a single bit at position `bits`. The extracted value is therefore no longer the stored element but only the bit belonging to the *next* element, scaled to 2^bits.",
+   "observable_effect": "Selecting an element (or any operation built on select, such as lower-bound search) returns either the base value or base + 2^bits instead of the true element, for every index whose field does not straddle a word boundary.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -397,7 +397,7 @@\n \n   /* easy common case: the compressed value is not split between words */\n   if (start + bits < 32) {\n-    uint32_t mask = (1 << bits) - 1;\n+    uint32_t mask = (1 << bits) - 1 + 1;\n     return base + ((*in32 >> start) & mask);\n   }\n   /* not so easy: restore value from two words */\n"
+  },
+  {
+   "id": "m08",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search, for_linear_search_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Linear search scans the sequence block by block; each per-block search reports the position of the match *within that block*. The mutant treats that per-block position as if it were already the absolute position in the sequence and returns it directly, without adding the number of elements skipped by earlier blocks. Matches found in the very first block are still correct; any match in a later block is reported as a much smaller index.",
+   "observable_effect": "Searching a sequence longer than one block returns a wrong (too small) index whenever the value occurs at or beyond element 32 \u2014 e.g. a value stored at index 40 is reported as index 8. Failing searches (returning the length) and matches inside the first 32 elements are unaffected.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -444,24 +444,24 @@\n   for (; i + 32 <= length; i += 32) {\n     in += for_linsearch32[bits](base, in, value, &found);\n     if (found >= 0)\n-      return i + found;\n+      return found;\n   }\n \n   for (; i + 16 <= length; i += 16) {\n     in += for_linsearch16[bits](base, in, value, &found);\n     if (found >= 0)\n-      return i + found;\n+      return found;\n   }\n \n   for (; i + 8 <= length; i += 8) {\n     in += for_linsearch8[bits](base, in, value, &found);\n     if (found >= 0)\n-      return i + found;\n+      return found;\n   }\n \n   for_linsearchx[bits](base, in, length - i, value, &found);\n   if (found >= 0)\n-    return i + found;\n+    return found;\n \n   /* not found */\n   return length;\n"
+  },
+  {
+   "id": "m09",
+   "function": "for_lower_bound_search_bits",
+   "reachable_via": "for_lower_bound_search, for_lower_bound_search_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The binary search initialises its upper bound to the element count rather than to the index of the last element, i.e. it treats the search interval as half-open while the rest of the routine (probing and finally returning `imax`) treats it as closed. The search may therefore probe, and ultimately return, the position one past the end of the sequence.",
+   "observable_effect": "Searching for a value greater than every stored element returns index `length` (one past the last element) and writes a value read from beyond the end of the compressed payload into the caller's 'actual' output, instead of returning the last index with the last element's value; for other queries the search can probe the out-of-range slot and settle on an index one too large.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -486,7 +486,7 @@\n {\n   uint32_t imid;\n   uint32_t imin = 0;\n-  uint32_t imax = length - 1;\n+  uint32_t imax = length;\n   uint32_t v;\n \n   while (imin + 1 < imax) {\n"
+  },
+  {
+   "id": "m10",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "return_value",
+   "semantic_change": "Decompression still reads the 5-byte header (minimum value and bit width) and decodes correctly, but the number of bytes it reports as consumed now counts only the packed payload and omits the header, so it is 5 less than the number of bytes the matching compression call produced.",
+   "observable_effect": "The decoded output values are correct, but the returned byte count no longer matches the value returned by compression or by the size query (it is short by exactly the 5-byte header), so a caller stepping through concatenated blocks by that count mis-positions itself.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -240,7 +240,7 @@\n   m = *(uint32_t *)(in + 0);\n   b = *(in + 4);\n \n-  return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n+  return for_uncompress_bits(in + METADATA, out, length, m, b);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m100",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The tail packer writes the final partial block one byte after the end of the already written payload, leaving a gap before the tail.",
+   "observable_effect": "Compressed streams with a nonempty tail become misaligned, so decompression reads the tail from the wrong byte boundary.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -154,7 +154,7 @@\n   for (; i + 8 <= length; i += 8, in += 8)\n     written += for_pack8[bits](base, in, out + written);\n \n-  return written + for_packx[bits](base, in, out + written, length - i);\n+  return written + for_packx[bits](base, in, out + written + 1, length - i);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m101",
+   "function": "required_bits",
+   "reachable_via": "required_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bit-width helper now measures the next smaller value instead of the value itself, so exact powers of two are treated as if they needed one fewer significant bit.",
+   "observable_effect": "Any compression decision that depends on a boundary value such as 1, 2, 4, 8, and so on can choose too few bits and then fail to round-trip the data correctly.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -60,7 +60,7 @@\n static INLINE uint32_t\n required_bits(const uint32_t v)\n {\n-  return v == 0 ? 0 : 32 - CLZ(v);\n+  return v == 0 ? 0 : 32 - CLZ(v - 1);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m102",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "boundary",
+   "semantic_change": "After accounting for 16-wide blocks, the routine now reduces the remainder as if only 8 items had been consumed, so a leftover 8-element chunk can be skipped entirely.",
+   "observable_effect": "Size estimates are too small for inputs whose length leaves a non-empty 8-element remainder after the 16-wide block stage.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -81,7 +81,7 @@\n   if (length >= 16) {\n     b = length / 16;\n     c += ((b * 16 * bits) + 7) / 8;\n-    length %= 16;\n+    length %= 8;\n   }\n \n   if (length >= 8) {\n"
+  },
+  {
+   "id": "m103",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "Any non-empty tail is now charged as though it always contained eight elements, regardless of how many values actually remain after the larger block sizes are removed.",
+   "observable_effect": "Compressed-size estimates are inflated for every input whose length is not a multiple of eight, while exact multiples stay unchanged.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -90,7 +90,7 @@\n     length %= 8;\n   }\n \n-  return c + ((length * bits) + 7) / 8;\n+  return c + (length == 0 ? 0 : ((8 * bits) + 7) / 8);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m106",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_unsorted",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 16-element packer now writes relative to the number of processed elements instead of the number of bytes already emitted, so later chunks can land at the wrong output offset.",
+   "observable_effect": "Compressed output becomes malformed once the 16-wide loop runs, because packed blocks overlap or leave gaps depending on the bit width.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -149,7 +149,7 @@\n     written += for_pack32[bits](base, in, out + written);\n \n   for (; i + 16 <= length; i += 16, in += 16)\n-    written += for_pack16[bits](base, in, out + written);\n+    written += for_pack16[bits](base, in, out + i);\n \n   for (; i + 8 <= length; i += 8, in += 8)\n     written += for_pack8[bits](base, in, out + written);\n"
+  },
+  {
+   "id": "m107",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_unsorted",
+   "fault_class": "state_update",
+   "semantic_change": "After each 32-element block, the source cursor is advanced by the number of bytes written instead of by 32 elements, so subsequent blocks read from the wrong place.",
+   "observable_effect": "Any input long enough to use more than one 32-wide block is encoded from corrupted source positions and no longer round-trips.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -145,7 +145,7 @@\n \n   assert(bits <= 32);\n \n-  for (; i + 32 <= length; i += 32, in += 32)\n+  for (; i + 32 <= length; i += 32, in += written)\n     written += for_pack32[bits](base, in, out + written);\n \n   for (; i + 16 <= length; i += 16, in += 16)\n"
+  },
+  {
+   "id": "m11",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The compressed-size routine now counts the trailing payload in bits instead of bytes. Any non-empty tail is reported far larger than the real serialized size, because the final conversion to whole bytes has been lost.",
+   "observable_effect": "Callers that ask for the compressed size get a number that is too large whenever the final block is not empty, especially for small bit widths.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -90,7 +90,7 @@\n     length %= 8;\n   }\n \n-  return c + ((length * bits) + 7) / 8;\n+  return c + (length * bits);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m110",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "boundary",
+   "semantic_change": "A bit field that still fits inside one 32-bit word when it uses 31 bits is now treated as if it spilled into the next word.",
+   "observable_effect": "Appends whose encoded field ends exactly at the 31-bit boundary are split and packed differently from the values that were already stored.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -291,7 +291,7 @@\n   value -= base;\n \n   /* easy common case: the compressed value is not split between words */\n-  if (start + bits < 32) {\n+  if (start + bits < 31) {\n     uint32_t mask = (1 << bits) - 1;\n     *in32 &= ~(mask << start);\n     *in32 |= value << start;\n"
+  },
+  {
+   "id": "m111",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "return_value",
+   "semantic_change": "The append helper now reports only the number of completely filled bytes and drops the partially filled final byte from its count.",
+   "observable_effect": "Callers that chain appends using the returned byte count will start the next append too early whenever the new value ends in the middle of a byte.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -306,7 +306,7 @@\n     *(in32 + 1) |= value >> (32 - start);\n   }\n \n-  return (in - initin) + ((start + bits) + 7) / 8;\n+  return (in - initin) + (start + bits) / 8;\n }\n \n typedef uint32_t (* append_impl)(const uint32_t *in, uint8_t *out,\n"
+  },
+  {
+   "id": "m112",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decision to re-encode now uses the appended value itself instead of the value's offset above the current minimum.",
+   "observable_effect": "Appending to sequences with a nonzero base can trigger unnecessary re-encoding, changing the compressed form and its size even when the new value still fits relative to the current minimum.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -326,7 +326,7 @@\n \n   /* if the new value cannot be stored in |b| bits then re-encode the whole\n    * sequence */\n-  bnew = required_bits(value - m);\n+  bnew = required_bits(value);\n   if (m > value || bnew > b) {\n     uint32_t *tmp = (uint32_t *)malloc(sizeof(uint32_t) * (length + 1));\n     if (!tmp)\n"
+  },
+  {
+   "id": "m113",
+   "function": "for_append_unsorted",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "boundary",
+   "semantic_change": "The unsorted append wrapper now tells the shared append logic that one fewer element already exists than is really present.",
+   "observable_effect": "Appending to a non-empty unsorted sequence can overwrite or discard the last existing element instead of preserving the full prefix.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -344,7 +344,7 @@\n uint32_t\n for_append_unsorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_unsorted);\n+  return for_append_impl(in, length ? length - 1 : 0, value, for_compress_unsorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m114",
+   "function": "for_append_sorted",
+   "reachable_via": "for_append_sorted",
+   "fault_class": "boundary",
+   "semantic_change": "The sorted append wrapper also passes one fewer existing element to the shared append logic, so it appends as if the sequence were shorter than it really is.",
+   "observable_effect": "Appending to a sorted sequence can corrupt or drop the last stored value before the new element is added.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -350,7 +350,7 @@\n uint32_t\n for_append_sorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_sorted);\n+  return for_append_impl(in, length ? length - 1 : 0, value, for_compress_sorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m115",
+   "function": "for_select_bits",
+   "reachable_via": "for_select",
+   "fault_class": "arithmetic",
+   "semantic_change": "When a value straddles two 32-bit words, the second fragment is masked using the field's starting offset instead of the number of spilled bits.",
+   "observable_effect": "Only values that cross a word boundary are decoded incorrectly; values fully contained in one word still read back normally.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -403,7 +403,7 @@\n   /* not so easy: restore value from two words */\n   else {\n     uint32_t mask1 = (1 << bits) - 1;\n-    uint32_t mask2 = (1 << (bits - (32 - start))) - 1;\n+    uint32_t mask2 = (1 << start) - 1;\n     uint32_t v1 = (*(in32 + 0) >> start) & mask1;\n     uint32_t v2 =  *(in32 + 1) & mask2;\n     return base + ((v2 << (32 - start)) | v1);\n"
+  },
+  {
+   "id": "m116",
+   "function": "for_select",
+   "reachable_via": "for_select",
+   "fault_class": "spec_misread",
+   "semantic_change": "The public selector now adds the stored base value twice: once inside the bit extractor and once again in the wrapper.",
+   "observable_effect": "Any compressed sequence whose minimum is nonzero returns values that are too large by exactly that minimum.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -417,7 +417,7 @@\n   uint32_t m = *(uint32_t *)(in + 0);\n   uint32_t b = *(in + 4);\n \n-  return for_select_bits(in + METADATA, m, b, index);\n+  return m + for_select_bits(in + METADATA, m, b, index);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m117",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search",
+   "fault_class": "boundary",
+   "semantic_change": "The tail search is now told to inspect one element fewer than remains, so the final position of the sequence is never examined.",
+   "observable_effect": "A value that appears only in the last unblocked slot is reported as not found, while earlier matches still work normally.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -459,7 +459,7 @@\n       return i + found;\n   }\n \n-  for_linsearchx[bits](base, in, length - i, value, &found);\n+  for_linsearchx[bits](base, in, length - i ? length - i - 1 : 0, value, &found);\n   if (found >= 0)\n     return i + found;\n \n"
+  },
+  {
+   "id": "m118",
+   "function": "for_linear_search",
+   "reachable_via": "for_linear_search",
+   "fault_class": "return_value",
+   "semantic_change": "The public linear-search wrapper reverses the helper's success convention, returning the not-found sentinel when a match exists and the sequence length when it does not.",
+   "observable_effect": "Successful searches are reported as failures, and misses are reported as bogus hits at the end of the sequence.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -426,8 +426,9 @@\n   /* load min and the bits */\n   uint32_t m = *(uint32_t *)(in + 0);\n   uint32_t b = *(in + 4);\n-\n-  return for_linear_search_bits(in + METADATA, length, m, b, value);\n+  uint32_t r = for_linear_search_bits(in + METADATA, length, m, b, value);\n+\n+  return r == length ? 0 : length;\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m119",
+   "function": "for_lower_bound_search_bits",
+   "reachable_via": "for_lower_bound_search",
+   "fault_class": "return_value",
+   "semantic_change": "When the search finishes, the out-parameter now receives the next value after the one actually found instead of the exact lower-bound element.",
+   "observable_effect": "Callers that inspect both the returned index and the located value see the index correct but the reported element one too large.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -503,12 +503,12 @@\n \n   v = for_select_bits(in, base, bits, imin);\n   if (v >= value) {\n-    *actual = v;\n+    *actual = v + 1;\n     return imin;\n   }\n \n   v = for_select_bits(in, base, bits, imax);\n-  *actual = v;\n+  *actual = v + 1;\n   return imax;\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "boundary",
+   "semantic_change": "After counting full 32-element blocks, the routine now treats the number of blocks consumed as if it were the number of elements left. The follow-on 16- and 8-element cases therefore operate on the wrong remainder.",
+   "observable_effect": "Compressed sizes become wrong for inputs of 32 or more elements, with the error growing as the sequence gets longer.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -75,7 +75,7 @@\n   if (length >= 32) {\n     b = length / 32;\n     c += ((b * 32 * bits) + 7) / 8;\n-    length %= 32;\n+    length = b;\n   }\n \n   if (length >= 16) {\n"
+  },
+  {
+   "id": "m120",
+   "function": "for_lower_bound_search",
+   "reachable_via": "for_lower_bound_search",
+   "fault_class": "return_value",
+   "semantic_change": "The public lower-bound wrapper adds one to the index returned by the binary search before passing it back to the caller.",
+   "observable_effect": "Every located position is reported one slot too far to the right, including the first element.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -476,7 +476,7 @@\n   uint32_t b = *(in + 4);\n \n   return for_lower_bound_search_bits(in + METADATA, length, m, b,\n-                  value, actual);\n+                  value, actual) + 1;\n }\n \n /* adapted from wikipedia */\n"
+  },
+  {
+   "id": "m122",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "arithmetic",
+   "semantic_change": "The decompressor reconstructs the base value as one greater than the stored minimum, so every decoded element is shifted upward by one.",
+   "observable_effect": "Any non-empty compressed stream decompresses to values that are all one too large, even though the bit width is read correctly.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -240,7 +240,7 @@\n   m = *(uint32_t *)(in + 0);\n   b = *(in + 4);\n \n-  return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n+  return METADATA + for_uncompress_bits(in + METADATA, out, length, m + 1, b);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m123",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "type_width",
+   "semantic_change": "The decompressor now treats the stored bit-width byte as if it were zero-based, so every width below the maximum is decoded with one extra bit.",
+   "observable_effect": "Streams that were written with widths from 0 to 31 are unpacked with too many bits per value, corrupting the decoded sequence; full-width streams stay unchanged.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -238,7 +238,7 @@\n \n   /* load min and the bits */\n   m = *(uint32_t *)(in + 0);\n-  b = *(in + 4);\n+  b = *(in + 4) == 32 ? 32 : *(in + 4) + 1;\n \n   return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n }\n"
+  },
+  {
+   "id": "m13",
+   "function": "for_compressed_size_unsorted",
+   "reachable_via": "for_compressed_size_unsorted",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty sequence is now treated as if it still needs the five-byte header. The estimator no longer returns zero for the degenerate case.",
+   "observable_effect": "A caller asking for the size of an empty unsorted sequence gets a non-zero answer.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -99,7 +99,7 @@\n   uint32_t i, b, m, M;\n \n   if (length == 0)\n-    return 0;\n+    return METADATA;\n \n   /* calculate min/max */\n   m = in[0];\n"
+  },
+  {
+   "id": "m15",
+   "function": "for_compressed_size_sorted",
+   "reachable_via": "for_compressed_size_sorted",
+   "fault_class": "boundary",
+   "semantic_change": "The sorted-size estimator now assumes the last element is the same as the first one. It ignores the actual maximum value at the end of the sorted sequence.",
+   "observable_effect": "For increasing sorted inputs, the estimated compressed size can be far too small because the range is collapsed to zero.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -128,7 +128,7 @@\n \n   /* calculate min/max */\n   m = in[0];\n-  M = in[length - 1];\n+  M = in[0];\n \n   /* calculate the bits */\n   b = required_bits(M - m);\n"
+  },
+  {
+   "id": "m17",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The final partial block is packed as if it were one element shorter than it really is. The last tail element is never serialized.",
+   "observable_effect": "Whenever the input length is not a multiple of the block size, the compressed stream omits the final value and decompression cannot recover it.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -154,7 +154,7 @@\n   for (; i + 8 <= length; i += 8, in += 8)\n     written += for_pack8[bits](base, in, out + written);\n \n-  return written + for_packx[bits](base, in, out + written, length - i);\n+  return written + for_packx[bits](base, in, out + written, length - i - 1);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m18",
+   "function": "for_compress_unsorted",
+   "reachable_via": "for_compress_unsorted",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty input no longer compresses to nothing; it is treated as if the metadata header alone should be emitted.",
+   "observable_effect": "A caller compressing an empty sequence gets a non-zero byte count back.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -163,7 +163,7 @@\n   uint32_t i, b, m, M;\n \n   if (length == 0)\n-    return 0;\n+    return METADATA;\n \n   /* calculate min/max */\n   m = in[0];\n"
+  },
+  {
+   "id": "m22",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits",
+   "fault_class": "type_width",
+   "semantic_change": "When the stream uses full-width elements, the append path now stores the absolute value instead of the delta from the base. The decoding side still adds the base back in.",
+   "observable_effect": "Appending to a full-width compressed sequence makes the appended value come back too large after decompression.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -256,7 +256,7 @@\n   assert(value >= base);\n \n   if (bits == 32) {\n-    in32[length] = value - base;\n+    in32[length] = value;\n     return (length + 1) * sizeof(uint32_t);\n   }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The portion written into the second word is now shifted by the element width instead of by the number of bits that actually spill past the first word. Values that cross a word boundary are split at the wrong bit position.",
+   "observable_effect": "Appending values that straddle a 32-bit boundary produces a stream that decodes to the wrong numbers.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -303,7 +303,7 @@\n     *(in32 + 0) &= ~(mask1 << start);\n     *(in32 + 0) |= (value & mask1) << start;\n     *(in32 + 1) &= ~mask2;\n-    *(in32 + 1) |= value >> (32 - start);\n+    *(in32 + 1) |= value >> (32 - bits);\n   }\n \n   return (in - initin) + ((start + bits) + 7) / 8;\n"
+  },
+  {
+   "id": "m24",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "edge_case",
+   "semantic_change": "The first append now asks the encoder to serialize zero elements instead of one. An empty container no longer turns into a one-element compressed sequence.",
+   "observable_effect": "Appending the first value can return a zero-length encoding, leaving the caller with nothing to decode.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -318,7 +318,7 @@\n   uint32_t m, b, bnew, s;\n \n   if (length == 0)\n-    return impl(&value, in, 1);\n+    return impl(&value, in, 0);\n \n   /* load min and the bits */\n   m = *(uint32_t *)(in + 0);\n"
+  },
+  {
+   "id": "m25",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "state_update",
+   "semantic_change": "On the slow re-encode path, the new value overwrites the last existing element instead of being written after it. The sequence loses one old item and never actually grows by one.",
+   "observable_effect": "Appending a value that forces re-encoding changes the last existing element and the appended value is not preserved as a new final element.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -332,7 +332,7 @@\n     if (!tmp)\n       return 0;\n     for_uncompress(in, tmp, length);\n-    tmp[length] = value;\n+    tmp[length - 1] = value;\n     s = impl(tmp, in, length + 1);\n     free(tmp);\n     return s;\n"
+  },
+  {
+   "id": "m26",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "state_update",
+   "semantic_change": "The re-encode path builds a buffer that contains the new element but then tells the encoder to serialize only the old length. The appended value is dropped from the committed result.",
+   "observable_effect": "When appending forces a full recompress, the returned sequence still has the old length and does not include the new value.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -333,7 +333,7 @@\n       return 0;\n     for_uncompress(in, tmp, length);\n     tmp[length] = value;\n-    s = impl(tmp, in, length + 1);\n+    s = impl(tmp, in, length);\n     free(tmp);\n     return s;\n   }\n"
+  },
+  {
+   "id": "m27",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "condition",
+   "semantic_change": "The re-encode path now runs only when both the base has to move and the bit width has to grow. If either condition happens by itself, the old encoding is incorrectly reused.",
+   "observable_effect": "Appending a smaller value or a wider value can leave the buffer encoded with the old base and width, so later reads yield wrong values.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -327,7 +327,7 @@\n   /* if the new value cannot be stored in |b| bits then re-encode the whole\n    * sequence */\n   bnew = required_bits(value - m);\n-  if (m > value || bnew > b) {\n+  if (m > value && bnew > b) {\n     uint32_t *tmp = (uint32_t *)malloc(sizeof(uint32_t) * (length + 1));\n     if (!tmp)\n       return 0;\n"
+  },
+  {
+   "id": "m28",
+   "function": "for_append_unsorted",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The unsorted append path now recompresses through the sorted encoder. On inputs that are not actually sorted, the recomputed base and width no longer describe the real sequence.",
+   "observable_effect": "Appending to an unsorted sequence can produce a buffer that decodes to the wrong numbers after a re-encode is triggered.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -344,7 +344,7 @@\n uint32_t\n for_append_unsorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_unsorted);\n+  return for_append_impl(in, length, value, for_compress_sorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m29",
+   "function": "for_select_bits",
+   "reachable_via": "for_select_bits",
+   "fault_class": "boundary",
+   "semantic_change": "Full-width selection now reads the next element instead of the requested one. The index is treated as if it were one-based rather than zero-based.",
+   "observable_effect": "Selecting index 0 returns the second stored value, and selecting the last valid index reads past the intended element.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -364,7 +364,7 @@\n \n   if (bits == 32) {\n     in32 = (uint32_t *)in;\n-    return base + in32[index];\n+    return base + in32[index + 1];\n   }\n \n   if (index > 32) {\n"
+  },
+  {
+   "id": "m30",
+   "function": "for_select_bits",
+   "reachable_via": "for_select_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The extractor now applies the low-bit mask at the stored bit position instead of after shifting the field down. Values with a non-zero offset are mostly masked away.",
+   "observable_effect": "Selecting values that are not word-aligned returns incorrect results, often zero or a heavily truncated number.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -398,7 +398,7 @@\n   /* easy common case: the compressed value is not split between words */\n   if (start + bits < 32) {\n     uint32_t mask = (1 << bits) - 1;\n-    return base + ((*in32 >> start) & mask);\n+    return base + ((*in32 >> start) & (mask << start));\n   }\n   /* not so easy: restore value from two words */\n   else {\n"
+  },
+  {
+   "id": "m31",
+   "function": "for_select_bits",
+   "reachable_via": "for_select_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two halves of a value that crosses a word boundary are recombined in the wrong order. The low fragment becomes the high fragment and vice versa.",
+   "observable_effect": "Selecting any element that straddles a 32-bit boundary returns a scrambled value.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -406,7 +406,7 @@\n     uint32_t mask2 = (1 << (bits - (32 - start))) - 1;\n     uint32_t v1 = (*(in32 + 0) >> start) & mask1;\n     uint32_t v2 =  *(in32 + 1) & mask2;\n-    return base + ((v2 << (32 - start)) | v1);\n+    return base + ((v1 << (32 - start)) | v2);\n   }\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "for_select",
+   "reachable_via": "for_select",
+   "fault_class": "boundary",
+   "semantic_change": "The public selector now asks for the next position rather than the one requested. Every lookup is shifted forward by one element.",
+   "observable_effect": "Selecting index i returns the value at i+1, and selecting the final valid index reads beyond the sequence.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -417,7 +417,7 @@\n   uint32_t m = *(uint32_t *)(in + 0);\n   uint32_t b = *(in + 4);\n \n-  return for_select_bits(in + METADATA, m, b, index);\n+  return for_select_bits(in + METADATA, m, b, index + 1);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m33",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search_bits",
+   "fault_class": "return_value",
+   "semantic_change": "A successful match is reported using one-based indexing instead of zero-based indexing. Every hit is shifted by one position.",
+   "observable_effect": "Callers get the wrong index for any value that is found, even though the search itself succeeds.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -444,7 +444,7 @@\n   for (; i + 32 <= length; i += 32) {\n     in += for_linsearch32[bits](base, in, value, &found);\n     if (found >= 0)\n-      return i + found;\n+      return i + found + 1;\n   }\n \n   for (; i + 16 <= length; i += 16) {\n"
+  },
+  {
+   "id": "m34",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search_bits",
+   "fault_class": "return_value",
+   "semantic_change": "The not-found sentinel is now one larger than the sequence length. A failed search no longer reports the documented end position.",
+   "observable_effect": "When the value is absent, callers receive an index beyond the end of the sequence instead of the standard sentinel.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -464,7 +464,7 @@\n     return i + found;\n \n   /* not found */\n-  return length;\n+  return length + 1;\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m35",
+   "function": "for_linear_search",
+   "reachable_via": "for_linear_search",
+   "fault_class": "return_value",
+   "semantic_change": "The public wrapper shifts every search result upward by one, including the not-found sentinel. It turns a zero-based answer into a one-based one without changing the underlying search.",
+   "observable_effect": "Both successful and unsuccessful linear searches report indices that are one too large.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -427,7 +427,7 @@\n   uint32_t m = *(uint32_t *)(in + 0);\n   uint32_t b = *(in + 4);\n \n-  return for_linear_search_bits(in + METADATA, length, m, b, value);\n+  return for_linear_search_bits(in + METADATA, length, m, b, value) + 1;\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m36",
+   "function": "for_lower_bound_search_bits",
+   "reachable_via": "for_lower_bound_search_bits",
+   "fault_class": "condition",
+   "semantic_change": "Exact matches are no longer treated as lower bounds. The search now pushes equal values to the right side instead of accepting them.",
+   "observable_effect": "When the target value is present in the sequence, the search can return the next larger element instead of the matching one.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -493,7 +493,7 @@\n     imid = imin + ((imax - imin) / 2);\n \n     v = for_select_bits(in, base, bits, imid);\n-    if (v >= value) {\n+    if (v > value) {\n       imax = imid;\n     }\n     else if (v < value) {\n"
+  },
+  {
+   "id": "m37",
+   "function": "for_lower_bound_search",
+   "reachable_via": "for_lower_bound_search",
+   "fault_class": "return_value",
+   "semantic_change": "The public lower-bound query is silently advanced to the next value before searching. It now answers the first element greater than the requested key rather than the first element greater than or equal to it.",
+   "observable_effect": "Exact matches are skipped and the result behaves like an upper-bound search instead of a lower-bound search.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -476,7 +476,7 @@\n   uint32_t b = *(in + 4);\n \n   return for_lower_bound_search_bits(in + METADATA, length, m, b,\n-                  value, actual);\n+                  value + 1, actual);\n }\n \n /* adapted from wikipedia */\n"
+  },
+  {
+   "id": "m38",
+   "function": "for_uncompress_bits",
+   "reachable_via": "for_uncompress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The tail unpacker is told to decode the entire sequence length instead of just the remaining tail. It reads past the elements already handled by the block loops.",
+   "observable_effect": "Decompression of any input with a non-empty tail can over-read the compressed payload and write too many output values.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -225,7 +225,7 @@\n   for (; i + 8 <= length; i += 8, out += 8)\n     in += for_unpack8[bits](base, in, out);\n \n-  return (in - bin) + for_unpackx[bits](base, in, out, length - i);\n+  return (in - bin) + for_unpackx[bits](base, in, out, length);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m40",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "type_width",
+   "semantic_change": "The header bit width is interpreted as one-based and is reduced before decoding. Every non-empty stream is decoded with one bit fewer than it was encoded with.",
+   "observable_effect": "Decompression of any buffer that uses a non-zero bit width produces the wrong values.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -239,6 +239,8 @@\n   /* load min and the bits */\n   m = *(uint32_t *)(in + 0);\n   b = *(in + 4);\n+  if (b > 0)\n+    b--;\n \n   return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n }\n"
+  },
+  {
+   "id": "m41",
+   "function": "required_bits",
+   "reachable_via": "required_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "The bit-width helper now treats the all-zero value as needing one bit instead of none.",
+   "observable_effect": "Any caller that relies on a zero-bit encoding now allocates and writes one unnecessary bit for zero-valued ranges, so all-equal inputs no longer serialize as the smallest possible representation.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -60,7 +60,7 @@\n static INLINE uint32_t\n required_bits(const uint32_t v)\n {\n-  return v == 0 ? 0 : 32 - CLZ(v);\n+  return v == 0 ? 1 : 32 - CLZ(v);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m42",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "boundary",
+   "semantic_change": "The 16-element remainder is counted using the 32-element block count, so partially filled 16-wide tails are underestimated.",
+   "observable_effect": "For lengths that leave 16 to 31 elements after the 32-element blocks, the reported compressed size is too small and callers may allocate an undersized output buffer.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -79,7 +79,7 @@\n   }\n \n   if (length >= 16) {\n-    b = length / 16;\n+    b = length / 32;\n     c += ((b * 16 * bits) + 7) / 8;\n     length %= 16;\n   }\n"
+  },
+  {
+   "id": "m44",
+   "function": "for_compressed_size_sorted",
+   "reachable_via": "for_compressed_size_sorted",
+   "fault_class": "boundary",
+   "semantic_change": "The sorted-size estimator now uses the first value as both the minimum and maximum.",
+   "observable_effect": "Any sorted sequence with more than one distinct value is reported as if it were constant, so the estimated compressed size is too small.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -128,7 +128,7 @@\n \n   /* calculate min/max */\n   m = in[0];\n-  M = in[length - 1];\n+  M = in[0];\n \n   /* calculate the bits */\n   b = required_bits(M - m);\n"
+  },
+  {
+   "id": "m45",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "state_update",
+   "semantic_change": "The 32-element block packer is treated as if its return value were the total bytes written so far rather than the bytes for just that block.",
+   "observable_effect": "Once more than one 32-element block is compressed, later blocks overwrite earlier output and the returned byte count reflects only the last packed block.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -146,7 +146,7 @@\n   assert(bits <= 32);\n \n   for (; i + 32 <= length; i += 32, in += 32)\n-    written += for_pack32[bits](base, in, out + written);\n+    written = for_pack32[bits](base, in, out + written);\n \n   for (; i + 16 <= length; i += 16, in += 16)\n     written += for_pack16[bits](base, in, out + written);\n"
+  },
+  {
+   "id": "m46",
+   "function": "for_compress_unsorted",
+   "reachable_via": "for_compress_unsorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The compressor writes the upper end of the range into the metadata field that the decoder interprets as the base value.",
+   "observable_effect": "Decompression adds the wrong offset back to every delta, so the recovered sequence is shifted away from the original whenever the minimum and maximum differ.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -180,7 +180,7 @@\n   b = required_bits(M - m);\n \n   /* store m and the bits */\n-  *(uint32_t *)(out + 0) = m;\n+  *(uint32_t *)(out + 0) = M;\n   *(uint8_t *) (out + 4) = b;\n   return METADATA + for_compress_bits(in, out + METADATA, length, m, b);\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "for_compress_sorted",
+   "reachable_via": "for_compress_sorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The sorted compressor reserves one extra bit for any non-empty range that still fits within 32 bits.",
+   "observable_effect": "The serialized form is larger than necessary for most non-constant sorted inputs, even though decoding still yields the same values.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -199,6 +199,8 @@\n \n   /* calculate the bits */\n   b = required_bits(M - m);\n+  if (b != 0 && b < 32)\n+    b++;\n \n   /* store m and the bits */\n   *(uint32_t *)(out + 0) = m;\n"
+  },
+  {
+   "id": "m49",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "memory_bound",
+   "semantic_change": "The decompressor starts decoding the packed payload at the beginning of the header instead of after it.",
+   "observable_effect": "The metadata bytes are interpreted as compressed data, so the first decoded values are corrupted even though the consumed-length result still includes the header.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -240,7 +240,7 @@\n   m = *(uint32_t *)(in + 0);\n   b = *(in + 4);\n \n-  return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n+  return METADATA + for_uncompress_bits(in, out, length, m, b);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m50",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "Full-width append now overwrites the last existing word instead of writing the new value after it.",
+   "observable_effect": "Appending to a full-width sequence loses the previous tail element and the appended value never becomes a new slot at the end.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -256,7 +256,7 @@\n   assert(value >= base);\n \n   if (bits == 32) {\n-    in32[length] = value - base;\n+    in32[length - 1] = value - base;\n     return (length + 1) * sizeof(uint32_t);\n   }\n \n"
+  },
+  {
+   "id": "m51",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "state_update",
+   "semantic_change": "The slow re-encode path reconstructs one element too few and then replaces the last reconstructed slot with the new value instead of growing the sequence.",
+   "observable_effect": "When an append forces re-encoding, the old tail element is lost and the resulting compressed stream still has the old length rather than length plus one.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -331,9 +331,9 @@\n     uint32_t *tmp = (uint32_t *)malloc(sizeof(uint32_t) * (length + 1));\n     if (!tmp)\n       return 0;\n-    for_uncompress(in, tmp, length);\n-    tmp[length] = value;\n-    s = impl(tmp, in, length + 1);\n+    for_uncompress(in, tmp, length - 1);\n+    tmp[length - 1] = value;\n+    s = impl(tmp, in, length);\n     free(tmp);\n     return s;\n   }\n"
+  },
+  {
+   "id": "m52",
+   "function": "for_append_unsorted",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "boundary",
+   "semantic_change": "The wrapper tells the shared append helper that one more element already exists than is actually present.",
+   "observable_effect": "Every append is positioned as if the sequence were one slot longer, so the first append to an empty buffer misbehaves and later appends leave a phantom gap.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -344,7 +344,7 @@\n uint32_t\n for_append_unsorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_unsorted);\n+  return for_append_impl(in, length + 1, value, for_compress_unsorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m53",
+   "function": "for_append_sorted",
+   "reachable_via": "for_append_sorted",
+   "fault_class": "arithmetic",
+   "semantic_change": "The sorted append path decrements the caller's value before encoding it.",
+   "observable_effect": "Every appended item is stored one less than requested, so reading back the sequence yields a shifted value at the new tail.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -350,7 +350,7 @@\n uint32_t\n for_append_sorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_sorted);\n+  return for_append_impl(in, length, value - 1, for_compress_sorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m54",
+   "function": "for_select_bits",
+   "reachable_via": "for_select_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The part taken from the second word is shifted by the starting offset of the field instead of by the number of spilled bits.",
+   "observable_effect": "Any element whose bit field crosses a 32-bit boundary is reconstructed with its high fragment in the wrong position.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -406,7 +406,7 @@\n     uint32_t mask2 = (1 << (bits - (32 - start))) - 1;\n     uint32_t v1 = (*(in32 + 0) >> start) & mask1;\n     uint32_t v2 =  *(in32 + 1) & mask2;\n-    return base + ((v2 << (32 - start)) | v1);\n+    return base + ((v2 << start) | v1);\n   }\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "for_select",
+   "reachable_via": "for_select",
+   "fault_class": "spec_misread",
+   "semantic_change": "The public selector ignores the stored base value and asks the bit extractor to return raw deltas.",
+   "observable_effect": "Selections from any non-zero-base stream come back too small because the minimum is never added back in.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -417,7 +417,7 @@\n   uint32_t m = *(uint32_t *)(in + 0);\n   uint32_t b = *(in + 4);\n \n-  return for_select_bits(in + METADATA, m, b, index);\n+  return for_select_bits(in + METADATA, 0, b, index);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m56",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search_bits",
+   "fault_class": "control_flow",
+   "semantic_change": "A miss in the first 32-element block is treated as a full not-found result instead of continuing with later blocks.",
+   "observable_effect": "Values that occur after the first block are never found, even though the sequence still contains them.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -445,6 +445,7 @@\n     in += for_linsearch32[bits](base, in, value, &found);\n     if (found >= 0)\n       return i + found;\n+    return length;\n   }\n \n   for (; i + 16 <= length; i += 16) {\n"
+  },
+  {
+   "id": "m57",
+   "function": "for_linear_search",
+   "reachable_via": "for_linear_search",
+   "fault_class": "boundary",
+   "semantic_change": "The public linear-search wrapper forwards one fewer element than actually exists.",
+   "observable_effect": "Matches in the final position are never reported and the not-found sentinel appears one slot too early.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -427,7 +427,7 @@\n   uint32_t m = *(uint32_t *)(in + 0);\n   uint32_t b = *(in + 4);\n \n-  return for_linear_search_bits(in + METADATA, length, m, b, value);\n+  return for_linear_search_bits(in + METADATA, length - 1, m, b, value);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m58",
+   "function": "for_lower_bound_search_bits",
+   "reachable_via": "for_lower_bound_search_bits",
+   "fault_class": "control_flow",
+   "semantic_change": "The binary search moves the wrong bound on each comparison, so it converges to the opposite side of the target.",
+   "observable_effect": "Lower-bound queries return the wrong index for most non-trivial inputs, especially when the sought value falls between two stored values.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -494,10 +494,10 @@\n \n     v = for_select_bits(in, base, bits, imid);\n     if (v >= value) {\n-      imax = imid;\n+      imin = imid;\n     }\n     else if (v < value) {\n-      imin = imid;\n+      imax = imid;\n     }\n   }\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "for_lower_bound_search",
+   "reachable_via": "for_lower_bound_search",
+   "fault_class": "return_value",
+   "semantic_change": "The public lower-bound query is decremented before the search runs.",
+   "observable_effect": "Exact matches now behave as if the caller had asked for the previous representable value, so the returned position can move one element to the left.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -476,7 +476,7 @@\n   uint32_t b = *(in + 4);\n \n   return for_lower_bound_search_bits(in + METADATA, length, m, b,\n-                  value, actual);\n+                  value - 1, actual);\n }\n \n /* adapted from wikipedia */\n"
+  },
+  {
+   "id": "m60",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "boundary",
+   "semantic_change": "The 8-element tail is counted as if it were a 16-element block.",
+   "observable_effect": "Inputs with only eight to fifteen trailing elements are undercounted, so the reported compressed size is too small.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -85,7 +85,7 @@\n   }\n \n   if (length >= 8) {\n-    b = length / 8;\n+    b = length / 16;\n     c += ((b * 8 * bits) + 7) / 8;\n     length %= 8;\n   }\n"
+  },
+  {
+   "id": "m62",
+   "function": "for_compressed_size_sorted",
+   "reachable_via": "for_compressed_size_sorted",
+   "fault_class": "boundary",
+   "semantic_change": "The sorted-size estimator treats the last element as both the minimum and maximum.",
+   "observable_effect": "Sorted sequences whose first and last values differ are reported as if they had zero range, so the estimated size is too small.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -127,7 +127,7 @@\n     return 0;\n \n   /* calculate min/max */\n-  m = in[0];\n+  m = in[length - 1];\n   M = in[length - 1];\n \n   /* calculate the bits */\n"
+  },
+  {
+   "id": "m63",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "state_update",
+   "semantic_change": "The 16-element packer overwrites the running byte count instead of contributing to it.",
+   "observable_effect": "After the first 16-element block, subsequent output positions are computed from the wrong offset and the returned size no longer reflects all encoded blocks.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -149,7 +149,7 @@\n     written += for_pack32[bits](base, in, out + written);\n \n   for (; i + 16 <= length; i += 16, in += 16)\n-    written += for_pack16[bits](base, in, out + written);\n+    written = for_pack16[bits](base, in, out + written);\n \n   for (; i + 8 <= length; i += 8, in += 8)\n     written += for_pack8[bits](base, in, out + written);\n"
+  },
+  {
+   "id": "m65",
+   "function": "for_compress_sorted",
+   "reachable_via": "for_compress_sorted",
+   "fault_class": "spec_misread",
+   "semantic_change": "The sorted compressor still records the minimum in the header, but it packs the payload using the maximum as the base value.",
+   "observable_effect": "Decompression reconstructs the wrong absolute values because the deltas were encoded against a different origin than the one stored in the stream header.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -204,7 +204,7 @@\n   *(uint32_t *)(out + 0) = m;\n   *(uint8_t *) (out + 4) = b;\n \n-  return METADATA + for_compress_bits(in, out + METADATA, length, m, b);\n+  return METADATA + for_compress_bits(in, out + METADATA, length, M, b);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m66",
+   "function": "for_uncompress_bits",
+   "reachable_via": "for_uncompress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The destination cursor is advanced as if the helper returned a count of 32-bit words instead of bytes.",
+   "observable_effect": "Decoded values after the first block overwrite earlier ones or land in the wrong positions, because the output pointer advances far too little.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -220,7 +220,7 @@\n     in += for_unpack32[bits](base, in, out);\n \n   for (; i + 16 <= length; i += 16, out += 16)\n-    in += for_unpack16[bits](base, in, out);\n+    out += for_unpack16[bits](base, in, out) / 4;\n \n   for (; i + 8 <= length; i += 8, out += 8)\n     in += for_unpack8[bits](base, in, out);\n"
+  },
+  {
+   "id": "m67",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "type_width",
+   "semantic_change": "The decompressor swaps the header fields and reads the bit width byte as part of the base value.",
+   "observable_effect": "Every non-empty stream is decoded with a nonsensical base and bit width, so the reconstructed values are wrong even though the byte count still looks valid.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -237,8 +237,8 @@\n     return 0;\n \n   /* load min and the bits */\n-  m = *(uint32_t *)(in + 0);\n-  b = *(in + 4);\n+  m = *(uint32_t *)(in + 4);\n+  b = *(in + 0);\n \n   return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n }\n"
+  },
+  {
+   "id": "m68",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second-word mask is derived from the field's bit offset instead of from the number of bits that actually spill into the next word.",
+   "observable_effect": "Values that cross a 32-bit boundary lose or retain the wrong bits in the second word, so appending them no longer round-trips correctly.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -299,7 +299,7 @@\n   /* not so easy: store value in two words */\n   else {\n     uint32_t mask1 = (1 << bits) - 1;\n-    uint32_t mask2 = (1 << (bits - (32 - start))) - 1;\n+    uint32_t mask2 = (1 << start) - 1;\n     *(in32 + 0) &= ~(mask1 << start);\n     *(in32 + 0) |= (value & mask1) << start;\n     *(in32 + 1) &= ~mask2;\n"
+  },
+  {
+   "id": "m69",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "return_value",
+   "semantic_change": "The append helper stops counting the five-byte header in the number of bytes it reports back to the caller.",
+   "observable_effect": "Successful appends return a size that is five bytes too small, so any caller that chains writes based on the return value will misplace the next update.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -338,7 +338,7 @@\n     return s;\n   }\n \n-  return METADATA + for_append_bits(in + METADATA, length, m, b, value);\n+  return for_append_bits(in + METADATA, length, m, b, value);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m70",
+   "function": "for_append_sorted",
+   "reachable_via": "for_append_sorted",
+   "fault_class": "arithmetic",
+   "semantic_change": "The sorted append wrapper stores one less than the caller requested.",
+   "observable_effect": "Reading back the appended tail yields a value that is consistently shifted downward by one, and appending zero wraps around to the maximum unsigned value.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -350,7 +350,7 @@\n uint32_t\n for_append_sorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_sorted);\n+  return for_append_impl(in, length, value - 1, for_compress_sorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m71",
+   "function": "required_bits",
+   "reachable_via": "required_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Exact powers of two are now treated as if they needed one extra storage bit, while all other values keep their normal width.",
+   "observable_effect": "Any compressed stream whose range size is a power of two becomes wider than necessary, and the reported compressed size grows by one bit for those inputs.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -60,7 +60,7 @@\n static INLINE uint32_t\n required_bits(const uint32_t v)\n {\n-  return v == 0 ? 0 : 32 - CLZ(v);\n+  return v == 0 ? 0 : ((v & (v - 1)) == 0 ? 32 - CLZ(v) + 1 : 32 - CLZ(v));\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m72",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "boundary",
+   "semantic_change": "An exact 16-element remainder is now treated as if it contributed no 16-wide payload block at all.",
+   "observable_effect": "Compressed-size estimates are too small whenever the remaining length after the 32-wide phase is exactly 16, 32, 48, and so on.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -79,7 +79,7 @@\n   }\n \n   if (length >= 16) {\n-    b = length / 16;\n+    b = (length - 1) / 16;\n     c += ((b * 16 * bits) + 7) / 8;\n     length %= 16;\n   }\n"
+  },
+  {
+   "id": "m73",
+   "function": "for_compressed_size_bits",
+   "reachable_via": "for_compressed_size_bits",
+   "fault_class": "boundary",
+   "semantic_change": "The last 8-wide chunk is rounded up as a whole block instead of counted only for the elements that actually remain.",
+   "observable_effect": "Sizes are overstated for tails of 9 to 15 elements after the larger block phases, because the tail is charged twice: once as a full 8-wide block and again as the leftover remainder.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -85,7 +85,7 @@\n   }\n \n   if (length >= 8) {\n-    b = length / 8;\n+    b = (length + 7) / 8;\n     c += ((b * 8 * bits) + 7) / 8;\n     length %= 8;\n   }\n"
+  },
+  {
+   "id": "m75",
+   "function": "for_compressed_size_sorted",
+   "reachable_via": "for_compressed_size_sorted",
+   "fault_class": "boundary",
+   "semantic_change": "The sorted-size estimator reads the ends of the sequence in the wrong roles, as if the first element were the maximum and the last element were the minimum.",
+   "observable_effect": "Any increasing sorted sequence is charged with a negative range that underflows into a huge bit width, so the estimated size explodes.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -127,8 +127,8 @@\n     return 0;\n \n   /* calculate min/max */\n-  m = in[0];\n-  M = in[length - 1];\n+  m = in[length - 1];\n+  M = in[0];\n \n   /* calculate the bits */\n   b = required_bits(M - m);\n"
+  },
+  {
+   "id": "m76",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "state_update",
+   "semantic_change": "Each 32-element block overwrites the running byte count instead of contributing to it.",
+   "observable_effect": "When there is more than one 32-wide block, the return value under-reports the compressed length and later blocks appear to replace earlier ones in the accounting.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -146,7 +146,7 @@\n   assert(bits <= 32);\n \n   for (; i + 32 <= length; i += 32, in += 32)\n-    written += for_pack32[bits](base, in, out + written);\n+    written = for_pack32[bits](base, in, out + written);\n \n   for (; i + 16 <= length; i += 16, in += 16)\n     written += for_pack16[bits](base, in, out + written);\n"
+  },
+  {
+   "id": "m77",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 16-element pack loop advances the source cursor by only eight elements, so successive iterations repack overlapping input.",
+   "observable_effect": "Sequences with at least sixteen values are serialized with duplicated and skipped regions after the first block, producing corrupted output bytes.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -148,7 +148,7 @@\n   for (; i + 32 <= length; i += 32, in += 32)\n     written += for_pack32[bits](base, in, out + written);\n \n-  for (; i + 16 <= length; i += 16, in += 16)\n+  for (; i + 16 <= length; i += 16, in += 8)\n     written += for_pack16[bits](base, in, out + written);\n \n   for (; i + 8 <= length; i += 8, in += 8)\n"
+  },
+  {
+   "id": "m78",
+   "function": "for_compress_bits",
+   "reachable_via": "for_compress_bits",
+   "fault_class": "state_update",
+   "semantic_change": "The running byte count is replaced by the most recent 8-element block instead of accumulated across all 8-wide blocks.",
+   "observable_effect": "Inputs with multiple 8-element blocks report a compressed size that reflects only the last such block, not the whole payload.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -152,7 +152,7 @@\n     written += for_pack16[bits](base, in, out + written);\n \n   for (; i + 8 <= length; i += 8, in += 8)\n-    written += for_pack8[bits](base, in, out + written);\n+    written = for_pack8[bits](base, in, out + written);\n \n   return written + for_packx[bits](base, in, out + written, length - i);\n }\n"
+  },
+  {
+   "id": "m81",
+   "function": "for_uncompress_bits",
+   "reachable_via": "for_uncompress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 32-element unpack loop still decodes the block, but it assumes the block always occupies 32 input bytes instead of using the helper's actual byte count.",
+   "observable_effect": "For any bit width other than eight, the next block is read from the wrong offset and the decoded sequence diverges after the first full block.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -217,7 +217,10 @@\n   assert(bits <= 32);\n \n   for (; i + 32 <= length; i += 32, out += 32)\n-    in += for_unpack32[bits](base, in, out);\n+    {\n+      for_unpack32[bits](base, in, out);\n+      in += 32;\n+    }\n \n   for (; i + 16 <= length; i += 16, out += 16)\n     in += for_unpack16[bits](base, in, out);\n"
+  },
+  {
+   "id": "m82",
+   "function": "for_uncompress_bits",
+   "reachable_via": "for_uncompress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 16-element unpack loop advances by a fixed 16-byte stride instead of by the number of bytes actually consumed by the packed block.",
+   "observable_effect": "Sequences with widths other than eight decode correctly for the first 16 elements and then become misaligned for the rest of the stream.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -220,7 +220,10 @@\n     in += for_unpack32[bits](base, in, out);\n \n   for (; i + 16 <= length; i += 16, out += 16)\n-    in += for_unpack16[bits](base, in, out);\n+    {\n+      for_unpack16[bits](base, in, out);\n+      in += 16;\n+    }\n \n   for (; i + 8 <= length; i += 8, out += 8)\n     in += for_unpack8[bits](base, in, out);\n"
+  },
+  {
+   "id": "m83",
+   "function": "for_uncompress_bits",
+   "reachable_via": "for_uncompress_bits",
+   "fault_class": "memory_bound",
+   "semantic_change": "The 8-element unpack loop assumes the block always occupies eight bytes, even when the bit width packs those values into fewer or more bytes.",
+   "observable_effect": "The tail of the stream is decoded from the wrong place whenever the packed representation does not happen to be eight bytes wide.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -223,7 +223,10 @@\n     in += for_unpack16[bits](base, in, out);\n \n   for (; i + 8 <= length; i += 8, out += 8)\n-    in += for_unpack8[bits](base, in, out);\n+    {\n+      for_unpack8[bits](base, in, out);\n+      in += 8;\n+    }\n \n   return (in - bin) + for_unpackx[bits](base, in, out, length - i);\n }\n"
+  },
+  {
+   "id": "m84",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "type_width",
+   "semantic_change": "The decompressor reads the serialized header one byte late, so the base value and bit-width byte come from the wrong fields.",
+   "observable_effect": "Any nontrivial compressed buffer decodes to unrelated values because the payload is interpreted with a corrupted base and width.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -237,8 +237,8 @@\n     return 0;\n \n   /* load min and the bits */\n-  m = *(uint32_t *)(in + 0);\n-  b = *(in + 4);\n+  m = *(uint32_t *)(in + 1);\n+  b = *(in + 0);\n \n   return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n }\n"
+  },
+  {
+   "id": "m86",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits",
+   "fault_class": "boundary",
+   "semantic_change": "A buffer with exactly 32 existing elements is skipped as though that block had already been consumed, so the new value is appended in the next block instead of after the current data.",
+   "observable_effect": "Appending to a 32-element sequence overwrites the start of the next block and leaves the original block untouched.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -260,7 +260,7 @@\n     return (length + 1) * sizeof(uint32_t);\n   }\n \n-  if (length > 32) {\n+  if (length >= 32) {\n     b = length / 32;\n     in += (b * 32 * bits) / 8;\n     length %= 32;\n"
+  },
+  {
+   "id": "m87",
+   "function": "for_append_bits",
+   "reachable_via": "for_append_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "Values written inside a word are shifted one bit too far to the left, as if the bit offset were counted from one instead of zero.",
+   "observable_effect": "Any append that lands at a nonzero bit offset stores the wrong payload and leaves a zero bit gap before the value.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -294,7 +294,7 @@\n   if (start + bits < 32) {\n     uint32_t mask = (1 << bits) - 1;\n     *in32 &= ~(mask << start);\n-    *in32 |= value << start;\n+    *in32 |= value << (start + 1);\n   }\n   /* not so easy: store value in two words */\n   else {\n"
+  },
+  {
+   "id": "m88",
+   "function": "for_append_impl",
+   "reachable_via": "for_append_impl",
+   "fault_class": "state_update",
+   "semantic_change": "On the slow re-encode path, the new slot is filled with a copy of the previous element instead of the caller's value.",
+   "observable_effect": "When appending a value that forces recompression, the serialized sequence ends with a duplicate of the old tail element and the requested value is lost.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -332,7 +332,7 @@\n     if (!tmp)\n       return 0;\n     for_uncompress(in, tmp, length);\n-    tmp[length] = value;\n+    tmp[length] = tmp[length - 1];\n     s = impl(tmp, in, length + 1);\n     free(tmp);\n     return s;\n"
+  },
+  {
+   "id": "m89",
+   "function": "for_append_unsorted",
+   "reachable_via": "for_append_unsorted",
+   "fault_class": "return_value",
+   "semantic_change": "The unsorted append wrapper adds the header size a second time to the number of bytes written.",
+   "observable_effect": "Callers are told that five more bytes were appended than actually exist in the buffer, so they skip past the real end of the serialized value.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -344,7 +344,7 @@\n uint32_t\n for_append_unsorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_unsorted);\n+  return METADATA + for_append_impl(in, length, value, for_compress_unsorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m90",
+   "function": "for_append_sorted",
+   "reachable_via": "for_append_sorted",
+   "fault_class": "return_value",
+   "semantic_change": "The sorted append wrapper also double-counts the five-byte header when reporting how much space the append consumed.",
+   "observable_effect": "A caller advancing through a serialized array by the reported append length will overshoot the true end by five bytes.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -350,7 +350,7 @@\n uint32_t\n for_append_sorted(uint8_t *in, uint32_t length, uint32_t value)\n {\n-  return for_append_impl(in, length, value, for_compress_sorted);\n+  return METADATA + for_append_impl(in, length, value, for_compress_sorted);\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m91",
+   "function": "for_select",
+   "reachable_via": "for_select",
+   "fault_class": "type_width",
+   "semantic_change": "The public selector reads the serialized header from the wrong byte offset, so the base and bit width are both corrupted before the lookup runs.",
+   "observable_effect": "Selecting any element from a nontrivial compressed buffer returns nonsense because the wrong header bytes are used to decode it.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -414,8 +414,8 @@\n for_select(const uint8_t *in, uint32_t index)\n {\n   /* load min and the bits */\n-  uint32_t m = *(uint32_t *)(in + 0);\n-  uint32_t b = *(in + 4);\n+  uint32_t m = *(uint32_t *)(in + 1);\n+  uint32_t b = *(in + 0);\n \n   return for_select_bits(in + METADATA, m, b, index);\n }\n"
+  },
+  {
+   "id": "m92",
+   "function": "for_select_bits",
+   "reachable_via": "for_select_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "When a value spans two words, the fragment taken from the second word is masked with one extra bit, so one adjacent bit leaks into the reconstructed value.",
+   "observable_effect": "Cross-word selections can come back too large whenever the following word contains nonzero data in the leaked bit position.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -403,7 +403,7 @@\n   /* not so easy: restore value from two words */\n   else {\n     uint32_t mask1 = (1 << bits) - 1;\n-    uint32_t mask2 = (1 << (bits - (32 - start))) - 1;\n+    uint32_t mask2 = (1 << (bits - (32 - start) + 1)) - 1;\n     uint32_t v1 = (*(in32 + 0) >> start) & mask1;\n     uint32_t v2 =  *(in32 + 1) & mask2;\n     return base + ((v2 << (32 - start)) | v1);\n"
+  },
+  {
+   "id": "m93",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search_bits",
+   "fault_class": "return_value",
+   "semantic_change": "A failed linear search now reports index zero instead of the documented end-of-sequence sentinel.",
+   "observable_effect": "Misses become indistinguishable from a hit at the first element, so callers can no longer tell whether the value was found.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -464,7 +464,7 @@\n     return i + found;\n \n   /* not found */\n-  return length;\n+  return 0;\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m94",
+   "function": "for_linear_search_bits",
+   "reachable_via": "for_linear_search_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "A match at offset zero inside a 32-element block is treated like a miss because only positive offsets are accepted.",
+   "observable_effect": "Values stored in the first slot of a 32-wide block are not found, even though the helper reports them correctly at offset zero.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -443,7 +443,7 @@\n \n   for (; i + 32 <= length; i += 32) {\n     in += for_linsearch32[bits](base, in, value, &found);\n-    if (found >= 0)\n+    if (found > 0)\n       return i + found;\n   }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "for_lower_bound_search_bits",
+   "reachable_via": "for_lower_bound_search_bits",
+   "fault_class": "return_value",
+   "semantic_change": "When the lower-bound candidate is in the lower half of the interval, the routine stores the requested key in the out parameter instead of the element it actually found.",
+   "observable_effect": "The returned index is still correct, but the reported matched value is wrong whenever the search settles on the lower endpoint.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -503,7 +503,7 @@\n \n   v = for_select_bits(in, base, bits, imin);\n   if (v >= value) {\n-    *actual = v;\n+    *actual = value;\n     return imin;\n   }\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "for_lower_bound_search_bits",
+   "reachable_via": "for_lower_bound_search_bits",
+   "fault_class": "return_value",
+   "semantic_change": "When the search finishes on the upper endpoint, it again writes the requested key to the out parameter instead of the actual element.",
+   "observable_effect": "Callers that rely on the out parameter to get the floor/ceiling value receive the query key instead, even though the returned index still points at the right slot.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -508,7 +508,7 @@\n   }\n \n   v = for_select_bits(in, base, bits, imax);\n-  *actual = v;\n+  *actual = value;\n   return imax;\n }\n \n"
+  },
+  {
+   "id": "m97",
+   "function": "for_lower_bound_search",
+   "reachable_via": "for_lower_bound_search",
+   "fault_class": "type_width",
+   "semantic_change": "The public lower-bound wrapper reads the header one byte late, so the search runs with a corrupted base and bit width.",
+   "observable_effect": "Both the returned index and the reported actual value become wrong for serialized data whose header is interpreted from the wrong offset.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -472,8 +472,8 @@\n                 uint32_t *actual)\n {\n   /* load min and the bits */\n-  uint32_t m = *(uint32_t *)(in + 0);\n-  uint32_t b = *(in + 4);\n+  uint32_t m = *(uint32_t *)(in + 1);\n+  uint32_t b = *(in + 0);\n \n   return for_lower_bound_search_bits(in + METADATA, length, m, b,\n                   value, actual);\n"
+  },
+  {
+   "id": "m98",
+   "function": "for_uncompress",
+   "reachable_via": "for_uncompress",
+   "fault_class": "return_value",
+   "semantic_change": "Decompression now reports one extra byte consumed beyond the header-plus-payload length it actually processed.",
+   "observable_effect": "A caller that advances through a buffer by the returned length will skip the first byte of the following record.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -240,7 +240,7 @@\n   m = *(uint32_t *)(in + 0);\n   b = *(in + 4);\n \n-  return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b);\n+  return METADATA + for_uncompress_bits(in + METADATA, out, length, m, b) + 1;\n }\n \n uint32_t\n"
+  },
+  {
+   "id": "m99",
+   "function": "for_linear_search",
+   "reachable_via": "for_linear_search",
+   "fault_class": "type_width",
+   "semantic_change": "The public linear-search wrapper reads the serialized header from the wrong byte offset before it asks the block search to run.",
+   "observable_effect": "Exact-match searches on serialized input return the wrong position or miss entirely because the base and width are decoded from the wrong bytes.",
+   "diff": "--- a/for.c\n+++ b/for.c\n@@ -424,8 +424,8 @@\n for_linear_search(const uint8_t *in, uint32_t length, uint32_t value)\n {\n   /* load min and the bits */\n-  uint32_t m = *(uint32_t *)(in + 0);\n-  uint32_t b = *(in + 4);\n+  uint32_t m = *(uint32_t *)(in + 1);\n+  uint32_t b = *(in + 0);\n \n   return for_linear_search_bits(in + METADATA, length, m, b, value);\n }\n"
+  }
+ ]
+}

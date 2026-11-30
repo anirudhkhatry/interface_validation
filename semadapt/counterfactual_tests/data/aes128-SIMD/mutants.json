@@ -1,0 +1,961 @@
+{
+ "project": "aes128-SIMD",
+ "baseline": "aes128_SIMD",
+ "cbench": "aes128-SIMD",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "PadBuffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "alloc_size",
+   "semantic_change": "The padded length is computed by rounding the input length *up* to the next multiple of the 16-byte block size instead of always adding at least one byte of padding. When the input length is already an exact multiple of 16 (including length 0), no padding block is appended at all and the padding value written is zero bytes long, so the output is the same length as the input. For all other lengths the result is unchanged.",
+   "observable_effect": "Padding a buffer whose length is a multiple of 16 returns a buffer of exactly that length with no trailing padding block, instead of a buffer 16 bytes longer ending in sixteen 0x10 bytes. A later unpad of such data will strip bytes belonging to the message (or nothing), so the pad/unpad round trip loses or corrupts data for block-aligned inputs.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -2,7 +2,7 @@\n \n void PadBuffer(uint8_t *input, size_t inputLen, uint8_t **output, size_t *outputLen) {\n     size_t blockSize = 16;\n-    size_t paddedLen = ((inputLen / blockSize) + 1) * blockSize;\n+    size_t paddedLen = ((inputLen + blockSize - 1) / blockSize) * blockSize;\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n     uint8_t padValue = paddedLen - inputLen;\n"
+  },
+  {
+   "id": "m02",
+   "function": "RemovePadding",
+   "reachable_via": "remove_padding",
+   "fault_class": "boundary",
+   "semantic_change": "The validity range for the trailing padding byte is narrowed so that a pad length equal to the block size (16) is now treated as invalid padding. Data ending in sixteen bytes of value 16 is returned with its full length instead of having the whole final block removed.",
+   "observable_effect": "Unpadding a buffer whose last block is sixteen 0x10 bytes returns the padded length unchanged rather than the length minus 16; all other pad lengths behave as before.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -14,7 +14,7 @@\n size_t RemovePadding(uint8_t *input, size_t inputLen) {\n     if (inputLen == 0) return 0;\n     uint8_t padValue = input[inputLen - 1];\n-    if (padValue < 1 || padValue > 16) {\n+    if (padValue < 1 || padValue >= 16) {\n         return inputLen;\n     }\n     for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The number of '=' characters written at the end of the encoding is taken to be the number of leftover input bytes in the final group rather than the number of missing bytes. So an input whose length leaves 1 byte over gets one '=' instead of two, and an input leaving 2 bytes over gets two '=' instead of one; multiples of three are still unpadded. The padding characters overwrite the last encoded symbols, so both the pad count and the preceding data characters change.",
+   "observable_effect": "Encoding a 1-byte input yields a string whose third character is a stray data symbol followed by a single '=' (e.g. \"a\" encodes as \"YQA=\" instead of \"YQ==\"); encoding a 2-byte input loses a real data character to an extra '=' (e.g. \"ab\" encodes as \"YW==\" instead of \"YWI=\"). Inputs of length divisible by three are unaffected.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -24,7 +24,7 @@\n         output[j++] = base64_table[triple & 0x3F]; \n     }\n \n-    for (int k = 0; k < (3 - (len % 3)) % 3; k++) {\n+    for (int k = 0; k < len % 3; k++) {\n         output[--j] = '=';\n     }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "Shift",
+   "reachable_via": "shift",
+   "fault_class": "spec_misread",
+   "semantic_change": "The forward row-shift step rotates every non-zero row left by exactly one position instead of rotating row r left by r positions. Row 0 stays fixed and row 1 is still correct, but rows 2 and 3 are rotated by 1 instead of by 2 and 3. The inverse row-shift is left rotating by the row index, so the two operations are no longer inverses.",
+   "observable_effect": "Applying the row shift to a state leaves rows 2 and 3 rotated by a single byte each; encryption produces ciphertext that no longer matches AES test vectors, and decrypting an encryption result no longer recovers the plaintext.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j + 1) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m05",
+   "function": "InvShift",
+   "reachable_via": "inv_shift",
+   "fault_class": "edge_case",
+   "semantic_change": "The inverse row-shift processes only rows 1 and 2; the last row (row 3) is left untouched instead of being rotated right by three positions.",
+   "observable_effect": "The inverse row shift leaves the fourth row unchanged, so it is no longer the inverse of the forward shift and decryption of a valid ciphertext returns garbage.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -23,7 +23,7 @@\n \n __attribute__((always_inline))\n inline void InvShift(uint8_t state[4][Nb]) {\n-    for (int i = 1; i < 4; i++) {\n+    for (int i = 1; i < 3; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n             temp[j] = state[i][(j - i + Nb) % Nb];\n"
+  },
+  {
+   "id": "m06",
+   "function": "g_mult",
+   "reachable_via": "g_mult",
+   "fault_class": "ordering",
+   "semantic_change": "In the Galois-field multiply, the decision to reduce modulo the AES polynomial is made from the high bit of the value *after* the doubling step rather than from the high bit that is about to be shifted out. In effect the reduction constant 0x1b is XORed in when bit 6 of the running multiplicand was set instead of when bit 7 was set, so overflow is detected one shift too late: values that overflow are not reduced, and values that do not overflow are reduced spuriously.",
+   "observable_effect": "Multiplication in GF(2^8) returns wrong results for most operand pairs (for example any product whose intermediate doubling crosses 0x80), which propagates into the column-mixing steps and hence into encryption and decryption of any block.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -21,7 +21,7 @@\n             p = _mm_extract_epi8(vec_p, 0);\n         }\n \n-        hi_bit_set = first & 0x80; \n+        hi_bit_set = (first << 1) & 0x80; \n         first <<= 1; \n         \n         if (hi_bit_set) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "Sub",
+   "reachable_via": "sub",
+   "fault_class": "memory_bound",
+   "semantic_change": "The byte-substitution loop over a state row uses the row width as the last valid index instead of as a count, so it substitutes one byte too many: the extra byte is the first byte of the following row, and it is written back together with the row. Because rows are processed in order, the first byte of rows 1, 2 and 3 is passed through the S-box twice (once as the spill-over byte of the previous row, once as its own row's first byte).",
+   "observable_effect": "Byte substitution over a 4x4 state yields a state in which the first byte of each row after the first has been S-box-substituted twice instead of once; the remaining twelve bytes are correct. Encryption therefore produces wrong ciphertext for every input.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -47,7 +47,7 @@\n     for (int i = 0; i < 4; ++i) {\n         __m128i row = _mm_loadu_si128((__m128i*) &state[i][0]); \n         uint8_t *row_bytes = (uint8_t*)&row;\n-        for (int j = 0; j < Nb; ++j) {\n+        for (int j = 0; j <= Nb; ++j) {\n             _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n             row_bytes[j] = sbox[row_bytes[j]]; \n         }\n"
+  },
+  {
+   "id": "m08",
+   "function": "Cipher",
+   "reachable_via": "cipher",
+   "fault_class": "spec_misread",
+   "semantic_change": "The encryption routine maps the 16 input bytes into the 4x4 state matrix in row-major order (byte k goes to row k/4, column k%4) and unloads the finished state the same way, instead of the column-major order the AES state requires. The decryption routine still uses column-major loading and unloading, so the two disagree.",
+   "observable_effect": "Encryption of any block produces a byte-transposed, and hence entirely different, ciphertext that does not match AES known-answer vectors, and decrypting that ciphertext no longer recovers the plaintext.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -14,7 +14,7 @@\n void Cipher(uint8_t in[4 * Nb], uint8_t out[4 * Nb], uint8_t w[4 * Nb * (Nr + 1)]) {\n \tuint8_t state[4][Nb];\n \tfor (int i = 0; i < 4 * Nb; ++i)\n-\t\tstate[i % 4][i / 4] = in[i];\n+\t\tstate[i / 4][i % 4] = in[i];\n \tAdd(state, (uint8_t(*)[Nb])&w[0]);\n \tfor (int round = 1; round < Nr; ++round) {\n \t\tSub(state);\n@@ -26,7 +26,7 @@\n \tShift(state);\n \tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n-\t\tout[i] = state[i % 4][i / 4];\n+\t\tout[i] = state[i / 4][i % 4];\n }\n \n void InvCipher(uint8_t in[4 * Nb], uint8_t out[4 * Nb], uint8_t w[4 * Nb * (Nr + 1)]) {\n"
+  },
+  {
+   "id": "m09",
+   "function": "InvCipher",
+   "reachable_via": "inv_cipher",
+   "fault_class": "ordering",
+   "semantic_change": "Inside each main decryption round the round key is added *after* the inverse column mixing instead of before it. Since inverse column mixing is applied to the key-mixed state in the correct algorithm, moving the key addition after it means the round key is no longer transformed consistently with the data, and the round is no longer the inverse of the corresponding encryption round.",
+   "observable_effect": "Decryption of a correctly produced ciphertext returns pseudorandom bytes rather than the original plaintext; only the first and last rounds behave as before, so the failure is total but does not crash.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -37,8 +37,8 @@\n \tfor (int round = Nr - 1; round > 0; --round) {\n \t\tInvShift(state);\n \t\tInvSub(state);\n+\t\tInvColumns(state);\n \t\tAdd(state, (uint8_t(*)[Nb])&w[round * 4 * Nb]);\n-\t\tInvColumns(state);\n \t}\n \tInvShift(state);\n \tInvSub(state);\n"
+  },
+  {
+   "id": "m10",
+   "function": "Expansion",
+   "reachable_via": "expansion",
+   "fault_class": "boundary",
+   "semantic_change": "The round constant applied at each key-schedule word boundary is fetched with a zero-based round number instead of the one-based numbering the constant table uses. Every round therefore XORs in the round constant of the *previous* round: the first key-schedule round uses the table's slot 0 (the unused/placeholder entry) rather than slot 1, the second uses slot 1 instead of slot 2, and so on.",
+   "observable_effect": "The expanded key schedule matches the input key for the first block of words but every derived round key from the first substitution boundary onwards is wrong, so encryption and decryption produce values that disagree with AES test vectors (while still round-tripping against each other).",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -33,7 +33,7 @@\n \t\t\t\t_mm_prefetch(&sbox[temp_bytes[j]], _MM_HINT_T0);\n \t\t\t\ttemp_bytes[j] = sbox[temp_bytes[j]];\n \t\t\t}\n-\t\t\ttemp_bytes[0] ^= Rcon[i / Nk];\n+\t\t\ttemp_bytes[0] ^= Rcon[(i / Nk) - 1];\n \t\t\ttemp = _mm_loadu_si128((__m128i*)temp_bytes);\n \t\t} else if (Nk > 6 && (i % Nk == 4)) {\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n"
+  },
+  {
+   "id": "m100",
+   "function": "inv_sub",
+   "reachable_via": "inv_sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each byte is inverse-substituted using the byte from the previous row at the same column instead of using its own value.",
+   "observable_effect": "The inverse substitution of one row depends on a different row's data, so valid inputs decrypt to the wrong state.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -64,7 +64,7 @@\n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n             _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = rsbox[row_bytes[j]];\n+            row_bytes[j] = rsbox[state[(i + 3) % 4][j]];\n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m101",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The round-key XOR starts at the second column instead of the first, so the first column of each state row is never mixed with the key.",
+   "observable_effect": "Calling add leaves the first byte of every row unchanged while the rest of the row is XORed normally.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -2,7 +2,7 @@\n \n void Add(uint8_t state[4][Nb], uint8_t RoundKey[4][Nb]) {\n \tfor (int i = 0; i < 4; ++i)\n-\t\tfor (int j = 0; j < Nb; ++j)\n+\t\tfor (int j = 1; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n \t\t\tstate[i][j] ^= RoundKey[i][j];\n"
+  },
+  {
+   "id": "m102",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each state row is XORed with the key row from the opposite end of the key matrix instead of the matching row.",
+   "observable_effect": "Any non-palindromic round key produces different output bytes even when the caller supplies the same state and key.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -5,7 +5,7 @@\n \t\tfor (int j = 0; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n-\t\t\tstate[i][j] ^= RoundKey[i][j];\n+\t\t\tstate[i][j] ^= RoundKey[3 - i][j];\n \t\t}\n }\n \n"
+  },
+  {
+   "id": "m103",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The first output sextet is taken from the wrong bit boundary, so each encoded quartet starts from the wrong 6-bit slice.",
+   "observable_effect": "Any nonempty input gets a different base64 string because the leading character of each output block is decoded from the wrong bits.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -18,7 +18,7 @@\n \n         uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;\n \n-        output[j++] = base64_table[(triple >> 18) & 0x3F];\n+        output[j++] = base64_table[(triple >> 16) & 0x3F];\n         output[j++] = base64_table[(triple >> 12) & 0x3F];\n         output[j++] = base64_table[(triple >> 6) & 0x3F]; \n         output[j++] = base64_table[triple & 0x3F]; \n"
+  },
+  {
+   "id": "m104",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "ordering",
+   "semantic_change": "The four base64 characters for each 3-byte group are emitted in reverse order instead of most-significant sextet first.",
+   "observable_effect": "Every encoded block is visibly wrong for any input that produces at least one quartet.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -18,10 +18,10 @@\n \n         uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;\n \n-        output[j++] = base64_table[(triple >> 18) & 0x3F];\n-        output[j++] = base64_table[(triple >> 12) & 0x3F];\n-        output[j++] = base64_table[(triple >> 6) & 0x3F]; \n-        output[j++] = base64_table[triple & 0x3F]; \n+        output[j++] = base64_table[triple & 0x3F];\n+        output[j++] = base64_table[(triple >> 6) & 0x3F];\n+        output[j++] = base64_table[(triple >> 12) & 0x3F]; \n+        output[j++] = base64_table[(triple >> 18) & 0x3F]; \n     }\n \n     for (int k = 0; k < (3 - (len % 3)) % 3; k++) {\n"
+  },
+  {
+   "id": "m105",
+   "function": "cipher",
+   "reachable_via": "cipher",
+   "fault_class": "ordering",
+   "semantic_change": "The byte substitution and row-shift steps are performed in the opposite order, so the round transforms no longer match AES.",
+   "observable_effect": "Encrypting the same plaintext with the same key yields a different ciphertext for essentially every nontrivial input.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -17,13 +17,13 @@\n \t\tstate[i % 4][i / 4] = in[i];\n \tAdd(state, (uint8_t(*)[Nb])&w[0]);\n \tfor (int round = 1; round < Nr; ++round) {\n+\t\tShift(state);\n \t\tSub(state);\n-\t\tShift(state);\n \t\tColumns(state);\n \t\tAdd(state, (uint8_t(*)[Nb])&w[round * 4 * Nb]);\n \t}\n+\tShift(state);\n \tSub(state);\n-\tShift(state);\n \tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tout[i] = state[i % 4][i / 4];\n"
+  },
+  {
+   "id": "m106",
+   "function": "cipher",
+   "reachable_via": "cipher",
+   "fault_class": "boundary",
+   "semantic_change": "The final round omits the last round-key addition, so the ciphertext is produced from the transformed state without the final whitening step.",
+   "observable_effect": "The returned ciphertext differs for any input where the final round key is nonzero.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -24,7 +24,6 @@\n \t}\n \tSub(state);\n \tShift(state);\n-\tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tout[i] = state[i % 4][i / 4];\n }\n"
+  },
+  {
+   "id": "m108",
+   "function": "columns",
+   "reachable_via": "columns",
+   "fault_class": "spec_misread",
+   "semantic_change": "The mixed column is written back as if rows and columns were swapped, so the result is transposed instead of keeping the AES state layout.",
+   "observable_effect": "The caller receives a state with bytes in the wrong positions even when the arithmetic inside each column is otherwise correct.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -5,10 +5,10 @@\n \tuint8_t temp_state[4][Nb];\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n-\t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n-\t\ttemp_state[1][c] = state[0][c] ^ g_mult(0x02, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n-\t\ttemp_state[2][c] = state[0][c] ^ state[1][c] ^ g_mult(0x02, state[2][c]) ^ g_mult(0x03, state[3][c]);\n-\t\ttemp_state[3][c] = g_mult(0x03, state[0][c]) ^ state[1][c] ^ state[2][c] ^ g_mult(0x02, state[3][c]);\n+\t\ttemp_state[c][0] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n+\t\ttemp_state[c][1] = state[0][c] ^ g_mult(0x02, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n+\t\ttemp_state[c][2] = state[0][c] ^ state[1][c] ^ g_mult(0x02, state[2][c]) ^ g_mult(0x03, state[3][c]);\n+\t\ttemp_state[c][3] = g_mult(0x03, state[0][c]) ^ state[1][c] ^ state[2][c] ^ g_mult(0x02, state[3][c]);\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\t\n"
+  },
+  {
+   "id": "m109",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "ordering",
+   "semantic_change": "The round constant is XORed into the core word before the S-box substitution instead of after it, so the key schedule transforms a different byte pattern.",
+   "observable_effect": "Every derived round key from a boundary word differs from the correct schedule, which changes any ciphertext produced from the expanded key.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -29,11 +29,11 @@\n \t\tif (i % Nk == 0) {\n \t\t\ttemp = _mm_shuffle_epi32(temp, _MM_SHUFFLE(3, 0, 1, 2));\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n+\t\t\ttemp_bytes[0] ^= Rcon[i / Nk];\n \t\t\tfor (int j = 0; j < 4; j++) {\n \t\t\t\t_mm_prefetch(&sbox[temp_bytes[j]], _MM_HINT_T0);\n \t\t\t\ttemp_bytes[j] = sbox[temp_bytes[j]];\n \t\t\t}\n-\t\t\ttemp_bytes[0] ^= Rcon[i / Nk];\n \t\t\ttemp = _mm_loadu_si128((__m128i*)temp_bytes);\n \t\t} else if (Nk > 6 && (i % Nk == 4)) {\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n"
+  },
+  {
+   "id": "m11",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each state byte is XORed with the round-key byte from the opposite end of the row instead of the matching column.",
+   "observable_effect": "Calling add() with a non-palindromic key row produces a different state than the bytewise XOR the API promises.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -5,7 +5,7 @@\n \t\tfor (int j = 0; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n-\t\t\tstate[i][j] ^= RoundKey[i][j];\n+\t\t\tstate[i][j] ^= RoundKey[i][Nb - 1 - j];\n \t\t}\n }\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "boundary",
+   "semantic_change": "Key expansion stops one round key early, so the last four words of the expanded schedule are never generated.",
+   "observable_effect": "Encryption and decryption use the wrong final round key because the tail of the schedule remains zeroed.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -24,7 +24,7 @@\n \t}\n \n \ti = Nk;\n-\twhile (i < Nb * (Nr + 1)) {\n+\twhile (i < Nb * Nr) {\n \t\ttemp = _mm_loadu_si128((__m128i*)&w[4 * (i - 1)]);\n \t\tif (i % Nk == 0) {\n \t\t\ttemp = _mm_shuffle_epi32(temp, _MM_SHUFFLE(3, 0, 1, 2));\n"
+  },
+  {
+   "id": "m111",
+   "function": "inv_cipher",
+   "reachable_via": "inv_cipher",
+   "fault_class": "ordering",
+   "semantic_change": "The inverse byte-substitution and inverse row-shift steps are performed in the opposite order, so the decryption round no longer undoes encryption correctly.",
+   "observable_effect": "Decryption of a valid ciphertext returns the wrong plaintext for essentially every nontrivial block.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -35,13 +35,13 @@\n \t\tstate[i % 4][i / 4] = in[i];\n \tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int round = Nr - 1; round > 0; --round) {\n+\t\tInvSub(state);\n \t\tInvShift(state);\n-\t\tInvSub(state);\n \t\tAdd(state, (uint8_t(*)[Nb])&w[round * 4 * Nb]);\n \t\tInvColumns(state);\n \t}\n+\tInvSub(state);\n \tInvShift(state);\n-\tInvSub(state);\n \tAdd(state, (uint8_t(*)[Nb])&w[0]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tout[i] = state[i % 4][i / 4];\n"
+  },
+  {
+   "id": "m114",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "spec_misread",
+   "semantic_change": "The inverse-mixed column is written as if the state matrix were transposed, so the result is laid out in the wrong row and column positions.",
+   "observable_effect": "The returned state has bytes in swapped positions even when the inverse arithmetic itself is correct.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -22,10 +22,10 @@\n \tuint8_t temp_state[4][Nb];\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n-\t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n-\t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n-\t\ttemp_state[2][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n-\t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n+\t\ttemp_state[c][0] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n+\t\ttemp_state[c][1] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n+\t\ttemp_state[c][2] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n+\t\ttemp_state[c][3] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\n"
+  },
+  {
+   "id": "m115",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty input is treated as needing no padded output at all instead of producing a full PKCS#7 padding block.",
+   "observable_effect": "Calling pad_buffer on zero-length input returns a null output with length zero instead of a 16-byte padded block.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -1,6 +1,11 @@\n #include \"aes.h\"\n \n void PadBuffer(uint8_t *input, size_t inputLen, uint8_t **output, size_t *outputLen) {\n+    if (inputLen == 0) {\n+        *output = NULL;\n+        *outputLen = 0;\n+        return;\n+    }\n     size_t blockSize = 16;\n     size_t paddedLen = ((inputLen / blockSize) + 1) * blockSize;\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n"
+  },
+  {
+   "id": "m116",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "return_value",
+   "semantic_change": "The returned length reports the original input size instead of the padded size, so callers are told to use only the unpadded prefix.",
+   "observable_effect": "Every nonempty input produces a buffer whose reported length is too short, causing the padding bytes to be ignored by callers.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -8,7 +8,7 @@\n     uint8_t padValue = paddedLen - inputLen;\n     memset(paddedData + inputLen, padValue, padValue);\n     *output = paddedData;\n-    *outputLen = paddedLen;\n+    *outputLen = inputLen;\n }\n \n size_t RemovePadding(uint8_t *input, size_t inputLen) {\n"
+  },
+  {
+   "id": "m117",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "boundary",
+   "semantic_change": "The validation loop skips the final claimed padding byte, so a malformed tail that only breaks the last pad byte is accepted.",
+   "observable_effect": "Inputs whose trailing padding is wrong only in the final byte are trimmed as if they were valid.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -17,7 +17,7 @@\n     if (padValue < 1 || padValue > 16) {\n         return inputLen;\n     }\n-    for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n+    for (size_t i = inputLen - padValue; i + 1 < inputLen; ++i) {\n         if (input[i] != padValue) {\n             return inputLen;\n         }\n"
+  },
+  {
+   "id": "m118",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "error_path",
+   "semantic_change": "Invalid padding is treated as if one trailing byte should be stripped anyway, rather than leaving the message length unchanged.",
+   "observable_effect": "Malformed padded inputs with an out-of-range pad byte come back one byte shorter than they should.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -15,7 +15,7 @@\n     if (inputLen == 0) return 0;\n     uint8_t padValue = input[inputLen - 1];\n     if (padValue < 1 || padValue > 16) {\n-        return inputLen;\n+        return inputLen - 1;\n     }\n     for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n         if (input[i] != padValue) {\n"
+  },
+  {
+   "id": "m119",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "spec_misread",
+   "semantic_change": "The row shift amount depends on whether the row index is odd or even instead of on the row number itself.",
+   "observable_effect": "Row 2 stays in place while rows 1 and 3 move by one, so the shifted state differs for any input with distinct rows.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j + (i % 2)) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m12",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The last byte in every row is no longer XORed with the round key.",
+   "observable_effect": "add() leaves the final column of the state unchanged, so the output differs on any input where that byte should change.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -2,7 +2,7 @@\n \n void Add(uint8_t state[4][Nb], uint8_t RoundKey[4][Nb]) {\n \tfor (int i = 0; i < 4; ++i)\n-\t\tfor (int j = 0; j < Nb; ++j)\n+\t\tfor (int j = 0; j < Nb - 1; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n \t\t\tstate[i][j] ^= RoundKey[i][j];\n"
+  },
+  {
+   "id": "m121",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "spec_misread",
+   "semantic_change": "The inverse row shift uses odd/even parity instead of the row number, so only alternate rows are moved back by one.",
+   "observable_effect": "Row 2 is left unchanged while rows 1 and 3 are shifted right by one, which is not the inverse of the forward transform.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -26,7 +26,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n-            temp[j] = state[i][(j - i + Nb) % Nb];\n+            temp[j] = state[i][(j - (i % 2) + Nb) % Nb];\n         }\n \t\tmemcpy(state[i], temp, Nb);\t\n     }\n"
+  },
+  {
+   "id": "m123",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero-valued bytes are treated as already substituted and are left unchanged instead of being looked up in the S-box.",
+   "observable_effect": "Any state containing a zero byte comes back with that byte still zero after substitution.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -48,8 +48,10 @@\n         __m128i row = _mm_loadu_si128((__m128i*) &state[i][0]); \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n-            _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = sbox[row_bytes[j]]; \n+            if (row_bytes[j] != 0) {\n+                _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n+                row_bytes[j] = sbox[row_bytes[j]]; \n+            }\n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m124",
+   "function": "inv_sub",
+   "reachable_via": "inv_sub",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero-valued bytes are left unchanged during inverse substitution instead of being mapped through the inverse S-box.",
+   "observable_effect": "Any decrypted state containing a zero byte keeps that zero byte unchanged, so valid ciphertexts with zero-valued intermediate bytes decrypt incorrectly.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -63,8 +63,10 @@\n \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n-            _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = rsbox[row_bytes[j]];\n+            if (row_bytes[j] != 0) {\n+                _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n+                row_bytes[j] = rsbox[row_bytes[j]];\n+            }\n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m13",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The three input bytes are packed into the 24-bit group in reverse order before the sextets are extracted.",
+   "observable_effect": "Any non-symmetric 3-byte chunk encodes to a different Base64 text than the standard byte order would produce.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -16,7 +16,7 @@\n         uint32_t octet_b = i < len ? input[i++] : 0;\n         uint32_t octet_c = i < len ? input[i++] : 0;\n \n-        uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;\n+        uint32_t triple = (octet_c << 16) | (octet_b << 8) | octet_a;\n \n         output[j++] = base64_table[(triple >> 18) & 0x3F];\n         output[j++] = base64_table[(triple >> 12) & 0x3F];\n"
+  },
+  {
+   "id": "m14",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "alloc_size",
+   "semantic_change": "The output buffer is sized as if only complete 3-byte groups mattered, so a 1-byte tail is not accounted for.",
+   "observable_effect": "Encoding an input whose length leaves a single byte over can write past the returned allocation or produce a truncated result.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -3,7 +3,7 @@\n const char base64_table[] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n \n char* base64_encode(const unsigned char *input, int len) {\n-    int output_len = 4 * ((len + 2) / 3);\n+    int output_len = 4 * (len / 3);\n     char *output = (char*)malloc(output_len + 1); \n     \n     if (output == NULL) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty input is treated as an error instead of as a valid zero-length encoding.",
+   "observable_effect": "Calling base64_encode() with len == 0 returns NULL rather than an allocated empty string.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -6,6 +6,9 @@\n     int output_len = 4 * ((len + 2) / 3);\n     char *output = (char*)malloc(output_len + 1); \n     \n+    if (len == 0) {\n+        return NULL;\n+    }\n     if (output == NULL) {\n         return NULL;\n     }\n"
+  },
+  {
+   "id": "m17",
+   "function": "cipher",
+   "reachable_via": "cipher",
+   "fault_class": "ordering",
+   "semantic_change": "The final round applies the round key before shifting the rows rather than after the substitution and shift steps.",
+   "observable_effect": "cipher() no longer matches AES for the last round, so every encrypted block differs from the correct result.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -23,8 +23,8 @@\n \t\tAdd(state, (uint8_t(*)[Nb])&w[round * 4 * Nb]);\n \t}\n \tSub(state);\n+\tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tShift(state);\n-\tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tout[i] = state[i % 4][i / 4];\n }\n"
+  },
+  {
+   "id": "m18",
+   "function": "inv_cipher",
+   "reachable_via": "inv_cipher",
+   "fault_class": "spec_misread",
+   "semantic_change": "Decryption starts from the first round key instead of the last round key.",
+   "observable_effect": "inv_cipher() fails to invert cipher() because the initial key XOR is taken from the wrong end of the expanded key schedule.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -33,7 +33,7 @@\n \tuint8_t state[4][Nb];\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tstate[i % 4][i / 4] = in[i];\n-\tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n+\tAdd(state, (uint8_t(*)[Nb])&w[0]);\n \tfor (int round = Nr - 1; round > 0; --round) {\n \t\tInvShift(state);\n \t\tInvSub(state);\n"
+  },
+  {
+   "id": "m19",
+   "function": "inv_cipher",
+   "reachable_via": "inv_cipher",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final decryption key addition uses the last round key instead of the first round key.",
+   "observable_effect": "inv_cipher() leaves the recovered block wrong even when the ciphertext and key were produced by the matching cipher().",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -42,7 +42,7 @@\n \t}\n \tInvShift(state);\n \tInvSub(state);\n-\tAdd(state, (uint8_t(*)[Nb])&w[0]);\n+\tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tout[i] = state[i % 4][i / 4];\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "columns",
+   "reachable_via": "columns",
+   "fault_class": "memory_bound",
+   "semantic_change": "The MixColumns loop runs one column past the end of the 4-column state.",
+   "observable_effect": "columns() reads and writes beyond the intended state matrix on normal AES-sized inputs.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -3,7 +3,7 @@\n __attribute__((always_inline))\n inline void Columns(uint8_t state[4][Nb]) {\n \tuint8_t temp_state[4][Nb];\n-\tfor (int c = 0; c < Nb; ++c) {\n+\tfor (int c = 0; c <= Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n \t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n \t\ttemp_state[1][c] = state[0][c] ^ g_mult(0x02, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n"
+  },
+  {
+   "id": "m21",
+   "function": "columns",
+   "reachable_via": "columns",
+   "fault_class": "memory_bound",
+   "semantic_change": "The mixed state is copied back with one byte too many, so the function reads and writes past the temporary buffer.",
+   "observable_effect": "columns() can corrupt adjacent stack data or crash because the final copy overreaches the computed 16-byte state.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -12,7 +12,7 @@\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\t\n-\tmemcpy(state, temp_state, 4 * Nb);\n+\tmemcpy(state, temp_state, 4 * Nb + 1);\n \t_mm_sfence();\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "boundary",
+   "semantic_change": "The inverse MixColumns step skips the first column entirely.",
+   "observable_effect": "inv_columns() leaves column 0 unchanged, so decryption fails whenever that column should be transformed.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -20,7 +20,7 @@\n __attribute__((always_inline))\n inline void InvColumns(uint8_t state[4][Nb]) {\n \tuint8_t temp_state[4][Nb];\n-\tfor (int c = 0; c < Nb; ++c) {\n+\tfor (int c = 1; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n \t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n \t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n"
+  },
+  {
+   "id": "m23",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "stale_state",
+   "semantic_change": "The final byte of the inverse-mixed state is never copied back from the temporary buffer.",
+   "observable_effect": "inv_columns() leaves one byte stale from the pre-call state instead of returning a fully transformed block.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -29,7 +29,7 @@\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\n-\tmemcpy(state, temp_state, 4 * Nb);\n+\tmemcpy(state, temp_state, 4 * Nb - 1);\n \t_mm_sfence();\n }\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "g_mult",
+   "reachable_via": "g_mult",
+   "fault_class": "spec_misread",
+   "semantic_change": "The multiply step tests the multiplier's top bit instead of its low bit.",
+   "observable_effect": "g_mult() returns incorrect products for most nontrivial multipliers because it selects the wrong contribution bit each round.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -15,7 +15,7 @@\n     __m128i vec_first = _mm_set1_epi8(first);\n \t_mm_prefetch(&vec_first, _MM_HINT_T0);\n     for (int i = 0; i < 8; ++i) {\n-        if (second & 1) {\n+        if (second & 0x80) {\n             __m128i vec_p_part = _mm_set1_epi8(p);\n             vec_p = _mm_xor_si128(vec_p_part, vec_first);\n             p = _mm_extract_epi8(vec_p, 0);\n"
+  },
+  {
+   "id": "m25",
+   "function": "g_mult",
+   "reachable_via": "g_mult",
+   "fault_class": "edge_case",
+   "semantic_change": "The field multiply stops after seven bit-steps instead of processing the full byte.",
+   "observable_effect": "g_mult() gives the wrong answer whenever the high bit of the multiplier matters, because the last contribution is never considered.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -14,7 +14,7 @@\n     __m128i vec_p = _mm_setzero_si128();      \n     __m128i vec_first = _mm_set1_epi8(first);\n \t_mm_prefetch(&vec_first, _MM_HINT_T0);\n-    for (int i = 0; i < 8; ++i) {\n+    for (int i = 0; i < 7; ++i) {\n         if (second & 1) {\n             __m128i vec_p_part = _mm_set1_epi8(p);\n             vec_p = _mm_xor_si128(vec_p_part, vec_first);\n"
+  },
+  {
+   "id": "m26",
+   "function": "g_mult",
+   "reachable_via": "g_mult",
+   "fault_class": "ordering",
+   "semantic_change": "The multiplier advances in the wrong direction, so later iterations inspect the wrong bit positions.",
+   "observable_effect": "g_mult() no longer matches AES field multiplication for ordinary inputs because the bits are consumed in reverse order.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -28,7 +28,7 @@\n             first ^= 0x1b; \n         }\n \n-        second >>= 1; \n+        second <<= 1; \n         vec_first = _mm_set1_epi8(first); \n     }\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "SubBytes uses the inverse S-box table instead of the forward S-box table.",
+   "observable_effect": "sub() produces inverse-substitution bytes, so encryption no longer matches AES.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -48,8 +48,8 @@\n         __m128i row = _mm_loadu_si128((__m128i*) &state[i][0]); \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n-            _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = sbox[row_bytes[j]]; \n+            _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n+            row_bytes[j] = rsbox[row_bytes[j]]; \n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m28",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "boundary",
+   "semantic_change": "The substitution step skips the last row of the state matrix.",
+   "observable_effect": "sub() leaves row 3 unchanged, so any plaintext with data in that row encrypts differently.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -44,7 +44,7 @@\n */\n __attribute__((always_inline))\n inline void Sub(uint8_t state[4][Nb]) {\n-    for (int i = 0; i < 4; ++i) {\n+    for (int i = 0; i < 3; ++i) {\n         __m128i row = _mm_loadu_si128((__m128i*) &state[i][0]); \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "inv_sub",
+   "reachable_via": "inv_sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "Inverse substitution uses the forward S-box table instead of the inverse table.",
+   "observable_effect": "inv_sub() no longer undoes sub(), so decrypted blocks remain corrupted.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -63,8 +63,8 @@\n \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n-            _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = rsbox[row_bytes[j]];\n+            _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n+            row_bytes[j] = sbox[row_bytes[j]];\n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m31",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "boundary",
+   "semantic_change": "The key-schedule core transformation fires one word late instead of at the Nk-word boundary.",
+   "observable_effect": "expansion() generates round keys that diverge from the AES schedule starting at the first derived word.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -26,7 +26,7 @@\n \ti = Nk;\n \twhile (i < Nb * (Nr + 1)) {\n \t\ttemp = _mm_loadu_si128((__m128i*)&w[4 * (i - 1)]);\n-\t\tif (i % Nk == 0) {\n+\t\tif (i % Nk == 1) {\n \t\t\ttemp = _mm_shuffle_epi32(temp, _MM_SHUFFLE(3, 0, 1, 2));\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n \t\t\tfor (int j = 0; j < 4; j++) {\n"
+  },
+  {
+   "id": "m32",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "spec_misread",
+   "semantic_change": "The round constant is XORed into the wrong byte of the rotated word.",
+   "observable_effect": "expansion() produces a different key schedule on every core schedule step, so all derived keys differ.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -33,7 +33,7 @@\n \t\t\t\t_mm_prefetch(&sbox[temp_bytes[j]], _MM_HINT_T0);\n \t\t\t\ttemp_bytes[j] = sbox[temp_bytes[j]];\n \t\t\t}\n-\t\t\ttemp_bytes[0] ^= Rcon[i / Nk];\n+\t\t\ttemp_bytes[3] ^= Rcon[i / Nk];\n \t\t\ttemp = _mm_loadu_si128((__m128i*)temp_bytes);\n \t\t} else if (Nk > 6 && (i % Nk == 4)) {\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n"
+  },
+  {
+   "id": "m33",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "alloc_size",
+   "semantic_change": "Padding always reserves one extra full block beyond what PKCS#7 requires.",
+   "observable_effect": "pad_buffer() returns buffers that are 16 bytes longer than expected, including for empty or already block-aligned inputs.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -2,7 +2,7 @@\n \n void PadBuffer(uint8_t *input, size_t inputLen, uint8_t **output, size_t *outputLen) {\n     size_t blockSize = 16;\n-    size_t paddedLen = ((inputLen / blockSize) + 1) * blockSize;\n+    size_t paddedLen = ((inputLen / blockSize) + 2) * blockSize;\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n     uint8_t padValue = paddedLen - inputLen;\n"
+  },
+  {
+   "id": "m34",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "spec_misread",
+   "semantic_change": "The padding bytes are filled with zeroes instead of the PKCS#7 pad value.",
+   "observable_effect": "remove_padding() will not recognize the padding produced by pad_buffer(), so padded data is not stripped correctly.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -6,7 +6,7 @@\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n     uint8_t padValue = paddedLen - inputLen;\n-    memset(paddedData + inputLen, padValue, padValue);\n+    memset(paddedData + inputLen, 0, padValue);\n     *output = paddedData;\n     *outputLen = paddedLen;\n }\n"
+  },
+  {
+   "id": "m35",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "error_path",
+   "semantic_change": "A padding-byte mismatch no longer aborts the trim; the function strips the claimed pad length anyway.",
+   "observable_effect": "Malformed padded inputs lose trailing bytes instead of being returned unchanged.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -19,7 +19,7 @@\n     }\n     for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n         if (input[i] != padValue) {\n-            return inputLen;\n+            break;\n         }\n     }\n     return inputLen - padValue;\n"
+  },
+  {
+   "id": "m36",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "return_value",
+   "semantic_change": "When padding is valid, one padding byte is left behind instead of removing the whole pad block.",
+   "observable_effect": "Correctly padded inputs come back one byte too long after remove_padding().",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -22,5 +22,5 @@\n             return inputLen;\n         }\n     }\n-    return inputLen - padValue;\n+    return inputLen - padValue + 1;\n }\n"
+  },
+  {
+   "id": "m37",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "ordering",
+   "semantic_change": "The row-shift step rotates the rows in the opposite direction.",
+   "observable_effect": "shift() no longer matches the AES forward row shift, so any state with nonzero lower rows changes differently.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j - i + Nb) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m38",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "stale_state",
+   "semantic_change": "The rotated row is copied back without its last byte, so one byte from the old row remains in place.",
+   "observable_effect": "shift() leaves the last column of rows 1-3 stale instead of fully rotated data.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -15,7 +15,7 @@\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n             temp[j] = state[i][(j + i) % Nb];\n-\t\tmemcpy(state[i], temp, Nb);    \n+\t\tmemcpy(state[i], temp, Nb - 1);    \n \t}\n \t_mm_sfence();\n }\n"
+  },
+  {
+   "id": "m39",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "ordering",
+   "semantic_change": "The inverse row-shift moves rows left instead of right, matching the forward direction rather than undoing it.",
+   "observable_effect": "inv_shift() no longer restores states produced by shift(), so decryption leaves rows misaligned.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -26,7 +26,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n-            temp[j] = state[i][(j - i + Nb) % Nb];\n+            temp[j] = state[i][(j + i) % Nb];\n         }\n \t\tmemcpy(state[i], temp, Nb);\t\n     }\n"
+  },
+  {
+   "id": "m40",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "boundary",
+   "semantic_change": "Row 1 is skipped entirely by the inverse shift.",
+   "observable_effect": "inv_shift() leaves the second row unchanged instead of rotating it back, so any block using row 1 is wrong.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -23,7 +23,7 @@\n \n __attribute__((always_inline))\n inline void InvShift(uint8_t state[4][Nb]) {\n-    for (int i = 1; i < 4; i++) {\n+    for (int i = 2; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n             temp[j] = state[i][(j - i + Nb) % Nb];\n"
+  },
+  {
+   "id": "m41",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "spec_misread",
+   "semantic_change": "The forward row rotation is interpreted as if row numbers started at zero, so the first moved row is left in place and the later rows are shifted by one less than they should be.",
+   "observable_effect": "Calling the row-shift operation on a nontrivial state leaves row 1 unchanged and under-shifts rows 2 and 3, which then changes any encryption step that depends on the shifted state.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j + i - 1) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m42",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "boundary",
+   "semantic_change": "The row shift is capped at two positions, so the last movable row is rotated by two instead of three.",
+   "observable_effect": "Shifting a state through the public API produces the wrong third moved row, and downstream encryption or direct shift callers can see that the last row does not wrap fully.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j + (i > 2 ? 2 : i)) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m43",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "spec_misread",
+   "semantic_change": "The inverse row rotation is treated as if the row index were one-based but then applied as zero-based, so every moved row is shifted one slot too far to the right.",
+   "observable_effect": "A state passed through inverse row shift comes back with the movable rows misaligned by one position, which a caller can see directly or through failed decryption.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -26,7 +26,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n-            temp[j] = state[i][(j - i + Nb) % Nb];\n+            temp[j] = state[i][(j - i - 1 + Nb) % Nb];\n         }\n \t\tmemcpy(state[i], temp, Nb);\t\n     }\n"
+  },
+  {
+   "id": "m44",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "boundary",
+   "semantic_change": "The inverse shift is capped at two positions, so the last row is only moved back by two instead of three.",
+   "observable_effect": "Undoing a shifted state leaves the third moved row still displaced, so a caller can detect that the inverse transform does not fully restore the input.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -26,7 +26,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n-            temp[j] = state[i][(j - i + Nb) % Nb];\n+            temp[j] = state[i][(j - (i > 2 ? 2 : i) + Nb) % Nb];\n         }\n \t\tmemcpy(state[i], temp, Nb);\t\n     }\n"
+  },
+  {
+   "id": "m45",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final two base64 alphabet entries are misread as the URL-safe characters instead of the standard '+' and '/'.",
+   "observable_effect": "Any encoded value that needs sextets 62 or 63 will contain '-' or '_' where a standard base64 caller expects '+' or '/'.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -1,6 +1,6 @@\n #include \"aes.h\"\n \n-const char base64_table[] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n+const char base64_table[] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_\";\n \n char* base64_encode(const unsigned char *input, int len) {\n     int output_len = 4 * ((len + 2) / 3);\n"
+  },
+  {
+   "id": "m46",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "boundary",
+   "semantic_change": "Padding characters are written at the front of the final quartet instead of at the end.",
+   "observable_effect": "Inputs whose length is not a multiple of three still produce a four-character tail, but the caller sees leading '=' characters in the last block instead of trailing ones.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -25,7 +25,7 @@\n     }\n \n     for (int k = 0; k < (3 - (len % 3)) % 3; k++) {\n-        output[--j] = '=';\n+        output[j - 4 + k] = '=';\n     }\n \n     output[output_len] = '\\0';\n"
+  },
+  {
+   "id": "m47",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "spec_misread",
+   "semantic_change": "The round key is treated as if it were stored transposed, so each state byte is XORed with a key byte from the wrong row and column.",
+   "observable_effect": "Calling the add operation with a non-symmetric key produces a different state, and every encryption step that uses the round-key addition is altered accordingly.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -5,7 +5,7 @@\n \t\tfor (int j = 0; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n-\t\t\tstate[i][j] ^= RoundKey[i][j];\n+\t\t\tstate[i][j] ^= RoundKey[j][i];\n \t\t}\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The last state row is left out of the round-key XOR entirely.",
+   "observable_effect": "A caller that adds a round key to a state can observe that the fourth row is unchanged while the other rows are XORed, and later AES rounds inherit that missing update.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -1,7 +1,7 @@\n #include \"aes.h\"\n \n void Add(uint8_t state[4][Nb], uint8_t RoundKey[4][Nb]) {\n-\tfor (int i = 0; i < 4; ++i)\n+\tfor (int i = 0; i < 3; ++i)\n \t\tfor (int j = 0; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n"
+  },
+  {
+   "id": "m49",
+   "function": "cipher",
+   "reachable_via": "cipher",
+   "fault_class": "ordering",
+   "semantic_change": "The final encryption round incorrectly performs column mixing even though the AES last round is supposed to omit it.",
+   "observable_effect": "Any block encrypted through the public cipher API produces ciphertext that differs from correct AES output, including standard test vectors.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -24,6 +24,7 @@\n \t}\n \tSub(state);\n \tShift(state);\n+\tColumns(state);\n \tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tout[i] = state[i % 4][i / 4];\n"
+  },
+  {
+   "id": "m50",
+   "function": "cipher",
+   "reachable_via": "cipher",
+   "fault_class": "spec_misread",
+   "semantic_change": "The initial whitening step uses the second round key instead of the first round key.",
+   "observable_effect": "Every encryption call starts from the wrong key schedule word, so the ciphertext differs even when the rest of the round structure is unchanged.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -15,7 +15,7 @@\n \tuint8_t state[4][Nb];\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tstate[i % 4][i / 4] = in[i];\n-\tAdd(state, (uint8_t(*)[Nb])&w[0]);\n+\tAdd(state, (uint8_t(*)[Nb])&w[4 * Nb]);\n \tfor (int round = 1; round < Nr; ++round) {\n \t\tSub(state);\n \t\tShift(state);\n"
+  },
+  {
+   "id": "m51",
+   "function": "inv_cipher",
+   "reachable_via": "inv_cipher",
+   "fault_class": "ordering",
+   "semantic_change": "The decryption rounds are processed in ascending order instead of descending order, so the round keys are applied in the wrong chronology.",
+   "observable_effect": "Decrypting a block through the public API no longer restores the plaintext except by accident, because the round schedule runs forward instead of backward.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -34,7 +34,7 @@\n \tfor (int i = 0; i < 4 * Nb; ++i)\n \t\tstate[i % 4][i / 4] = in[i];\n \tAdd(state, (uint8_t(*)[Nb])&w[Nr * 4 * Nb]);\n-\tfor (int round = Nr - 1; round > 0; --round) {\n+\tfor (int round = 1; round < Nr; ++round) {\n \t\tInvShift(state);\n \t\tInvSub(state);\n \t\tAdd(state, (uint8_t(*)[Nb])&w[round * 4 * Nb]);\n"
+  },
+  {
+   "id": "m52",
+   "function": "inv_cipher",
+   "reachable_via": "inv_cipher",
+   "fault_class": "boundary",
+   "semantic_change": "The last inverse row-shift is omitted, so the final decryption step leaves the state in shifted row positions.",
+   "observable_effect": "The decrypted output comes back with the rows permuted relative to the plaintext, which a caller can see on any nontrivial ciphertext.",
+   "diff": "--- a/src/cipher.c\n+++ b/src/cipher.c\n@@ -40,7 +40,6 @@\n \t\tAdd(state, (uint8_t(*)[Nb])&w[round * 4 * Nb]);\n \t\tInvColumns(state);\n \t}\n-\tInvShift(state);\n \tInvSub(state);\n \tAdd(state, (uint8_t(*)[Nb])&w[0]);\n \tfor (int i = 0; i < 4 * Nb; ++i)\n"
+  },
+  {
+   "id": "m53",
+   "function": "g_mult",
+   "reachable_via": "g_mult",
+   "fault_class": "arithmetic",
+   "semantic_change": "The field-multiplication accumulator starts from the input multiplicand instead of the additive identity.",
+   "observable_effect": "Every product computed through the public GF multiply API is biased by an extra copy of the first operand, which also changes MixColumns output.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -9,7 +9,7 @@\n \n __attribute__((always_inline))\n inline uint8_t g_mult(uint8_t first, uint8_t second) {\n-    uint8_t p = 0; \n+    uint8_t p = first; \n     uint8_t hi_bit_set;\n     __m128i vec_p = _mm_setzero_si128();      \n     __m128i vec_first = _mm_set1_epi8(first);\n"
+  },
+  {
+   "id": "m54",
+   "function": "g_mult",
+   "reachable_via": "g_mult",
+   "fault_class": "return_value",
+   "semantic_change": "The function returns the repeatedly shifted and reduced multiplicand instead of the accumulated product.",
+   "observable_effect": "A caller gets a value that follows the last internal shift step rather than the true finite-field multiplication result.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -32,7 +32,7 @@\n         vec_first = _mm_set1_epi8(first); \n     }\n \n-    return p;\n+    return first;\n }\n \n /*\n"
+  },
+  {
+   "id": "m55",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each byte is substituted using the next byte in the row as the lookup index instead of using its own value.",
+   "observable_effect": "Applying substitution to a row changes every output byte based on its right-hand neighbor, so a caller can see that the transform is no longer bytewise and independent.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -48,8 +48,8 @@\n         __m128i row = _mm_loadu_si128((__m128i*) &state[i][0]); \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n-            _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = sbox[row_bytes[j]]; \n+            _mm_prefetch(&sbox[row_bytes[(j + 1) % Nb]], _MM_HINT_T0); \n+            row_bytes[j] = sbox[row_bytes[(j + 1) % Nb]]; \n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m56",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "boundary",
+   "semantic_change": "Only the even-position bytes in each row are substituted; the odd-position bytes are left unchanged.",
+   "observable_effect": "A caller sees that half of each row survives the substitution step untouched, and later AES rounds therefore operate on partially substituted state.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -47,7 +47,7 @@\n     for (int i = 0; i < 4; ++i) {\n         __m128i row = _mm_loadu_si128((__m128i*) &state[i][0]); \n         uint8_t *row_bytes = (uint8_t*)&row;\n-        for (int j = 0; j < Nb; ++j) {\n+        for (int j = 0; j < Nb; j += 2) {\n             _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n             row_bytes[j] = sbox[row_bytes[j]]; \n         }\n"
+  },
+  {
+   "id": "m57",
+   "function": "inv_sub",
+   "reachable_via": "inv_sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "Inverse substitution uses the previous byte in the row as the lookup index instead of the byte being transformed.",
+   "observable_effect": "A row passed through inverse substitution comes back with bytes coupled to their left-hand neighbor, which is directly visible to callers and breaks decryption.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -63,8 +63,8 @@\n \n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n-            _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = rsbox[row_bytes[j]];\n+            _mm_prefetch(&rsbox[row_bytes[(j + Nb - 1) % Nb]], _MM_HINT_T0); \n+            row_bytes[j] = rsbox[row_bytes[(j + Nb - 1) % Nb]];\n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m62",
+   "function": "columns",
+   "reachable_via": "columns",
+   "fault_class": "arithmetic",
+   "semantic_change": "The forward mix matrix uses 2 in place of the 3 coefficient in the first output row.",
+   "observable_effect": "MixColumns no longer implements the AES matrix, so any caller can see a different transformed column on nontrivial input.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -5,7 +5,7 @@\n \tuint8_t temp_state[4][Nb];\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n-\t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n+\t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x02, state[1][c]) ^ state[2][c] ^ state[3][c];\n \t\ttemp_state[1][c] = state[0][c] ^ g_mult(0x02, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n \t\ttemp_state[2][c] = state[0][c] ^ state[1][c] ^ g_mult(0x02, state[2][c]) ^ g_mult(0x03, state[3][c]);\n \t\ttemp_state[3][c] = g_mult(0x03, state[0][c]) ^ state[1][c] ^ state[2][c] ^ g_mult(0x02, state[3][c]);\n"
+  },
+  {
+   "id": "m63",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "spec_misread",
+   "semantic_change": "The first row of the inverse mix uses the forward MixColumns coefficients instead of the inverse matrix.",
+   "observable_effect": "InvColumns no longer undoes Columns, so decryptions and direct inverse-mix calls return the wrong column values.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -22,7 +22,7 @@\n \tuint8_t temp_state[4][Nb];\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n-\t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n+\t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n \t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n \t\ttemp_state[2][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n \t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n"
+  },
+  {
+   "id": "m64",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "arithmetic",
+   "semantic_change": "Two coefficients in the second inverse-mix row are swapped, so the row is combined with the wrong weights.",
+   "observable_effect": "The second output byte of each column differs from the correct inverse transform whenever the input column is not already symmetric in those positions.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -23,7 +23,7 @@\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n \t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n-\t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n+\t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n \t\ttemp_state[2][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n \t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n \t}\n"
+  },
+  {
+   "id": "m65",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "stale_state",
+   "semantic_change": "The last inverse-mix row is given the same coefficient pattern as the third row, so two output rows become duplicates of one another.",
+   "observable_effect": "The inverse column transform loses one degree of freedom, and callers can see that the fourth output row no longer matches the correct AES inverse matrix.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -25,7 +25,7 @@\n \t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n \t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n \t\ttemp_state[2][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n-\t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n+\t\ttemp_state[3][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\n"
+  },
+  {
+   "id": "m66",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "spec_misread",
+   "semantic_change": "The padding byte value is taken from the remainder within the block instead of from the number of bytes missing to complete the block.",
+   "observable_effect": "Aligned inputs get a block of zero-valued padding and near-aligned inputs get the wrong pad byte count/value, which a caller can see after encoding or unpadding.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -5,8 +5,8 @@\n     size_t paddedLen = ((inputLen / blockSize) + 1) * blockSize;\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n-    uint8_t padValue = paddedLen - inputLen;\n-    memset(paddedData + inputLen, padValue, padValue);\n+    uint8_t padValue = inputLen % blockSize;\n+    memset(paddedData + inputLen, padValue, blockSize - padValue);\n     *output = paddedData;\n     *outputLen = paddedLen;\n }\n"
+  },
+  {
+   "id": "m67",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copy into the padded buffer omits the final plaintext byte for every nonempty input.",
+   "observable_effect": "The caller receives a padded buffer whose last input byte has vanished before padding is added, so the visible padded data no longer round-trips to the original message.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -4,7 +4,7 @@\n     size_t blockSize = 16;\n     size_t paddedLen = ((inputLen / blockSize) + 1) * blockSize;\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n-    memcpy(paddedData, input, inputLen);\n+    memcpy(paddedData, input, inputLen ? inputLen - 1 : 0);\n     uint8_t padValue = paddedLen - inputLen;\n     memset(paddedData + inputLen, padValue, padValue);\n     *output = paddedData;\n"
+  },
+  {
+   "id": "m68",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "stale_state",
+   "semantic_change": "The routine writes one fewer padding byte than the reported pad length, leaving the final slot of the padded block untouched.",
+   "observable_effect": "The padded buffer contains a stale trailing byte instead of a full pad run, so a caller inspecting the bytes or removing padding can detect the inconsistency.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -6,7 +6,7 @@\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n     uint8_t padValue = paddedLen - inputLen;\n-    memset(paddedData + inputLen, padValue, padValue);\n+    memset(paddedData + inputLen, padValue, padValue - 1);\n     *output = paddedData;\n     *outputLen = paddedLen;\n }\n"
+  },
+  {
+   "id": "m69",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "spec_misread",
+   "semantic_change": "The pad-byte consistency check compares against a plaintext byte near the start of the message instead of against the claimed pad value.",
+   "observable_effect": "Valid PKCS#7 padding is rejected unless the payload happens to contain the same byte value at that earlier position, so callers see many padded messages refused incorrectly.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -18,7 +18,7 @@\n         return inputLen;\n     }\n     for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n-        if (input[i] != padValue) {\n+        if (input[i] != input[padValue - 1]) {\n             return inputLen;\n         }\n     }\n"
+  },
+  {
+   "id": "m70",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "return_value",
+   "semantic_change": "Invalid padding is reported as an empty result instead of preserving the original length.",
+   "observable_effect": "A caller that feeds malformed padding gets a zero-length output rather than the unchanged buffer length, so error handling sees a false empty message.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -15,7 +15,7 @@\n     if (inputLen == 0) return 0;\n     uint8_t padValue = input[inputLen - 1];\n     if (padValue < 1 || padValue > 16) {\n-        return inputLen;\n+        return 0;\n     }\n     for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n         if (input[i] != padValue) {\n"
+  },
+  {
+   "id": "m71",
+   "function": "base64_encode",
+   "reachable_via": "base64_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The encoder now writes one more padding character than the base64 tail requires, so a fully aligned input still gets a padded final quartet.",
+   "observable_effect": "Inputs whose length is a multiple of 3 end with a spurious '=' character, and already-padded outputs gain an extra '='.",
+   "diff": "--- a/src/base64.c\n+++ b/src/base64.c\n@@ -24,7 +24,7 @@\n         output[j++] = base64_table[triple & 0x3F]; \n     }\n \n-    for (int k = 0; k < (3 - (len % 3)) % 3; k++) {\n+    for (int k = 0; k <= (3 - (len % 3)) % 3; k++) {\n         output[--j] = '=';\n     }\n \n"
+  },
+  {
+   "id": "m72",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "arithmetic",
+   "semantic_change": "Round-key mixing uses byte addition instead of XOR, so the state is no longer combined with the key by the AES whitening rule.",
+   "observable_effect": "Any nontrivial state/key pair produces different bytes from the correct round-keyed state, with carries changing the result.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -5,7 +5,7 @@\n \t\tfor (int j = 0; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n-\t\t\tstate[i][j] ^= RoundKey[i][j];\n+\t\t\tstate[i][j] += RoundKey[i][j];\n \t\t}\n }\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "Only diagonal state bytes are mixed with the round key; the other bytes are left unchanged.",
+   "observable_effect": "Most of the state survives Add unchanged, so only four bytes of the 4x4 AES state are affected by the key.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -5,7 +5,8 @@\n \t\tfor (int j = 0; j < Nb; ++j)\n \t\t{\n \t\t\t_mm_prefetch(&RoundKey[i][j], _MM_HINT_T0);\n-\t\t\tstate[i][j] ^= RoundKey[i][j];\n+\t\t\tif (i == j)\n+\t\t\t\tstate[i][j] ^= RoundKey[i][j];\n \t\t}\n }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "columns",
+   "reachable_via": "columns",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second output row uses the wrong coefficient for one input byte, so one MixColumns weight is duplicated and another is lost.",
+   "observable_effect": "Columns that should be mixed by the AES matrix now produce different bytes whenever the second row contributes to the result.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -6,7 +6,7 @@\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n \t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n-\t\ttemp_state[1][c] = state[0][c] ^ g_mult(0x02, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n+\t\ttemp_state[1][c] = state[0][c] ^ g_mult(0x03, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n \t\ttemp_state[2][c] = state[0][c] ^ state[1][c] ^ g_mult(0x02, state[2][c]) ^ g_mult(0x03, state[3][c]);\n \t\ttemp_state[3][c] = g_mult(0x03, state[0][c]) ^ state[1][c] ^ state[2][c] ^ g_mult(0x02, state[3][c]);\n \t}\n"
+  },
+  {
+   "id": "m77",
+   "function": "columns",
+   "reachable_via": "columns",
+   "fault_class": "arithmetic",
+   "semantic_change": "The last output row gives the final input byte the wrong weight, so the bottom of each mixed column is computed with the wrong AES coefficient.",
+   "observable_effect": "Any column whose bottom byte matters to MixColumns produces a different transformed column.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -8,7 +8,7 @@\n \t\ttemp_state[0][c] = g_mult(0x02, state[0][c]) ^ g_mult(0x03, state[1][c]) ^ state[2][c] ^ state[3][c];\n \t\ttemp_state[1][c] = state[0][c] ^ g_mult(0x02, state[1][c]) ^ g_mult(0x03, state[2][c]) ^ state[3][c];\n \t\ttemp_state[2][c] = state[0][c] ^ state[1][c] ^ g_mult(0x02, state[2][c]) ^ g_mult(0x03, state[3][c]);\n-\t\ttemp_state[3][c] = g_mult(0x03, state[0][c]) ^ state[1][c] ^ state[2][c] ^ g_mult(0x02, state[3][c]);\n+\t\ttemp_state[3][c] = g_mult(0x03, state[0][c]) ^ state[1][c] ^ state[2][c] ^ g_mult(0x03, state[3][c]);\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\t\n"
+  },
+  {
+   "id": "m78",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "spec_misread",
+   "semantic_change": "The key-schedule word rotation becomes a no-op instead of rotating the 32-bit lanes before substitution.",
+   "observable_effect": "Every boundary word in the expanded key is derived from the unrotated word, so the round keys differ from the AES schedule.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -27,7 +27,7 @@\n \twhile (i < Nb * (Nr + 1)) {\n \t\ttemp = _mm_loadu_si128((__m128i*)&w[4 * (i - 1)]);\n \t\tif (i % Nk == 0) {\n-\t\t\ttemp = _mm_shuffle_epi32(temp, _MM_SHUFFLE(3, 0, 1, 2));\n+\t\t\ttemp = _mm_shuffle_epi32(temp, _MM_SHUFFLE(3, 2, 1, 0));\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n \t\t\tfor (int j = 0; j < 4; j++) {\n \t\t\t\t_mm_prefetch(&sbox[temp_bytes[j]], _MM_HINT_T0);\n"
+  },
+  {
+   "id": "m79",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "state_update",
+   "semantic_change": "The recurrence reads the word from Nk positions earlier instead of the immediately preceding word.",
+   "observable_effect": "The generated round keys diverge from the AES schedule as soon as the recurrence starts, and the first derived words are wrong.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -25,7 +25,7 @@\n \n \ti = Nk;\n \twhile (i < Nb * (Nr + 1)) {\n-\t\ttemp = _mm_loadu_si128((__m128i*)&w[4 * (i - 1)]);\n+\t\ttemp = _mm_loadu_si128((__m128i*)&w[4 * (i - Nk)]);\n \t\tif (i % Nk == 0) {\n \t\t\ttemp = _mm_shuffle_epi32(temp, _MM_SHUFFLE(3, 0, 1, 2));\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n"
+  },
+  {
+   "id": "m81",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "boundary",
+   "semantic_change": "Key expansion skips the first derived word and starts generating from the second one.",
+   "observable_effect": "The first round-key chunk is missing from the expanded key, so all later round keys are shifted and incorrect.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -23,7 +23,7 @@\n \t\t_mm_storeu_si128((__m128i*)&w[i + 12], temp);\n \t}\n \n-\ti = Nk;\n+\ti = Nk + 1;\n \twhile (i < Nb * (Nr + 1)) {\n \t\ttemp = _mm_loadu_si128((__m128i*)&w[4 * (i - 1)]);\n \t\tif (i % Nk == 0) {\n"
+  },
+  {
+   "id": "m82",
+   "function": "expansion",
+   "reachable_via": "expansion",
+   "fault_class": "condition",
+   "semantic_change": "The AES-256 special substitution branch fires on the wrong word positions, so the extra SubWord step is applied one slot late.",
+   "observable_effect": "Only AES-256 schedules are affected, and the every-fourth special word in the expanded key is wrong.",
+   "diff": "--- a/src/keys.c\n+++ b/src/keys.c\n@@ -35,7 +35,7 @@\n \t\t\t}\n \t\t\ttemp_bytes[0] ^= Rcon[i / Nk];\n \t\t\ttemp = _mm_loadu_si128((__m128i*)temp_bytes);\n-\t\t} else if (Nk > 6 && (i % Nk == 4)) {\n+\t\t} else if (Nk > 6 && (i % Nk == 5)) {\n \t\t\t_mm_storeu_si128((__m128i*)temp_bytes, temp);\n \t\t\tfor (int j = 0; j < 4; j++) {\n \t\t\t\t_mm_prefetch(&sbox[temp_bytes[j]], _MM_HINT_T0);\n"
+  },
+  {
+   "id": "m87",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "arithmetic",
+   "semantic_change": "One coefficient in the inverse-mix row is wrong, so the inverse matrix no longer matches the AES inverse transform.",
+   "observable_effect": "Columns that pass through InvColumns come back with the wrong byte mix whenever the second output row contributes.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -23,7 +23,7 @@\n \tfor (int c = 0; c < Nb; ++c) {\n \t\t_mm_prefetch(&state[0][c] + Nb, _MM_HINT_T0);\n \t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n-\t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n+\t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n \t\ttemp_state[2][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n \t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n \t}\n"
+  },
+  {
+   "id": "m88",
+   "function": "inv_columns",
+   "reachable_via": "inv_columns",
+   "fault_class": "arithmetic",
+   "semantic_change": "The last inverse-mix row reuses the wrong coefficient for one input byte, so the bottom row of each column is weighted incorrectly.",
+   "observable_effect": "Inverse column mixing returns a different column whenever the third state byte should contribute with coefficient 0x09.",
+   "diff": "--- a/src/matrix.c\n+++ b/src/matrix.c\n@@ -25,7 +25,7 @@\n \t\ttemp_state[0][c] = g_mult(0x0e, state[0][c]) ^ g_mult(0x0b, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x09, state[3][c]);\n \t\ttemp_state[1][c] = g_mult(0x09, state[0][c]) ^ g_mult(0x0e, state[1][c]) ^ g_mult(0x0b, state[2][c]) ^ g_mult(0x0d, state[3][c]);\n \t\ttemp_state[2][c] = g_mult(0x0d, state[0][c]) ^ g_mult(0x09, state[1][c]) ^ g_mult(0x0e, state[2][c]) ^ g_mult(0x0b, state[3][c]);\n-\t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x09, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n+\t\ttemp_state[3][c] = g_mult(0x0b, state[0][c]) ^ g_mult(0x0d, state[1][c]) ^ g_mult(0x0d, state[2][c]) ^ g_mult(0x0e, state[3][c]);\n \t}\n \tfor (int i = 0; i < 4; ++i)\n \t\t_mm_prefetch(&temp_state[i][0], _MM_HINT_T0);\n"
+  },
+  {
+   "id": "m89",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "boundary",
+   "semantic_change": "Each row is shifted one position farther to the right than the AES inverse-row shift requires.",
+   "observable_effect": "The inverse shift fails to restore the original row positions, so the bytes remain misaligned after decryption.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -26,7 +26,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n-            temp[j] = state[i][(j - i + Nb) % Nb];\n+            temp[j] = state[i][(j - i + 1 + Nb) % Nb];\n         }\n \t\tmemcpy(state[i], temp, Nb);\t\n     }\n"
+  },
+  {
+   "id": "m90",
+   "function": "inv_shift",
+   "reachable_via": "inv_shift",
+   "fault_class": "boundary",
+   "semantic_change": "Each row is shifted one position less to the right than the inverse shift requires.",
+   "observable_effect": "Rows that should be moved back by their index end up one slot short, leaving the state in the wrong column positions.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -26,7 +26,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++) {\n-            temp[j] = state[i][(j - i + Nb) % Nb];\n+            temp[j] = state[i][(j - i - 1 + Nb) % Nb];\n         }\n \t\tmemcpy(state[i], temp, Nb);\t\n     }\n"
+  },
+  {
+   "id": "m91",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "spec_misread",
+   "semantic_change": "The padding bytes are filled with one less than the claimed pad length, so the padded tail is no longer valid PKCS#7 padding.",
+   "observable_effect": "Removing the padding later sees the wrong byte pattern and rejects or preserves the block differently from a correct PKCS#7 pad.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -6,7 +6,7 @@\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n     uint8_t padValue = paddedLen - inputLen;\n-    memset(paddedData + inputLen, padValue, padValue);\n+    memset(paddedData + inputLen, padValue - 1, padValue);\n     *output = paddedData;\n     *outputLen = paddedLen;\n }\n"
+  },
+  {
+   "id": "m92",
+   "function": "pad_buffer",
+   "reachable_via": "pad_buffer",
+   "fault_class": "memory_bound",
+   "semantic_change": "The function writes one more padding byte than the reserved padding region.",
+   "observable_effect": "The padded buffer is overrun by one byte at the tail, so the returned block can corrupt the byte after the allocated padding region.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -6,7 +6,7 @@\n     uint8_t *paddedData = _mm_malloc(paddedLen, 16);\n     memcpy(paddedData, input, inputLen);\n     uint8_t padValue = paddedLen - inputLen;\n-    memset(paddedData + inputLen, padValue, padValue);\n+    memset(paddedData + inputLen, padValue, padValue + 1);\n     *output = paddedData;\n     *outputLen = paddedLen;\n }\n"
+  },
+  {
+   "id": "m93",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "boundary",
+   "semantic_change": "A one-byte PKCS#7 pad is now treated as invalid padding.",
+   "observable_effect": "Inputs that end with a correct single-byte pad are returned unchanged instead of having that pad removed.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -14,7 +14,7 @@\n size_t RemovePadding(uint8_t *input, size_t inputLen) {\n     if (inputLen == 0) return 0;\n     uint8_t padValue = input[inputLen - 1];\n-    if (padValue < 1 || padValue > 16) {\n+    if (padValue < 2 || padValue > 16) {\n         return inputLen;\n     }\n     for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n"
+  },
+  {
+   "id": "m94",
+   "function": "remove_padding",
+   "reachable_via": "remove_padding",
+   "fault_class": "condition",
+   "semantic_change": "The validator skips the first claimed padding byte, so malformed padding can pass if only that byte is wrong.",
+   "observable_effect": "Some invalid PKCS#7 tails are now accepted and trimmed instead of being rejected.",
+   "diff": "--- a/src/padding.c\n+++ b/src/padding.c\n@@ -17,7 +17,7 @@\n     if (padValue < 1 || padValue > 16) {\n         return inputLen;\n     }\n-    for (size_t i = inputLen - padValue; i < inputLen; ++i) {\n+    for (size_t i = inputLen - padValue + 1; i < inputLen; ++i) {\n         if (input[i] != padValue) {\n             return inputLen;\n         }\n"
+  },
+  {
+   "id": "m95",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "boundary",
+   "semantic_change": "Each nonzero row is rotated one position farther left than the row number requires.",
+   "observable_effect": "Rows 1 through 3 are all shifted too far, so the forward row-shift no longer matches the AES schedule.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j + i + 1) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m96",
+   "function": "shift",
+   "reachable_via": "shift",
+   "fault_class": "boundary",
+   "semantic_change": "Each nonzero row is rotated one position less to the left than required.",
+   "observable_effect": "Row 1 stays in place and rows 2 and 3 are under-shifted, so the forward shift leaves the state in the wrong arrangement.",
+   "diff": "--- a/src/aes.c\n+++ b/src/aes.c\n@@ -14,7 +14,7 @@\n     for (int i = 1; i < 4; i++) {\n         uint8_t temp[Nb];\n         for (int j = 0; j < Nb; j++)\n-            temp[j] = state[i][(j + i) % Nb];\n+            temp[j] = state[i][(j + i - 1 + Nb) % Nb];\n \t\tmemcpy(state[i], temp, Nb);    \n \t}\n \t_mm_sfence();\n"
+  },
+  {
+   "id": "m97",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each byte is substituted using the next slot past the end of the row instead of its own value.",
+   "observable_effect": "The first byte of every row reads outside the row's byte range, so Sub can corrupt the result or the process state.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -49,7 +49,7 @@\n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n             _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = sbox[row_bytes[j]]; \n+            row_bytes[j] = sbox[row_bytes[Nb - j]]; \n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m98",
+   "function": "sub",
+   "reachable_via": "sub",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each byte is substituted using the byte from the next row at the same column, instead of using its own value.",
+   "observable_effect": "Changing one row now affects the substituted values of a different row, so the rows are no longer independent under Sub.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -49,7 +49,7 @@\n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n             _mm_prefetch(&sbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = sbox[row_bytes[j]]; \n+            row_bytes[j] = sbox[state[(i + 1) % 4][j]]; \n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  },
+  {
+   "id": "m99",
+   "function": "inv_sub",
+   "reachable_via": "inv_sub",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each byte is inverse-substituted using the next slot past the end of the row instead of its own value.",
+   "observable_effect": "The first byte of every row reads out of bounds, so inverse substitution can return corrupted data or crash on valid inputs.",
+   "diff": "--- a/src/cipher_utils.c\n+++ b/src/cipher_utils.c\n@@ -64,7 +64,7 @@\n         uint8_t *row_bytes = (uint8_t*)&row;\n         for (int j = 0; j < Nb; ++j) {\n             _mm_prefetch(&rsbox[row_bytes[j]], _MM_HINT_T0); \n-            row_bytes[j] = rsbox[row_bytes[j]];\n+            row_bytes[j] = rsbox[row_bytes[Nb - j]];\n         }\n         _mm_storeu_si128((__m128i*) &state[i][0], row);\n     }\n"
+  }
+ ]
+}

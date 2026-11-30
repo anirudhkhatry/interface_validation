@@ -1,0 +1,1033 @@
+{
+ "project": "libm17",
+ "baseline": "libm17",
+ "cbench": "libm17",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "encode_callsign_value",
+   "reachable_via": "encode_callsign_value",
+   "fault_class": "spec_misread",
+   "semantic_change": "Callsign-to-number encoding treats the first character of the callsign as the most significant base-40 digit instead of the least significant one. The accumulation loop now walks the characters from the first (after any leading '#') to the last, so each successive character multiplies the running value by 40 in the opposite order. For any callsign that is not a palindrome in its base-40 digit sequence, the produced 48-bit value differs from the specified one; single-character callsigns and the '@ALL' special case are unaffected.",
+   "observable_effect": "Encoding e.g. \"AB\" yields the value for \"BA\": the returned 48-bit integer (and the 6-byte big-endian form) is the digit-reversed encoding, so it no longer round-trips through the decoder and no longer matches the reference values from the M17 specification.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -99,7 +99,7 @@\n     if(inp[0]=='#')\n         start=1;\n \n-    for(int8_t i=strlen((const char*)inp)-1; i>=start; i--)\n+    for(uint8_t i=start; i<strlen((const char*)inp); i++)\n     {\n         for(uint8_t j=0; j<40; j++)\n         {\n"
+  },
+  {
+   "id": "m02",
+   "function": "extract_LICH",
+   "reachable_via": "extract_lich",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 3-bit LICH fragment counter is stored in the three least significant bits of the sixth LICH byte instead of the three most significant bits. Previously counter value n produced byte value n*32 (counter left-aligned in the byte, remaining bits zero); now it produces byte value n (counter right-aligned). The difference is visible for every counter value except 0.",
+   "observable_effect": "For any LICH counter from 1 to 5, the sixth byte of the extracted LICH is n instead of n<<5 (e.g. 3 instead of 0x60), which also changes the Golay-encoded LICH and the resulting stream-frame symbols.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -272,7 +272,7 @@\n         break;\n     }\n \n-    outp[5]=cnt<<5;\n+    outp[5]=cnt&0x07;\n }\n \n /**\n"
+  },
+  {
+   "id": "m03",
+   "function": "golay24_encode",
+   "reachable_via": "golay24_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The systematic Golay(24,12) codeword is assembled with the two 12-bit halves swapped: the parity/checksum half is placed in the upper 12 bits and the data half in the lower 12 bits, instead of data in the upper half and parity in the lower half. Every codeword whose data and checksum halves differ comes out as the 12-bit-rotated version of the correct one.",
+   "observable_effect": "golay24_encode returns a 24-bit value whose halves are exchanged relative to the specification, and encode_LICH consequently emits three bytes per fragment in which the payload nibbles and parity nibbles have traded places; a soft Golay decoder fed these words no longer recovers the input.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -119,7 +119,7 @@\n         }\n     }\n \n-    return ((uint32_t)data<<12) | checksum;\n+    return ((uint32_t)checksum<<12) | data;\n }\n \n /**\n"
+  },
+  {
+   "id": "m04",
+   "function": "slice_symbols",
+   "reachable_via": "slice_symbols",
+   "fault_class": "arithmetic",
+   "semantic_change": "The soft value produced for the most significant bit of a dibit, in the transition region between the two inner symbol levels (-1 and +1), is normalised over the full symbol span (from the lowest to the highest symbol level, a span of 6) instead of over the distance between the two inner levels (a span of 2). The ramp therefore has one third of the correct slope: an input at the inner level -1 yields roughly 0xAAAA instead of full confidence 0xFFFF, and an input at +1 yields roughly 0x5555 instead of 0x0000. Only inputs strictly between the two inner levels are affected; inputs at or beyond the outer levels still saturate correctly.",
+   "observable_effect": "Slicing symbols in the range (-1, +1) returns MSB soft values compressed toward the undecided midpoint: at input -1 the output is about 0xAAAA rather than 0xFFFF, and at +1 about 0x5555 rather than 0x0000, so hard decisions derived from these soft bits can flip and downstream soft decoding loses reliability.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -155,7 +155,7 @@\n         }\n         else if(inp[i]>=symbol_list[1])\n         {\n-            out[i*2]=0x7FFF-inp[i]*(float)0xFFFF/(symbol_list[2]-symbol_list[1]);\n+            out[i*2]=0x7FFF-inp[i]*(float)0xFFFF/(symbol_list[3]-symbol_list[0]);\n         }\n         else\n         {\n"
+  },
+  {
+   "id": "m05",
+   "function": "randomize_bits",
+   "reachable_via": "randomize_bits, randomize_soft_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The scrambling (whitening) sequence is read out of each byte of the randomiser table least-significant-bit first instead of most-significant-bit first, in both the hard-bit and the soft-bit scrambler. Within every group of eight consecutive payload bits the mask pattern is bit-reversed, so a different subset of payload bits is inverted; the set of positions flipped differs whenever a table byte is not bit-palindromic.",
+   "observable_effect": "Randomising a payload flips a different set of bit positions than the specification requires (for the first mask byte 0xD6 the flipped offsets become 1,2,4,6,7 instead of 0,1,3,5,7), and the operation still self-inverts, so only comparison against reference scrambled data \u2014 not a scramble/descramble round trip \u2014 reveals it.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -82,7 +82,7 @@\n {\n     for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n     {\n-        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n+        if((rand_seq[i/8]>>(i%8))&1) //flip bit if '1'\n         {\n             if(inp[i])\n                 inp[i]=0;\n@@ -101,7 +101,7 @@\n {\n     for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n     {\n-        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n+        if((rand_seq[i/8]>>(i%8))&1) //flip bit if '1'\n         {\n             inp[i]=soft_bit_NOT(inp[i]);\n         }\n"
+  },
+  {
+   "id": "m06",
+   "function": "reorder_bits",
+   "reachable_via": "reorder_bits, reorder_soft_bits",
+   "fault_class": "invariant",
+   "semantic_change": "The interleaver permutation is applied in the inverse direction in both the hard-bit and the soft-bit variant: instead of taking the output element at position i from the input element named by the permutation table at i (gather), each input element at position i is written to the output position named by the table at i (scatter). This computes the inverse permutation, so the produced ordering is the de-interleaved rather than the interleaved arrangement. Both mappings are bijective, so every output slot is still written exactly once and no bounds are exceeded.",
+   "observable_effect": "The reordered payload comes out in the inverse permutation order; for example the element that should appear at output index 1 (input index 137) instead appears at output index 137, and applying the function twice no longer reproduces the reference interleaved sequence expected by the transmitter.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -44,7 +44,7 @@\n void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+        outp[intrl_seq[i]]=inp[i];\n }\n \n /**\n@@ -56,7 +56,7 @@\n void reorder_soft_bits(uint16_t outp[SYM_PER_PLD*2], const uint16_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+        outp[intrl_seq[i]]=inp[i];\n }\n \n //--------------------------------------------------------------------\n"
+  },
+  {
+   "id": "m07",
+   "function": "viterbi_chainback",
+   "reachable_via": "viterbi_decode, viterbi_decode_punctured",
+   "fault_class": "memory_bound",
+   "semantic_change": "The chainback no longer reserves the four leading output bit positions that correspond to the convolutional encoder's flush (tail) bits. The write cursor starts at bit offset equal to the requested output length rather than that length plus four, so the traced-back bit sequence is deposited starting four bit positions earlier in the destination byte array. Every decoded bit is written four positions to the left of where it belongs, and the four positions at the very end of the output that used to receive the last decoded bits are left cleared.",
+   "observable_effect": "The decoded byte array returned by the Viterbi decoder is the correct bit sequence shifted left by four bits: the first nibble, which should be zero (encoder flush), now holds real payload, every byte is a mix of two neighbouring correct bytes, and the last nibble is zero. The reported error metric is unchanged, so only the payload comparison exposes it.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -177,7 +177,7 @@\n uint32_t viterbi_chainback(uint8_t* out, size_t pos, uint16_t len)\n {\n     uint8_t state = 0;\n-    size_t bitPos = len+4;\n+    size_t bitPos = len;\n \n     memset(out, 0, (len-1)/8+1);\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "conv_encode_stream_frame",
+   "reachable_via": "conv_encode_stream_frame",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stream-frame convolutional encoder stops after processing the 144 payload bits (4 reserved bits plus 16 frame-number bits plus 128 data bits) and omits the four extra trellis steps that flush the encoder's shift register with zeros. As a result it emits fewer punctured output bits than the frame requires: only about 264 of the 272 expected type-2 bits are produced, and the tail of the caller's output buffer is never written and retains whatever it held before the call.",
+   "observable_effect": "The last few (roughly eight) entries of the encoded stream-frame bit array are left untouched \u2014 zeros or stale data \u2014 instead of the tail bits produced by flushing the encoder, so the frame is short and a Viterbi decoder cannot terminate the trellis correctly.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -68,7 +68,7 @@\n \t}\n \n \t//encode\n-\tfor(uint8_t i=0; i<144+4; i++)\n+\tfor(uint8_t i=0; i<144; i++)\n \t{\n \t\tuint8_t G1=(ud[i+4]                +ud[i+1]+ud[i+0])%2;\n         uint8_t G2=(ud[i+4]+ud[i+3]+ud[i+2]        +ud[i+0])%2;\n"
+  },
+  {
+   "id": "m09",
+   "function": "q_abs_diff",
+   "reachable_via": "q_abs_diff, viterbi_decode_bit, viterbi_decode",
+   "fault_class": "condition",
+   "semantic_change": "The comparison selecting which operand to subtract from which is inverted, so the function no longer returns the absolute difference: whenever the two arguments are unequal it computes the subtraction in the direction that goes negative and, on unsigned 16-bit arithmetic, wraps around modulo 65536. Equal arguments still yield zero.",
+   "observable_effect": "q_abs_diff(0, 5) returns 65531 instead of 5; every unequal pair returns 65536 minus the true absolute difference, which also poisons the Viterbi branch metrics and hence the decoded output and reported error count.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -444,7 +444,7 @@\n  */\n uint16_t q_abs_diff(const uint16_t v1, const uint16_t v2)\n {\n-    if(v2 > v1) return v2 - v1;\n+    if(v2 < v1) return v2 - v1;\n     return v1 - v2;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "soft_to_int",
+   "reachable_via": "soft_to_int, golay24_sdecode",
+   "fault_class": "boundary",
+   "semantic_change": "The hard-decision threshold applied when converting an array of soft (fixed-point) bit values into an integer becomes inclusive at the midpoint: a soft value of exactly 0x7FFF is now decided as a one instead of a zero. All other values are decided as before.",
+   "observable_effect": "Soft vectors containing the exact midpoint value 0x7FFF (which is what the symbol slicer produces for an input at 0.0) convert to integers with those bit positions set, so the returned value differs by those bits, and soft Golay decoding of such ambiguous words yields a different result.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -496,7 +496,7 @@\n \n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\tif(in[i]>0x7FFFU)\n+\t\tif(in[i]>=0x7FFFU)\n \t\t\ttmp|=(1<<i);\n \t}\n \n"
+  },
+  {
+   "id": "m103",
+   "function": "viterbi_decode",
+   "reachable_via": "viterbi_decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The decoder processes one extra symbol pair past the declared input length. It performs an additional trellis update using out-of-bounds input data.",
+   "observable_effect": "Decoding a buffer of exactly the advertised length can read past the end of the input array and corrupt the final decoded result.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -51,7 +51,7 @@\n     viterbi_reset();\n \n     size_t pos = 0;\n-    for(size_t i = 0; i < len; i += 2)\n+    for(size_t i = 0; i <= len; i += 2)\n     {\n         uint16_t s0 = in[i];\n         uint16_t s1 = in[i + 1];\n"
+  },
+  {
+   "id": "m104",
+   "function": "crc_m17",
+   "reachable_via": "crc_m17",
+   "fault_class": "state_update",
+   "semantic_change": "The CRC accumulator starts from the wrong initial remainder, so the checksum is computed from a different internal state for every message.",
+   "observable_effect": "The same input bytes produce a different CRC value, and any CRC-based validation will disagree with the reference implementation.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -164,7 +164,7 @@\n  */\n uint16_t CRC_M17(const uint8_t* in, const uint16_t len)\n {\n-\tuint32_t crc=0xFFFF; //init val\n+\tuint32_t crc=0x0000; //init val\n \n \tfor(uint16_t i=0; i<len; i++)\n \t{\n"
+  },
+  {
+   "id": "m105",
+   "function": "div16",
+   "reachable_via": "div16",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fixed-point quotient is scaled with one fewer fractional bit, so every nonzero result is about twice as large as intended.",
+   "observable_effect": "Quotients that should be fractional are inflated, so callers see consistently too-large division results.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -541,7 +541,7 @@\n  */\n uint16_t div16(const uint16_t a, const uint16_t b)\n {\n-\tuint32_t aa=(uint32_t)a<<16;\n+\tuint32_t aa=(uint32_t)a<<15;\n \tuint32_t r=aa/b;\n \n \treturn r<=0xFFFFU ? r : 0xFFFFU;\n"
+  },
+  {
+   "id": "m108",
+   "function": "sub16",
+   "reachable_via": "sub16",
+   "fault_class": "boundary",
+   "semantic_change": "When subtraction would underflow, the function returns the subtrahend instead of clamping the result to zero.",
+   "observable_effect": "Subtracting a larger value yields that larger value back, which callers can distinguish from the expected saturated floor.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -529,7 +529,7 @@\n \tif(a>=b)\n \t\treturn a-b;\n \telse\n-\t\treturn 0x0000U;\n+\t\treturn b;\n }\n \n /**\n"
+  },
+  {
+   "id": "m109",
+   "function": "mul16",
+   "reachable_via": "mul16",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fixed-point product is shifted down one bit too little, so the result is scaled too high.",
+   "observable_effect": "Multiplication outputs are roughly doubled relative to the intended Q16.16 interpretation.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -556,7 +556,7 @@\n  */\n uint16_t mul16(const uint16_t a, const uint16_t b)\n {\n-\treturn (uint16_t)(((uint32_t)a*b)>>16);\n+\treturn (uint16_t)(((uint32_t)a*b)>>15);\n }\n \n /**\n"
+  },
+  {
+   "id": "m11",
+   "function": "encode_callsign_bytes",
+   "reachable_via": "encode_callsign_bytes, decode_callsign_bytes",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 6-byte external representation of an encoded callsign is treated as little-endian instead of big-endian, consistently in both the writer and the reader. When serialising a callsign, the least significant 8 bits of the 48-bit encoded value are now stored in the first byte of the array and the most significant 8 bits in the last byte; when parsing a 6-byte array, the first byte is now interpreted as the least significant octet. The two functions still round-trip with each other, but every byte array they produce or accept is the reverse of the one the protocol specifies. The difference is visible for any callsign whose 48-bit encoding is not a palindrome in its octets (i.e. essentially all of them, including the broadcast address only when the array is asymmetric).",
+   "observable_effect": "Encoding a callsign such as \"AB1CDE\" into six bytes yields the byte sequence in exactly reversed order compared with the specification, and decoding a specification-conformant 6-byte address yields a completely different (usually garbage or reserved-range/empty) callsign string.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -65,7 +65,7 @@\n \n \t//repack the data to a uint64_t\n \tfor(uint8_t i=0; i<6; i++)\n-\t\tencoded|=(uint64_t)inp[5-i]<<(8*i);\n+\t\tencoded|=(uint64_t)inp[i]<<(8*i);\n \n \tdecode_callsign_value(outp, encoded);\n }\n@@ -135,7 +135,7 @@\n     }\n \n \tfor(uint8_t i=0; i<6; i++)\n-    \tout[5-i]=(tmp>>(8*i))&0xFF;\n+    \tout[i]=(tmp>>(8*i))&0xFF;\n     \t\n     return 0;\n }\n"
+  },
+  {
+   "id": "m110",
+   "function": "soft_bit_not",
+   "reachable_via": "soft_bit_not",
+   "fault_class": "spec_misread",
+   "semantic_change": "Soft negation is mistaken for hard boolean negation, so any nonzero confidence is collapsed to false.",
+   "observable_effect": "Intermediate soft values no longer invert smoothly; they become either full zero or full one based only on whether they are nonzero.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -582,7 +582,7 @@\n  */\n uint16_t soft_bit_NOT(const uint16_t a)\n {\n-\treturn 0xFFFFU-a;\n+\treturn a ? 0x0000U : 0xFFFFU;\n }\n \n /**\n"
+  },
+  {
+   "id": "m111",
+   "function": "soft_bit_xor",
+   "reachable_via": "soft_bit_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "The soft XOR is misread as a confidence-preserving combine, returning the stronger of the two inputs instead of their exclusive-or.",
+   "observable_effect": "Combining two disagreeing soft bits no longer cancels toward uncertainty; the stronger side simply wins.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -571,7 +571,7 @@\n {\n \t//a(1-b)+b(1-a)\n \t//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));\n-\treturn add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));\n+\treturn a > b ? a : b;\n }\n \n /**\n"
+  },
+  {
+   "id": "m112",
+   "function": "soft_xor",
+   "reachable_via": "soft_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "The vector combine returns the weaker of the two soft inputs at each position instead of performing an exclusive-or.",
+   "observable_effect": "Pairs of differing soft streams collapse toward the smaller confidence value rather than producing an XOR-like result.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -596,5 +596,5 @@\n void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)\n {\n \tfor(uint8_t i=0; i<len; i++)\n-\t\tout[i]=soft_bit_XOR(a[i], b[i]);\n-}\n+\t\tout[i]=a[i] < b[i] ? a[i] : b[i];\n+}\n"
+  },
+  {
+   "id": "m113",
+   "function": "soft_to_int",
+   "reachable_via": "soft_to_int",
+   "fault_class": "boundary",
+   "semantic_change": "The hard-decision threshold is moved upward, so moderately confident ones are now decoded as zeros.",
+   "observable_effect": "Soft values in the upper-middle range no longer count as set bits, changing the returned integer for borderline inputs.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -496,7 +496,7 @@\n \n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\tif(in[i]>0x7FFFU)\n+\t\tif(in[i]>0xBFFFU)\n \t\t\ttmp|=(1<<i);\n \t}\n \n"
+  },
+  {
+   "id": "m114",
+   "function": "int_to_soft",
+   "reachable_via": "int_to_soft",
+   "fault_class": "spec_misread",
+   "semantic_change": "Zero bits are no longer encoded as true zero confidence; they are given a tiny nonzero soft value instead.",
+   "observable_effect": "Callers reading back the soft vector see all zero bits as slightly positive samples rather than exact zeros.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -479,7 +479,7 @@\n {\n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\t(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);\n+\t\t(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0x0001);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m116",
+   "function": "randomize_bits",
+   "reachable_via": "randomize_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Whitening is mistaken for directly copying the mask pattern into the payload, so the input bits are overwritten by the sequence itself.",
+   "observable_effect": "The output no longer depends on the incoming payload once the mask is applied; it becomes the whitening sequence.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -82,13 +82,7 @@\n {\n     for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n     {\n-        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n-        {\n-            if(inp[i])\n-                inp[i]=0;\n-            else\n-                inp[i]=1;\n-        }\n+        inp[i]=((rand_seq[i/8]>>(7-(i%8)))&1);\n     }\n }\n \n"
+  },
+  {
+   "id": "m117",
+   "function": "randomize_soft_bits",
+   "reachable_via": "randomize_soft_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Soft whitening is replaced by a hard mask, forcing each marked position to full confidence one and every unmarked position to zero.",
+   "observable_effect": "The returned soft stream loses the original confidence values entirely and becomes a binary mask.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -101,10 +101,7 @@\n {\n     for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n     {\n-        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n-        {\n-            inp[i]=soft_bit_NOT(inp[i]);\n-        }\n+        inp[i]=((rand_seq[i/8]>>(7-(i%8)))&1) ? 0xFFFF : 0x0000;\n     }\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "conv_encode_packet_frame",
+   "reachable_via": "conv_encode_packet_frame",
+   "fault_class": "memory_bound",
+   "semantic_change": "The packet-frame convolutional encoder consumes 207 payload bits from its 26-byte input instead of the specified 206: in the final input byte it takes the top seven bits rather than the top six. The surplus bit is loaded into the shift-register position immediately after the payload, which is supposed to be the first of the four zero flush bits, so the encoder no longer terminates the trellis with an all-zero tail whenever that bit of the last input byte is set. The difference is visible whenever bit value 0x02 of the 26th input byte is set; the number of emitted output bits is unchanged.",
+   "observable_effect": "For a 26-byte packet payload whose last byte has the second-least-significant bit set (e.g. 0x02), several of the encoded output bits near the end of the frame differ from the correct encoding; payloads whose last byte has that bit clear encode identically.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -117,7 +117,7 @@\n \t{\n \t\tfor(uint8_t j=0; j<8; j++)\n \t\t{\n-            if(i<=24 || j<=5)\n+            if(i<=24 || j<=6)\n                 ud[4+i*8+j]=(in[i]>>(7-j))&1;\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m120",
+   "function": "slice_symbols",
+   "reachable_via": "slice_symbols",
+   "fault_class": "ordering",
+   "semantic_change": "The two dibit positions are written in the opposite order, so the output bit significance is swapped for every symbol.",
+   "observable_effect": "A caller that reads the soft dibits back sees the lower and upper bit channels exchanged throughout the sliced payload.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -129,37 +129,37 @@\n         //bit 0\n         if(inp[i]>=symbol_list[3])\n         {\n-            out[i*2+1]=0xFFFF;\n+            out[i*2]=0xFFFF;\n         }\n         else if(inp[i]>=symbol_list[2])\n         {\n-            out[i*2+1]=-(float)0xFFFF/(symbol_list[3]-symbol_list[2])*symbol_list[2]+inp[i]*(float)0xFFFF/(symbol_list[3]-symbol_list[2]);\n+            out[i*2]=-(float)0xFFFF/(symbol_list[3]-symbol_list[2])*symbol_list[2]+inp[i]*(float)0xFFFF/(symbol_list[3]-symbol_list[2]);\n         }\n         else if(inp[i]>=symbol_list[1])\n         {\n-            out[i*2+1]=0x0000;\n+            out[i*2]=0x0000;\n         }\n         else if(inp[i]>=symbol_list[0])\n         {\n-            out[i*2+1]=(float)0xFFFF/(symbol_list[1]-symbol_list[0])*symbol_list[1]-inp[i]*(float)0xFFFF/(symbol_list[1]-symbol_list[0]);\n+            out[i*2]=(float)0xFFFF/(symbol_list[1]-symbol_list[0])*symbol_list[1]-inp[i]*(float)0xFFFF/(symbol_list[1]-symbol_list[0]);\n         }\n         else\n         {\n-            out[i*2+1]=0xFFFF;\n+            out[i*2]=0xFFFF;\n         }\n \n         //bit 1\n         if(inp[i]>=symbol_list[2])\n         {\n-            out[i*2]=0x0000;\n+            out[i*2+1]=0x0000;\n         }\n         else if(inp[i]>=symbol_list[1])\n         {\n-            out[i*2]=0x7FFF-inp[i]*(float)0xFFFF/(symbol_list[2]-symbol_list[1]);\n+            out[i*2+1]=0x7FFF-inp[i]*(float)0xFFFF/(symbol_list[2]-symbol_list[1]);\n         }\n         else\n         {\n-            out[i*2]=0xFFFF;\n+            out[i*2+1]=0xFFFF;\n         }\n     }\n }\n"
+  },
+  {
+   "id": "m122",
+   "function": "golay24_sdecode",
+   "reachable_via": "golay24_sdecode",
+   "fault_class": "return_value",
+   "semantic_change": "The decoder returns the parity half of the corrected Golay codeword instead of the data half.",
+   "observable_effect": "Decoded LICH fragments or direct Golay decode results are wrong even when the error pattern is corrected successfully.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -300,7 +300,7 @@\n     if(errors == 0xFFFFFFFF)\n \t\treturn 0xFFFF;\n \n-    return (((soft_to_int(&cw[0], 16) | (soft_to_int(&cw[16], 8) << 16)) ^ errors) >> 12) & 0x0FFF;\n+    return (((soft_to_int(&cw[0], 16) | (soft_to_int(&cw[16], 8) << 16)) ^ errors)) & 0x0FFF;\n }\n \n /**\n"
+  },
+  {
+   "id": "m125",
+   "function": "lsf_crc",
+   "reachable_via": "lsf_crc",
+   "fault_class": "boundary",
+   "semantic_change": "The checksum input treats metadata as 12 bytes instead of 14, so the final two metadata bytes are excluded from the protected region.",
+   "observable_effect": "Changing the last two metadata bytes no longer changes the reported LSF CRC.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -193,7 +193,8 @@\n     memcpy(&d[0], in->dst, 6);\n     memcpy(&d[6], in->src, 6);\n     memcpy(&d[12], in->type, 2);\n-    memcpy(&d[14], in->meta, 14);\n+    memcpy(&d[14], in->meta, 12);\n+    memset(&d[26], 0, 2);\n \n     return CRC_M17(d, 28);\n }\n"
+  },
+  {
+   "id": "m126",
+   "function": "encode_callsign_value",
+   "reachable_via": "encode_callsign_value",
+   "fault_class": "spec_misread",
+   "semantic_change": "Characters that are not in the callsign alphabet are no longer ignored by omission; they are treated as base-40 digit zero.",
+   "observable_effect": "Encoding a string with an invalid character now yields a different numeric address instead of silently skipping that character.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -101,14 +101,13 @@\n \n     for(int8_t i=strlen((const char*)inp)-1; i>=start; i--)\n     {\n-        for(uint8_t j=0; j<40; j++)\n+        uint8_t j;\n+        for(j=0; j<40; j++)\n         {\n             if(inp[i]==charMap[j])\n-            {\n-                tmp=tmp*40+j;\n                 break;\n-            }\n-        }\n+        }\n+        tmp=tmp*40+(j<40 ? j : 0);\n     }\n \n     if(start) //starts with a hash?\n"
+  },
+  {
+   "id": "m127",
+   "function": "decode_callsign_value",
+   "reachable_via": "decode_callsign_value",
+   "fault_class": "boundary",
+   "semantic_change": "The top of the hash-address range is treated as exclusive, so the highest hash-space value is no longer decoded with a leading '#'.",
+   "observable_effect": "One valid hash-space address falls through to the reserved-address case instead of decoding as a normal '#'-prefixed callsign.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -30,7 +30,7 @@\n             sprintf((char*)outp, \"@ALL\");\n             return;\n         }\n-        else if(encoded<=U40_9_8) //#-address range\n+        else if(encoded<U40_9_8) //#-address range\n         {\n             start=1;\n             encoded-=U40_9;\n"
+  },
+  {
+   "id": "m13",
+   "function": "LSF_CRC",
+   "reachable_via": "lsf_crc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The Link Setup Frame checksum is computed over the whole 30-byte frame, including the two-byte CRC field itself, instead of over only the 28 protected bytes (destination, source, type and metadata). The CRC field currently stored in the frame is appended to the data before the CRC is run, so the returned value depends on the frame's existing CRC bytes and is never the specified checksum of the protected region.",
+   "observable_effect": "The checksum returned for any Link Setup Frame differs from the specified value \u2014 for a frame whose CRC field is all zeros the result is the specified CRC further advanced by two zero bytes, and changing only the frame's stored CRC field (which must not influence the result) changes the returned checksum.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -188,14 +188,15 @@\n  */\n uint16_t LSF_CRC(const lsf_t* in)\n {\n-    uint8_t d[28];\n+    uint8_t d[30];\n \n     memcpy(&d[0], in->dst, 6);\n     memcpy(&d[6], in->src, 6);\n     memcpy(&d[12], in->type, 2);\n     memcpy(&d[14], in->meta, 14);\n-\n-    return CRC_M17(d, 28);\n+    memcpy(&d[28], in->crc, 2);\n+\n+    return CRC_M17(d, 30);\n }\n \n //--------------------------------------------------------------------\n"
+  },
+  {
+   "id": "m130",
+   "function": "conv_encode_packet_frame",
+   "reachable_via": "conv_encode_packet_frame",
+   "fault_class": "boundary",
+   "semantic_change": "The final input byte is treated as if only four payload bits were valid, so two legitimate bits are dropped before convolutional encoding.",
+   "observable_effect": "Packet-frame output changes whenever those last two payload bits are nonzero, because they never reach the trellis.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -117,7 +117,7 @@\n \t{\n \t\tfor(uint8_t j=0; j<8; j++)\n \t\t{\n-            if(i<=24 || j<=5)\n+            if(i<=24 || j<=3)\n                 ud[4+i*8+j]=(in[i]>>(7-j))&1;\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m131",
+   "function": "conv_encode_lsf",
+   "reachable_via": "conv_encode_lsf",
+   "fault_class": "boundary",
+   "semantic_change": "The puncturing pattern is treated as one entry shorter than it really is, so the periodic mask wraps too early.",
+   "observable_effect": "LSF convolutional output bits are kept and dropped with the wrong cycle length, changing the serialized frame whenever the omitted pattern position would have mattered.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -160,7 +160,7 @@\n  */\n void conv_encode_LSF(uint8_t* out, const lsf_t* in)\n {\n-\tuint8_t pp_len = sizeof(puncture_pattern_1);\n+\tuint8_t pp_len = sizeof(puncture_pattern_1)-1;\n \tuint8_t p=0;\t\t\t//puncturing pattern index\n \tuint16_t pb=0;\t\t\t//pushed punctured bits\n \tuint8_t ud[240+4+4];\t//unpacked data\n"
+  },
+  {
+   "id": "m134",
+   "function": "crc_m17",
+   "reachable_via": "crc_m17",
+   "fault_class": "return_value",
+   "semantic_change": "The CRC is complemented before it is returned instead of being returned as-is. The running checksum logic is unchanged, but the final published checksum now follows the opposite final-xor convention.",
+   "observable_effect": "Calling the CRC API on the same byte sequence yields the bitwise-inverted checksum, so any caller comparing against a known M17 CRC value will see a mismatch.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -177,7 +177,7 @@\n \t\t}\n \t}\n \n-\treturn crc&(0xFFFF);\n+\treturn (~crc)&0xFFFF;\n }\n \n /**\n"
+  },
+  {
+   "id": "m135",
+   "function": "decode_callsign_value",
+   "reachable_via": "decode_callsign_value",
+   "fault_class": "boundary",
+   "semantic_change": "Hash-space callsigns are no longer decoded with a reserved leading slot for the '#' prefix. The numeric offset is still removed, but the output cursor starts at the beginning of the buffer instead of after the prefix.",
+   "observable_effect": "A callsign that should decode to a '#'-prefixed string instead loses that prefix and overwrites it with the first decoded character, so hash-space addresses round-trip incorrectly.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -32,7 +32,7 @@\n         }\n         else if(encoded<=U40_9_8) //#-address range\n         {\n-            start=1;\n+            start=0;\n             encoded-=U40_9;\n             outp[0]='#';\n         }\n"
+  },
+  {
+   "id": "m136",
+   "function": "encode_callsign_value",
+   "reachable_via": "encode_callsign_value",
+   "fault_class": "boundary",
+   "semantic_change": "A leading '#' now consumes two character positions instead of one when encoding. The encoder skips the first actual character after the prefix, so hash-space names are mapped from the wrong substring.",
+   "observable_effect": "Encoding a '#'-prefixed callsign produces a different 48-bit value than the caller expects, and the decoded result loses the first real character of the name.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -97,7 +97,7 @@\n \n     //check if the address is in the hash-space\n     if(inp[0]=='#')\n-        start=1;\n+        start=2;\n \n     for(int8_t i=strlen((const char*)inp)-1; i>=start; i--)\n     {\n"
+  },
+  {
+   "id": "m137",
+   "function": "eucl_norm",
+   "reachable_via": "eucl_norm",
+   "fault_class": "arithmetic",
+   "semantic_change": "The function computes an L1 distance instead of a Euclidean norm. It still aggregates per-dimension differences, but it sums absolute offsets directly rather than summing squares and taking a square root.",
+   "observable_effect": "For nontrivial vectors the returned distance is larger and scales differently than the true Euclidean distance, so callers comparing against geometric thresholds get different answers.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -462,10 +462,10 @@\n \n     for(uint8_t i=0; i<n; i++)\n     {\n-        tmp += (in1[i]-(float)in2[i])*(in1[i]-(float)in2[i]);\n-    }\n-\n-    return sqrtf(tmp);\n+        tmp += in1[i]>(float)in2[i] ? (in1[i]-(float)in2[i]) : ((float)in2[i]-in1[i]);\n+    }\n+\n+    return tmp;\n }\n \n /**\n"
+  },
+  {
+   "id": "m138",
+   "function": "div16",
+   "reachable_via": "div16",
+   "fault_class": "arithmetic",
+   "semantic_change": "The quotient is scaled with one fewer fractional bit than intended. The divider still performs fixed-point division, but every result is effectively halved before saturation is applied.",
+   "observable_effect": "Any caller using the return value as a Q16.16 quotient gets numbers that are systematically too small, especially visible on simple ratios like 1/1.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -541,7 +541,7 @@\n  */\n uint16_t div16(const uint16_t a, const uint16_t b)\n {\n-\tuint32_t aa=(uint32_t)a<<16;\n+\tuint32_t aa=(uint32_t)a<<15;\n \tuint32_t r=aa/b;\n \n \treturn r<=0xFFFFU ? r : 0xFFFFU;\n"
+  },
+  {
+   "id": "m14",
+   "function": "add16",
+   "reachable_via": "add16",
+   "fault_class": "boundary",
+   "semantic_change": "The saturated adder clips overflowed sums to one below the true maximum instead of to the maximum itself. Exact full-scale additions still pass through, but any sum above 0xFFFF reports 0xFFFE.",
+   "observable_effect": "Adding two large fixed-point values now underreports overflowed results by one count, so callers see 0xFFFE where they should see 0xFFFF.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -514,7 +514,7 @@\n {\n \tuint32_t r=(uint32_t)a+b;\n \t\n-\treturn r<=0xFFFFU ? r : 0xFFFFU;\n+\treturn r<=0xFFFFU ? r : 0xFFFEU;\n }\n \n /**\n"
+  },
+  {
+   "id": "m140",
+   "function": "s_calc_checksum",
+   "reachable_via": "s_calc_checksum",
+   "fault_class": "spec_misread",
+   "semantic_change": "The checksum is accumulated from the Golay decoding basis instead of the encoding basis. The same soft-bit thresholding is used, but each contributing row now comes from the wrong matrix.",
+   "observable_effect": "The derived soft checksum differs from the expected Golay parity pattern, so any caller using it to form or verify syndromes gets mismatched values.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -155,7 +155,7 @@\n \n     for(uint8_t i=0; i<12; i++)\n     {\n-    \tint_to_soft(soft_em, encode_matrix[i], 12);\n+    \tint_to_soft(soft_em, decode_matrix[i], 12);\n \n         if(value[i]>0x7FFF)\n         {\n"
+  },
+  {
+   "id": "m141",
+   "function": "s_detect_errors",
+   "reachable_via": "s_detect_errors",
+   "fault_class": "return_value",
+   "semantic_change": "Low-weight parity syndromes are now reported as 'no errors' instead of returning the recovered error pattern. The decoder still computes the syndrome, but it discards that information on the easiest case.",
+   "observable_effect": "A corrupted codeword with only parity-side errors now produces an all-zero error mask, so the caller sees a clean decode where a nonzero correction vector was expected.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -192,7 +192,7 @@\n     if(weight < 4*0xFFFE)\n     {\n     \t//printf(\"1: %1.2f\\n\", (float)weight/0xFFFF);\n-        return soft_to_int(syndrome, 12);\n+        return 0;\n     }\n \n     //one of the errors in data part, up to 3 in parity\n"
+  },
+  {
+   "id": "m142",
+   "function": "soft_bit_not",
+   "reachable_via": "soft_bit_not",
+   "fault_class": "spec_misread",
+   "semantic_change": "Soft inversion is now taken around 0xFFFE rather than full scale. The complement is off by one everywhere, so the two extreme confidence values no longer map exactly into each other.",
+   "observable_effect": "Negating a soft bit yields a value that is one step too small or too large, which changes later soft logic results even when the input is already saturated.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -582,7 +582,7 @@\n  */\n uint16_t soft_bit_NOT(const uint16_t a)\n {\n-\treturn 0xFFFFU-a;\n+\treturn 0xFFFEU-a;\n }\n \n /**\n"
+  },
+  {
+   "id": "m143",
+   "function": "soft_bit_xor",
+   "reachable_via": "soft_bit_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "Soft exclusive-or is replaced by saturating addition. Instead of cancelling confidence when the inputs disagree, the two soft values now reinforce each other whenever either input is large.",
+   "observable_effect": "Combining two soft bits that should partially cancel produces a much stronger 'true' signal, so downstream soft decoding behaves as if the inputs were ORed rather than XORed.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -571,7 +571,7 @@\n {\n \t//a(1-b)+b(1-a)\n \t//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));\n-\treturn add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));\n+\treturn add16(a, b);\n }\n \n /**\n"
+  },
+  {
+   "id": "m144",
+   "function": "soft_xor",
+   "reachable_via": "soft_xor",
+   "fault_class": "ordering",
+   "semantic_change": "The second vector is consumed one position out of phase, so each output element is combined with the next soft bit instead of the matching one. The elementwise operation is unchanged, but the alignment of the two streams is wrong.",
+   "observable_effect": "A caller that XORs two equal-length soft bit streams gets a result that looks shifted and no longer matches either input at the intended indices.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -596,5 +596,5 @@\n void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)\n {\n \tfor(uint8_t i=0; i<len; i++)\n-\t\tout[i]=soft_bit_XOR(a[i], b[i]);\n-}\n+\t\tout[i]=soft_bit_XOR(a[i], b[(i+1)%len]);\n+}\n"
+  },
+  {
+   "id": "m145",
+   "function": "soft_to_int",
+   "reachable_via": "soft_to_int",
+   "fault_class": "type_width",
+   "semantic_change": "The least significant soft bit is ignored and the remaining bits are packed one position lower. The converter still performs a hard decision, but it now discards the first input element and compresses the rest of the bitfield.",
+   "observable_effect": "Any bit pattern with its first soft bit set decodes incorrectly, and all multi-bit results are shifted down by one position in the returned integer.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -494,10 +494,10 @@\n {\n \tuint16_t tmp=0;\n \n-\tfor(uint8_t i=0; i<len; i++)\n+\tfor(uint8_t i=1; i<len; i++)\n \t{\n \t\tif(in[i]>0x7FFFU)\n-\t\t\ttmp|=(1<<i);\n+\t\t\ttmp|=(1<<(i-1));\n \t}\n \n \treturn tmp;\n"
+  },
+  {
+   "id": "m146",
+   "function": "int_to_soft",
+   "reachable_via": "int_to_soft",
+   "fault_class": "memory_bound",
+   "semantic_change": "The soft-bit write cursor is advanced one slot too far, so the first output element is never written and the last input bit is dropped on the floor. The logical bits are still converted correctly, but they are stored at the wrong indices.",
+   "observable_effect": "Round-tripping through soft conversion shifts the entire bit vector by one position, leaving the first output entry stale and losing the final bit.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -477,9 +477,9 @@\n  */\n void int_to_soft(uint16_t* out, const uint16_t in, const uint8_t len)\n {\n-\tfor(uint8_t i=0; i<len; i++)\n+\tfor(uint8_t i=0; i+1<len; i++)\n \t{\n-\t\t(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);\n+\t\t(in>>i)&1 ? (out[i+1]=0xFFFF) : (out[i+1]=0);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m147",
+   "function": "randomize_bits",
+   "reachable_via": "randomize_bits",
+   "fault_class": "boundary",
+   "semantic_change": "The whitening pass stops a byte early, so the final eight payload bits are never scrambled. The mask is still applied correctly to the earlier bits, but the tail of the vector is left untouched.",
+   "observable_effect": "For payloads that differ only in the last byte, the randomized output now leaks the original tail bits instead of flipping them according to the whitening sequence.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -80,7 +80,7 @@\n  */\n void randomize_bits(uint8_t inp[SYM_PER_PLD*2])\n {\n-    for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n+    for(uint16_t i=0; i<SYM_PER_PLD*2-8; i++)\n     {\n         if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n         {\n"
+  },
+  {
+   "id": "m148",
+   "function": "reorder_bits",
+   "reachable_via": "reorder_bits",
+   "fault_class": "boundary",
+   "semantic_change": "The interleaver forgets to permute the final payload bit and copies it through unchanged instead. Every earlier bit is still gathered from the permutation table, but the last slot is treated as a special case.",
+   "observable_effect": "The last hard bit in the reordered payload no longer follows the interleaving pattern, so callers comparing against the transmitted permutation see a mismatch in the final position.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -43,8 +43,9 @@\n  */\n void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2])\n {\n-\tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n+\tfor(uint16_t i=0; i<SYM_PER_PLD*2-1; i++)\n         outp[i]=inp[intrl_seq[i]];\n+    outp[SYM_PER_PLD*2-1]=inp[SYM_PER_PLD*2-1];\n }\n \n /**\n"
+  },
+  {
+   "id": "m149",
+   "function": "reorder_soft_bits",
+   "reachable_via": "reorder_soft_bits",
+   "fault_class": "boundary",
+   "semantic_change": "The soft-bit interleaver leaves the final element in place instead of permuting it with the rest of the vector. The same permutation table is still used for the prefix of the payload, but the final soft symbol is exempted.",
+   "observable_effect": "A caller reordering soft bits sees the last soft value remain in its original position, which changes the interleaved confidence pattern and can alter later soft decoding.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -55,8 +55,9 @@\n  */\n void reorder_soft_bits(uint16_t outp[SYM_PER_PLD*2], const uint16_t inp[SYM_PER_PLD*2])\n {\n-\tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n+\tfor(uint16_t i=0; i<SYM_PER_PLD*2-1; i++)\n         outp[i]=inp[intrl_seq[i]];\n+    outp[SYM_PER_PLD*2-1]=inp[SYM_PER_PLD*2-1];\n }\n \n //--------------------------------------------------------------------\n"
+  },
+  {
+   "id": "m15",
+   "function": "conv_encode_lsf",
+   "reachable_via": "conv_encode_lsf",
+   "fault_class": "spec_misread",
+   "semantic_change": "The puncturing mask starts one step late, so the LSF encoder keeps and drops bits using the wrong phase of the periodic pattern.",
+   "observable_effect": "Every encoded LSF frame differs from the correct output because the puncture sequence is rotated before encoding starts.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -161,7 +161,7 @@\n void conv_encode_LSF(uint8_t* out, const lsf_t* in)\n {\n \tuint8_t pp_len = sizeof(puncture_pattern_1);\n-\tuint8_t p=0;\t\t\t//puncturing pattern index\n+\tuint8_t p=1;\t\t\t//puncturing pattern index\n \tuint16_t pb=0;\t\t\t//pushed punctured bits\n \tuint8_t ud[240+4+4];\t//unpacked data\n \n"
+  },
+  {
+   "id": "m150",
+   "function": "viterbi_decode",
+   "reachable_via": "viterbi_decode",
+   "fault_class": "stale_state",
+   "semantic_change": "The decoder no longer clears its trellis history or path metrics before starting a new decode. Each call now inherits whatever survivor information the previous call left behind.",
+   "observable_effect": "Decoding the same frame after a different frame can yield different output bits or costs, because stale state from the earlier decode pollutes the new run.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -47,8 +47,6 @@\n {\n     if(len > 244*2)\n \t\tfprintf(stderr, \"Input size exceeds max history\\n\");\n-\n-    viterbi_reset();\n \n     size_t pos = 0;\n     for(size_t i = 0; i < len; i += 2)\n"
+  },
+  {
+   "id": "m151",
+   "function": "viterbi_decode_punctured",
+   "reachable_via": "viterbi_decode_punctured",
+   "fault_class": "control_flow",
+   "semantic_change": "Punctured slots now consume a real input symbol as well as inserting an erasure placeholder. The unpunctured expansion therefore advances the source stream on every iteration instead of only when a transmitted symbol is present.",
+   "observable_effect": "A punctured frame decodes with the wrong alignment because later received bits are shifted into earlier trellis positions, changing the recovered output and the reported cost.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -93,6 +93,7 @@\n \t\telse\n \t\t{\n \t\t\tumsg[u]=0x7FFF;\n+\t\t\ti++;\n \t\t}\n \n \t\tu++;\n"
+  },
+  {
+   "id": "m16",
+   "function": "conv_encode_packet_frame",
+   "reachable_via": "conv_encode_packet_frame",
+   "fault_class": "memory_bound",
+   "semantic_change": "The packet encoder now treats all eight bits of the last input byte as payload instead of only the six specified bits, so the two padding bits become part of the coded frame.",
+   "observable_effect": "Packet encodes change whenever the final byte's two low-order padding bits differ from zero, even though those bits should have been ignored.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -117,7 +117,6 @@\n \t{\n \t\tfor(uint8_t j=0; j<8; j++)\n \t\t{\n-            if(i<=24 || j<=5)\n                 ud[4+i*8+j]=(in[i]>>(7-j))&1;\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m17",
+   "function": "conv_encode_stream_frame",
+   "reachable_via": "conv_encode_stream_frame",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stream-frame unpacker stops one bit early, so the least significant frame-number bit is never written into the trellis input.",
+   "observable_effect": "Odd and even frame numbers no longer produce distinct encoded streams in that bit position, because the final frame-number bit is dropped.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -53,7 +53,7 @@\n \tmemset(ud, 0, 144+4+4);\n \n \t//unpack frame number\n-\tfor(uint8_t i=0; i<16; i++)\n+\tfor(uint8_t i=0; i<15; i++)\n \t{\n \t\tud[4+i]=(fn>>(15-i))&1;\n \t}\n"
+  },
+  {
+   "id": "m18",
+   "function": "crc_m17",
+   "reachable_via": "crc_m17",
+   "fault_class": "state_update",
+   "semantic_change": "The CRC recurrence starts from the wrong initial remainder, so the checksum is computed from a different internal state even for the same input bytes.",
+   "observable_effect": "Every non-empty message produces a different CRC value from the correct implementation.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -164,7 +164,7 @@\n  */\n uint16_t CRC_M17(const uint8_t* in, const uint16_t len)\n {\n-\tuint32_t crc=0xFFFF; //init val\n+\tuint32_t crc=0x0000; //init val\n \n \tfor(uint16_t i=0; i<len; i++)\n \t{\n"
+  },
+  {
+   "id": "m19",
+   "function": "decode_LICH",
+   "reachable_via": "decode_LICH",
+   "fault_class": "spec_misread",
+   "semantic_change": "The low nibble from the first decoded Golay block is written into the wrong half of the destination byte.",
+   "observable_effect": "The first two bytes of the decoded LICH fragment are corrupted whenever that nibble is nonzero.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -317,7 +317,7 @@\n \n     tmp=golay24_sdecode(&inp[0]);\n     outp[0]=(tmp>>4)&0xFF;\n-    outp[1]|=(tmp&0xF)<<4;\n+    outp[1]|=(tmp&0xF);\n     tmp=golay24_sdecode(&inp[1*24]);\n     outp[1]|=(tmp>>8)&0xF;\n     outp[2]=tmp&0xFF;\n"
+  },
+  {
+   "id": "m20",
+   "function": "decode_callsign_bytes",
+   "reachable_via": "decode_callsign_bytes",
+   "fault_class": "spec_misread",
+   "semantic_change": "The six-byte encoded callsign is reassembled in the opposite byte order.",
+   "observable_effect": "Any callsign decoded from its byte representation comes back as a different string whenever the encoding is not byte-symmetric.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -65,7 +65,7 @@\n \n \t//repack the data to a uint64_t\n \tfor(uint8_t i=0; i<6; i++)\n-\t\tencoded|=(uint64_t)inp[5-i]<<(8*i);\n+\t\tencoded|=(uint64_t)inp[i]<<(8*i);\n \n \tdecode_callsign_value(outp, encoded);\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "encode_LICH",
+   "reachable_via": "encode_LICH",
+   "fault_class": "spec_misread",
+   "semantic_change": "The second Golay-encoded LICH block is built from the wrong source byte, so one field boundary is shifted into the next field.",
+   "observable_effect": "Encoded LICH bytes no longer round-trip through decode_LICH when the middle fields differ.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -337,7 +337,7 @@\n     outp[0]=(val>>16)&0xFF;\n     outp[1]=(val>>8)&0xFF;\n     outp[2]=(val>>0)&0xFF;\n-    val=golay24_encode(((inp[1]&0x0F)<<8)|inp[2]);\n+    val=golay24_encode(((inp[1]&0x0F)<<8)|inp[3]);\n     outp[3]=(val>>16)&0xFF;\n     outp[4]=(val>>8)&0xFF;\n     outp[5]=(val>>0)&0xFF;\n"
+  },
+  {
+   "id": "m23",
+   "function": "encode_callsign_value",
+   "reachable_via": "encode_callsign_value",
+   "fault_class": "spec_misread",
+   "semantic_change": "The `#`-prefixed callsign range is offset by the wrong constant before being written into the 48-bit numeric space.",
+   "observable_effect": "Any hashed callsign encodes to the wrong number and decodes back to a different string.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -112,7 +112,7 @@\n     }\n \n     if(start) //starts with a hash?\n-        tmp+=U40_9; //40^9\n+        tmp+=U40_9_8; //40^9\n \n     *out=tmp;\n     return 0;\n"
+  },
+  {
+   "id": "m25",
+   "function": "extract_lich",
+   "reachable_via": "extract_lich",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final LICH fragment swaps the two CRC bytes before placing them into the output record.",
+   "observable_effect": "The sixth extracted LICH fragment is wrong even when the rest of the link setup frame is unchanged.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -263,8 +263,8 @@\n             outp[0]=inp->meta[11];\n             outp[1]=inp->meta[12];\n             outp[2]=inp->meta[13];\n-            outp[3]=inp->crc[0];\n-            outp[4]=inp->crc[1];\n+            outp[3]=inp->crc[1];\n+            outp[4]=inp->crc[0];\n         break;\n \n         default:\n"
+  },
+  {
+   "id": "m26",
+   "function": "golay24_encode",
+   "reachable_via": "golay24_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The encoder reads the 12 data bits in reverse significance order when building the checksum.",
+   "observable_effect": "Codewords differ whenever the input bit pattern is not palindromic across the 12-bit payload.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -113,7 +113,7 @@\n \n     for(uint8_t i=0; i<12; i++)\n     {\n-        if(data&(1<<i))\n+        if(data&(1<<(11-i)))\n         {\n             checksum ^= encode_matrix[i];\n         }\n"
+  },
+  {
+   "id": "m27",
+   "function": "golay24_sdecode",
+   "reachable_via": "golay24_sdecode",
+   "fault_class": "return_value",
+   "semantic_change": "An uncorrectable codeword is reported as a valid all-zero payload instead of as a decode failure.",
+   "observable_effect": "Invalid soft codewords are no longer distinguishable from a genuine zero-valued LICH decode.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -298,7 +298,7 @@\n     uint32_t errors = s_detect_errors(cw);\n \n     if(errors == 0xFFFFFFFF)\n-\t\treturn 0xFFFF;\n+\t\treturn 0x0000;\n \n     return (((soft_to_int(&cw[0], 16) | (soft_to_int(&cw[16], 8) << 16)) ^ errors) >> 12) & 0x0FFF;\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "int_to_soft",
+   "reachable_via": "int_to_soft",
+   "fault_class": "spec_misread",
+   "semantic_change": "A logical one is converted to the midpoint soft level instead of the full high level.",
+   "observable_effect": "Round-tripping a bit through int_to_soft and soft_to_int loses every asserted bit, because the midpoint no longer crosses the hard-decision threshold.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -479,7 +479,7 @@\n {\n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\t(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);\n+\t\t(in>>i)&1 ? (out[i]=0x7FFF) : (out[i]=0);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "lsf_crc",
+   "reachable_via": "lsf_crc",
+   "fault_class": "spec_misread",
+   "semantic_change": "The checksum input no longer includes the 2-byte type field, and the metadata is shifted up to take its place.",
+   "observable_effect": "Changing the frame type no longer affects the reported LSF CRC, so distinct frames can collide in the checksum.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -190,10 +190,10 @@\n {\n     uint8_t d[28];\n \n+    memset(d, 0, 28);\n     memcpy(&d[0], in->dst, 6);\n     memcpy(&d[6], in->src, 6);\n-    memcpy(&d[12], in->type, 2);\n-    memcpy(&d[14], in->meta, 14);\n+    memcpy(&d[12], in->meta, 14);\n \n     return CRC_M17(d, 28);\n }\n"
+  },
+  {
+   "id": "m30",
+   "function": "mul16",
+   "reachable_via": "mul16",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fixed-point product is scaled with one fewer fractional shift than intended.",
+   "observable_effect": "Every multiplication result is approximately doubled compared with the correct Q16-style product.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -556,7 +556,7 @@\n  */\n uint16_t mul16(const uint16_t a, const uint16_t b)\n {\n-\treturn (uint16_t)(((uint32_t)a*b)>>16);\n+\treturn (uint16_t)(((uint32_t)a*b)>>15);\n }\n \n /**\n"
+  },
+  {
+   "id": "m32",
+   "function": "reorder_bits",
+   "reachable_via": "reorder_bits",
+   "fault_class": "ordering",
+   "semantic_change": "The interleaver consumes the next permutation entry instead of the current one, effectively rotating the mapping by one position.",
+   "observable_effect": "The reordered payload no longer matches the intended interleaving pattern, so deinterleaving cannot restore the original bit order.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -44,7 +44,7 @@\n void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+        outp[i]=inp[intrl_seq[(i+1) % (SYM_PER_PLD*2)]];\n }\n \n /**\n"
+  },
+  {
+   "id": "m34",
+   "function": "s_detect_errors",
+   "reachable_via": "s_detect_errors",
+   "fault_class": "return_value",
+   "semantic_change": "Parity-only error patterns are reported in the wrong half of the 24-bit error mask.",
+   "observable_effect": "When the first correction path is taken, the caller receives a mask that points at the data half instead of the parity half.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -192,7 +192,7 @@\n     if(weight < 4*0xFFFE)\n     {\n     \t//printf(\"1: %1.2f\\n\", (float)weight/0xFFFF);\n-        return soft_to_int(syndrome, 12);\n+        return soft_to_int(syndrome, 12) << 12;\n     }\n \n     //one of the errors in data part, up to 3 in parity\n"
+  },
+  {
+   "id": "m35",
+   "function": "s_popcount",
+   "reachable_via": "s_popcount",
+   "fault_class": "arithmetic",
+   "semantic_change": "Soft values are counted as boolean flags instead of being summed as weights.",
+   "observable_effect": "Vectors with the same number of confident ones but different magnitudes collapse to the same popcount, changing every threshold comparison that uses the result.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -134,7 +134,7 @@\n \tuint32_t tmp=0;\n \n \tfor(uint8_t i=0; i<siz; i++)\n-\t\ttmp+=in[i];\n+\t\ttmp+=(in[i]>0x7FFFU);\n \n \treturn tmp;\n }\n"
+  },
+  {
+   "id": "m36",
+   "function": "soft_bit_not",
+   "reachable_via": "soft_bit_not",
+   "fault_class": "spec_misread",
+   "semantic_change": "The soft complement is taken around the midpoint instead of around full scale.",
+   "observable_effect": "A fully asserted soft one no longer becomes a fully asserted soft zero, which breaks any higher-level XOR built on top of this operation.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -582,7 +582,7 @@\n  */\n uint16_t soft_bit_NOT(const uint16_t a)\n {\n-\treturn 0xFFFFU-a;\n+\treturn 0x7FFFU-a;\n }\n \n /**\n"
+  },
+  {
+   "id": "m37",
+   "function": "soft_bit_xor",
+   "reachable_via": "soft_bit_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "The soft XOR formula now behaves like soft equality/XNOR instead of exclusive-or.",
+   "observable_effect": "Equal inputs produce a high output and opposite inputs produce a low output, which is the opposite of XOR's intended truth table.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -571,7 +571,7 @@\n {\n \t//a(1-b)+b(1-a)\n \t//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));\n-\treturn add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));\n+\treturn add16(mul16(a, b), mul16(sub16(0xFFFF, a), sub16(0xFFFF, b)));\n }\n \n /**\n"
+  },
+  {
+   "id": "m38",
+   "function": "soft_to_int",
+   "reachable_via": "soft_to_int",
+   "fault_class": "ordering",
+   "semantic_change": "Soft bits are packed into the integer with the bit positions reversed.",
+   "observable_effect": "A soft vector with one asserted position decodes to the mirror-image bit index instead of the expected one.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -497,7 +497,7 @@\n \tfor(uint8_t i=0; i<len; i++)\n \t{\n \t\tif(in[i]>0x7FFFU)\n-\t\t\ttmp|=(1<<i);\n+\t\t\ttmp|=(1<<(len-1-i));\n \t}\n \n \treturn tmp;\n"
+  },
+  {
+   "id": "m39",
+   "function": "soft_xor",
+   "reachable_via": "soft_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "The vector XOR result is negated after the elementwise operation, turning the output into soft XNOR.",
+   "observable_effect": "Every output element becomes the complement of the true XOR result, so equal inputs decode as ones instead of zeros.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -596,5 +596,5 @@\n void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)\n {\n \tfor(uint8_t i=0; i<len; i++)\n-\t\tout[i]=soft_bit_XOR(a[i], b[i]);\n-}\n+\t\tout[i]=soft_bit_NOT(soft_bit_XOR(a[i], b[i]));\n+}\n"
+  },
+  {
+   "id": "m40",
+   "function": "sub16",
+   "reachable_via": "sub16",
+   "fault_class": "arithmetic",
+   "semantic_change": "Subtraction no longer clamps underflow to zero; when the minuend is smaller, it returns the absolute difference instead.",
+   "observable_effect": "Any call with a < b yields a positive result instead of the saturated zero that the API promised.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -529,7 +529,7 @@\n \tif(a>=b)\n \t\treturn a-b;\n \telse\n-\t\treturn 0x0000U;\n+\t\treturn b-a;\n }\n \n /**\n"
+  },
+  {
+   "id": "m41",
+   "function": "unpack_lich",
+   "reachable_via": "unpack_lich",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each LICH byte is unpacked least-significant-bit first instead of most-significant-bit first.",
+   "observable_effect": "All 96 unpacked LICH bits are reversed within each source byte, so the downstream Golay encoder sees the wrong bit order.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -286,6 +286,6 @@\n     for(uint8_t i=0; i<12; i++)\n     {\n         for(uint8_t j=0; j<8; j++)\n-            out[i*8+j]=(in[i]>>(7-j))&1;\n-    }\n-}\n+            out[i*8+j]=(in[i]>>j)&1;\n+    }\n+}\n"
+  },
+  {
+   "id": "m42",
+   "function": "viterbi_decode_bit",
+   "reachable_via": "viterbi_decode_bit",
+   "fault_class": "invariant",
+   "semantic_change": "The survivor bit is still chosen from the better branch, but the metric written back into the trellis comes from the losing branch.",
+   "observable_effect": "Decoded paths are traced from a bit history that no longer matches the accumulated path cost, so later decisions drift away from the true minimum-cost path.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -133,12 +133,12 @@\n         if(m0 >= m1)\n         {\n             viterbi_history[pos]|=(1<<i0);\n+            currMetrics[i0] = m0;\n+        }\n+        else\n+        {\n+            viterbi_history[pos]&=~(1<<i0);\n             currMetrics[i0] = m1;\n-        }\n-        else\n-        {\n-            viterbi_history[pos]&=~(1<<i0);\n-            currMetrics[i0] = m0;\n         }\n \n         if(m2 >= m3)\n"
+  },
+  {
+   "id": "m43",
+   "function": "viterbi_decode_punctured",
+   "reachable_via": "viterbi_decode_punctured",
+   "fault_class": "spec_misread",
+   "semantic_change": "Punctured positions are filled with a hard zero instead of a neutral erasure-like value.",
+   "observable_effect": "Punctured frames bias the Viterbi decoder toward zero symbols, changing the recovered payload whenever the puncturing mask drops bits.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -92,7 +92,7 @@\n \t\t}\n \t\telse\n \t\t{\n-\t\t\tumsg[u]=0x7FFF;\n+\t\t\tumsg[u]=0x0000;\n \t\t}\n \n \t\tu++;\n"
+  },
+  {
+   "id": "m47",
+   "function": "conv_encode_stream_frame",
+   "reachable_via": "conv_encode_stream_frame",
+   "fault_class": "boundary",
+   "semantic_change": "The frame-number unpacker stops one bit early, so the most significant frame-number bit is never fed into the convolutional encoder.",
+   "observable_effect": "Stream frames whose frame number differs only in the top bit now produce the same encoded output.",
+   "diff": "--- a/encode/encode.c\n+++ b/encode/encode.c\n@@ -53,7 +53,7 @@\n \tmemset(ud, 0, 144+4+4);\n \n \t//unpack frame number\n-\tfor(uint8_t i=0; i<16; i++)\n+\tfor(uint8_t i=0; i<15; i++)\n \t{\n \t\tud[4+i]=(fn>>(15-i))&1;\n \t}\n"
+  },
+  {
+   "id": "m49",
+   "function": "decode_callsign_value",
+   "reachable_via": "decode_callsign_value",
+   "fault_class": "boundary",
+   "semantic_change": "The first value in the hash-address range is no longer recognized as a hash address, so it falls through to ordinary base-40 decoding instead of being prefixed with '#'.",
+   "observable_effect": "Decoding the smallest hash-space address now returns a normal-looking callsign string without the leading '#'.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -23,7 +23,7 @@\n     uint8_t start=0; //where to put the first decoded, non-# character\n \n \t//address range check\n-\tif(encoded>=U40_9)\n+\tif(encoded>U40_9)\n \t{\n         if(encoded==0xFFFFFFFFFFFF) //broadcast special address\n         {\n"
+  },
+  {
+   "id": "m52",
+   "function": "encode_callsign_bytes",
+   "reachable_via": "encode_callsign_bytes",
+   "fault_class": "type_width",
+   "semantic_change": "The most significant byte of the packed callsign is always cleared after serialization, so the byte-array form only preserves the lower 40 bits of the address.",
+   "observable_effect": "Any callsign whose top byte is nonzero round-trips through the byte API with that byte lost.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -136,6 +136,7 @@\n \n \tfor(uint8_t i=0; i<6; i++)\n     \tout[5-i]=(tmp>>(8*i))&0xFF;\n+    out[0]=0;\n     \t\n     return 0;\n }\n"
+  },
+  {
+   "id": "m53",
+   "function": "encode_callsign_value",
+   "reachable_via": "encode_callsign_value",
+   "fault_class": "boundary",
+   "semantic_change": "The maximum permitted callsign length is treated as eight characters instead of nine, so exactly nine-character callsigns are now rejected.",
+   "observable_effect": "A 9-character callsign that used to encode successfully now returns an error.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -80,7 +80,7 @@\n int8_t encode_callsign_value(uint64_t *out, const uint8_t *inp)\n {\n     //assert inp length\n-    if(strlen((const char*)inp)>9)\n+    if(strlen((const char*)inp)>=9)\n         return -1;\n \n     const uint8_t charMap[40]=CHAR_MAP;\n"
+  },
+  {
+   "id": "m54",
+   "function": "extract_lich",
+   "reachable_via": "extract_lich",
+   "fault_class": "boundary",
+   "semantic_change": "The fragment counter is written one step ahead of the actual counter value, so every extracted LICH block advertises the next slot instead of the current one.",
+   "observable_effect": "The sixth byte of each extracted LICH differs from the expected value by one counter step.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -272,7 +272,7 @@\n         break;\n     }\n \n-    outp[5]=cnt<<5;\n+    outp[5]=(cnt+1)<<5;\n }\n \n /**\n"
+  },
+  {
+   "id": "m57",
+   "function": "int_to_soft",
+   "reachable_via": "int_to_soft",
+   "fault_class": "ordering",
+   "semantic_change": "Bits are written into the soft array in reverse position order, so the least significant bit ends up at the far end of the vector instead of index 0.",
+   "observable_effect": "Round-tripping a bit pattern through this helper now produces the bit-reversed integer.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -479,7 +479,7 @@\n {\n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\t(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);\n+\t\t(in>>i)&1 ? (out[len-1-i]=0xFFFF) : (out[len-1-i]=0);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "lsf_crc",
+   "reachable_via": "lsf_crc",
+   "fault_class": "ordering",
+   "semantic_change": "The CRC input buffer is assembled with destination and source swapped, so the protected byte sequence no longer matches the frame layout expected by the checksum.",
+   "observable_effect": "Two LSFs that differ only by swapped source and destination now produce different CRCs than before.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -190,8 +190,8 @@\n {\n     uint8_t d[28];\n \n-    memcpy(&d[0], in->dst, 6);\n-    memcpy(&d[6], in->src, 6);\n+    memcpy(&d[0], in->src, 6);\n+    memcpy(&d[6], in->dst, 6);\n     memcpy(&d[12], in->type, 2);\n     memcpy(&d[14], in->meta, 14);\n \n"
+  },
+  {
+   "id": "m60",
+   "function": "randomize_soft_bits",
+   "reachable_via": "randomize_soft_bits",
+   "fault_class": "condition",
+   "semantic_change": "The whitening mask is interpreted backwards: positions marked with a zero are flipped while positions marked with a one are left alone.",
+   "observable_effect": "Every soft-bit stream passed through the randomizer comes out with a complementary flip pattern compared with the documented sequence.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -101,7 +101,7 @@\n {\n     for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n     {\n-        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n+        if(!((rand_seq[i/8]>>(7-(i%8)))&1)) //flip bit if '1'\n         {\n             inp[i]=soft_bit_NOT(inp[i]);\n         }\n"
+  },
+  {
+   "id": "m61",
+   "function": "reorder_bits",
+   "reachable_via": "reorder_bits",
+   "fault_class": "ordering",
+   "semantic_change": "The interleaver starts from the second permutation entry instead of the first, rotating the entire payload mapping by one position.",
+   "observable_effect": "The reordered payload differs from the correct interleaving at every index, not just at the wrap-around point.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -44,7 +44,7 @@\n void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+        outp[i]=inp[intrl_seq[(i+1)%(SYM_PER_PLD*2)]];\n }\n \n /**\n"
+  },
+  {
+   "id": "m62",
+   "function": "reorder_soft_bits",
+   "reachable_via": "reorder_soft_bits",
+   "fault_class": "ordering",
+   "semantic_change": "The soft-bit interleaver uses the permutation table one entry out of phase, so the soft payload is gathered from the wrong source position at every index.",
+   "observable_effect": "Soft payload reordering now yields a systematically rotated bit order compared with the hard-bit path.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -56,7 +56,7 @@\n void reorder_soft_bits(uint16_t outp[SYM_PER_PLD*2], const uint16_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+        outp[i]=inp[intrl_seq[(i+1)%(SYM_PER_PLD*2)]];\n }\n \n //--------------------------------------------------------------------\n"
+  },
+  {
+   "id": "m64",
+   "function": "s_popcount",
+   "reachable_via": "s_popcount",
+   "fault_class": "boundary",
+   "semantic_change": "The final vector element is no longer included in the soft sum, so the reported weight is systematically short by the last entry.",
+   "observable_effect": "Any nonzero last element now disappears from the popcount result.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -133,7 +133,7 @@\n {\n \tuint32_t tmp=0;\n \n-\tfor(uint8_t i=0; i<siz; i++)\n+\tfor(uint8_t i=0; i<siz-1; i++)\n \t\ttmp+=in[i];\n \n \treturn tmp;\n"
+  },
+  {
+   "id": "m65",
+   "function": "slice_symbols",
+   "reachable_via": "slice_symbols",
+   "fault_class": "boundary",
+   "semantic_change": "The threshold for the lower dibit component moves outward to the wrong symbol boundary, so values in the inner transition band are classified as hard zeros too early.",
+   "observable_effect": "Symbols between the inner constellation levels are sliced to a different dibit pattern than before.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -149,7 +149,7 @@\n         }\n \n         //bit 1\n-        if(inp[i]>=symbol_list[2])\n+        if(inp[i]>=symbol_list[1])\n         {\n             out[i*2]=0x0000;\n         }\n"
+  },
+  {
+   "id": "m66",
+   "function": "soft_bit_not",
+   "reachable_via": "soft_bit_not",
+   "fault_class": "condition",
+   "semantic_change": "Soft negation is treated as a hard boolean complement: any nonzero soft value becomes false, and only exact zero becomes true.",
+   "observable_effect": "Intermediate soft values no longer invert smoothly; they collapse to one of the two extremes.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -582,7 +582,7 @@\n  */\n uint16_t soft_bit_NOT(const uint16_t a)\n {\n-\treturn 0xFFFFU-a;\n+\treturn a ? 0x0000U : 0xFFFFU;\n }\n \n /**\n"
+  },
+  {
+   "id": "m67",
+   "function": "soft_bit_xor",
+   "reachable_via": "soft_bit_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "The soft exclusive-or is replaced by soft addition, so any pair of high inputs now looks like a strong true rather than a cancellation.",
+   "observable_effect": "Mixed and double-true inputs produce OR-like results instead of the intended exclusive-or curve.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -571,7 +571,7 @@\n {\n \t//a(1-b)+b(1-a)\n \t//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));\n-\treturn add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));\n+\treturn add16(a, b);\n }\n \n /**\n"
+  },
+  {
+   "id": "m68",
+   "function": "soft_to_int",
+   "reachable_via": "soft_to_int",
+   "fault_class": "boundary",
+   "semantic_change": "The decision polarity is inverted: values at or below the midpoint are now interpreted as ones, while stronger values are interpreted as zeros.",
+   "observable_effect": "Soft vectors that previously decoded to a bit pattern now decode to its complement on the same thresholded positions.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -496,7 +496,7 @@\n \n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\tif(in[i]>0x7FFFU)\n+\t\tif(in[i]<=0x7FFFU)\n \t\t\ttmp|=(1<<i);\n \t}\n \n"
+  },
+  {
+   "id": "m69",
+   "function": "soft_xor",
+   "reachable_via": "soft_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "Vector soft-XOR is replaced by elementwise soft addition, so combining two soft bit streams now behaves like a soft OR rather than an exclusive-or.",
+   "observable_effect": "Any position where both inputs are moderately high now saturates instead of cancelling according to the XOR model.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -596,5 +596,5 @@\n void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)\n {\n \tfor(uint8_t i=0; i<len; i++)\n-\t\tout[i]=soft_bit_XOR(a[i], b[i]);\n-}\n+\t\tout[i]=add16(a[i], b[i]);\n+}\n"
+  },
+  {
+   "id": "m70",
+   "function": "sub16",
+   "reachable_via": "sub16",
+   "fault_class": "arithmetic",
+   "semantic_change": "Subtraction no longer saturates at zero on underflow, so a smaller minuend now wraps around in unsigned arithmetic instead of clamping.",
+   "observable_effect": "For inputs where a<b, the function returns a large wrapped value rather than 0.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -526,10 +526,7 @@\n  */\n uint16_t sub16(const uint16_t a, const uint16_t b)\n {\t\n-\tif(a>=b)\n-\t\treturn a-b;\n-\telse\n-\t\treturn 0x0000U;\n+\treturn a-b;\n }\n \n /**\n"
+  },
+  {
+   "id": "m71",
+   "function": "unpack_lich",
+   "reachable_via": "unpack_lich",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each unpacked bit is written one position later than intended, so the first output slot is left untouched and the last write runs past the end of a 96-byte destination.",
+   "observable_effect": "A caller supplying a 96-byte buffer sees the decoded bitstream shifted by one and the trailing byte overwritten out of bounds.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -286,6 +286,6 @@\n     for(uint8_t i=0; i<12; i++)\n     {\n         for(uint8_t j=0; j<8; j++)\n-            out[i*8+j]=(in[i]>>(7-j))&1;\n-    }\n-}\n+            out[i*8+j+1]=(in[i]>>(7-j))&1;\n+    }\n+}\n"
+  },
+  {
+   "id": "m72",
+   "function": "viterbi_decode",
+   "reachable_via": "viterbi_decode",
+   "fault_class": "boundary",
+   "semantic_change": "The decoder stops one symbol pair early, so the last two input symbols are never fed into the trellis and the final decoded bits are missing.",
+   "observable_effect": "Any codeword whose final pair matters now decodes to a shorter effective history and can produce the wrong last output bit(s).",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -51,7 +51,7 @@\n     viterbi_reset();\n \n     size_t pos = 0;\n-    for(size_t i = 0; i < len; i += 2)\n+    for(size_t i = 0; i + 2 < len; i += 2)\n     {\n         uint16_t s0 = in[i];\n         uint16_t s1 = in[i + 1];\n"
+  },
+  {
+   "id": "m73",
+   "function": "viterbi_decode_punctured",
+   "reachable_via": "viterbi_decode_punctured",
+   "fault_class": "return_value",
+   "semantic_change": "The punctured decoder stops compensating for the synthetic erasure symbols it injected, so it reports the raw unpunctured decode cost instead of the puncture-adjusted score.",
+   "observable_effect": "The decoded data may still be written, but the returned error metric is now systematically too large for any punctured frame.",
+   "diff": "--- a/decode/decode.c\n+++ b/decode/decode.c\n@@ -100,7 +100,7 @@\n \t\tp%=p_len;\n \t}\n \n-    return viterbi_decode(out, umsg, u) - (u-in_len)*0x7FFF;\n+    return viterbi_decode(out, umsg, u);\n }\n \n /**\n"
+  },
+  {
+   "id": "m75",
+   "function": "div16",
+   "reachable_via": "div16",
+   "fault_class": "arithmetic",
+   "semantic_change": "The divider no longer produces a Q16.16 fixed-point quotient. It now returns the plain integer quotient of a divided by b, so most fractional results collapse to zero.",
+   "observable_effect": "Inputs that should yield small nonzero fixed-point ratios instead return 0 or another whole-number quotient.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -541,8 +541,7 @@\n  */\n uint16_t div16(const uint16_t a, const uint16_t b)\n {\n-\tuint32_t aa=(uint32_t)a<<16;\n-\tuint32_t r=aa/b;\n+\tuint32_t r=(uint32_t)a/b;\n \n \treturn r<=0xFFFFU ? r : 0xFFFFU;\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "eucl_norm",
+   "reachable_via": "eucl_norm",
+   "fault_class": "arithmetic",
+   "semantic_change": "The function now accumulates signed coordinate differences and returns the raw sum instead of the Euclidean distance. Positive and negative errors can cancel each other out.",
+   "observable_effect": "Vectors with large coordinatewise errors can produce a small or even negative result instead of a distance-like magnitude.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -462,10 +462,10 @@\n \n     for(uint8_t i=0; i<n; i++)\n     {\n-        tmp += (in1[i]-(float)in2[i])*(in1[i]-(float)in2[i]);\n-    }\n-\n-    return sqrtf(tmp);\n+        tmp += in1[i]-(float)in2[i];\n+    }\n+\n+    return tmp;\n }\n \n /**\n"
+  },
+  {
+   "id": "m77",
+   "function": "int_to_soft",
+   "reachable_via": "int_to_soft",
+   "fault_class": "boundary",
+   "semantic_change": "A logical one is no longer encoded as the exact full-scale soft value. It is written one step below the maximum, so ones are slightly weaker than intended.",
+   "observable_effect": "Converting a bit vector to soft values yields 0xFFFE for ones instead of 0xFFFF, which can be detected directly or after soft arithmetic.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -479,7 +479,7 @@\n {\n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\t(in>>i)&1 ? (out[i]=0xFFFF) : (out[i]=0);\n+\t\t(in>>i)&1 ? (out[i]=0xFFFE) : (out[i]=0);\n \t}\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "soft_to_int",
+   "reachable_via": "soft_to_int",
+   "fault_class": "boundary",
+   "semantic_change": "The decision threshold moves from the midpoint to the next representable value. A sample of exactly 0x8000 is now decoded as a one instead of a zero.",
+   "observable_effect": "Bit vectors containing exact-midpoint soft samples decode differently, which can flip individual output bits.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -496,7 +496,7 @@\n \n \tfor(uint8_t i=0; i<len; i++)\n \t{\n-\t\tif(in[i]>0x7FFFU)\n+\t\tif(in[i]>=0x8000U)\n \t\t\ttmp|=(1<<i);\n \t}\n \n"
+  },
+  {
+   "id": "m79",
+   "function": "mul16",
+   "reachable_via": "mul16",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fixed-point product is scaled down one step too far. Every multiplication result is roughly halved compared with the intended Q16.16 interpretation.",
+   "observable_effect": "Multiplying two nontrivial fixed-point values yields systematically smaller results, especially around midrange inputs.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -556,7 +556,7 @@\n  */\n uint16_t mul16(const uint16_t a, const uint16_t b)\n {\n-\treturn (uint16_t)(((uint32_t)a*b)>>16);\n+\treturn (uint16_t)(((uint32_t)a*b)>>17);\n }\n \n /**\n"
+  },
+  {
+   "id": "m80",
+   "function": "sub16",
+   "reachable_via": "sub16",
+   "fault_class": "boundary",
+   "semantic_change": "Underflow no longer clamps to zero. When the subtrahend is larger, the function leaves the minuend unchanged instead of returning the saturated floor value.",
+   "observable_effect": "Subtracting a larger fixed-point value from a smaller one now returns the original left operand rather than zero.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -529,7 +529,7 @@\n \tif(a>=b)\n \t\treturn a-b;\n \telse\n-\t\treturn 0x0000U;\n+\t\treturn a;\n }\n \n /**\n"
+  },
+  {
+   "id": "m81",
+   "function": "soft_bit_not",
+   "reachable_via": "soft_bit_not",
+   "fault_class": "spec_misread",
+   "semantic_change": "The soft complement is taken around 0xFFFE instead of full scale. Zero maps to 0xFFFE and full-scale values no longer map exactly to zero.",
+   "observable_effect": "Negating a soft bit produces an off-by-one result for every input value.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -582,7 +582,7 @@\n  */\n uint16_t soft_bit_NOT(const uint16_t a)\n {\n-\treturn 0xFFFFU-a;\n+\treturn 0xFFFEU-a;\n }\n \n /**\n"
+  },
+  {
+   "id": "m82",
+   "function": "soft_bit_xor",
+   "reachable_via": "soft_bit_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "Soft XOR is replaced by saturating addition, so combining two confident inputs now reinforces them instead of cancelling them when they differ.",
+   "observable_effect": "Pairs of soft bits that should behave like exclusive-or instead saturate toward full scale.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -569,9 +569,7 @@\n  */\n uint16_t soft_bit_XOR(const uint16_t a, const uint16_t b)\n {\n-\t//a(1-b)+b(1-a)\n-\t//return mul16(div16(0xFFFF-b, 0xFFFF), div16(a, 0xFFFF)) + mul16(div16(b, 0xFFFF), div16(0xFFFF-a, 0xFFFF));\n-\treturn add16(mul16(a, sub16(0xFFFF, b)), mul16(b, sub16(0xFFFF, a)));\n+\treturn add16(a, b);\n }\n \n /**\n"
+  },
+  {
+   "id": "m83",
+   "function": "soft_xor",
+   "reachable_via": "soft_xor",
+   "fault_class": "spec_misread",
+   "semantic_change": "The vector XOR no longer computes a bitwise combination. It now keeps the stronger of the two soft inputs at each position.",
+   "observable_effect": "The result behaves like a max/merge operation rather than XOR, so input streams do not cancel each other.",
+   "diff": "--- a/math/math.c\n+++ b/math/math.c\n@@ -596,5 +596,5 @@\n void soft_XOR(uint16_t* out, const uint16_t* a, const uint16_t* b, const uint8_t len)\n {\n \tfor(uint8_t i=0; i<len; i++)\n-\t\tout[i]=soft_bit_XOR(a[i], b[i]);\n-}\n+\t\tout[i]=a[i] > b[i] ? a[i] : b[i];\n+}\n"
+  },
+  {
+   "id": "m84",
+   "function": "randomize_bits",
+   "reachable_via": "randomize_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The whitening mask is read one bit out of phase within each byte. Every group of eight payload bits is scrambled using the next mask bit instead of the current one.",
+   "observable_effect": "The hard-bit scrambler produces a shifted whitening pattern, so descrambling with the correct sequence no longer restores the original payload.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -82,7 +82,7 @@\n {\n     for(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n     {\n-        if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n+        if((rand_seq[i/8]>>(7-((i+1)%8)))&1) //flip bit if '1'\n         {\n             if(inp[i])\n                 inp[i]=0;\n"
+  },
+  {
+   "id": "m85",
+   "function": "randomize_soft_bits",
+   "reachable_via": "randomize_soft_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Soft whitening no longer mirrors marked samples. Instead of inverting confidence, marked positions are collapsed to the undecided midpoint.",
+   "observable_effect": "Whitened soft bits lose their polarity and become ambiguous whenever the mask requests a flip.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -103,7 +103,7 @@\n     {\n         if((rand_seq[i/8]>>(7-(i%8)))&1) //flip bit if '1'\n         {\n-            inp[i]=soft_bit_NOT(inp[i]);\n+            inp[i]=0x7FFF;\n         }\n     }\n }\n"
+  },
+  {
+   "id": "m86",
+   "function": "reorder_bits",
+   "reachable_via": "reorder_bits",
+   "fault_class": "ordering",
+   "semantic_change": "The interleaver table is consumed backward instead of forward. The output still uses the same mapping values, but in the reverse order of positions.",
+   "observable_effect": "Payload bits are permuted into the wrong order even though the same permutation table is consulted.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -44,7 +44,7 @@\n void reorder_bits(uint8_t outp[SYM_PER_PLD*2], const uint8_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+        outp[i]=inp[intrl_seq[SYM_PER_PLD*2 - 1 - i]];\n }\n \n /**\n"
+  },
+  {
+   "id": "m87",
+   "function": "reorder_soft_bits",
+   "reachable_via": "reorder_soft_bits",
+   "fault_class": "ordering",
+   "semantic_change": "Only the first half of the soft payload is interleaved. The second half is left in its original order instead of being permuted.",
+   "observable_effect": "The reordered soft-bit stream matches the interleaver for the first 184 entries but not for the rest of the payload.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -56,7 +56,12 @@\n void reorder_soft_bits(uint16_t outp[SYM_PER_PLD*2], const uint16_t inp[SYM_PER_PLD*2])\n {\n \tfor(uint16_t i=0; i<SYM_PER_PLD*2; i++)\n-        outp[i]=inp[intrl_seq[i]];\n+    {\n+        if(i < SYM_PER_PLD)\n+            outp[i]=inp[intrl_seq[i]];\n+        else\n+            outp[i]=inp[i];\n+    }\n }\n \n //--------------------------------------------------------------------\n"
+  },
+  {
+   "id": "m88",
+   "function": "slice_symbols",
+   "reachable_via": "slice_symbols",
+   "fault_class": "boundary",
+   "semantic_change": "The lower soft-bit transition band starts at the wrong symbol boundary. Values that should still be in the outer region are treated as if they were already in the middle interpolation range.",
+   "observable_effect": "Samples between the lower two symbol levels are assigned confidence values as though they had crossed into the inner band too early.",
+   "diff": "--- a/phy/phy.c\n+++ b/phy/phy.c\n@@ -153,7 +153,7 @@\n         {\n             out[i*2]=0x0000;\n         }\n-        else if(inp[i]>=symbol_list[1])\n+        else if(inp[i]>=symbol_list[0])\n         {\n             out[i*2]=0x7FFF-inp[i]*(float)0xFFFF/(symbol_list[2]-symbol_list[1]);\n         }\n"
+  },
+  {
+   "id": "m89",
+   "function": "encode_callsign_value",
+   "reachable_via": "encode_callsign_value",
+   "fault_class": "spec_misread",
+   "semantic_change": "The special broadcast callsign is no longer mapped to its reserved 48-bit address. It now encodes to the ordinary zero value instead.",
+   "observable_effect": "Encoding \"@ALL\" produces the same numeric result as an empty or zero-valued address rather than the reserved broadcast constant.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -91,7 +91,7 @@\n     //a special address that's encoded differently\n     if(strcmp((const char*)inp, \"@ALL\")==0)\n     {\n-        *out=0xFFFFFFFFFFFF;\n+        *out=0;\n         return 0;\n     }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "decode_callsign_value",
+   "reachable_via": "decode_callsign_value",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reserved broadcast value is no longer rendered as the special string. It falls through to ordinary base-40 decoding and becomes an empty or ordinary callsign instead.",
+   "observable_effect": "Decoding the broadcast constant no longer returns \"@ALL\".",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -27,8 +27,7 @@\n \t{\n         if(encoded==0xFFFFFFFFFFFF) //broadcast special address\n         {\n-            sprintf((char*)outp, \"@ALL\");\n-            return;\n+            encoded=0;\n         }\n         else if(encoded<=U40_9_8) //#-address range\n         {\n"
+  },
+  {
+   "id": "m91",
+   "function": "encode_callsign_bytes",
+   "reachable_via": "encode_callsign_bytes",
+   "fault_class": "type_width",
+   "semantic_change": "The packed callsign is serialized one byte too far toward the most significant end. The least significant byte is dropped and every other byte shifts up by one slot.",
+   "observable_effect": "Converting a callsign value to bytes and back no longer preserves the original value; the byte-array form represents a truncated, shifted number.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -135,7 +135,7 @@\n     }\n \n \tfor(uint8_t i=0; i<6; i++)\n-    \tout[5-i]=(tmp>>(8*i))&0xFF;\n+    \tout[5-i]=(tmp>>(8*(i+1)))&0xFF;\n     \t\n     return 0;\n }\n"
+  },
+  {
+   "id": "m95",
+   "function": "extract_LICH",
+   "reachable_via": "extract_lich",
+   "fault_class": "boundary",
+   "semantic_change": "The third LICH fragment starts one byte too late and continues one byte too far. The fragment boundary is shifted across the source/type/meta fields.",
+   "observable_effect": "When extracting fragment 2, the bytes handed to the Golay encoder no longer match the prescribed field slice, so the encoded fragment decodes to the wrong header pieces.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -236,11 +236,11 @@\n         break;\n \n         case 2:\n-            outp[0]=inp->src[4];\n-            outp[1]=inp->src[5];\n-            outp[2]=inp->type[0];\n-            outp[3]=inp->type[1];\n-            outp[4]=inp->meta[0];\n+            outp[0]=inp->src[5];\n+            outp[1]=inp->type[0];\n+            outp[2]=inp->type[1];\n+            outp[3]=inp->meta[0];\n+            outp[4]=inp->meta[1];\n         break;\n \n         case 3:\n"
+  },
+  {
+   "id": "m96",
+   "function": "unpack_lich",
+   "reachable_via": "unpack_lich",
+   "fault_class": "memory_bound",
+   "semantic_change": "The unpacker iterates one block too far. It reads and writes an extra byte beyond the 12-byte input / 96-bit output extent.",
+   "observable_effect": "Calling the unpacker on a normal 12-byte LICH buffer can corrupt adjacent memory or produce an extra trailing block of bits.",
+   "diff": "--- a/payload/payload.c\n+++ b/payload/payload.c\n@@ -283,7 +283,7 @@\n  */\n void unpack_LICH(uint8_t *out, const uint8_t in[12])\n {\n-    for(uint8_t i=0; i<12; i++)\n+    for(uint8_t i=0; i<=12; i++)\n     {\n         for(uint8_t j=0; j<8; j++)\n             out[i*8+j]=(in[i]>>(7-j))&1;\n"
+  }
+ ]
+}

@@ -1,0 +1,97 @@
+{
+ "project": "quadtree",
+ "baseline": "quadtree",
+ "cbench": "quadtree",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "node_contains_",
+   "reachable_via": "quadtree_insert",
+   "fault_class": "boundary",
+   "semantic_change": "The containment test for a node's rectangle is changed from a fully closed region to one that excludes the maximum-x edge and the minimum-y edge: a point is now considered inside only if its x is strictly less than the region's right edge and its y is strictly greater than the region's bottom edge (the left/top edges stay inclusive). Points lying exactly on the right or bottom edge of a region are reported as outside.",
+   "observable_effect": "Inserting a point that lies exactly on the right edge or the bottom edge of the tree's declared region (e.g. the max-x/min-y corner of a tree built over that rectangle) is rejected as out of bounds instead of succeeding, and searching for such a point never finds it. After a node splits, a point falling exactly on the shared right/bottom edge of the deepest quadrant can also fail to be placed, causing an insertion that previously succeeded to fail.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -20,8 +20,8 @@\n   return outer->bounds != NULL\n       && outer->bounds->nw->x <= it->x\n       && outer->bounds->nw->y >= it->y\n-      && outer->bounds->se->x >= it->x\n-      && outer->bounds->se->y <= it->y;\n+      && outer->bounds->se->x > it->x\n+      && outer->bounds->se->y < it->y;\n }\n \n static void\n"
+  },
+  {
+   "id": "m02",
+   "function": "quadtree_bounds_extend",
+   "reachable_via": "quadtree_bounds_extend, quadtree_node_with_bounds, quadtree_new, quadtree_insert",
+   "fault_class": "stale_state",
+   "semantic_change": "When a bounding box is extended to include a new point, the cached width and height are recomputed from the corner values *before* the corners are updated, instead of after. The cached size therefore always describes the box as it was one extension ago, and after the final extension it is never refreshed.",
+   "observable_effect": "A rectangle built by extending an empty box with its two corners ends up with width and height reported as 0 (or otherwise not matching the corners). Because node subdivision derives child quadrant rectangles from the cached width/height, splitting produces degenerate zero-sized quadrants: inserting a second, distinct point into a tree (which forces a split) fails instead of succeeding, and a search for the first point can no longer reach it.",
+   "diff": "--- a/src/bounds.c\n+++ b/src/bounds.c\n@@ -13,12 +13,12 @@\n \n void\n quadtree_bounds_extend(quadtree_bounds_t *bounds, double x, double y){\n+  bounds->width  = fabs(bounds->nw->x - bounds->se->x);\n+  bounds->height = fabs(bounds->nw->y - bounds->se->y);\n   bounds->nw->x = fmin(x, bounds->nw->x);\n   bounds->nw->y = fmax(y, bounds->nw->y);\n   bounds->se->x = fmax(x, bounds->se->x);\n   bounds->se->y = fmin(y, bounds->se->y);\n-  bounds->width  = fabs(bounds->nw->x - bounds->se->x);\n-  bounds->height = fabs(bounds->nw->y - bounds->se->y);\n }\n \n void\n"
+  },
+  {
+   "id": "m03",
+   "function": "quadtree_bounds_new",
+   "reachable_via": "quadtree_bounds_new, quadtree_new, quadtree_insert, quadtree_search",
+   "fault_class": "edge_case",
+   "semantic_change": "A freshly created (empty) bounding box is initialised with both corners at the origin (0,0) instead of with the inverted-infinity sentinels that make the first extension adopt the point exactly. Consequently every box grows from the origin: after being extended with a rectangle's corners the box is the union of that rectangle with the point (0,0).",
+   "observable_effect": "For any tree whose region does not contain the origin, the effective region is enlarged to reach the origin: e.g. a tree created over the rectangle (1,1)-(10,10) accepts insertions at (0.5,0.5) and reports its region's width/height as 10 rather than 9, and quadrant subdivision is offset, so points are routed into different quadrants than they should be.",
+   "diff": "--- a/src/bounds.c\n+++ b/src/bounds.c\n@@ -34,8 +34,8 @@\n   quadtree_bounds_t *bounds;\n   if((bounds = malloc(sizeof(*bounds))) == NULL)\n     return NULL;\n-  bounds->nw     = quadtree_point_new(INFINITY, -INFINITY);\n-  bounds->se     = quadtree_point_new(-INFINITY, INFINITY);\n+  bounds->nw     = quadtree_point_new(0, 0);\n+  bounds->se     = quadtree_point_new(0, 0);\n   bounds->width  = 0;\n   bounds->height = 0;\n   return bounds;\n"
+  },
+  {
+   "id": "m04",
+   "function": "split_node_",
+   "reachable_via": "quadtree_insert, quadtree_search, split_node_",
+   "fault_class": "invariant",
+   "semantic_change": "When a leaf node is subdivided into four child quadrants, the point (and its key) that the leaf was holding is discarded/released instead of being pushed down into the child quadrant that contains it. The split reports success and the node becomes an interior node with four empty children.",
+   "observable_effect": "Every time a split happens the previously stored point silently disappears from the tree. Insert (1,1) then (8,8) into a tree: the second insert succeeds and searching for (8,8) works, but searching for (1,1) now returns nothing, while the tree's reported element count still counts both points.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -76,7 +76,10 @@\n   node->point = NULL;\n   node->key   = NULL;\n \n-  return insert_(tree, node, old, key);\n+  quadtree_point_free(old);\n+  if(tree->key_free != NULL) tree->key_free(key);\n+\n+  return 1;\n }\n \n \n"
+  },
+  {
+   "id": "m05",
+   "function": "insert_",
+   "reachable_via": "quadtree_insert, insert_",
+   "fault_class": "return_value",
+   "semantic_change": "Inserting a point whose coordinates already exist in the tree replaces the stored point/key but now reports the 'new insertion' status instead of the distinct 'replaced existing entry' status. The caller that maintains the element count therefore treats a replacement as a fresh insertion.",
+   "observable_effect": "Inserting the same coordinates twice returns the ordinary success code both times (instead of success-then-replaced), and the tree's element count is incremented on the replacement, so a tree holding one point reports a length of 2. Callers can no longer distinguish an overwrite from a first insertion.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -110,7 +110,7 @@\n       reset_node_(tree, root);\n       root->point = point;\n       root->key   = key;\n-      return 2; /* replace insertion flag */\n+      return 1; /* normal insertion flag */\n     } else {\n       if(!split_node_(tree, root)){\n         return 0; /* failed insertion flag */\n"
+  },
+  {
+   "id": "m06",
+   "function": "find_",
+   "reachable_via": "quadtree_search, find_",
+   "fault_class": "spec_misread",
+   "semantic_change": "The search stops verifying that the leaf it reaches actually holds the requested coordinates: once the descent arrives at a leaf, that leaf's point is returned unconditionally. Searching for coordinates that are not present but fall in the region of an occupied leaf now yields that leaf's (different) point instead of reporting 'not found'.",
+   "observable_effect": "Insert (1,1) into a tree over (0,0)-(10,10), then search for (5,5): the search returns the point (1,1) instead of nothing. Any query for an absent location that lands in an occupied quadrant returns a wrong, non-empty result; queries for absent locations that land in an empty quadrant still return nothing.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -86,8 +86,7 @@\n     return NULL;\n   }\n   if(quadtree_node_isleaf(node)){\n-    if(node->point->x == x && node->point->y == y)\n-      return node->point;\n+    return node->point;\n   } else if(quadtree_node_ispointer(node)){\n     quadtree_point_t test;\n     test.x = x;\n"
+  },
+  {
+   "id": "m07",
+   "function": "quadtree_walk",
+   "reachable_via": "quadtree_walk",
+   "fault_class": "ordering",
+   "semantic_change": "The traversal no longer invokes the 'descent' callback before visiting a node's children; it invokes it after all four subtrees have been walked, immediately before the 'ascent' callback. The walk becomes purely bottom-up: both callbacks now fire post-order, so a node is announced only after its descendants.",
+   "observable_effect": "For a tree with at least one subdivided node, the recorded callback sequence changes: the root's descent callback is reported last among its subtree rather than first, and a visitor that builds a top-down picture (e.g. depth tracking, or printing a nested structure) produces child entries before their parent.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -176,10 +176,10 @@\n void\n quadtree_walk(quadtree_node_t *root, void (*descent)(quadtree_node_t *node),\n                                      void (*ascent)(quadtree_node_t *node)) {\n-  (*descent)(root);\n   if(root->nw != NULL) quadtree_walk(root->nw, descent, ascent);\n   if(root->ne != NULL) quadtree_walk(root->ne, descent, ascent);\n   if(root->sw != NULL) quadtree_walk(root->sw, descent, ascent);\n   if(root->se != NULL) quadtree_walk(root->se, descent, ascent);\n+  (*descent)(root);\n   (*ascent)(root);\n }\n"
+  },
+  {
+   "id": "m08",
+   "function": "quadtree_insert",
+   "reachable_via": "quadtree_insert, quadtree_search, quadtree_free",
+   "fault_class": "memory_bound",
+   "semantic_change": "Ownership of the point object is misattributed on a replacing insert: when the insert replaced an existing entry with the same coordinates, the caller releases the point it just handed to the tree, even though the tree stored that very object. The tree is left holding a released/invalid point for those coordinates (in a safe re-implementation: the node's stored point is dropped/cleared while the node stays marked as occupied).",
+   "observable_effect": "Insert (3,4) with one key, then insert (3,4) again with another key: the second call reports success, but a subsequent search for (3,4) no longer yields a valid point (it returns nothing, or invalid data), and tearing the tree down afterwards releases the same point twice.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -154,6 +154,10 @@\n     quadtree_point_free(point);\n     return 0;\n   }\n+  if (insert_status == 2) {\n+    /* coordinates already existed, the tree kept its own point */\n+    quadtree_point_free(point);\n+  }\n   if (insert_status == 1) tree->length++;\n   return insert_status;\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "get_quadrant_",
+   "reachable_via": "quadtree_insert, quadtree_search, get_quadrant_",
+   "fault_class": "control_flow",
+   "semantic_change": "Quadrant selection returns the wrong child when the point falls in the north-west quadrant: the north-east child is returned instead. Points belonging in the north-west sub-region are routed into the north-east sub-region, which does not contain them.",
+   "observable_effect": "After a node splits, a point in the upper-left quadrant is stored under the upper-right child. A later insertion of a point that genuinely belongs in the upper-right quadrant collides with it and fails (the point cannot be placed anywhere during the resulting sub-split), so the insert reports failure and the point is not searchable, while the tree is left partially subdivided.",
+   "diff": "--- a/src/quadtree.c\n+++ b/src/quadtree.c\n@@ -38,7 +38,7 @@\n \n static quadtree_node_t *\n get_quadrant_(quadtree_node_t *root, quadtree_point_t *point) {\n-  if(node_contains_(root->nw, point)) return root->nw;\n+  if(node_contains_(root->nw, point)) return root->ne;\n   if(node_contains_(root->ne, point)) return root->ne;\n   if(node_contains_(root->sw, point)) return root->sw;\n   if(node_contains_(root->se, point)) return root->se;\n"
+  },
+  {
+   "id": "m10",
+   "function": "quadtree_node_with_bounds",
+   "reachable_via": "quadtree_node_with_bounds, quadtree_new, quadtree_insert",
+   "fault_class": "boundary",
+   "semantic_change": "When a node is created from a rectangle, the upper corner is extended with the minimum y instead of the maximum y, so the node's region collapses vertically: its top and bottom edges are both the minimum y and its height is zero, while its x extent is unchanged.",
+   "observable_effect": "A tree created over (0,0)-(10,10) accepts only points whose y equals 0; inserting (5,5) is rejected as out of bounds, and the tree's region reports a height of 0 instead of 10.",
+   "diff": "--- a/src/node.c\n+++ b/src/node.c\n@@ -52,7 +52,7 @@\n   quadtree_node_t* node;\n   if(!(node = quadtree_node_new())) return NULL;\n   if(!(node->bounds = quadtree_bounds_new())) return NULL;\n-  quadtree_bounds_extend(node->bounds, maxx, maxy);\n+  quadtree_bounds_extend(node->bounds, maxx, miny);\n   quadtree_bounds_extend(node->bounds, minx, miny);\n   return node;\n }\n"
+  }
+ ]
+}

@@ -1,0 +1,1015 @@
+{
+ "project": "avalanche",
+ "baseline": "avalanche",
+ "cbench": "avalanche",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "edge_case",
+   "semantic_change": "The input stream is consumed in fixed-size key blocks. Previously a final block shorter than one full key terminated the run and was discarded. Now the run only terminates when the stream yields zero bytes, so a short trailing block is processed as if it were a complete key: the bytes that were not refilled keep whatever the key buffer held from the previous key (or are uninitialised if this is the first key), and this bogus key is counted toward the key total used to average the matrix at the end. Visible whenever the input length is not an exact multiple of the key length in bytes.",
+   "observable_effect": "For an input whose byte length is not a multiple of (rows/8), the resulting matrix contains contributions from one extra, partly stale key and every entry is divided by a key count one larger than the number of complete keys, so all averages differ from the reference.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -16,7 +16,7 @@\n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n         size_t n_in = fread(key, 1, key_size, ins);\n-        if (n_in < key_size)\n+        if (n_in == 0)\n             break;\n \n         hash(key, key_size, hvalue);\n"
+  },
+  {
+   "id": "m02",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final normalisation that turns accumulated bit-flip counts into mean flip probabilities now divides by the requested maximum number of keys instead of by the number of keys actually processed. When the stream supplies fewer complete keys than the requested limit, every matrix entry is scaled down by the ratio (keys processed / limit). It also normalises when zero keys were read but the limit is non-zero (dividing an all-zero matrix, harmless) and skips normalisation entirely when the limit is zero.",
+   "observable_effect": "If the input stream runs out before the iteration limit is reached, all matrix entries are uniformly too small; e.g. with a limit of 10 but only 2 keys available, entries are one fifth of their correct averages instead of correct probabilities near 0.5.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -52,11 +52,11 @@\n     free(hvalue);\n     free(htemp);\n \n-    if (key_count) {\n+    if (max_iter) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            results->vals[k] /= max_iter;\n     }\n }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "invariant",
+   "semantic_change": "Each probe is supposed to flip exactly one bit of the key, hash the perturbed key, and then restore the key to its original value before the next probe. The restoration step is dropped, so the flips accumulate: the probe for bit k hashes a key in which bits 0..k of the current byte (and all bits of every earlier byte) are already inverted, rather than a key differing from the baseline in one single bit. The baseline hash it is compared against is still the hash of the original key.",
+   "observable_effect": "Every matrix row except the very first of each key measures the difference between the baseline hash and a hash of a key with many bits flipped, so the matrix is no longer a single-bit avalanche measurement; rows drift away from the expected ~0.5 pattern in a systematic, position-dependent way.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -30,7 +30,6 @@\n                 char i_mask = 0x80 >> i_bit;\n                 key[i_byte] ^= i_mask;\n                 hash(key, key_size, htemp);\n-                key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bit-numbering convention is inverted everywhere it is used. Bit index i within an input byte used to select the most-significant-first bit (index 0 = 0x80); it now selects the least-significant-first bit (index 0 = 0x01). Likewise bit index j within a 32-bit hash word used to select the most-significant-first bit (index 0 = 0x80000000); it now selects the least-significant-first bit. Row and column indices are still computed as byte*8+i and word*32+j, so the effect is that the bit order within every byte and every 32-bit word is reversed on both axes.",
+   "observable_effect": "The output matrix is a permutation of the correct one: each group of 8 consecutive rows is reversed, and each group of 32 consecutive columns is reversed. Any hash with a non-uniform, position-dependent avalanche profile yields visibly different entries at the same (row, column).",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -27,7 +27,7 @@\n                 size_t row = i_byte * 8 + i_bit;\n \n                 // flip the i-th bit of this byte and re-hash\n-                char i_mask = 0x80 >> i_bit;\n+                char i_mask = (char)(1 << i_bit);\n                 key[i_byte] ^= i_mask;\n                 hash(key, key_size, htemp);\n                 key[i_byte] ^= i_mask;\n@@ -37,7 +37,7 @@\n                         size_t col = j_word * 32 + j_bit;\n \n                         // test whether hvalue & htemp differ at j-th bit.\n-                        uint32_t j_mask = 0x80000000 >> j_bit;\n+                        uint32_t j_mask = 1u << j_bit;\n                         if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n"
+  },
+  {
+   "id": "m05",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "alloc_size",
+   "semantic_change": "The two scratch buffers that receive hash output are sized as if the hash length figure were a byte count, when it is actually a count of 32-bit words. Each buffer therefore has only a quarter of the capacity the hash function writes into (hash_words/4 words instead of hash_words words), while the loops that read the buffers still walk all hash_words words.",
+   "observable_effect": "For any hash whose digest is longer than 32 bits the routine writes and reads past the end of its hash buffers: in a bounds-checked implementation this aborts/panics, and in an unchecked one the matrix columns beyond the first 32 are filled from corrupted memory.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -10,8 +10,8 @@\n     size_t hash_words = results->n_cols / 32;\n \n     char* key = malloc(key_size);\n-    uint32_t* hvalue = malloc(4 * hash_words);\n-    uint32_t* htemp = malloc(4 * hash_words);\n+    uint32_t* hvalue = malloc(hash_words);\n+    uint32_t* htemp = malloc(hash_words);\n \n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n"
+  },
+  {
+   "id": "m06",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "memory_bound",
+   "semantic_change": "The two matrix dimensions are interpreted the wrong way round when deriving the working sizes: the key length in bytes is taken from the matrix's column count instead of its row count, and the hash length in 32-bit words is taken from the row count instead of the column count. The result matrix is still indexed with row = input bit index and column = output bit index, so for a non-square matrix the loops walk row indices up to columns-1 and column indices up to rows-1.",
+   "observable_effect": "With, say, a 64-row by 128-column matrix, the routine reads 16-byte keys and 2-word hashes, then writes results at row indices up to 127 (only 64 rows exist) \u2014 out-of-range matrix writes (a panic in a bounds-checked port) and, where it does not trap, a matrix filled in the wrong cells. For a square matrix the number of keys consumed from the stream also changes.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -6,8 +6,8 @@\n \n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n-    size_t key_size = results->n_rows / 8;\n-    size_t hash_words = results->n_cols / 32;\n+    size_t key_size = results->n_cols / 8;\n+    size_t hash_words = results->n_rows / 32;\n \n     char* key = malloc(key_size);\n     uint32_t* hvalue = malloc(4 * hash_words);\n"
+  },
+  {
+   "id": "m07",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "state_update",
+   "semantic_change": "The constructor stores its two dimension arguments in the wrong fields: the matrix built from (rows, cols) reports cols rows and rows columns. The backing storage is the same total number of elements, but element addressing (which uses the stored column count as the row stride) and the reported shape are transposed relative to what the caller asked for.",
+   "observable_effect": "For a non-square request, the allocated matrix reports swapped dimensions, get/set with a valid (row, column) pair of the requested shape either lands on the wrong element or is out of range, printing emits cols lines of rows values, and avalanche derives its key and hash sizes from the swapped dimensions.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -62,8 +62,8 @@\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n-    M->n_rows = n_rows;\n-    M->n_cols = n_cols;\n+    M->n_rows = n_cols;\n+    M->n_cols = n_rows;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n     return M;\n }\n"
+  },
+  {
+   "id": "m08",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "spec_misread",
+   "semantic_change": "The printer emits the matrix in column-major order instead of row-major: it now writes one line per column, containing that column's entries top to bottom, whereas it used to write one line per row containing that row's entries left to right. The text produced is the transpose of the intended rendering.",
+   "observable_effect": "The output has n_cols lines of n_rows values instead of n_rows lines of n_cols values, and for any non-symmetric matrix the value at line i, position j is the entry at (j, i) rather than (i, j).",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -80,8 +80,8 @@\n     if (M == NULL)\n         return;\n \n-    for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+    for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t r = 0; r < M->n_rows; ++r) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m09",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The per-row loop over columns treats the column count as the last valid column index rather than as an exclusive upper bound, so each printed row emits one extra value read from the element just past the end of that row.",
+   "observable_effect": "Every printed line has n_cols+1 values; the extra value is the first element of the following row, and for the last row it is a read beyond the allocation (a panic in a bounds-checked port).",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -81,7 +81,7 @@\n         return;\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t c = 0; c <= M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m10",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "The test that decides whether an output bit changed compares the baseline and perturbed hash words with a bitwise OR instead of a difference: a column is now counted whenever the bit is set in either hash, rather than only when the two hashes disagree at that bit.",
+   "observable_effect": "Matrix entries no longer measure avalanche probability; they count 'bit set in baseline or perturbed hash', giving values near 0.75 for a good hash instead of near 0.5, and 1.0 for any output bit that is constantly set.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if ((hvalue[j_word] | htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m100",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "ordering",
+   "semantic_change": "Row separators are written as spaces instead of line breaks, so the matrix is serialized as one continuous line.",
+   "observable_effect": "A caller reading the output sees all rows concatenated together rather than one row per line.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -84,6 +84,6 @@\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n-        fprintf(fout, \"\\n\");\n+        fprintf(fout, \" \");\n     }\n }\n"
+  },
+  {
+   "id": "m101",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The key-length calculation now drops one byte whenever the row count is an exact multiple of 8, so byte-aligned matrices read and probe one fewer input byte than intended.",
+   "observable_effect": "For row counts like 8, 16, or 24, the avalanche matrix is based on too little input and the resulting values differ from a correct run.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -6,7 +6,7 @@\n \n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n-    size_t key_size = results->n_rows / 8;\n+    size_t key_size = results->n_rows / 8 - (results->n_rows && results->n_rows % 8 == 0);\n     size_t hash_words = results->n_cols / 32;\n \n     char* key = malloc(key_size);\n"
+  },
+  {
+   "id": "m102",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The hash-width calculation now drops one 32-bit word whenever the column count is an exact multiple of 32, so word-aligned matrices inspect one fewer hash word than they should.",
+   "observable_effect": "For column counts like 32 or 64, the rightmost hash-word block is never compared and the output matrix changes accordingly.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -7,7 +7,7 @@\n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n     size_t key_size = results->n_rows / 8;\n-    size_t hash_words = results->n_cols / 32;\n+    size_t hash_words = results->n_cols / 32 - (results->n_cols && results->n_cols % 32 == 0);\n \n     char* key = malloc(key_size);\n     uint32_t* hvalue = malloc(4 * hash_words);\n"
+  },
+  {
+   "id": "m103",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The rows are numbered by bit significance first and byte position second, so bits from the same position across different bytes are grouped together instead of each byte occupying its own run of eight rows.",
+   "observable_effect": "The matrix rows appear permuted whenever more than one input byte is present, and callers reading the matrix see the wrong row for each probe.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -24,7 +24,7 @@\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n-                size_t row = i_byte * 8 + i_bit;\n+                size_t row = i_bit * key_size + i_byte;\n \n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n"
+  },
+  {
+   "id": "m104",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The columns are numbered by bit position first and word position second, so bits within a hash word are spread across column blocks instead of each word occupying its own run of 32 columns.",
+   "observable_effect": "The matrix columns are rearranged whenever more than one hash word is involved, so the printed output no longer matches the intended bit positions.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -34,7 +34,7 @@\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n-                        size_t col = j_word * 32 + j_bit;\n+                        size_t col = j_bit * hash_words + j_word;\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n"
+  },
+  {
+   "id": "m105",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "control_flow",
+   "semantic_change": "For each 32-bit hash word, the scan stops after the first differing bit, so a word that changes in several bit positions still increments only one column instead of all of them.",
+   "observable_effect": "Rows with multiple bit differences under the same hash word are undercounted, which shows up as smaller matrix entries for keys that should affect several columns.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -41,6 +41,7 @@\n                         if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n+                            break;\n                         }\n                     }\n                 }\n"
+  },
+  {
+   "id": "m106",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Only the low-order four bits of each input byte are probed; the high-order four bits are never flipped or measured.",
+   "observable_effect": "Any avalanche effect that depends on the upper half of a byte disappears from the matrix.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -23,7 +23,7 @@\n         ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n-            for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n+            for (size_t i_bit = 4; i_bit < 8; ++i_bit) {\n                 size_t row = i_byte * 8 + i_bit;\n \n                 // flip the i-th bit of this byte and re-hash\n"
+  },
+  {
+   "id": "m107",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "The final averaging pass now runs only for an empty input stream, so any nonempty run leaves raw hit counts in the matrix instead of mean values.",
+   "observable_effect": "For ordinary inputs with at least one full key, the printed matrix stays as counts rather than normalized probabilities.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -52,11 +52,11 @@\n     free(hvalue);\n     free(htemp);\n \n-    if (key_count) {\n+    if (!key_count) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            results->vals[k] /= 1;\n     }\n }\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Only the low-order 16 bits of each 32-bit hash word are compared; differences in the upper half never contribute to the matrix.",
+   "observable_effect": "Keys whose avalanche effect lives in the top half of a hash word will now look unchanged in those columns.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -33,7 +33,7 @@\n                 key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n-                    for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n+                    for (size_t j_bit = 16; j_bit < 32; ++j_bit) {\n                         size_t col = j_word * 32 + j_bit;\n \n                         // test whether hvalue & htemp differ at j-th bit.\n"
+  },
+  {
+   "id": "m109",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The perturbed re-hash now ignores the last input byte, so flips in that byte are compared against a baseline that still includes it.",
+   "observable_effect": "Any change confined to the final byte produces the wrong set of differing columns, and the last byte no longer affects the perturbation as it should.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -29,7 +29,7 @@\n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n                 key[i_byte] ^= i_mask;\n-                hash(key, key_size, htemp);\n+                hash(key, key_size ? key_size - 1 : 0, htemp);\n                 key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n"
+  },
+  {
+   "id": "m11",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The input-key length is rounded up to the next byte instead of rounded down, so a matrix whose row count is not a multiple of eight now causes one extra input byte to be read and probed.",
+   "observable_effect": "For row counts with a nonzero remainder modulo 8, the returned matrix reflects an additional byte of input that the original code would ignore.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -6,7 +6,7 @@\n \n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n-    size_t key_size = results->n_rows / 8;\n+    size_t key_size = (results->n_rows + 7) / 8;\n     size_t hash_words = results->n_cols / 32;\n \n     char* key = malloc(key_size);\n"
+  },
+  {
+   "id": "m110",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor now stores the row count in 8-row blocks, so a request for N rows reports only floor(N/8) rows to callers.",
+   "observable_effect": "Printing or otherwise inspecting the matrix shows far fewer rows than were requested, and downstream code such as the avalanche routine uses a shorter key length.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -62,7 +62,7 @@\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n-    M->n_rows = n_rows;\n+    M->n_rows = n_rows / 8;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n     return M;\n"
+  },
+  {
+   "id": "m111",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "type_width",
+   "semantic_change": "The constructor now stores the column count in 32-column blocks, so a request for N columns reports only floor(N/32) columns to callers.",
+   "observable_effect": "Printed matrices become much narrower than requested, and code that derives hash width from the stored dimensions sees too few columns.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -63,7 +63,7 @@\n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n     M->n_rows = n_rows;\n-    M->n_cols = n_cols;\n+    M->n_cols = n_cols / 32;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n     return M;\n }\n"
+  },
+  {
+   "id": "m112",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The printer starts halfway through the rows, so only the bottom half of the matrix is emitted.",
+   "observable_effect": "The first half of the rows never appears in the textual output.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -80,7 +80,7 @@\n     if (M == NULL)\n         return;\n \n-    for (size_t r = 0; r < M->n_rows; ++r) {\n+    for (size_t r = M->n_rows / 2; r < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n"
+  },
+  {
+   "id": "m113",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "Each row begins at column 1 instead of column 0, so the first stored value of every row is omitted.",
+   "observable_effect": "The leftmost entry of each printed row disappears.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -81,7 +81,7 @@\n         return;\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t c = 1; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m114",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each cell print now emits the row coordinate rather than the stored matrix value.",
+   "observable_effect": "Every row prints as a constant repeated value, regardless of the data in that row.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -82,7 +82,7 @@\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n-            fprintf(fout, format, MATRIX_GET(M, r, c));\n+            fprintf(fout, format, (double)r);\n         }\n         fprintf(fout, \"\\n\");\n     }\n"
+  },
+  {
+   "id": "m115",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "ordering",
+   "semantic_change": "Row separators now contain an extra blank line, so the rendered matrix has an empty line between every pair of rows.",
+   "observable_effect": "The text output is spaced out differently even when the cell values are unchanged.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -84,6 +84,6 @@\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n-        fprintf(fout, \"\\n\");\n+        fprintf(fout, \"\\n\\n\");\n     }\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The hash width is rounded up to a whole 32-bit word instead of truncated to the number of complete words, so a matrix whose column count is not a multiple of 32 now includes an extra hash word.",
+   "observable_effect": "For column counts with a nonzero remainder modulo 32, additional rightmost columns are populated that the original code would never touch.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -7,7 +7,7 @@\n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n     size_t key_size = results->n_rows / 8;\n-    size_t hash_words = results->n_cols / 32;\n+    size_t hash_words = (results->n_cols + 31) / 32;\n \n     char* key = malloc(key_size);\n     uint32_t* hvalue = malloc(4 * hash_words);\n"
+  },
+  {
+   "id": "m13",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The loop now accepts one more complete key than requested, so when the stream contains at least max_iter + 1 keys the final extra key is processed instead of being excluded.",
+   "observable_effect": "On inputs with more than max_iter full keys, the output matrix is based on one additional key and the averaged values shift accordingly.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -14,7 +14,7 @@\n     uint32_t* htemp = malloc(4 * hash_words);\n \n     uint64_t key_count = 0;\n-    while (key_count < max_iter) {\n+    while (key_count <= max_iter) {\n         size_t n_in = fread(key, 1, key_size, ins);\n         if (n_in < key_size)\n             break;\n"
+  },
+  {
+   "id": "m14",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "type_width",
+   "semantic_change": "The stream read is interpreted as a count of items rather than a count of bytes, so a successful read of one key now looks like a short read whenever the key spans more than one byte.",
+   "observable_effect": "When the key length exceeds one byte, the run stops after the first block instead of processing the full stream.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -15,7 +15,7 @@\n \n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n-        size_t n_in = fread(key, 1, key_size, ins);\n+        size_t n_in = fread(key, key_size, 1, ins);\n         if (n_in < key_size)\n             break;\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The first byte of each key is no longer probed, so any avalanche effect that only shows up in that byte is skipped entirely.",
+   "observable_effect": "Keys that differ only in their first byte now produce the same matrix contribution as the unmodified key for that byte's eight probes.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -22,7 +22,7 @@\n         hash(key, key_size, hvalue);\n         ++key_count;\n \n-        for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n+        for (size_t i_byte = 1; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n                 size_t row = i_byte * 8 + i_bit;\n \n"
+  },
+  {
+   "id": "m16",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The last byte of each key is never probed, so the final eight rows of the avalanche matrix stay at their initial values unless the key has another source of activity.",
+   "observable_effect": "For keys with at least one byte, the last input byte no longer contributes any bit-flip statistics.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -22,7 +22,7 @@\n         hash(key, key_size, hvalue);\n         ++key_count;\n \n-        for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n+        for (size_t i_byte = 0; i_byte + 1 < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n                 size_t row = i_byte * 8 + i_bit;\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "edge_case",
+   "semantic_change": "Only every other bit of each input byte is probed, so half of the bit positions never contribute to the matrix.",
+   "observable_effect": "For any nonempty key, the output counts are missing the probes for the skipped bit positions.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -23,7 +23,7 @@\n         ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n-            for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n+            for (size_t i_bit = 0; i_bit < 8; i_bit += 2) {\n                 size_t row = i_byte * 8 + i_bit;\n \n                 // flip the i-th bit of this byte and re-hash\n"
+  },
+  {
+   "id": "m18",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The row index now depends only on the byte position, not on which bit within that byte is being tested, so all eight bit probes for a byte collapse onto the same row.",
+   "observable_effect": "Rows that should distinguish the eight bit positions now accumulate all of a byte's bit-flip counts into a single row instead.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -24,7 +24,7 @@\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n-                size_t row = i_byte * 8 + i_bit;\n+                size_t row = i_byte * 8;\n \n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n"
+  },
+  {
+   "id": "m19",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "state_update",
+   "semantic_change": "A probe now forces the tested bit on and then forces it off, rather than toggling it and restoring the original value, so already-set bits are never truly flipped and the key can be corrupted after the probe.",
+   "observable_effect": "Keys with a 1 in the tested position produce the wrong perturbed hash, and the key may emerge from probing with that bit cleared instead of restored.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -28,9 +28,9 @@\n \n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n-                key[i_byte] ^= i_mask;\n+                key[i_byte] |= i_mask;\n                 hash(key, key_size, htemp);\n-                key[i_byte] ^= i_mask;\n+                key[i_byte] &= (char)~i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n"
+  },
+  {
+   "id": "m20",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The processed-key counter grows by the key length instead of by one, so longer keys make the final mean values shrink much more than they should.",
+   "observable_effect": "Whenever keys contain more than one byte, the normalized matrix entries are divided by an inflated count.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -20,7 +20,7 @@\n             break;\n \n         hash(key, key_size, hvalue);\n-        ++key_count;\n+        key_count += key_size;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n"
+  },
+  {
+   "id": "m21",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The column index now depends only on the hash-word position, not on the bit position inside that word, so each 32-bit block collapses onto a single column.",
+   "observable_effect": "Instead of producing a distinct value for every hash bit, all 32 probes from a word update the same column.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -34,7 +34,7 @@\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n-                        size_t col = j_word * 32 + j_bit;\n+                        size_t col = j_word * 32;\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n"
+  },
+  {
+   "id": "m22",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The bit mask starts one position too low, so the most significant hash bit is never tested and every other bit is checked against the wrong position.",
+   "observable_effect": "For any hash word, the leftmost bit no longer contributes to the matrix and all remaining bit comparisons are shifted.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if ((hvalue[j_word] ^ htemp[j_word]) & 0x40000000 >> j_bit) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m23",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "A column is counted only when both hashes have the bit set, rather than when the two hashes differ at that bit.",
+   "observable_effect": "Rows and columns whose bits flip between the two hashes are now mostly ignored unless the bit happens to be set in both values.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if ((hvalue[j_word] & htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m24",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "Every detected bit flip is credited twice instead of once, so the accumulated counts are systematically doubled before normalization.",
+   "observable_effect": "Whenever a bit difference is detected, the corresponding matrix cell ends up twice as large as in the original implementation.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -40,7 +40,7 @@\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n                         if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n-                            MATRIX_SET(results, row, col, curr + 1);\n+                            MATRIX_SET(results, row, col, curr + 2);\n                         }\n                     }\n                 }\n"
+  },
+  {
+   "id": "m25",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Normalization is skipped when exactly one key is processed, so the matrix retains raw counts in the single-key case instead of being converted to a mean.",
+   "observable_effect": "With one complete key in the input stream, the returned matrix is no longer divided by one and therefore stays as the unnormalized counts.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -52,7 +52,7 @@\n     free(hvalue);\n     free(htemp);\n \n-    if (key_count) {\n+    if (key_count > 1) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n"
+  },
+  {
+   "id": "m26",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only the first rows-plus-columns entries are normalized, while the rest of the matrix is left as raw counts.",
+   "observable_effect": "For any nonempty matrix larger than one row and one column, most entries are no longer divided by the number of processed keys.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -54,7 +54,7 @@\n \n     if (key_count) {\n         // convert matrix entries to the mean values\n-        size_t n_vals = results->n_cols * results->n_rows;\n+        size_t n_vals = results->n_cols + results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n             results->vals[k] /= key_count;\n     }\n"
+  },
+  {
+   "id": "m27",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The final matrix element is excluded from normalization and remains a raw count while the rest of the matrix is averaged.",
+   "observable_effect": "After any successful run, the last cell in the flattened matrix is left unscaled compared with the other cells.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -55,7 +55,7 @@\n     if (key_count) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n-        for (size_t k = 0; k < n_vals; ++k)\n+        for (size_t k = 0; k + 1 < n_vals; ++k)\n             results->vals[k] /= key_count;\n     }\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "A partial read is accepted whenever it is at least half a key, so the final incomplete block is processed instead of being rejected as short.",
+   "observable_effect": "When the stream ends with a trailing fragment that is at least half the key length, the fragment contributes to the matrix using whatever bytes remain in the buffer.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -16,7 +16,7 @@\n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n         size_t n_in = fread(key, 1, key_size, ins);\n-        if (n_in < key_size)\n+        if (n_in + n_in < key_size)\n             break;\n \n         hash(key, key_size, hvalue);\n"
+  },
+  {
+   "id": "m29",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The last hash word is never examined, so the rightmost 32 output columns do not receive any updates.",
+   "observable_effect": "For matrices with at least one hash word, the final word's columns remain unchanged from their initial values.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -32,7 +32,7 @@\n                 hash(key, key_size, htemp);\n                 key[i_byte] ^= i_mask;\n \n-                for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n+                for (size_t j_word = 0; j_word + 1 < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n                         size_t col = j_word * 32 + j_bit;\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "type_width",
+   "semantic_change": "The baseline hash only sees half of the key bytes, so the second half of each key no longer contributes to the avalanche measurements.",
+   "observable_effect": "For keys longer than one byte, changes in the latter bytes no longer affect the baseline hash value being compared against perturbations.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -19,7 +19,7 @@\n         if (n_in < key_size)\n             break;\n \n-        hash(key, key_size, hvalue);\n+        hash(key, key_size / 2, hvalue);\n         ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n"
+  },
+  {
+   "id": "m31",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor rounds the row count up to a whole eight-row block, and allocates storage for that padded shape rather than the exact requested shape.",
+   "observable_effect": "Matrices whose requested row count is not a multiple of eight report extra trailing rows and print additional zero-valued rows.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -62,9 +62,9 @@\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n-    M->n_rows = n_rows;\n+    M->n_rows = ((n_rows + 7) / 8) * 8;\n     M->n_cols = n_cols;\n-    M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    M->vals = calloc(sizeof(double), n_cols * M->n_rows);\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor rounds the column count up to a whole 32-column block, so rectangular matrices gain extra zero-filled columns.",
+   "observable_effect": "For requested column counts that are not multiples of 32, the matrix prints and indexes as wider than the caller asked for.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -63,8 +63,8 @@\n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n     M->n_rows = n_rows;\n-    M->n_cols = n_cols;\n-    M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    M->n_cols = ((n_cols + 31) / 32) * 32;\n+    M->vals = calloc(sizeof(double), M->n_cols * n_rows);\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor always reserves one extra row and advertises it as part of the matrix shape.",
+   "observable_effect": "Every matrix produced by the constructor prints an additional empty row beyond the caller's requested size.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -62,9 +62,9 @@\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n-    M->n_rows = n_rows;\n+    M->n_rows = n_rows + 1;\n     M->n_cols = n_cols;\n-    M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    M->vals = calloc(sizeof(double), n_cols * M->n_rows);\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The constructor always reserves one extra column and reports it as part of the matrix.",
+   "observable_effect": "Every matrix produced by the constructor prints an additional zero-valued column at the right edge.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -63,8 +63,8 @@\n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n     M->n_rows = n_rows;\n-    M->n_cols = n_cols;\n-    M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    M->n_cols = n_cols + 1;\n+    M->vals = calloc(sizeof(double), M->n_cols * M->n_rows);\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "spec_misread",
+   "semantic_change": "The constructor assumes the matrix should be square and expands the smaller dimension to match the larger one.",
+   "observable_effect": "Rectangular allocations now return square matrices whose extra rows or columns are zero-filled.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -62,9 +62,9 @@\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n-    M->n_rows = n_rows;\n-    M->n_cols = n_cols;\n-    M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    M->n_rows = n_rows > n_cols ? n_rows : n_cols;\n+    M->n_cols = M->n_rows;\n+    M->vals = calloc(sizeof(double), M->n_cols * M->n_rows);\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The printer stops one row early, so the last row is never emitted.",
+   "observable_effect": "The serialized form of any matrix with at least one row is missing its final line.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -80,7 +80,7 @@\n     if (M == NULL)\n         return;\n \n-    for (size_t r = 0; r < M->n_rows; ++r) {\n+    for (size_t r = 0; r + 1 < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n"
+  },
+  {
+   "id": "m37",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The printer skips the first row entirely and starts with the second row instead.",
+   "observable_effect": "The first line of output is missing whenever the matrix has at least one row.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -80,7 +80,7 @@\n     if (M == NULL)\n         return;\n \n-    for (size_t r = 0; r < M->n_rows; ++r) {\n+    for (size_t r = 1; r < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n"
+  },
+  {
+   "id": "m38",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The printer stops one column early on each row, so the rightmost element is omitted.",
+   "observable_effect": "Every printed row is missing its final value whenever the matrix has at least one column.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -81,7 +81,7 @@\n         return;\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t c = 0; c + 1 < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m39",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "ordering",
+   "semantic_change": "The line break after each row is suppressed on the final row, so the last row is no longer terminated in the same way as the others.",
+   "observable_effect": "The serialized output differs at the end of the matrix, which is visible to callers comparing exact text.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -84,6 +84,7 @@\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n-        fprintf(fout, \"\\n\");\n+        if (r + 1 < M->n_rows)\n+            fprintf(fout, \"\\n\");\n     }\n }\n"
+  },
+  {
+   "id": "m40",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "control_flow",
+   "semantic_change": "Rows are emitted in reverse order, from bottom to top, instead of in the original top-to-bottom order.",
+   "observable_effect": "The printed text is vertically reversed even though each row still contains the same values.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -82,7 +82,7 @@\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n-            fprintf(fout, format, MATRIX_GET(M, r, c));\n+            fprintf(fout, format, MATRIX_GET(M, M->n_rows - 1 - r, c));\n         }\n         fprintf(fout, \"\\n\");\n     }\n"
+  },
+  {
+   "id": "m41",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The key-processing loop now stops one complete key earlier than requested instead of allowing the full requested number of keys to be hashed.",
+   "observable_effect": "When the input stream contains exactly the requested number of complete keys, the last key is ignored and the matrix is computed from one fewer key than the caller asked for.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -14,7 +14,7 @@\n     uint32_t* htemp = malloc(4 * hash_words);\n \n     uint64_t key_count = 0;\n-    while (key_count < max_iter) {\n+    while (key_count + 1 < max_iter) {\n         size_t n_in = fread(key, 1, key_size, ins);\n         if (n_in < key_size)\n             break;\n"
+  },
+  {
+   "id": "m42",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "A read of exactly one full key is now treated as if it were short, so the loop terminates before a complete block can be processed.",
+   "observable_effect": "On any non-empty input where a full key is available, the avalanche computation stops immediately and the results remain at their initial values.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -16,7 +16,7 @@\n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n         size_t n_in = fread(key, 1, key_size, ins);\n-        if (n_in < key_size)\n+        if (n_in <= key_size)\n             break;\n \n         hash(key, key_size, hvalue);\n"
+  },
+  {
+   "id": "m43",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each input byte is now probed at only seven bit positions instead of eight.",
+   "observable_effect": "The rows corresponding to the omitted bit position are never incremented, so the matrix shows a systematic gap for every input byte.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -23,7 +23,7 @@\n         ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n-            for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n+            for (size_t i_bit = 0; i_bit < 7; ++i_bit) {\n                 size_t row = i_byte * 8 + i_bit;\n \n                 // flip the i-th bit of this byte and re-hash\n"
+  },
+  {
+   "id": "m44",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each 32-bit hash word is now inspected at only 31 bit positions.",
+   "observable_effect": "One output-bit column per word is never updated, so the right edge of each 32-bit block stays at zero.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -33,7 +33,7 @@\n                 key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n-                    for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n+                    for (size_t j_bit = 0; j_bit < 31; ++j_bit) {\n                         size_t col = j_word * 32 + j_bit;\n \n                         // test whether hvalue & htemp differ at j-th bit.\n"
+  },
+  {
+   "id": "m45",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "The matrix now counts bit positions where the baseline and perturbed hashes agree, instead of bit positions where they differ.",
+   "observable_effect": "Inputs that produce many avalanche flips now leave those cells low, while stable bits are credited instead of changed bits.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if (!((hvalue[j_word] ^ htemp[j_word]) & j_mask)) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m46",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "The matrix now counts positions where both hashes have a 1-bit, instead of positions where the two hashes disagree.",
+   "observable_effect": "Bits that are set in both the baseline and perturbed hashes get credited even when no avalanche occurred at all.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if ((hvalue[j_word] & htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m47",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final averaging step divides by the input-key length in bytes instead of by the number of processed keys.",
+   "observable_effect": "Two runs that process the same number of keys but use different key lengths produce different scales in the output matrix.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -56,7 +56,7 @@\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            results->vals[k] /= key_size;\n     }\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The averaging step uses one extra phantom key in the denominator.",
+   "observable_effect": "Every populated cell is scaled down too much, so the matrix reports smaller mean flip rates than it should.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -56,7 +56,7 @@\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            results->vals[k] /= (key_count + 1);\n     }\n }\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final mean is computed as if one processed key had never been included in the sample count.",
+   "observable_effect": "For any run with at least two keys, the output is inflated because the accumulated counts are divided by one less than the number of processed keys.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -55,8 +55,9 @@\n     if (key_count) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n+        size_t denom = (key_count > 1) ? (key_count - 1) : 1;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            results->vals[k] /= denom;\n     }\n }\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first row's worth of cells is normalized; the rest of the matrix is left as raw counts.",
+   "observable_effect": "A caller printing the matrix sees the first row averaged and the remaining rows still at integer-like counts.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -54,7 +54,7 @@\n \n     if (key_count) {\n         // convert matrix entries to the mean values\n-        size_t n_vals = results->n_cols * results->n_rows;\n+        size_t n_vals = results->n_cols;\n         for (size_t k = 0; k < n_vals; ++k)\n             results->vals[k] /= key_count;\n     }\n"
+  },
+  {
+   "id": "m51",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "edge_case",
+   "semantic_change": "Only every other stored cell is normalized to a mean; the alternating cells are left as raw counts.",
+   "observable_effect": "The matrix alternates between averaged values and unscaled counts, so adjacent cells disagree in magnitude even when the underlying data are uniform.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -56,7 +56,8 @@\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            if (k % 2 == 0)\n+                results->vals[k] /= key_count;\n     }\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Only the upper half of each 32-bit hash word is examined.",
+   "observable_effect": "Half of the columns in every hash-word block never receive updates, so the right half of each block stays at zero.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -33,7 +33,7 @@\n                 key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n-                    for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n+                    for (size_t j_bit = 0; j_bit < 16; ++j_bit) {\n                         size_t col = j_word * 32 + j_bit;\n \n                         // test whether hvalue & htemp differ at j-th bit.\n"
+  },
+  {
+   "id": "m53",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first four bit positions in each input byte are probed.",
+   "observable_effect": "The lower half of the rows corresponding to each input byte never changes from the initial value.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -23,7 +23,7 @@\n         ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n-            for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n+            for (size_t i_bit = 0; i_bit < 4; ++i_bit) {\n                 size_t row = i_byte * 8 + i_bit;\n \n                 // flip the i-th bit of this byte and re-hash\n"
+  },
+  {
+   "id": "m54",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "Two adjacent input-bit probes are collapsed onto the same output row.",
+   "observable_effect": "Each byte only contributes four distinct row indices, so the matrix merges pairs of bit positions instead of keeping them separate.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -24,7 +24,7 @@\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n-                size_t row = i_byte * 8 + i_bit;\n+                size_t row = i_byte * 8 + (i_bit / 2);\n \n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n"
+  },
+  {
+   "id": "m55",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "Two adjacent hash-bit probes are collapsed onto the same output column.",
+   "observable_effect": "Each 32-bit word only influences 16 distinct columns, so the matrix merges bit pairs instead of recording every bit independently.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -34,7 +34,7 @@\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n-                        size_t col = j_word * 32 + j_bit;\n+                        size_t col = j_word * 32 + (j_bit / 2);\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n"
+  },
+  {
+   "id": "m56",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "The code now treats a whole 32-bit word as changed whenever any bit differs, and then credits every bit position in that word.",
+   "observable_effect": "A single differing hash bit causes all 32 columns in that word to increment instead of only the changed column.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if (hvalue[j_word] != htemp[j_word]) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m57",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "edge_case",
+   "semantic_change": "The first complete key is treated as a warm-up and skipped, but it still advances the processed-key count.",
+   "observable_effect": "On inputs with one key, nothing is measured at all; on longer inputs, the output is computed from all but the first key while the denominator still includes it.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -19,8 +19,9 @@\n         if (n_in < key_size)\n             break;\n \n+        if (key_count++ == 0)\n+            continue;\n         hash(key, key_size, hvalue);\n-        ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n"
+  },
+  {
+   "id": "m59",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "ordering",
+   "semantic_change": "The temporary flip is undone before the perturbed hash is computed, so the second hash always sees the original key.",
+   "observable_effect": "Every probe compares the baseline hash against an identical copy of the baseline, so the matrix stays at zero regardless of input.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -29,8 +29,8 @@\n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n                 key[i_byte] ^= i_mask;\n+                key[i_byte] ^= i_mask;\n                 hash(key, key_size, htemp);\n-                key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n"
+  },
+  {
+   "id": "m60",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "state_update",
+   "semantic_change": "A short read is counted as if a full key had been processed, even though the probe work is skipped.",
+   "observable_effect": "If the stream ends with a partial trailing block, the final normalization divides by one too many keys and every populated cell is too small.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -16,6 +16,7 @@\n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n         size_t n_in = fread(key, 1, key_size, ins);\n+        ++key_count;\n         if (n_in < key_size)\n             break;\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "edge_case",
+   "semantic_change": "Only every other complete key is measured; the skipped keys still advance the key counter.",
+   "observable_effect": "On multi-key inputs the matrix is computed from alternating keys rather than from every key in the stream.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -19,6 +19,10 @@\n         if (n_in < key_size)\n             break;\n \n+        if (key_count & 1) {\n+            ++key_count;\n+            continue;\n+        }\n         hash(key, key_size, hvalue);\n         ++key_count;\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Only the first n_rows linear storage slots are normalized; the remainder are left as raw counts.",
+   "observable_effect": "A caller printing the matrix sees a normalized prefix and an unnormalized suffix, even though the full matrix should have been averaged.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -54,7 +54,7 @@\n \n     if (key_count) {\n         // convert matrix entries to the mean values\n-        size_t n_vals = results->n_cols * results->n_rows;\n+        size_t n_vals = results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n             results->vals[k] /= key_count;\n     }\n"
+  },
+  {
+   "id": "m63",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "stale_state",
+   "semantic_change": "Fresh matrices are initialized to 1.0 everywhere instead of being zero-filled.",
+   "observable_effect": "Immediately after allocation, matrix_get and matrix_fprintf report ones in every cell before the caller writes anything.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -65,6 +65,8 @@\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    for (size_t k = 0; k < n_cols * n_rows; ++k)\n+        M->vals[k] = 1.0;\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly allocated matrix is preloaded with an identity pattern instead of being empty.",
+   "observable_effect": "The diagonal starts at 1.0 while off-diagonal cells remain zero, so printing an untouched matrix shows an identity-like shape.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -65,6 +65,8 @@\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    for (size_t d = 0; d < n_rows && d < n_cols; ++d)\n+        M->vals[d * n_cols + d] = 1.0;\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "state_update",
+   "semantic_change": "Each cell is initialized from its linear storage index instead of from zero.",
+   "observable_effect": "An untouched matrix prints as 0, 1, 2, ... rather than as all zeros, so callers can see the constructor has prefilled data.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -65,6 +65,8 @@\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    for (size_t k = 0; k < n_cols * n_rows; ++k)\n+        M->vals[k] = (double)k;\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m66",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "return_value",
+   "semantic_change": "Zero-sized matrices are rejected outright instead of returning a valid empty matrix object.",
+   "observable_effect": "matrix_alloc(0, n) and matrix_alloc(n, 0) now return null, so later matrix operations have no matrix handle to work with.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -61,6 +61,8 @@\n }\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n+    if (n_rows == 0 || n_cols == 0)\n+        return NULL;\n     matrix_t* M = malloc(sizeof(matrix_t));\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n"
+  },
+  {
+   "id": "m67",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "ordering",
+   "semantic_change": "Each row is printed right-to-left instead of left-to-right.",
+   "observable_effect": "The text representation of every row is reversed, so callers reading the output see columns in the opposite order.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -81,7 +81,7 @@\n         return;\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t c = M->n_cols; c-- > 0; ) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m68",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "edge_case",
+   "semantic_change": "The printer emits one line per cell instead of one line per row.",
+   "observable_effect": "A matrix that used to render as a grid now renders as a vertical list, with row structure lost in the textual output.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -83,7 +83,7 @@\n     for (size_t r = 0; r < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n+            fprintf(fout, \"\\n\");\n         }\n-        fprintf(fout, \"\\n\");\n     }\n }\n"
+  },
+  {
+   "id": "m69",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "Only every other column is printed from each row.",
+   "observable_effect": "The textual matrix drops all odd-numbered columns, so the rendered rows are shorter and values are missing.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -81,7 +81,7 @@\n         return;\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t c = 0; c < M->n_cols; c += 2) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m71",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The matrix row count is converted to input-byte length using 7 bits per byte instead of 8, so the function reads too many bytes for a given number of rows.",
+   "observable_effect": "For inputs whose row count is nonzero, the analysis consumes a different prefix of the stream and produces a different matrix than the correct byte conversion would.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -6,7 +6,7 @@\n \n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n-    size_t key_size = results->n_rows / 8;\n+    size_t key_size = results->n_rows / 7;\n     size_t hash_words = results->n_cols / 32;\n \n     char* key = malloc(key_size);\n"
+  },
+  {
+   "id": "m72",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The matrix column count is converted to hash-word length as if each 32-bit word covered 4 columns instead of 32, so the hash side is treated as eight times wider than intended.",
+   "observable_effect": "With any nontrivial hash width, the scratch hashes and inner comparison loops operate over the wrong number of words and update the wrong portion of the matrix.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -7,7 +7,7 @@\n void avalanche(hash_f hash, FILE* ins, uint64_t max_iter, matrix_t* results)\n {\n     size_t key_size = results->n_rows / 8;\n-    size_t hash_words = results->n_cols / 32;\n+    size_t hash_words = results->n_cols / 4;\n \n     char* key = malloc(key_size);\n     uint32_t* hvalue = malloc(4 * hash_words);\n"
+  },
+  {
+   "id": "m73",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "memory_bound",
+   "semantic_change": "The temporary key buffer is one byte shorter than the key length it is later filled with, so the last input byte can overflow the buffer.",
+   "observable_effect": "On any non-empty key, later hashing or matrix updates can see corrupted bytes or crash because the scratch buffer cannot hold the full key.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -9,7 +9,7 @@\n     size_t key_size = results->n_rows / 8;\n     size_t hash_words = results->n_cols / 32;\n \n-    char* key = malloc(key_size);\n+    char* key = malloc(key_size - 1);\n     uint32_t* hvalue = malloc(4 * hash_words);\n     uint32_t* htemp = malloc(4 * hash_words);\n \n"
+  },
+  {
+   "id": "m74",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "alloc_size",
+   "semantic_change": "The baseline hash scratch buffer is allocated one 32-bit word too short, so a full hash can write past the end of the buffer.",
+   "observable_effect": "When the hash produces at least one word, later comparisons may use corrupted values or the run may fail because the baseline output does not fit.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -10,7 +10,7 @@\n     size_t hash_words = results->n_cols / 32;\n \n     char* key = malloc(key_size);\n-    uint32_t* hvalue = malloc(4 * hash_words);\n+    uint32_t* hvalue = malloc(4 * hash_words - sizeof(uint32_t));\n     uint32_t* htemp = malloc(4 * hash_words);\n \n     uint64_t key_count = 0;\n"
+  },
+  {
+   "id": "m75",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "alloc_size",
+   "semantic_change": "The perturbed-hash scratch buffer is one 32-bit word too short, so the re-hash of a modified key can overwrite adjacent storage.",
+   "observable_effect": "For any input that exercises at least one hash word, the perturbed hash values may be corrupted, changing which matrix cells are incremented.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -11,7 +11,7 @@\n \n     char* key = malloc(key_size);\n     uint32_t* hvalue = malloc(4 * hash_words);\n-    uint32_t* htemp = malloc(4 * hash_words);\n+    uint32_t* htemp = malloc(4 * hash_words - sizeof(uint32_t));\n \n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "Each key read requests one byte less than the key length, so a complete key is no longer actually read in full.",
+   "observable_effect": "For any key longer than one byte, the run stops as soon as the shortened read is seen as incomplete, so no matrix updates are produced.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -15,7 +15,7 @@\n \n     uint64_t key_count = 0;\n     while (key_count < max_iter) {\n-        size_t n_in = fread(key, 1, key_size, ins);\n+        size_t n_in = fread(key, 1, key_size - 1, ins);\n         if (n_in < key_size)\n             break;\n \n"
+  },
+  {
+   "id": "m77",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "The baseline hash ignores the last byte of each key, so changes in that byte never affect the reference hash used for comparison.",
+   "observable_effect": "Differences that live only in the final input byte are undercounted or missed entirely because the unperturbed hash no longer sees that byte.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -19,7 +19,7 @@\n         if (n_in < key_size)\n             break;\n \n-        hash(key, key_size, hvalue);\n+        hash(key, key_size - 1, hvalue);\n         ++key_count;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n"
+  },
+  {
+   "id": "m78",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "state_update",
+   "semantic_change": "The processed-key counter advances by the number of hash words instead of by one, so the final normalization depends on the hash width rather than the number of keys.",
+   "observable_effect": "For hashes with more than one word, every matrix entry is divided by too large a count and the returned values are systematically too small.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -20,7 +20,7 @@\n             break;\n \n         hash(key, key_size, hvalue);\n-        ++key_count;\n+        key_count += hash_words;\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n"
+  },
+  {
+   "id": "m79",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "Adjacent bit probes within a byte are swapped, so even and odd probe positions are recorded in the neighboring rows instead of their intended rows.",
+   "observable_effect": "The matrix still fills, but each byte's row positions are paired incorrectly, so callers see the row pattern shifted by one within each byte block.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -24,7 +24,7 @@\n \n         for (size_t i_byte = 0; i_byte < key_size; ++i_byte) {\n             for (size_t i_bit = 0; i_bit < 8; ++i_bit) {\n-                size_t row = i_byte * 8 + i_bit;\n+                size_t row = i_byte * 8 + (i_bit ^ 1);\n \n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n"
+  },
+  {
+   "id": "m80",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "state_update",
+   "semantic_change": "The probe clears the selected bit instead of toggling it, so the perturbed hash measures a forced-zero version of the key rather than a true one-bit flip.",
+   "observable_effect": "Bits that were already zero produce no change at all, while bits that were one are measured as deletions, so the matrix differs from a true avalanche profile.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -28,7 +28,7 @@\n \n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n-                key[i_byte] ^= i_mask;\n+                key[i_byte] &= ~i_mask;\n                 hash(key, key_size, htemp);\n                 key[i_byte] ^= i_mask;\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "state_update",
+   "semantic_change": "The restore step forces the tested bit on instead of restoring its previous value, so a bit that started at zero stays changed after the probe.",
+   "observable_effect": "Later probes of the same byte see a corrupted key state and the matrix accumulates values that depend on probe order.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -30,7 +30,7 @@\n                 char i_mask = 0x80 >> i_bit;\n                 key[i_byte] ^= i_mask;\n                 hash(key, key_size, htemp);\n-                key[i_byte] ^= i_mask;\n+                key[i_byte] |= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n"
+  },
+  {
+   "id": "m82",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "spec_misread",
+   "semantic_change": "Adjacent hash-bit probes are swapped into neighboring columns, so each output word is recorded in the wrong two-column pair.",
+   "observable_effect": "The matrix remains populated, but the per-word bit positions are offset by one column within each 32-column block.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -34,7 +34,7 @@\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n                     for (size_t j_bit = 0; j_bit < 32; ++j_bit) {\n-                        size_t col = j_word * 32 + j_bit;\n+                        size_t col = j_word * 32 + (j_bit ^ 1);\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n"
+  },
+  {
+   "id": "m83",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "condition",
+   "semantic_change": "Only bits that go from 1 to 0 are counted as flips, while bits that go from 0 to 1 are ignored.",
+   "observable_effect": "The matrix undercounts half of the real differences, so the observed avalanche strength depends on the direction of the bit change.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -38,7 +38,7 @@\n \n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n-                        if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n+                        if ((hvalue[j_word] & j_mask) && !(htemp[j_word] & j_mask)) {\n                             double curr = MATRIX_GET(results, row, col);\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n"
+  },
+  {
+   "id": "m84",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "invariant",
+   "semantic_change": "Each cell is normalized by the current sample count before the new hit is added, so the running total is scaled down during accumulation instead of only at the end.",
+   "observable_effect": "Later processed keys contribute less and less to the matrix, producing values that are lower than a true per-key mean.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -39,7 +39,7 @@\n                         // test whether hvalue & htemp differ at j-th bit.\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n                         if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n-                            double curr = MATRIX_GET(results, row, col);\n+                            double curr = MATRIX_GET(results, row, col) / key_count;\n                             MATRIX_SET(results, row, col, curr + 1);\n                         }\n                     }\n"
+  },
+  {
+   "id": "m85",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each detected bit flip contributes the current sample index instead of one, so later samples are weighted more heavily than earlier ones.",
+   "observable_effect": "For multiple keys, the matrix entries grow too quickly and depend on processing order rather than just the presence of a flip.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -40,7 +40,7 @@\n                         uint32_t j_mask = 0x80000000 >> j_bit;\n                         if ((hvalue[j_word] ^ htemp[j_word]) & j_mask) {\n                             double curr = MATRIX_GET(results, row, col);\n-                            MATRIX_SET(results, row, col, curr + 1);\n+                            MATRIX_SET(results, row, col, curr + key_count);\n                         }\n                     }\n                 }\n"
+  },
+  {
+   "id": "m86",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "edge_case",
+   "semantic_change": "The matrix is normalized only when the loop processed the full requested maximum, so runs that end early keep raw counts instead of means.",
+   "observable_effect": "Whenever the stream contains fewer complete keys than requested, callers receive unnormalised counts rather than averaged values.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -52,7 +52,7 @@\n     free(hvalue);\n     free(htemp);\n \n-    if (key_count) {\n+    if (key_count == max_iter) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n"
+  },
+  {
+   "id": "m87",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The number of matrix entries to normalize is derived from the key size instead of the matrix size, so only a prefix of the matrix is averaged.",
+   "observable_effect": "Cells after that prefix remain raw counts, which a caller can detect by printing or reading the matrix after the run.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -54,7 +54,7 @@\n \n     if (key_count) {\n         // convert matrix entries to the mean values\n-        size_t n_vals = results->n_cols * results->n_rows;\n+        size_t n_vals = results->n_cols * key_size;\n         for (size_t k = 0; k < n_vals; ++k)\n             results->vals[k] /= key_count;\n     }\n"
+  },
+  {
+   "id": "m88",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "state_update",
+   "semantic_change": "Normalization starts at an offset equal to the number of processed keys, so the first cells are left untouched and only a later slice of the matrix is averaged.",
+   "observable_effect": "The leading part of the matrix stays as raw counts while later entries are divided, producing a visibly uneven result layout.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -55,7 +55,7 @@\n     if (key_count) {\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n-        for (size_t k = 0; k < n_vals; ++k)\n+        for (size_t k = key_count; k < n_vals; ++k)\n             results->vals[k] /= key_count;\n     }\n }\n"
+  },
+  {
+   "id": "m89",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final mean divides by the matrix height instead of by the number of processed keys, so the scale depends on the output shape rather than the sample count.",
+   "observable_effect": "Matrices built from the same data but different row counts produce different magnitudes even when the number of processed keys is unchanged.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -56,7 +56,7 @@\n         // convert matrix entries to the mean values\n         size_t n_vals = results->n_cols * results->n_rows;\n         for (size_t k = 0; k < n_vals; ++k)\n-            results->vals[k] /= key_count;\n+            results->vals[k] /= results->n_rows;\n     }\n }\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "avalanche",
+   "reachable_via": "avalanche",
+   "fault_class": "boundary",
+   "semantic_change": "The perturbed hash also ignores the last byte of the key, so the final byte never influences either side of the comparison.",
+   "observable_effect": "Changes confined to the last input byte do not change the reported avalanche matrix at all.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -29,7 +29,7 @@\n                 // flip the i-th bit of this byte and re-hash\n                 char i_mask = 0x80 >> i_bit;\n                 key[i_byte] ^= i_mask;\n-                hash(key, key_size, htemp);\n+                hash(key, key_size - 1, htemp);\n                 key[i_byte] ^= i_mask;\n \n                 for (size_t j_word = 0; j_word < hash_words; ++j_word) {\n"
+  },
+  {
+   "id": "m91",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The matrix header is allocated using pointer size instead of record size, so the constructor can overrun the header fields when it stores the dimensions.",
+   "observable_effect": "Constructing a normal matrix can corrupt adjacent memory or produce a matrix object whose fields are not reliably stored.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -61,7 +61,7 @@\n }\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n-    matrix_t* M = malloc(sizeof(matrix_t));\n+    matrix_t* M = malloc(sizeof(matrix_t*));\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n"
+  },
+  {
+   "id": "m92",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "boundary",
+   "semantic_change": "The stored row count is one smaller than the requested row count, so the matrix reports fewer rows than it actually reserved space for.",
+   "observable_effect": "Callers that print or index the matrix see the wrong number of rows, and the row-major layout no longer matches the advertised shape.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -62,7 +62,7 @@\n \n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n-    M->n_rows = n_rows;\n+    M->n_rows = n_rows - 1;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n     return M;\n"
+  },
+  {
+   "id": "m93",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "boundary",
+   "semantic_change": "The stored column count is one smaller than the requested column count, so the matrix under-reports its width.",
+   "observable_effect": "Later reads and prints use the wrong row stride, so the caller observes missing or misaligned columns.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -63,7 +63,7 @@\n matrix_t* matrix_alloc(size_t n_rows, size_t n_cols) {\n     matrix_t* M = malloc(sizeof(matrix_t));\n     M->n_rows = n_rows;\n-    M->n_cols = n_cols;\n+    M->n_cols = n_cols - 1;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n     return M;\n }\n"
+  },
+  {
+   "id": "m94",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "The backing storage is one element short, so the last matrix cell cannot be stored safely.",
+   "observable_effect": "Writing values near the end of the matrix can corrupt adjacent memory or make the final cell read back incorrectly.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -64,7 +64,7 @@\n     matrix_t* M = malloc(sizeof(matrix_t));\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n-    M->vals = calloc(sizeof(double), n_cols * n_rows);\n+    M->vals = calloc(sizeof(double), n_cols * n_rows - 1);\n     return M;\n }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "matrix_alloc",
+   "reachable_via": "matrix_alloc",
+   "fault_class": "return_value",
+   "semantic_change": "The constructor reports failure even after successfully allocating and initializing a matrix object.",
+   "observable_effect": "Every allocation call appears to fail to the caller, so no usable matrix is ever returned.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -65,7 +65,7 @@\n     M->n_rows = n_rows;\n     M->n_cols = n_cols;\n     M->vals = calloc(sizeof(double), n_cols * n_rows);\n-    return M;\n+    return NULL;\n }\n \n void matrix_free(matrix_t* M) {\n"
+  },
+  {
+   "id": "m97",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The row loop uses an inclusive upper bound, so one extra row is attempted at the end of the printout.",
+   "observable_effect": "For any nonempty matrix, the textual rendering gains an extra row and may read beyond the allocated matrix contents.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -80,7 +80,7 @@\n     if (M == NULL)\n         return;\n \n-    for (size_t r = 0; r < M->n_rows; ++r) {\n+    for (size_t r = 0; r <= M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n"
+  },
+  {
+   "id": "m98",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "boundary",
+   "semantic_change": "The column loop uses an inclusive upper bound, so each row tries to print one element beyond the last stored column.",
+   "observable_effect": "The printed rows gain a spurious extra value or fail on nonempty matrices whose final column should have been excluded.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -81,7 +81,7 @@\n         return;\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n-        for (size_t c = 0; c < M->n_cols; ++c) {\n+        for (size_t c = 0; c <= M->n_cols; ++c) {\n             fprintf(fout, format, MATRIX_GET(M, r, c));\n         }\n         fprintf(fout, \"\\n\");\n"
+  },
+  {
+   "id": "m99",
+   "function": "matrix_fprintf",
+   "reachable_via": "matrix_fprintf",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each stored matrix value is incremented before being printed, so the textual form no longer matches the data held in memory.",
+   "observable_effect": "A caller comparing the printed matrix to values read back through the API sees every cell shifted upward by one.",
+   "diff": "--- a/src/avalanche.c\n+++ b/src/avalanche.c\n@@ -82,7 +82,7 @@\n \n     for (size_t r = 0; r < M->n_rows; ++r) {\n         for (size_t c = 0; c < M->n_cols; ++c) {\n-            fprintf(fout, format, MATRIX_GET(M, r, c));\n+            fprintf(fout, format, MATRIX_GET(M, r, c) + 1);\n         }\n         fprintf(fout, \"\\n\");\n     }\n"
+  }
+ ]
+}

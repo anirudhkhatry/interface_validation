@@ -1,0 +1,1195 @@
+{
+ "project": "clhash",
+ "baseline": "clhash",
+ "cbench": "clhash",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the input length is not a multiple of 8 bytes, the trailing incomplete 64-bit word is assembled from the leftover bytes, zero-filling the rest. The mutant takes one byte more than there actually are: for an input of length L bytes with r = L mod 8 leftover bytes, it gathers r+1 bytes starting at the last full-word boundary, i.e. it includes one byte located immediately past the end of the input, and zero-fills only the remaining 7-r bytes.",
+   "observable_effect": "For any input whose byte length is not a multiple of 8, the hash value depends on one byte beyond the supplied buffer: hashing the same logical content held in two different buffers yields different results, and the values no longer match the reference implementation. In a bounds-checked port this reads (or attempts to read) one element past the end of the input slice.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -260,7 +260,7 @@\n // there always remain an incomplete word that has 1,2, 3, 4, 5, 6, 7 used bytes.\n // we append 0s to it\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n-    const int significantbytes = lengthbyte % sizeof(uint64_t);\n+    const int significantbytes = lengthbyte % sizeof(uint64_t) + 1;\n     uint64_t lastword = 0;\n     memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n     return lastword;\n"
+  },
+  {
+   "id": "m02",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The choice between the block-wise 'long string' algorithm and the single-pass 'short string' algorithm is made by comparing the block size (128 words) against the number of 64-bit words in the input. The mutant counts only the complete words instead of the number of words including a trailing partial one. Consequently an input that contains exactly 128 complete words plus some leftover bytes (byte length 1025..1031, 2049..2055, ...) is now routed to the short-string path, where it is hashed in one pass with more key words than that path is meant to consume, instead of being folded through the polynomial block loop.",
+   "observable_effect": "Inputs whose byte length is just above a multiple of 1024 (i.e. length/8 == a multiple of 128 with a partial word left over) hash to different values than the reference; all other lengths are unaffected.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -284,7 +284,7 @@\n     const size_t lengthinc = (lengthbyte + sizeof(uint64_t) - 1) / sizeof(uint64_t); // # of words, including partial ones\n \n     const uint64_t * string = (const uint64_t *)  stringbyte;\n-    if (m < lengthinc) { // long strings // modified from length to lengthinc to address issue #3 raised by Eik List\n+    if (m < length) { // long strings\n         __m128i  acc =  __clmulhalfscalarproductwithoutreduction(rs64, string,m);\n         size_t t = m;\n         for (; t +  m <= length; t +=  m) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The scalar product consumes the input in pairs of 64-bit words: each pair (w0,w1) is XORed with a pair of key words (k0,k1) and the two halves are carry-less multiplied together. When an odd word is left over at the end, the specification pads it with an implicit zero word, so the contribution is (w XOR k0) * k1. The mutant instead duplicates the leftover word into both halves of the pair, so the contribution becomes (w XOR k0) * (w XOR k1).",
+   "observable_effect": "Every input whose byte length is a multiple of 8 but whose 64-bit word count is odd (8, 24, 40, ... bytes) hashes to a different value than the reference; inputs with an even word count are unaffected.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -174,7 +174,7 @@\n     if (string < endstring) {\n         if(CLHASH_DEBUG) assert(length != 128);\n         const __m128i temp1 = _mm_load_si128(randomsource);\n-        const __m128i temp2 = _mm_loadl_epi64((__m128i const*)string);\n+        const __m128i temp2 = _mm_set_epi64x(*string,*string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n"
+  },
+  {
+   "id": "m04",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the input ends with one complete 64-bit word followed by the zero-padded partial word, those two words form the final pair that is XORed with the final key pair and multiplied together. The mutant swaps the positions of the two words inside the pair: the padded tail word takes the slot of the first word (combined with the first key word) and the last complete word takes the slot of the second (combined with the second key word). The product's factors are therefore paired with the wrong key halves.",
+   "observable_effect": "Inputs whose byte length is not a multiple of 8 and whose number of complete 64-bit words is odd (9..15, 25..31, 41..47, ... bytes) hash to different values; other lengths are unaffected. Notably, swapping the roles makes the hash of such inputs no longer match the reference even though all input bytes are still consumed.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -213,7 +213,7 @@\n     // we have to append an extra 1\n     if (string < endstring) {\n         const __m128i temp1 = _mm_load_si128(randomsource);\n-        const __m128i temp2 = _mm_set_epi64x(extraword,*string);\n+        const __m128i temp2 = _mm_set_epi64x(*string,extraword);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n"
+  },
+  {
+   "id": "m05",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bulk loop of the block hash consumes four consecutive 64-bit input words per iteration as two pairs: words (0,1) with the first key pair and words (2,3) with the second key pair. The mutant offsets the second pair by one word instead of two, so it processes words (1,2). As a result, within every group of four words the second word is used twice and the fourth word is never read at all; the loop still advances by four words per iteration.",
+   "observable_effect": "For inputs long enough to use the block path (more than 1024 bytes), every fourth 64-bit word of each full block no longer influences the hash: two such inputs differing only in those words collide, and all block-path hashes differ from the reference.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -132,7 +132,7 @@\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n         const __m128i temp12 = _mm_load_si128(randomsource + 1);\n-        const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n+        const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 1));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n         acc = _mm_xor_si128(clprod12, acc);\n"
+  },
+  {
+   "id": "m06",
+   "function": "mul128by128to128_lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "In the 128x128->256-bit carry-less multiplication, the cross term (the XOR of the two mixed half-products) is 128 bits wide and straddles the boundary of the 256-bit result: its low 64 bits belong to the upper word of the low half and its high 64 bits belong to the lower word of the high half. The mutant folds the two halves of the cross term into the opposite places: the cross term's high 64 bits are added into the low half of the product and its low 64 bits into the high half. The subsequent lazy modular reduction then operates on this incorrectly assembled 256-bit product.",
+   "observable_effect": "The polynomial multiply-accumulate used for long inputs produces wrong values, so every input longer than 1024 bytes hashes differently from the reference (shorter inputs, which never enter the block loop, are unchanged).",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -66,8 +66,8 @@\n     __m128i Alow = _mm_clmulepi64_si128(A,B,0x00);\n     __m128i Ahigh = _mm_clmulepi64_si128(A,B,0x11);\n     __m128i Amix = _mm_xor_si128(Amix1,Amix2);\n-    Amix1 = _mm_slli_si128(Amix,8);\n-    Amix2 = _mm_srli_si128(Amix,8);\n+    Amix1 = _mm_srli_si128(Amix,8);\n+    Amix2 = _mm_slli_si128(Amix,8);\n     Alow = _mm_xor_si128(Alow,Amix1);\n     Ahigh = _mm_xor_si128(Ahigh,Amix2);\n     return lazymod127(Alow, Ahigh);\n"
+  },
+  {
+   "id": "m07",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "alloc_size",
+   "semantic_change": "The random key buffer is allocated using the *count of 64-bit words* required as if it were a *size in bytes*, so the allocation is eight times too small. The subsequent initialisation loop still fills the full number of 64-bit words, writing far past the end of the allocated region, and the returned key object is described as holding the full key material while its storage only covers one eighth of it.",
+   "observable_effect": "Key creation either corrupts memory / aborts, or in a bounds-checked port fails outright (panic or error) when the generator tries to write beyond the undersized buffer; a key that is nevertheless returned yields hashes computed partly from storage that was never validly reserved.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -408,7 +408,7 @@\n     xorshift128plus_init(seed1, seed2, &k);\n     void * answer;\n     if (posix_memalign(&answer, sizeof(__m128i),\n-                       RANDOM_BYTES_NEEDED_FOR_CLHASH)) {\n+                       RANDOM_64BITWORDS_NEEDED_FOR_CLHASH)) {\n         return NULL;\n     }\n     uint64_t * a64 = (uint64_t *) answer;\n"
+  },
+  {
+   "id": "m08",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "ordering",
+   "semantic_change": "The finalisation of the long-input path is specified as: mask the accumulator with the final key, carry-less multiply its two halves together, then XOR the length component (the product of the input byte length with a key word) into that product, then reduce. The mutant folds the length component in *before* the multiplication, i.e. it is XORed into the masked accumulator and therefore becomes one of the multiplication's operands rather than an additive term applied to the result.",
+   "observable_effect": "Every input longer than 1024 bytes hashes to a different value than the reference; short inputs, which finalise on a separate path, are unaffected. The length still influences the result, so the change is invisible to any test that only checks 'different lengths hash differently'.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -106,10 +106,9 @@\n // hashing the bits in value using the keys key1 and key2 (only the first 64 bits of key2 are used).\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n-    const __m128i add =  _mm_xor_si128 (value,key);\n+    const __m128i add =  _mm_xor_si128 (_mm_xor_si128 (value,key),lazyLengthHash(keylength, length));\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n-    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n-    return precompReduction64(total);\n+    return precompReduction64(clprod1);\n }\n \n \n"
+  },
+  {
+   "id": "m09",
+   "function": "xorshift128plus",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "One of the three shift constants of the xorshift128+ pseudo-random generator used to derive key material is changed from 18 to 17, so the generator emits a different sequence for the same seed pair.",
+   "observable_effect": "Keys derived from a given pair of seeds contain different random words, so every hash value computed with a seeded key differs from the reference, for inputs of any length.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -399,7 +399,7 @@\n     const uint64_t s0 = key->part2;\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n-    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n+    key->part2 = s1 ^ s0 ^ (s1 >> 17) ^ (s0 >> 5); // b, c\n     return key->part2 + s0;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "In the final modular reduction of the 128-bit accumulator down to 64 bits, the first Barrett-style step multiplies the *high* 64 bits of the value by the reduction constant. The mutant multiplies the *low* 64 bits by that constant instead, so the reduction folds the wrong half of the value.",
+   "observable_effect": "Every hash value, for inputs of every length, differs from the reference.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -89,7 +89,7 @@\n \n     //const __m128i C = _mm_set_epi64x(1U,(1U<<4)+(1U<<3)+(1U<<1)+(1U<<0)); // C is the irreducible poly. (64,4,3,1,0)\n     const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<1)+(1U<<0));\n-    __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n+    __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x00);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n     __m128i Q4 = _mm_xor_si128(Q2,A);\n"
+  },
+  {
+   "id": "m100",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "state_update",
+   "semantic_change": "After consuming a two-word tail, the helper skips an extra block of key material before hashing the final leftover word, so the last word is mixed with the wrong key pair.",
+   "observable_effect": "Inputs with an odd tail after a two-word remainder hash differently because the final word is keyed out of phase.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -207,7 +207,7 @@\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n-        randomsource += 1;\n+        randomsource += 2;\n         string += 2;\n     }\n     // we have to append an extra 1\n"
+  },
+  {
+   "id": "m101",
+   "function": "createLastWord",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The tail-byte count is misread as a count of complete 64-bit words, so a partial final word is treated as having zero leftover bytes.",
+   "observable_effect": "Inputs whose length is not a multiple of 8 bytes lose their trailing bytes in the hash, so changing only the final 1-7 bytes no longer changes the result correctly.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -260,7 +260,7 @@\n // there always remain an incomplete word that has 1,2, 3, 4, 5, 6, 7 used bytes.\n // we append 0s to it\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n-    const int significantbytes = lengthbyte % sizeof(uint64_t);\n+    const int significantbytes = lengthbyte / sizeof(uint64_t);\n     uint64_t lastword = 0;\n     memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n     return lastword;\n"
+  },
+  {
+   "id": "m106",
+   "function": "lazymod127",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The x^2 correction term is computed from the low half of the unreduced value instead of the high half, so the modular fold uses the wrong source bits.",
+   "observable_effect": "Any hash path that reaches this reduction produces a different value whenever the low and high halves of the intermediate product differ.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -51,7 +51,7 @@\n     ///////////////////////////////////////////////////\n     // credit for simplified implementation : Jan Wassenberg\n     __m128i shift1 = leftshift1(Ahigh);\n-    __m128i shift2 = leftshift2(Ahigh);\n+    __m128i shift2 = leftshift2(Alow);\n     __m128i final =  _mm_xor_si128(_mm_xor_si128(Alow, shift1),shift2);\n     return final;\n }\n"
+  },
+  {
+   "id": "m107",
+   "function": "mul128by128to128_lazymod127",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only one of the two mixed half-products is kept, so the middle cross-term of the 128x128 multiplication is only half assembled.",
+   "observable_effect": "Hashes of nontrivial inputs change because one cross-lane contribution is silently dropped before reduction.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -65,7 +65,7 @@\n     __m128i Amix2 = _mm_clmulepi64_si128(A,B,0x10);\n     __m128i Alow = _mm_clmulepi64_si128(A,B,0x00);\n     __m128i Ahigh = _mm_clmulepi64_si128(A,B,0x11);\n-    __m128i Amix = _mm_xor_si128(Amix1,Amix2);\n+    __m128i Amix = Amix1;\n     Amix1 = _mm_slli_si128(Amix,8);\n     Amix2 = _mm_srli_si128(Amix,8);\n     Alow = _mm_xor_si128(Alow,Amix1);\n"
+  },
+  {
+   "id": "m108",
+   "function": "lazyLengthHash",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length correction is formed from the low-low lane product instead of the intended cross-lane product, so the byte-count adjustment is derived from the wrong halves.",
+   "observable_effect": "Final hashes for the same payload and key-length metadata change because the length term no longer matches the documented polynomial mix.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -79,7 +79,7 @@\n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n     const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x00);\n     return clprod1;\n }\n \n"
+  },
+  {
+   "id": "m109",
+   "function": "precompReduction64_si128",
+   "reachable_via": "hash",
+   "fault_class": "ordering",
+   "semantic_change": "The lookup-table correction is combined with the original input instead of with the partially folded intermediate value, so one reduction step is bypassed.",
+   "observable_effect": "Reduced values differ whenever the intermediate fold term should have contributed to the final residue.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -93,7 +93,7 @@\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n     __m128i Q4 = _mm_xor_si128(Q2,A);\n-    const __m128i final = _mm_xor_si128(Q3,Q4);\n+    const __m128i final = _mm_xor_si128(Q3,A);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n }\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "leftshift1",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The helper that should shift a 128-bit value left by one bit now shifts by two bits instead, so every carry that is supposed to move across the 64-bit boundary is advanced one bit too far.",
+   "observable_effect": "Any hash input whose reduction depends on a one-bit cross-lane carry produces a different result from the correct library.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -12,7 +12,7 @@\n \n // computes a << 1\n static inline __m128i leftshift1(__m128i a) {\n-    const int x = 1;\n+    const int x = 2;\n     __m128i u64shift =  _mm_slli_epi64(a,x);\n     __m128i topbits =  _mm_slli_si128(_mm_srli_epi64(a,64 - x),sizeof(uint64_t));\n     return _mm_or_si128(u64shift, topbits);\n"
+  },
+  {
+   "id": "m111",
+   "function": "precompReduction64",
+   "reachable_via": "hash",
+   "fault_class": "return_value",
+   "semantic_change": "The wrapper returns the unreduced low 64 bits of the input vector instead of the reduced residue.",
+   "observable_effect": "Any caller that relies on this reduction sees the pre-reduction value whenever the high half of the vector mattered.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -99,7 +99,7 @@\n \n \n static inline uint64_t precompReduction64( __m128i A) {\n-    return _mm_cvtsi128_si64(precompReduction64_si128(A));\n+    return _mm_cvtsi128_si64(A);\n }\n \n \n"
+  },
+  {
+   "id": "m112",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "hash",
+   "fault_class": "condition",
+   "semantic_change": "The key whitening step uses bitwise AND instead of XOR, so bits that should be mixed through survive only where the key has ones.",
+   "observable_effect": "Final hashes change for almost every nontrivial key/value pair because key mixing no longer behaves like whitening.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -106,7 +106,7 @@\n // hashing the bits in value using the keys key1 and key2 (only the first 64 bits of key2 are used).\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n-    const __m128i add =  _mm_xor_si128 (value,key);\n+    const __m128i add =  _mm_and_si128 (value,key);\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n"
+  },
+  {
+   "id": "m113",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The compressor uses the low-low lane product instead of the intended cross-lane product, so the final squaring step is formed from the wrong halves.",
+   "observable_effect": "Hashes of normal inputs differ because the final 128-bit compression no longer matches the intended carry-less multiplication lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -107,7 +107,7 @@\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x00);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n }\n"
+  },
+  {
+   "id": "m114",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "type_width",
+   "semantic_change": "Only one of the two top bits in the polynomial key is cleared, so the long-path reduction precondition is violated on keys whose highest masked bit remains set.",
+   "observable_effect": "For some keys, the long-input hash path produces different residues because the modulus logic receives an invalid polynomial parameter.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -278,7 +278,7 @@\n     const int m128neededperblock = m / 2;// that is how many 128-bit words of random bits we use per block\n     const __m128i * rs64 = (__m128i *) random;\n     __m128i polyvalue =  _mm_load_si128(rs64 + m128neededperblock); // to preserve alignment on cache lines for main loop, we pick random bits at the end\n-    polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n+    polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x7fffffff));// setting two highest bits to zero\n     // we should check that polyvalue is non-zero, though this is best done outside the function and highly unlikely\n     const size_t length = lengthbyte / sizeof(uint64_t); // # of complete words\n     const size_t lengthinc = (lengthbyte + sizeof(uint64_t) - 1) / sizeof(uint64_t); // # of words, including partial ones\n"
+  },
+  {
+   "id": "m115",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "type_width",
+   "semantic_change": "The input length is counted in 128-bit chunks instead of 64-bit words, so the block and tail logic undercounts the payload.",
+   "observable_effect": "Hashes of most nonempty inputs change because roughly half of the data is skipped by the main length calculation.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -280,7 +280,7 @@\n     __m128i polyvalue =  _mm_load_si128(rs64 + m128neededperblock); // to preserve alignment on cache lines for main loop, we pick random bits at the end\n     polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n     // we should check that polyvalue is non-zero, though this is best done outside the function and highly unlikely\n-    const size_t length = lengthbyte / sizeof(uint64_t); // # of complete words\n+    const size_t length = lengthbyte / sizeof(__m128i); // # of complete words\n     const size_t lengthinc = (lengthbyte + sizeof(uint64_t) - 1) / sizeof(uint64_t); // # of words, including partial ones\n \n     const uint64_t * string = (const uint64_t *)  stringbyte;\n"
+  },
+  {
+   "id": "m116",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "A leftover of exactly one full word is no longer folded through the long-path tail handler, so the final complete word is dropped.",
+   "observable_effect": "Long inputs whose final block leaves exactly one complete 64-bit word produce a hash that ignores that last word.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -296,7 +296,7 @@\n         }\n         const int remain = length - t;  // number of completely filled words\n \n-        if (remain != 0) {\n+        if (remain >= 2) {\n             // we compute something like\n             // acc+= polyvalue * acc + h1\n             acc = mul128by128to128_lazymod127(polyvalue, acc);\n"
+  },
+  {
+   "id": "m117",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The second key pair for each four-word chunk is fetched from one block too far ahead, so the block is mixed with the wrong random material.",
+   "observable_effect": "Hashes of long inputs change because every four-word block is paired with a later key block than intended.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -131,7 +131,7 @@\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n-        const __m128i temp12 = _mm_load_si128(randomsource + 1);\n+        const __m128i temp12 = _mm_load_si128(randomsource + 2);\n         const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n"
+  },
+  {
+   "id": "m122",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "The forbidden sentinel pair is changed to all zeros, so the originally reserved zero/one pair is no longer rejected.",
+   "observable_effect": "A caller that receives a generated key can now observe the original reserved zero/one pair in the returned material.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -415,7 +415,7 @@\n     for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n         a64[i] =  xorshift128plus(&k);\n     }\n-    while((a64[128]==0) && (a64[129]==1)) {\n+    while((a64[128]==0) && (a64[129]==0)) {\n         a64[128] =  xorshift128plus(&k);\n         a64[129] =  xorshift128plus(&k);\n     }\n"
+  },
+  {
+   "id": "m123",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "new",
+   "fault_class": "control_flow",
+   "semantic_change": "The regeneration check runs only once instead of looping until the sentinel is avoided, so a repeated forbidden draw can slip through.",
+   "observable_effect": "For unlucky seeds, the generated key can still contain the forbidden sentinel pair instead of being regenerated away.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -415,7 +415,7 @@\n     for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n         a64[i] =  xorshift128plus(&k);\n     }\n-    while((a64[128]==0) && (a64[129]==1)) {\n+    if((a64[128]==0) && (a64[129]==1)) {\n         a64[128] =  xorshift128plus(&k);\n         a64[129] =  xorshift128plus(&k);\n     }\n"
+  },
+  {
+   "id": "m124",
+   "function": "xorshift128plus_init",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The second state word is initialised from a blend of both seeds instead of from the second seed alone.",
+   "observable_effect": "The pseudo-random sequence produced from the same seed pair changes immediately because the starting state is different.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -387,7 +387,7 @@\n */\n static inline void xorshift128plus_init(uint64_t key1, uint64_t key2, xorshift128plus_key_t *key) {\n     key->part1 = key1;\n-    key->part2 = key2;\n+    key->part2 = key1 ^ key2;\n }\n \n \n"
+  },
+  {
+   "id": "m125",
+   "function": "xorshift128plus_init",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The first state word is initialised from both seeds instead of preserving the first seed directly.",
+   "observable_effect": "The generator starts from a different internal state, so every subsequent random value differs from the expected sequence.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -386,7 +386,7 @@\n *\n */\n static inline void xorshift128plus_init(uint64_t key1, uint64_t key2, xorshift128plus_key_t *key) {\n-    key->part1 = key1;\n+    key->part1 = key1 ^ key2;\n     key->part2 = key2;\n }\n \n"
+  },
+  {
+   "id": "m126",
+   "function": "xorshift128plus",
+   "reachable_via": "new",
+   "fault_class": "return_value",
+   "semantic_change": "The generator returns the previous second state word instead of the newly generated xorshift128+ sum.",
+   "observable_effect": "The random stream visible to callers no longer matches the documented xorshift128+ recurrence.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -400,7 +400,7 @@\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n-    return key->part2 + s0;\n+    return s0;\n }\n \n void * get_random_key_for_clhash(uint64_t seed1, uint64_t seed2) {\n"
+  },
+  {
+   "id": "m127",
+   "function": "xorshift128plus",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first feedback shift uses 24 bits instead of 23, so the recurrence mixes a different set of bit positions into the next state.",
+   "observable_effect": "Every output after the first update diverges from the intended xorshift128+ sequence.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -398,7 +398,7 @@\n     uint64_t s1 = key->part1;\n     const uint64_t s0 = key->part2;\n     key->part1 = s0;\n-    s1 ^= s1 << 23; // a\n+    s1 ^= s1 << 24; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n     return key->part2 + s0;\n }\n"
+  },
+  {
+   "id": "m128",
+   "function": "xorshift128plus",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The feedback term shifts the old second state by 6 bits instead of 5, changing how the lower bits are folded into the next state.",
+   "observable_effect": "The generator emits a different random sequence for the same seed pair because the recurrence no longer matches xorshift128+.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -399,7 +399,7 @@\n     const uint64_t s0 = key->part2;\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n-    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n+    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 6); // b, c\n     return key->part2 + s0;\n }\n \n"
+  },
+  {
+   "id": "m129",
+   "function": "xorshift128plus",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The high-bit feedback term uses a 19-bit right shift instead of 18 bits, so the recurrence feeds back a different set of high bits.",
+   "observable_effect": "The random number stream changes for every seed pair because the state transition no longer matches the intended algorithm.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -399,7 +399,7 @@\n     const uint64_t s0 = key->part2;\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n-    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n+    key->part2 = s1 ^ s0 ^ (s1 >> 19) ^ (s0 >> 5); // b, c\n     return key->part2 + s0;\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "leftshift2",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The helper that should shift by two bits now behaves like the one-bit shift helper, so the reduction term for the x^2 contribution is weakened everywhere it is used.",
+   "observable_effect": "Any input that depends on the two-bit reduction step hashes differently, especially values with bits near the top of a 64-bit lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -20,7 +20,7 @@\n \n // computes a << 2\n static inline __m128i leftshift2(__m128i a) {\n-    const int x = 2;\n+    const int x = 1;\n     __m128i u64shift =  _mm_slli_epi64(a,x);\n     __m128i topbits =  _mm_slli_si128(_mm_srli_epi64(a,64 - x),sizeof(uint64_t));\n     return _mm_or_si128(u64shift, topbits);\n"
+  },
+  {
+   "id": "m130",
+   "function": "precompReduction64_si128",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The original input is no longer folded into the reduction step, so the final result depends only on the lookup-table correction and the carry term.",
+   "observable_effect": "Reduced outputs collide more often and differ from the intended residues whenever the original 128-bit input should have contributed to the fold-down.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -92,7 +92,7 @@\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n-    __m128i Q4 = _mm_xor_si128(Q2,A);\n+    __m128i Q4 = Q2;\n     const __m128i final = _mm_xor_si128(Q3,Q4);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n }\n"
+  },
+  {
+   "id": "m131",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The function now treats a much smaller message block as the unit of the long-input algorithm, so messages that used to be processed as one block are split and folded differently. The long/short-path boundary moves earlier and the random-key layout is interpreted with the wrong block size.",
+   "observable_effect": "Hashes for long inputs change because the block-processing path is entered and advanced with the wrong block width, so callers see different digests for the same message and key.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -273,7 +273,7 @@\n                 const size_t lengthbyte) {\n     assert(sizeof(size_t)<=sizeof(uint64_t));// otherwise, we need to worry\n     assert(((uintptr_t) random & 15) == 0);// we expect cache line alignment for the keys\n-    const unsigned int  m = 128;// we process the data in chunks of 16 cache lines\n+    const unsigned int  m = 64;// we process the data in chunks of 16 cache lines\n     if(CLHASH_DEBUG) assert((m  & 3) == 0); //m should be divisible by 4\n     const int m128neededperblock = m / 2;// that is how many 128-bit words of random bits we use per block\n     const __m128i * rs64 = (__m128i *) random;\n"
+  },
+  {
+   "id": "m132",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The random-key region for each block is now assumed to start one 128-bit word later than it should. Every place that reads the polynomial key, the final key, or the length constant is shifted by one vector word.",
+   "observable_effect": "All hashes change because the function consumes the wrong random material for the polynomial recurrence and finalization steps.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -275,7 +275,7 @@\n     assert(((uintptr_t) random & 15) == 0);// we expect cache line alignment for the keys\n     const unsigned int  m = 128;// we process the data in chunks of 16 cache lines\n     if(CLHASH_DEBUG) assert((m  & 3) == 0); //m should be divisible by 4\n-    const int m128neededperblock = m / 2;// that is how many 128-bit words of random bits we use per block\n+    const int m128neededperblock = m / 2 + 1;// that is how many 128-bit words of random bits we use per block\n     const __m128i * rs64 = (__m128i *) random;\n     __m128i polyvalue =  _mm_load_si128(rs64 + m128neededperblock); // to preserve alignment on cache lines for main loop, we pick random bits at the end\n     polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n"
+  },
+  {
+   "id": "m133",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "condition",
+   "semantic_change": "The polynomial key is no longer masked down to a value with its top two bits cleared; instead, those bits are forced on. That violates the reduction precondition used by the long-input recurrence.",
+   "observable_effect": "Long messages hash differently because the lazy modular reduction is driven with an out-of-range polynomial key.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -278,7 +278,7 @@\n     const int m128neededperblock = m / 2;// that is how many 128-bit words of random bits we use per block\n     const __m128i * rs64 = (__m128i *) random;\n     __m128i polyvalue =  _mm_load_si128(rs64 + m128neededperblock); // to preserve alignment on cache lines for main loop, we pick random bits at the end\n-    polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n+    polyvalue = _mm_or_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n     // we should check that polyvalue is non-zero, though this is best done outside the function and highly unlikely\n     const size_t length = lengthbyte / sizeof(uint64_t); // # of complete words\n     const size_t lengthinc = (lengthbyte + sizeof(uint64_t) - 1) / sizeof(uint64_t); // # of words, including partial ones\n"
+  },
+  {
+   "id": "m134",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "state_update",
+   "semantic_change": "Every generated key word is post-processed with the first seed instead of being used as the raw xorshift output. The returned key buffer is therefore derived from a different transformation than the generator intends.",
+   "observable_effect": "A caller that compares the returned key material sees a different sequence for the same seeds, so downstream hashes built from that key also change.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -413,7 +413,7 @@\n     }\n     uint64_t * a64 = (uint64_t *) answer;\n     for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n-        a64[i] =  xorshift128plus(&k);\n+        a64[i] =  xorshift128plus(&k) ^ seed1;\n     }\n     while((a64[128]==0) && (a64[129]==1)) {\n         a64[128] =  xorshift128plus(&k);\n"
+  },
+  {
+   "id": "m135",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The generator output is shifted by adding the second seed to each produced word, instead of storing the raw pseudorandom words. The caller gets a biased key stream rather than the intended xorshift sequence.",
+   "observable_effect": "The returned key bytes differ for essentially every seed pair, and any hash using that key changes accordingly.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -413,7 +413,7 @@\n     }\n     uint64_t * a64 = (uint64_t *) answer;\n     for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n-        a64[i] =  xorshift128plus(&k);\n+        a64[i] =  xorshift128plus(&k) + seed2;\n     }\n     while((a64[128]==0) && (a64[129]==1)) {\n         a64[128] =  xorshift128plus(&k);\n"
+  },
+  {
+   "id": "m136",
+   "function": "xorshift128plus_init",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "state_update",
+   "semantic_change": "The second seed is inverted before being stored in the generator state, so the pseudo-random recurrence starts from a completely different state than the caller requested.",
+   "observable_effect": "The first and all subsequent random-key words differ from the expected sequence for the same pair of seeds.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -387,7 +387,7 @@\n */\n static inline void xorshift128plus_init(uint64_t key1, uint64_t key2, xorshift128plus_key_t *key) {\n     key->part1 = key1;\n-    key->part2 = key2;\n+    key->part2 = ~key2;\n }\n \n \n"
+  },
+  {
+   "id": "m137",
+   "function": "xorshift128plus",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "return_value",
+   "semantic_change": "The generator still advances its internal state, but it publishes the wrong final combination of the new state and the old second word. The recurrence no longer matches xorshift128+ output semantics.",
+   "observable_effect": "The random-key buffer changes even when the internal state evolution is otherwise the same, so callers get a different output stream from the same seeds.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -400,7 +400,7 @@\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n-    return key->part2 + s0;\n+    return key->part2 ^ s0;\n }\n \n void * get_random_key_for_clhash(uint64_t seed1, uint64_t seed2) {\n"
+  },
+  {
+   "id": "m138",
+   "function": "xorshift128plus",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "One of the feedback shifts in the recurrence now uses the wrong distance, so the next state mixes in a different set of bits from the previous second word.",
+   "observable_effect": "The pseudo-random sequence diverges immediately from the intended one, changing every key generated from a given seed pair.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -399,7 +399,7 @@\n     const uint64_t s0 = key->part2;\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n-    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n+    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 4); // b, c\n     return key->part2 + s0;\n }\n \n"
+  },
+  {
+   "id": "m139",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The tail-byte count is interpreted as a count of full 64-bit words instead of a remainder byte count. For any partial final word, the function copies the wrong number of bytes into the padded tail word.",
+   "observable_effect": "Hashes of messages whose length is not a multiple of eight bytes change because the trailing word is assembled incorrectly.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -260,7 +260,7 @@\n // there always remain an incomplete word that has 1,2, 3, 4, 5, 6, 7 used bytes.\n // we append 0s to it\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n-    const int significantbytes = lengthbyte % sizeof(uint64_t);\n+    const int significantbytes = lengthbyte / sizeof(uint64_t);\n     uint64_t lastword = 0;\n     memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n     return lastword;\n"
+  },
+  {
+   "id": "m140",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The function now treats the number of leftover bytes as the number of bytes that must be skipped, so a short tail is assembled from the wrong amount of prefix data before being zero padded.",
+   "observable_effect": "Non-aligned message lengths hash differently because the final partial 64-bit word is reconstructed from the wrong number of bytes.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -260,7 +260,7 @@\n // there always remain an incomplete word that has 1,2, 3, 4, 5, 6, 7 used bytes.\n // we append 0s to it\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n-    const int significantbytes = lengthbyte % sizeof(uint64_t);\n+    const int significantbytes = sizeof(uint64_t) - (lengthbyte % sizeof(uint64_t));\n     uint64_t lastword = 0;\n     memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n     return lastword;\n"
+  },
+  {
+   "id": "m141",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "condition",
+   "semantic_change": "The finalizer combines the message block and the key with bitwise OR instead of XOR, so bits set in either input survive rather than being cancelled or toggled. The whitening step is therefore no longer linear in the intended field.",
+   "observable_effect": "Every hash value that depends on this finalizer changes, because the last compression step now treats key bits as forced-on bits rather than a mixer.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -106,7 +106,7 @@\n // hashing the bits in value using the keys key1 and key2 (only the first 64 bits of key2 are used).\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n-    const __m128i add =  _mm_xor_si128 (value,key);\n+    const __m128i add =  _mm_or_si128 (value,key);\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n"
+  },
+  {
+   "id": "m142",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final carry-less multiplication now uses the raw key as one operand instead of squaring the whitened value. The last compression step therefore depends on the wrong pair of 128-bit quantities.",
+   "observable_effect": "Hash outputs differ for any input because the final compression is no longer a self-product of the masked accumulator.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -107,7 +107,7 @@\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( add, key, 0x10);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n }\n"
+  },
+  {
+   "id": "m143",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "ordering",
+   "semantic_change": "The length correction is computed with a byte count that is one too large and then merged with the product using OR instead of XOR. The finalizer therefore depends on the wrong message length and the wrong algebraic combine rule.",
+   "observable_effect": "Hashes for messages of every length differ, with the discrepancy especially visible around the final byte because the length term itself is off by one.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -108,7 +108,7 @@\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n-    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n+    const __m128i total = _mm_or_si128 (clprod1,lazyLengthHash(keylength, length + 1));\n     return precompReduction64(total);\n }\n \n"
+  },
+  {
+   "id": "m144",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reduction constant now encodes a different polynomial degree pattern, so the fold-down step is no longer modulo the same irreducible polynomial as the rest of the algorithm expects.",
+   "observable_effect": "Any hash that reaches the 64-bit reduction stage produces a different residue, because the modular reduction is being done with the wrong modulus.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -88,7 +88,7 @@\n static inline __m128i precompReduction64_si128( __m128i A) {\n \n     //const __m128i C = _mm_set_epi64x(1U,(1U<<4)+(1U<<3)+(1U<<1)+(1U<<0)); // C is the irreducible poly. (64,4,3,1,0)\n-    const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<1)+(1U<<0));\n+    const __m128i C = _mm_cvtsi64_si128((1U<<5)+(1U<<4)+(1U<<3)+(1U<<0));\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n"
+  },
+  {
+   "id": "m145",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "condition",
+   "semantic_change": "The folded correction is now formed by OR-ing the intermediate carry term with the input instead of canceling matching bits with XOR. That breaks the intended linear reduction step.",
+   "observable_effect": "The 64-bit reduction yields a different value whenever the carry term and the input share set bits, which changes the final hash output.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -92,7 +92,7 @@\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n-    __m128i Q4 = _mm_xor_si128(Q2,A);\n+    __m128i Q4 = _mm_or_si128(Q2,A);\n     const __m128i final = _mm_xor_si128(Q3,Q4);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n }\n"
+  },
+  {
+   "id": "m146",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The last reduction combine now uses integer addition instead of XOR, so carries can propagate across the 64-bit halves of the folded value. The result is no longer the intended GF(2) remainder.",
+   "observable_effect": "The reduced hash residue changes whenever the shuffled correction and the partially folded input have overlapping bits that generate carries.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -93,7 +93,7 @@\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n     __m128i Q4 = _mm_xor_si128(Q2,A);\n-    const __m128i final = _mm_xor_si128(Q3,Q4);\n+    const __m128i final = _mm_add_epi64(Q3,Q4);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n }\n \n"
+  },
+  {
+   "id": "m147",
+   "function": "lazyLengthHash",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length-correction vector now stores the key-derived word in both lanes, so the message length is no longer part of the final length mix. The correction depends on the key only, not the byte count.",
+   "observable_effect": "Hashes for different message lengths can collapse to the same final length correction when the key is fixed, changing the final digest for most inputs.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -78,7 +78,7 @@\n \n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n-    const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n+    const __m128i lengthvector = _mm_set_epi64x(keylength,keylength);\n     const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n     return clprod1;\n }\n"
+  },
+  {
+   "id": "m148",
+   "function": "lazyLengthHash",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The length-correction vector now duplicates the byte count in both lanes, so the key-derived word is no longer mixed into the correction at all. The final adjustment depends only on the message length.",
+   "observable_effect": "With the key fixed, hashes for the same-length messages follow the same length correction regardless of the key-derived length constant, changing the public hash result.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -78,7 +78,7 @@\n \n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n-    const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n+    const __m128i lengthvector = _mm_set_epi64x(length,length);\n     const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n     return clprod1;\n }\n"
+  },
+  {
+   "id": "m149",
+   "function": "precompReduction64",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The wrapper now reduces the upper 64 bits of the incoming vector after shifting them into the low lane, instead of reducing the original low-lane residue returned by the helper. The wrong half of the vector is presented to the reduction stage.",
+   "observable_effect": "Any hash reaching the final reduction can change because the wrapper extracts the wrong 64-bit word from the unreduced accumulator.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -99,7 +99,7 @@\n \n \n static inline uint64_t precompReduction64( __m128i A) {\n-    return _mm_cvtsi128_si64(precompReduction64_si128(A));\n+    return _mm_cvtsi128_si64(precompReduction64_si128(_mm_srli_si128(A, 8)));\n }\n \n \n"
+  },
+  {
+   "id": "m15",
+   "function": "lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reduction combines the three terms as if bits were being set rather than added in GF(2), so overlaps between the shifted copies are no longer cancelled.",
+   "observable_effect": "Whenever the shifted high part overlaps the low part, the reduced value differs from the correct one.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -52,7 +52,7 @@\n     // credit for simplified implementation : Jan Wassenberg\n     __m128i shift1 = leftshift1(Ahigh);\n     __m128i shift2 = leftshift2(Ahigh);\n-    __m128i final =  _mm_xor_si128(_mm_xor_si128(Alow, shift1),shift2);\n+    __m128i final =  _mm_or_si128(_mm_or_si128(Alow, shift1),shift2);\n     return final;\n }\n \n"
+  },
+  {
+   "id": "m150",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The block accumulator is combined with ordinary integer addition instead of carryless XOR. This means the contributions from each 4-word chunk can now generate carries into neighboring bits and no longer stay in GF(2).",
+   "observable_effect": "Hash values for block-sized and longer messages differ because every full block is folded with the wrong accumulation rule.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -130,7 +130,7 @@\n         const __m128i temp2 = _mm_lddqu_si128((__m128i *) string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n-        acc = _mm_xor_si128(clprod1, acc);\n+        acc = _mm_add_epi64(clprod1, acc);\n         const __m128i temp12 = _mm_load_si128(randomsource + 1);\n         const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n"
+  },
+  {
+   "id": "m151",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The second half of each four-word chunk is merged with bitwise OR instead of XOR. A chunk contribution can now only set bits in the accumulator rather than cancel them in the field arithmetic.",
+   "observable_effect": "Hashes for any message that exercises the main block loop change, because the second pair in each chunk is accumulated with the wrong operator.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -135,7 +135,7 @@\n         const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n-        acc = _mm_xor_si128(clprod12, acc);\n+        acc = _mm_or_si128(clprod12, acc);\n     }\n     if(CLHASH_DEBUG) assert(string == endstring);\n     return acc;\n"
+  },
+  {
+   "id": "m153",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "state_update",
+   "semantic_change": "When no real words remain in the final branch, the helper now uses the next key block rather than the current one for the appended extra word. The sentinel padding word is mixed with the wrong random material.",
+   "observable_effect": "Inputs that end with a partial tail change hash value because the padded final pair uses the wrong key block.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -218,7 +218,7 @@\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n     } else {\n-        const __m128i temp1 = _mm_load_si128(randomsource);\n+        const __m128i temp1 = _mm_load_si128(randomsource + 1);\n         const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n"
+  },
+  {
+   "id": "m154",
+   "function": "__clmulhalfscalarproductOnlyExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "state_update",
+   "semantic_change": "The lone-extra-word special case now consumes the next key block instead of the intended one. The appended word is therefore paired with the wrong random key material in the final compression.",
+   "observable_effect": "Any hash ending in the lone-extra-word path changes, because the final word is processed against the wrong key block.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -230,7 +230,7 @@\n \n static __m128i __clmulhalfscalarproductOnlyExtraWord(const __m128i * randomsource,\n         const uint64_t extraword) {\n-    const __m128i temp1 = _mm_load_si128(randomsource);\n+    const __m128i temp1 = _mm_load_si128(randomsource + 1);\n     const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n     const __m128i add1 = _mm_xor_si128(temp1, temp2);\n     const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n"
+  },
+  {
+   "id": "m16",
+   "function": "lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The low half of the unreduced value is ignored and the high half is fed back into the result instead, so the reduction no longer computes the intended remainder of the 254-bit input.",
+   "observable_effect": "Any nontrivial long-input hash that reaches this reduction path produces the wrong final accumulator.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -52,7 +52,7 @@\n     // credit for simplified implementation : Jan Wassenberg\n     __m128i shift1 = leftshift1(Ahigh);\n     __m128i shift2 = leftshift2(Ahigh);\n-    __m128i final =  _mm_xor_si128(_mm_xor_si128(Alow, shift1),shift2);\n+    __m128i final =  _mm_xor_si128(_mm_xor_si128(Ahigh, shift1),shift2);\n     return final;\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "mul128by128to128_lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The cross term from the carry-less multiplication is written into the wrong 128-bit halves, so the 256-bit product is assembled with the middle bits swapped.",
+   "observable_effect": "Any multiword hash that uses this reducer diverges from the correct value as soon as both cross products are nonzero.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -66,8 +66,8 @@\n     __m128i Alow = _mm_clmulepi64_si128(A,B,0x00);\n     __m128i Ahigh = _mm_clmulepi64_si128(A,B,0x11);\n     __m128i Amix = _mm_xor_si128(Amix1,Amix2);\n-    Amix1 = _mm_slli_si128(Amix,8);\n-    Amix2 = _mm_srli_si128(Amix,8);\n+    Amix1 = _mm_srli_si128(Amix,8);\n+    Amix2 = _mm_slli_si128(Amix,8);\n     Alow = _mm_xor_si128(Alow,Amix1);\n     Ahigh = _mm_xor_si128(Ahigh,Amix2);\n     return lazymod127(Alow, Ahigh);\n"
+  },
+  {
+   "id": "m18",
+   "function": "mul128by128to128_lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reduction step receives the upper and lower halves in reverse order, so the function reduces the wrong 128-bit word and treats the other as the carry source.",
+   "observable_effect": "Hashes from any path that reaches this reducer become incorrect for most nonzero products.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -70,7 +70,7 @@\n     Amix2 = _mm_srli_si128(Amix,8);\n     Alow = _mm_xor_si128(Alow,Amix1);\n     Ahigh = _mm_xor_si128(Ahigh,Amix2);\n-    return lazymod127(Alow, Ahigh);\n+    return lazymod127(Ahigh, Alow);\n }\n \n \n"
+  },
+  {
+   "id": "m19",
+   "function": "lazyLengthHash",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The length-correction vector stores the message length in the high lane and the key-derived length word in the low lane, so the two quantities are fed to the final polynomial in the wrong positions.",
+   "observable_effect": "Hashes differ whenever the keylength word and the message length are not identical.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -78,7 +78,7 @@\n \n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n-    const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n+    const __m128i lengthvector = _mm_set_epi64x(length,keylength);\n     const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n     return clprod1;\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "lazyLengthHash",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The function multiplies the low halves of the length vector instead of the cross halves, so the length adjustment no longer mixes the key-derived word with the byte count.",
+   "observable_effect": "The final hash changes for any input because the length correction contributes a different polynomial term.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -79,7 +79,7 @@\n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n     const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x00);\n     return clprod1;\n }\n \n"
+  },
+  {
+   "id": "m21",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reduction polynomial omits the x term, so the 64-bit folding step uses the wrong irreducible modulus.",
+   "observable_effect": "Hashes differ for inputs whose reduced high half depends on that missing polynomial term.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -88,7 +88,7 @@\n static inline __m128i precompReduction64_si128( __m128i A) {\n \n     //const __m128i C = _mm_set_epi64x(1U,(1U<<4)+(1U<<3)+(1U<<1)+(1U<<0)); // C is the irreducible poly. (64,4,3,1,0)\n-    const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<1)+(1U<<0));\n+    const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<0));\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n"
+  },
+  {
+   "id": "m22",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The byte-shuffle stage consumes the whole intermediate product instead of only the upper 64 bits, so the precomputed reduction table is indexed with the wrong bytes.",
+   "observable_effect": "The reduced value differs for any accumulator whose middle 64 bits are nonzero.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -91,7 +91,7 @@\n     const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<1)+(1U<<0));\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n-                                  _mm_srli_si128(Q2,8));\n+                                  Q2);\n     __m128i Q4 = _mm_xor_si128(Q2,A);\n     const __m128i final = _mm_xor_si128(Q3,Q4);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n"
+  },
+  {
+   "id": "m23",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "ordering",
+   "semantic_change": "The finalizer stops mixing the final key into the carry-less multiplication and only combines it after the product has already been formed, so the key no longer affects the polynomial product itself.",
+   "observable_effect": "Two different keys can produce the same hash for the same input value because the key is no longer part of the multiplication stage.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -106,7 +106,7 @@\n // hashing the bits in value using the keys key1 and key2 (only the first 64 bits of key2 are used).\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n-    const __m128i add =  _mm_xor_si128 (value,key);\n+    const __m128i add =  value;\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n"
+  },
+  {
+   "id": "m24",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "type_width",
+   "semantic_change": "The two length-related words are passed to the final length hash in the wrong order, so the byte count and key-derived length constant are reversed.",
+   "observable_effect": "Hashes differ for any input where the message length is not equal to the keylength constant.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -108,7 +108,7 @@\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n-    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n+    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(length, keylength));\n     return precompReduction64(total);\n }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "state_update",
+   "semantic_change": "The key pointer advances by only one 128-bit block per four input words instead of two, so each iteration reuses part of the previous random key material.",
+   "observable_effect": "Long-input hashes change after the first block because later chunks are mixed with the wrong key schedule.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -125,7 +125,7 @@\n     const uint64_t * const endstring = string + length;\n     __m128i acc = _mm_setzero_si128();\n     // we expect length = 128\n-    for (; string + 3 < endstring; randomsource += 2, string += 4) {\n+    for (; string + 3 < endstring; randomsource += 1, string += 4) {\n         const __m128i temp1 = _mm_load_si128( randomsource);\n         const __m128i temp2 = _mm_lddqu_si128((__m128i *) string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n"
+  },
+  {
+   "id": "m26",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The second half of each four-word chunk is mixed with the key pair after the one that should have been used, so the algorithm skips a 128-bit key block every time it processes a block.",
+   "observable_effect": "Hashes diverge as soon as the input reaches this loop because the second pair in each iteration is keyed with the wrong random material.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -131,7 +131,7 @@\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n-        const __m128i temp12 = _mm_load_si128(randomsource + 1);\n+        const __m128i temp12 = _mm_load_si128(randomsource + 2);\n         const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n"
+  },
+  {
+   "id": "m27",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The helper now treats a single remaining word as if a full two-word pair were available, so it reads a second 64-bit input word that does not exist.",
+   "observable_effect": "Inputs whose length leaves exactly one 64-bit word for this tail helper can hash garbage or crash because the code consumes memory past the logical end of the buffer.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -161,7 +161,7 @@\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n         acc = _mm_xor_si128(clprod12, acc);\n     }\n-    if (string + 1 < endstring) {\n+    if (string < endstring) {\n         if(CLHASH_DEBUG) assert(length != 128);\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_lddqu_si128((__m128i *) string);\n"
+  },
+  {
+   "id": "m28",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The one-word tail is multiplied using the opposite carry-less multiply lane, so the leftover word is treated as if it belonged to the low half instead of the high half of the pair.",
+   "observable_effect": "Any input that ends with a single full word in this helper produces a different hash from the correct implementation.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -176,7 +176,7 @@\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_loadl_epi64((__m128i const*)string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n-        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n+        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n         acc = _mm_xor_si128(clprod1, acc);\n         if(CLHASH_DEBUG) ++string;\n     }\n"
+  },
+  {
+   "id": "m29",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The final pair with an appended extra word now uses the low-half carry-less multiply in the branch where a real word is still present, so the real tail word is treated as if it were the padding word.",
+   "observable_effect": "Inputs that end with a partial word produce a different hash because the last full word is combined in the wrong polynomial lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -215,7 +215,7 @@\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_set_epi64x(extraword,*string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n-        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n+        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n         acc = _mm_xor_si128(clprod1, acc);\n     } else {\n         const __m128i temp1 = _mm_load_si128(randomsource);\n"
+  },
+  {
+   "id": "m30",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "When no real words remain, the extra-word-only fallback now uses the high-half multiply lane, so the padded sentinel word is treated as if it occupied the opposite side of the pair.",
+   "observable_effect": "Zero-length and one-word tails that hit this branch hash differently from the correct implementation.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -221,7 +221,7 @@\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n-        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n+        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n     }\n     return acc;\n"
+  },
+  {
+   "id": "m31",
+   "function": "__clmulhalfscalarproductOnlyExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The special case for a lone extra word uses the opposite carry-less multiply lane, so the last word is reduced as though it had been placed in the high half of the pair.",
+   "observable_effect": "Any input that reaches this one-word special case hashes to a different value.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -233,7 +233,7 @@\n     const __m128i temp1 = _mm_load_si128(randomsource);\n     const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n     const __m128i add1 = _mm_xor_si128(temp1, temp2);\n-    const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n+    const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n     return clprod1;\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "__clmulhalfscalarproductOnlyExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The lone extra word is placed in the high 64-bit lane instead of the low lane before multiplication, so the special case no longer matches the tail helpers it is supposed to agree with.",
+   "observable_effect": "Hashes for inputs that end in exactly one synthetic extra word differ from the correct result.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -231,7 +231,7 @@\n static __m128i __clmulhalfscalarproductOnlyExtraWord(const __m128i * randomsource,\n         const uint64_t extraword) {\n     const __m128i temp1 = _mm_load_si128(randomsource);\n-    const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n+    const __m128i temp2 = _mm_set_epi64x(extraword,0);\n     const __m128i add1 = _mm_xor_si128(temp1, temp2);\n     const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n     return clprod1;\n"
+  },
+  {
+   "id": "m33",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The number of significant tail bytes is taken one too small, so the final incomplete word loses its last real byte before it is zero-padded.",
+   "observable_effect": "Any input whose length is not a multiple of eight bytes hashes as if the final byte were missing.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -260,7 +260,7 @@\n // there always remain an incomplete word that has 1,2, 3, 4, 5, 6, 7 used bytes.\n // we append 0s to it\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n-    const int significantbytes = lengthbyte % sizeof(uint64_t);\n+    const int significantbytes = (lengthbyte - 1) % sizeof(uint64_t);\n     uint64_t lastword = 0;\n     memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n     return lastword;\n"
+  },
+  {
+   "id": "m34",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The trailing partial word is copied from the next 64-bit slot instead of from the actual tail bytes, so the function assembles the last word from the wrong location in memory.",
+   "observable_effect": "Hashes of non-word-aligned inputs depend on bytes past the logical end of the message.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -262,7 +262,7 @@\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n     const int significantbytes = lengthbyte % sizeof(uint64_t);\n     uint64_t lastword = 0;\n-    memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n+    memcpy(&lastword,lastw + 1,significantbytes); // could possibly be faster?\n     return lastword;\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "type_width",
+   "semantic_change": "The length contribution is computed from the number of full 64-bit words instead of the number of bytes, so the byte count is truncated before it is folded into the hash.",
+   "observable_effect": "Every short input whose length is not already equal to its word count hashes to a different value.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -328,7 +328,7 @@\n         if(lengthbyte % sizeof(uint64_t) == 0) {\n             __m128i  acc = __clmulhalfscalarproductwithtailwithoutreduction(rs64, string, length);\n             const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 2);\n-            acc = _mm_xor_si128(acc,lazyLengthHash(keylength, (uint64_t)lengthbyte));\n+            acc = _mm_xor_si128(acc,lazyLengthHash(keylength, (uint64_t)length));\n #ifdef BITMIX\n             return fmix64(precompReduction64(acc)) ;\n #else\n"
+  },
+  {
+   "id": "m37",
+   "function": "xorshift128plus_init",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "state_update",
+   "semantic_change": "The second half of the xorshift state is initialized from the first seed again instead of from the second seed, so the generator starts from a duplicated state component.",
+   "observable_effect": "Random-key generation produces a different sequence for every seed pair where the two seeds are not already equal.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -387,7 +387,7 @@\n */\n static inline void xorshift128plus_init(uint64_t key1, uint64_t key2, xorshift128plus_key_t *key) {\n     key->part1 = key1;\n-    key->part2 = key2;\n+    key->part2 = key1;\n }\n \n \n"
+  },
+  {
+   "id": "m38",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The key-filling loop writes one 64-bit word beyond the end of the allocated key buffer, so the returned key material overlaps whatever follows it in memory.",
+   "observable_effect": "Callers can observe corruption or a crash when the overrun touches adjacent memory, and later hashing with that key may use a damaged final word.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -412,7 +412,7 @@\n         return NULL;\n     }\n     uint64_t * a64 = (uint64_t *) answer;\n-    for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n+    for(uint32_t i = 0; i <= RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n         a64[i] =  xorshift128plus(&k);\n     }\n     while((a64[128]==0) && (a64[129]==1)) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "xorshift128plus",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "state_update",
+   "semantic_change": "The generator keeps the old first state word instead of rotating in the previous second word, so the recurrence stops carrying entropy between the two state halves correctly.",
+   "observable_effect": "The random sequence changes immediately and then diverges completely from the correct xorshift128+ stream.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -397,7 +397,7 @@\n uint64_t xorshift128plus(xorshift128plus_key_t * key) {\n     uint64_t s1 = key->part1;\n     const uint64_t s0 = key->part2;\n-    key->part1 = s0;\n+    key->part1 = s1;\n     s1 ^= s1 << 23; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n     return key->part2 + s0;\n"
+  },
+  {
+   "id": "m40",
+   "function": "xorshift128plus",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "return_value",
+   "semantic_change": "The generator returns only the updated internal state word and drops the final addition with the old second state word, so the output stream no longer matches xorshift128+.",
+   "observable_effect": "Every generated 64-bit value differs from the correct sequence, which in turn changes any key material derived from it.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -400,7 +400,7 @@\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n-    return key->part2 + s0;\n+    return key->part2;\n }\n \n void * get_random_key_for_clhash(uint64_t seed1, uint64_t seed2) {\n"
+  },
+  {
+   "id": "m41",
+   "function": "lazyLengthHash",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The length-correction step now multiplies the two high halves of the length vector instead of the intended cross halves, so the byte-count adjustment is derived from the wrong lane pairing.",
+   "observable_effect": "Hashes change for inputs that reach the final length-mixing step, because the contribution that should depend on the message length is computed from the wrong vector component.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -79,7 +79,7 @@\n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n     const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x11);\n     return clprod1;\n }\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "lazyLengthHash",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The packed length vector stores the message length in the lane that was supposed to hold the key-derived length word, and vice versa, so the final length correction combines the wrong quantities.",
+   "observable_effect": "The hash value differs whenever the finaliser mixes in the length correction, because the input byte count and the key-dependent length constant are swapped before multiplication.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -78,7 +78,7 @@\n \n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n-    const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n+    const __m128i lengthvector = _mm_set_epi64x(length,keylength);\n     const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n     return clprod1;\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "precompReduction64_si128",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reduction table is indexed from the wrong byte window of the intermediate product, so the fold-down stage uses a transformation meant for a different 64-bit chunk.",
+   "observable_effect": "Any hash that reaches the 64-bit reduction step can change, because the precomputed correction term is selected from the wrong bytes of the unreduced polynomial.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -91,7 +91,7 @@\n     const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<1)+(1U<<0));\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n-                                  _mm_srli_si128(Q2,8));\n+                                  _mm_srli_si128(Q2,4));\n     __m128i Q4 = _mm_xor_si128(Q2,A);\n     const __m128i final = _mm_xor_si128(Q3,Q4);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n"
+  },
+  {
+   "id": "m44",
+   "function": "precompReduction64_si128",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reduction polynomial now includes an extra x^2 term, so the fold-down uses a different modulus than the one the rest of the algorithm assumes.",
+   "observable_effect": "Short-string hashes and final reductions differ, because the 64-bit reduction no longer matches the library's intended irreducible polynomial.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -88,7 +88,7 @@\n static inline __m128i precompReduction64_si128( __m128i A) {\n \n     //const __m128i C = _mm_set_epi64x(1U,(1U<<4)+(1U<<3)+(1U<<1)+(1U<<0)); // C is the irreducible poly. (64,4,3,1,0)\n-    const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<1)+(1U<<0));\n+    const __m128i C = _mm_cvtsi64_si128((1U<<4)+(1U<<3)+(1U<<2)+(1U<<1)+(1U<<0));\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n"
+  },
+  {
+   "id": "m45",
+   "function": "precompReduction64",
+   "reachable_via": "hash",
+   "fault_class": "return_value",
+   "semantic_change": "The wrapper returns the upper 64 bits of the reduced vector instead of the intended lower 64 bits, so the caller reads the wrong half of the final value.",
+   "observable_effect": "The public hash output changes whenever the reduction step produces a nontrivial 128-bit intermediate, because the visible 64-bit result comes from the wrong lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -99,7 +99,7 @@\n \n \n static inline uint64_t precompReduction64( __m128i A) {\n-    return _mm_cvtsi128_si64(precompReduction64_si128(A));\n+    return _mm_cvtsi128_si64(_mm_srli_si128(precompReduction64_si128(A), 8));\n }\n \n \n"
+  },
+  {
+   "id": "m46",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final 128-bit squaring step uses the high halves of the masked value instead of the cross halves, so the accumulator is folded with the wrong multiplication lane.",
+   "observable_effect": "Hashes that go through the finaliser differ, because the masked key/value mix is squared in the wrong lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -107,7 +107,7 @@\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x11);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final length adjustment no longer depends on the message length at all; it combines the final product with a value derived from the key twice.",
+   "observable_effect": "Different input lengths no longer produce the correct length-sensitive hashes, because the byte-count contribution is replaced by a duplicate of the key-derived term.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -108,7 +108,7 @@\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n-    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n+    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, keylength));\n     return precompReduction64(total);\n }\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "hash",
+   "fault_class": "state_update",
+   "semantic_change": "The second key pair used for each four-word chunk is taken from the next key block instead of the one that belongs to the current block, so key material is consumed out of phase with the input.",
+   "observable_effect": "Hashes differ for any long input that exercises this block processor, because each iteration skips part of the random key stream.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -131,7 +131,7 @@\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n-        const __m128i temp12 = _mm_load_si128(randomsource + 1);\n+        const __m128i temp12 = _mm_load_si128(randomsource + 2);\n         const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n"
+  },
+  {
+   "id": "m51",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The helper only takes the two-word tail path when at least three words remain, so an exact two-word tail is misclassified as a one-word tail.",
+   "observable_effect": "Hashes change for inputs with a final tail of exactly two 64-bit words, because the second tail word is handled by the wrong branch.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -161,7 +161,7 @@\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n         acc = _mm_xor_si128(clprod12, acc);\n     }\n-    if (string + 1 < endstring) {\n+    if (string + 2 < endstring) {\n         if(CLHASH_DEBUG) assert(length != 128);\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_lddqu_si128((__m128i *) string);\n"
+  },
+  {
+   "id": "m52",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "hash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The final single-word tail case now also accepts the already-exhausted pointer, so the helper can process a nonexistent word after all real input has been consumed.",
+   "observable_effect": "Empty or fully-consumed tails no longer stay neutral; the helper reads past the logical end of the message and returns a different hash.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -171,7 +171,7 @@\n         randomsource += 1;\n         string += 2;\n     }\n-    if (string < endstring) {\n+    if (string <= endstring) {\n         if(CLHASH_DEBUG) assert(length != 128);\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_loadl_epi64((__m128i const*)string);\n"
+  },
+  {
+   "id": "m53",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "hash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The single-word tail branch now reads a full 128-bit vector instead of just the remaining 64-bit word, so it consumes an extra word that is not part of the input.",
+   "observable_effect": "Hashes change whenever the tail length is one word, because the branch incorporates an extra 64-bit value beyond the logical end of the message.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -174,7 +174,7 @@\n     if (string < endstring) {\n         if(CLHASH_DEBUG) assert(length != 128);\n         const __m128i temp1 = _mm_load_si128(randomsource);\n-        const __m128i temp2 = _mm_loadl_epi64((__m128i const*)string);\n+        const __m128i temp2 = _mm_load_si128((__m128i const*)string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n"
+  },
+  {
+   "id": "m55",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The two-word tail path is only entered when three or more words remain, so a tail of exactly two words is pushed into the extra-word fallback instead of being processed together.",
+   "observable_effect": "Hashes change for messages that end with exactly two full words plus an appended partial word, because the final pair is split across branches.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -201,7 +201,7 @@\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n         acc = _mm_xor_si128(clprod12, acc);\n     }\n-    if (string + 1 < endstring) {\n+    if (string + 2 < endstring) {\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_lddqu_si128((__m128i *) string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n"
+  },
+  {
+   "id": "m58",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "hash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The extra-word fallback now squares the low lane against itself instead of multiplying the real tail word with the padded extra word lane, so the final appended word is folded incorrectly.",
+   "observable_effect": "Any message that falls through to the extra-word-only fallback hashes differently, because the padded final word is no longer combined with the key in the intended lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -221,7 +221,7 @@\n         const __m128i temp1 = _mm_load_si128(randomsource);\n         const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n-        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n+        const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x00);\n         acc = _mm_xor_si128(clprod1, acc);\n     }\n     return acc;\n"
+  },
+  {
+   "id": "m61",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hash now treats each block as if it needed only half as many 128-bit key words, so the final key material and polynomial state are read from the wrong positions in the random buffer.",
+   "observable_effect": "All hashes can change, because the positions used for the block key, final key, and length constant are shifted to earlier random-key words.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -275,7 +275,7 @@\n     assert(((uintptr_t) random & 15) == 0);// we expect cache line alignment for the keys\n     const unsigned int  m = 128;// we process the data in chunks of 16 cache lines\n     if(CLHASH_DEBUG) assert((m  & 3) == 0); //m should be divisible by 4\n-    const int m128neededperblock = m / 2;// that is how many 128-bit words of random bits we use per block\n+    const int m128neededperblock = m / 4;// that is how many 128-bit words of random bits we use per block\n     const __m128i * rs64 = (__m128i *) random;\n     __m128i polyvalue =  _mm_load_si128(rs64 + m128neededperblock); // to preserve alignment on cache lines for main loop, we pick random bits at the end\n     polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n"
+  },
+  {
+   "id": "m62",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The long-string algorithm is selected at the exact block-size boundary instead of only for strictly longer inputs, so a message that is exactly one block long takes the wrong path.",
+   "observable_effect": "Hashes for inputs of exactly 128 64-bit words change, because they now use the recursive long-string path instead of the short-string path.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -284,7 +284,7 @@\n     const size_t lengthinc = (lengthbyte + sizeof(uint64_t) - 1) / sizeof(uint64_t); // # of words, including partial ones\n \n     const uint64_t * string = (const uint64_t *)  stringbyte;\n-    if (m < lengthinc) { // long strings // modified from length to lengthinc to address issue #3 raised by Eik List\n+    if (m <= lengthinc) { // long strings // modified from length to lengthinc to address issue #3 raised by Eik List\n         __m128i  acc =  __clmulhalfscalarproductwithoutreduction(rs64, string,m);\n         size_t t = m;\n         for (; t +  m <= length; t +=  m) {\n"
+  },
+  {
+   "id": "m63",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The final leftover full word is only processed when at least two words remain, so a one-word remainder is dropped instead of being folded into the hash.",
+   "observable_effect": "Long inputs with exactly one full 64-bit word left after block processing hash differently, because that final word is ignored.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -296,7 +296,7 @@\n         }\n         const int remain = length - t;  // number of completely filled words\n \n-        if (remain != 0) {\n+        if (remain > 1) {\n             // we compute something like\n             // acc+= polyvalue * acc + h1\n             acc = mul128by128to128_lazymod127(polyvalue, acc);\n"
+  },
+  {
+   "id": "m64",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The extra-word tail path now runs for exact multiples of eight bytes instead of for true partial tails, so complete-word inputs get an unnecessary padded-word fold.",
+   "observable_effect": "Messages whose byte length is already aligned to 64 bits hash differently in the long-input path, because a zero extra word is folded in when it should not be.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -313,7 +313,7 @@\n                         rs64, string + t, remain, lastword);\n                 acc = _mm_xor_si128(acc, h1);\n             }\n-        } else if (lengthbyte % sizeof(uint64_t) != 0) {// added to address issue #2 raised by Eik List\n+        } else if (lengthbyte % sizeof(uint64_t) == 0) {// added to address issue #2 raised by Eik List\n             // there are no completely filled words left, but there is one partial word.\n             acc = mul128by128to128_lazymod127(polyvalue, acc);\n             const uint64_t lastword = createLastWord(lengthbyte, (string + length));\n"
+  },
+  {
+   "id": "m65",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final key and the length constant are read from the wrong offsets in the random-key buffer, so the finisher combines the accumulator with the wrong metadata.",
+   "observable_effect": "Every hash that reaches the long-input finaliser changes, because the final key material and byte-length constant are swapped at the source.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -321,8 +321,8 @@\n             acc = _mm_xor_si128(acc, h1);\n         }\n \n-        const __m128i finalkey = _mm_load_si128(rs64 + m128neededperblock + 1);\n-        const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 2);\n+        const __m128i finalkey = _mm_load_si128(rs64 + m128neededperblock + 2);\n+        const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 1);\n         return simple128to64hashwithlength(acc,finalkey,keylength, (uint64_t)lengthbyte);\n     } else { // short strings\n         if(lengthbyte % sizeof(uint64_t) == 0) {\n"
+  },
+  {
+   "id": "m66",
+   "function": "clhash",
+   "reachable_via": "hash",
+   "fault_class": "boundary",
+   "semantic_change": "The short-string exact-multiple-of-eight path is taken only for partial tails, so aligned inputs are forced through the wrong helper while partial inputs take the aligned path.",
+   "observable_effect": "Short hashes change whenever the byte length is or is not divisible by eight, because the two tail-handling branches are reversed.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -325,7 +325,7 @@\n         const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 2);\n         return simple128to64hashwithlength(acc,finalkey,keylength, (uint64_t)lengthbyte);\n     } else { // short strings\n-        if(lengthbyte % sizeof(uint64_t) == 0) {\n+        if(lengthbyte % sizeof(uint64_t) != 0) {\n             __m128i  acc = __clmulhalfscalarproductwithtailwithoutreduction(rs64, string, length);\n             const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 2);\n             acc = _mm_xor_si128(acc,lazyLengthHash(keylength, (uint64_t)lengthbyte));\n"
+  },
+  {
+   "id": "m67",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "The key generator now rejects a different sentinel pair, so the originally forbidden pair can be returned unchanged to callers instead of being regenerated.",
+   "observable_effect": "Some seeds now produce a returned key buffer containing the reserved pair that the original code would have regenerated away.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -415,7 +415,7 @@\n     for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n         a64[i] =  xorshift128plus(&k);\n     }\n-    while((a64[128]==0) && (a64[129]==1)) {\n+    while((a64[128]==1) && (a64[129]==0)) {\n         a64[128] =  xorshift128plus(&k);\n         a64[129] =  xorshift128plus(&k);\n     }\n"
+  },
+  {
+   "id": "m68",
+   "function": "xorshift128plus_init",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The two seed values are stored in the opposite state slots, so the random generator starts from a swapped internal state.",
+   "observable_effect": "The key material produced from any given seed pair changes, because the generator now evolves from the reverse initial state.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -386,8 +386,8 @@\n *\n */\n static inline void xorshift128plus_init(uint64_t key1, uint64_t key2, xorshift128plus_key_t *key) {\n-    key->part1 = key1;\n-    key->part2 = key2;\n+    key->part1 = key2;\n+    key->part2 = key1;\n }\n \n \n"
+  },
+  {
+   "id": "m69",
+   "function": "xorshift128plus",
+   "reachable_via": "new",
+   "fault_class": "return_value",
+   "semantic_change": "The generator returns a sum with the updated first state word instead of the old second state word, so the published random number no longer matches the xorshift128+ recurrence.",
+   "observable_effect": "Any caller that reads generated keys sees a different sequence, because the output value is taken from the wrong state component.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -400,7 +400,7 @@\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n-    return key->part2 + s0;\n+    return key->part2 + s1;\n }\n \n void * get_random_key_for_clhash(uint64_t seed1, uint64_t seed2) {\n"
+  },
+  {
+   "id": "m70",
+   "function": "xorshift128plus",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The feedback term in the recurrence uses the wrong source word, so the generator updates its state with a shift of the modified value instead of the previous second state word.",
+   "observable_effect": "The random stream derived from any seed pair changes, because the xorshift recurrence itself has been altered.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -399,7 +399,7 @@\n     const uint64_t s0 = key->part2;\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n-    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n+    key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s1 >> 5); // b, c\n     return key->part2 + s0;\n }\n \n"
+  },
+  {
+   "id": "m71",
+   "function": "leftshift1",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The one-bit left-shift helper now treats the carry into the next 64-bit lane as coming from one bit lower than it should, so values with the top two bits set spill extra entropy into the neighbouring lane.",
+   "observable_effect": "Hashes that exercise the lazy reduction step change whenever the accumulator has a bit pattern near the top of a 64-bit lane.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -14,7 +14,7 @@\n static inline __m128i leftshift1(__m128i a) {\n     const int x = 1;\n     __m128i u64shift =  _mm_slli_epi64(a,x);\n-    __m128i topbits =  _mm_slli_si128(_mm_srli_epi64(a,64 - x),sizeof(uint64_t));\n+    __m128i topbits =  _mm_slli_si128(_mm_srli_epi64(a,63 - x),sizeof(uint64_t));\n     return _mm_or_si128(u64shift, topbits);\n }\n \n"
+  },
+  {
+   "id": "m72",
+   "function": "leftshift2",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two-bit left-shift helper now pulls the cross-lane carry from the wrong source bit, so the reduction term for the x^2 contribution is slightly too large.",
+   "observable_effect": "Long-message hashes diverge whenever the reduction path depends on the highest bits of a 64-bit word.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -22,7 +22,7 @@\n static inline __m128i leftshift2(__m128i a) {\n     const int x = 2;\n     __m128i u64shift =  _mm_slli_epi64(a,x);\n-    __m128i topbits =  _mm_slli_si128(_mm_srli_epi64(a,64 - x),sizeof(uint64_t));\n+    __m128i topbits =  _mm_slli_si128(_mm_srli_epi64(a,63 - x),sizeof(uint64_t));\n     return _mm_or_si128(u64shift, topbits);\n }\n \n"
+  },
+  {
+   "id": "m73",
+   "function": "lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lazy modular reduction now keeps only the x term contribution and drops the x^2 contribution entirely, so the carry fold no longer matches the intended modulus.",
+   "observable_effect": "Hashes that take the long path differ whenever the accumulator needs the second reduction term to cancel high bits.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -52,7 +52,7 @@\n     // credit for simplified implementation : Jan Wassenberg\n     __m128i shift1 = leftshift1(Ahigh);\n     __m128i shift2 = leftshift2(Ahigh);\n-    __m128i final =  _mm_xor_si128(_mm_xor_si128(Alow, shift1),shift2);\n+    __m128i final =  _mm_xor_si128(Alow, shift1);\n     return final;\n }\n \n"
+  },
+  {
+   "id": "m74",
+   "function": "mul128by128to128_lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The low and high carry-less products are associated with the wrong halves of the 256-bit product, so the multiplication is assembled as if the cross terms belonged to the opposite words.",
+   "observable_effect": "Every long-path update uses the wrong intermediate product, changing hashes for essentially all nontrivial inputs.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -63,8 +63,8 @@\n static inline  __m128i mul128by128to128_lazymod127( __m128i A, __m128i B) {\n     __m128i Amix1 = _mm_clmulepi64_si128(A,B,0x01);\n     __m128i Amix2 = _mm_clmulepi64_si128(A,B,0x10);\n-    __m128i Alow = _mm_clmulepi64_si128(A,B,0x00);\n-    __m128i Ahigh = _mm_clmulepi64_si128(A,B,0x11);\n+    __m128i Alow = _mm_clmulepi64_si128(A,B,0x11);\n+    __m128i Ahigh = _mm_clmulepi64_si128(A,B,0x00);\n     __m128i Amix = _mm_xor_si128(Amix1,Amix2);\n     Amix1 = _mm_slli_si128(Amix,8);\n     Amix2 = _mm_srli_si128(Amix,8);\n"
+  },
+  {
+   "id": "m75",
+   "function": "lazyLengthHash",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The length-correction term now multiplies the high 64-bit lane against itself instead of mixing the key-derived length word with the message length.",
+   "observable_effect": "Two inputs with the same key but different byte lengths can now collide in the final length-adjustment component much more easily.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -79,7 +79,7 @@\n // multiply the length and the some key, no modulo\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n     const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x11);\n     return clprod1;\n }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reduction step combines the correction table with the carry term and discards the original 128-bit value before folding it down, so it no longer computes the same remainder.",
+   "observable_effect": "Any hash that depends on this reduction yields a different 64-bit result, especially in the finalization step of both short and long inputs.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -92,7 +92,7 @@\n     __m128i Q2 = _mm_clmulepi64_si128( A, C, 0x01);\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n-    __m128i Q4 = _mm_xor_si128(Q2,A);\n+    __m128i Q4 = _mm_xor_si128(Q2,Q3);\n     const __m128i final = _mm_xor_si128(Q3,Q4);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "precompReduction64",
+   "reachable_via": "clhash",
+   "fault_class": "return_value",
+   "semantic_change": "The wrapper now hands back the low 64 bits of the unreduced accumulator instead of the reduced value.",
+   "observable_effect": "Final hashes change whenever the 128-bit accumulator still contains nontrivial high bits before reduction.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -99,7 +99,7 @@\n \n \n static inline uint64_t precompReduction64( __m128i A) {\n-    return _mm_cvtsi128_si64(precompReduction64_si128(A));\n+    return _mm_cvtsi128_si64(A);\n }\n \n \n"
+  },
+  {
+   "id": "m78",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The final carry-less squaring step now uses the high-half lane of the masked block instead of the intended cross lane, so the final compression is formed from the wrong 64-bit halves.",
+   "observable_effect": "Final hashes differ for essentially any nonzero masked block.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -107,7 +107,7 @@\n // This is basically (a xor k1) * (b xor k2) mod p with length component\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n-    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n+    const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x11);\n     const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n     return precompReduction64(total);\n }\n"
+  },
+  {
+   "id": "m79",
+   "function": "simple128to64hashwithlength",
+   "reachable_via": "clhash",
+   "fault_class": "ordering",
+   "semantic_change": "The length correction is computed but never folded into the final 64-bit result, so the finishing step depends only on the masked accumulator and key.",
+   "observable_effect": "Two messages that differ only in byte length can now produce the same finalization output if their masked accumulator matches.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -108,7 +108,7 @@\n static uint64_t simple128to64hashwithlength( const __m128i value, const __m128i key, uint64_t keylength, uint64_t length) {\n     const __m128i add =  _mm_xor_si128 (value,key);\n     const __m128i clprod1  = _mm_clmulepi64_si128( add, add, 0x10);\n-    const __m128i total = _mm_xor_si128 (clprod1,lazyLengthHash(keylength, length));\n+    const __m128i total = clprod1;\n     return precompReduction64(total);\n }\n \n"
+  },
+  {
+   "id": "m80",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The block processor now insists on one extra word before it will use the fast four-word path, so an input that is exactly one block long is diverted into the tail-handling code instead.",
+   "observable_effect": "Exactly block-sized inputs take a different accumulation path and hash differently from longer or shorter messages.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -125,7 +125,7 @@\n     const uint64_t * const endstring = string + length;\n     __m128i acc = _mm_setzero_si128();\n     // we expect length = 128\n-    for (; string + 3 < endstring; randomsource += 2, string += 4) {\n+    for (; string + 4 < endstring; randomsource += 2, string += 4) {\n         const __m128i temp1 = _mm_load_si128( randomsource);\n         const __m128i temp2 = _mm_lddqu_si128((__m128i *) string);\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n"
+  },
+  {
+   "id": "m81",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The second half of each four-word chunk now starts one word too early, so the two halves overlap and one input word is processed twice while the next word is skipped.",
+   "observable_effect": "Any block-sized input hashes differently because the second pair in each chunk is formed from the wrong two words.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -132,7 +132,7 @@\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n         const __m128i temp12 = _mm_load_si128(randomsource + 1);\n-        const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n+        const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 1));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n         acc = _mm_xor_si128(clprod12, acc);\n"
+  },
+  {
+   "id": "m82",
+   "function": "__clmulhalfscalarproductwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "state_update",
+   "semantic_change": "The second half of each processed chunk overwrites the accumulator instead of being combined with the first half, so every block keeps only its last pair contribution.",
+   "observable_effect": "Multi-word inputs lose the contribution from the first half of each 4-word group and hash differently from the intended sum.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -135,7 +135,7 @@\n         const __m128i temp22 = _mm_lddqu_si128((__m128i *) (string + 2));\n         const __m128i add12 = _mm_xor_si128(temp12, temp22);\n         const __m128i clprod12 = _mm_clmulepi64_si128(add12, add12, 0x10);\n-        acc = _mm_xor_si128(clprod12, acc);\n+        acc = clprod12;\n     }\n     if(CLHASH_DEBUG) assert(string == endstring);\n     return acc;\n"
+  },
+  {
+   "id": "m83",
+   "function": "__clmulhalfscalarproductwithtailwithoutreduction",
+   "reachable_via": "clhash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The one-word tail case now reads the next 64-bit word instead of the remaining word, so the final partial block is assembled from a word that is not part of the input.",
+   "observable_effect": "Odd-length inputs can hash differently and may consume bytes past the logical end of the message.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -174,7 +174,7 @@\n     if (string < endstring) {\n         if(CLHASH_DEBUG) assert(length != 128);\n         const __m128i temp1 = _mm_load_si128(randomsource);\n-        const __m128i temp2 = _mm_loadl_epi64((__m128i const*)string);\n+        const __m128i temp2 = _mm_set_epi64x(0, *(string + 1));\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n"
+  },
+  {
+   "id": "m84",
+   "function": "__clmulhalfscalarproductwithtailwithoutreductionWithExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "memory_bound",
+   "semantic_change": "The final pair in the extra-word tail path now pulls its real word from one position past the tail, so the appended word is combined with unrelated memory instead of the actual last word.",
+   "observable_effect": "Messages with a partial final word hash incorrectly because the tail pair uses data beyond the input boundary.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -213,7 +213,7 @@\n     // we have to append an extra 1\n     if (string < endstring) {\n         const __m128i temp1 = _mm_load_si128(randomsource);\n-        const __m128i temp2 = _mm_set_epi64x(extraword,*string);\n+        const __m128i temp2 = _mm_set_epi64x(extraword,*(string + 1));\n         const __m128i add1 = _mm_xor_si128(temp1, temp2);\n         const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x10);\n         acc = _mm_xor_si128(clprod1, acc);\n"
+  },
+  {
+   "id": "m86",
+   "function": "__clmulhalfscalarproductOnlyExtraWord",
+   "reachable_via": "clhash",
+   "fault_class": "edge_case",
+   "semantic_change": "The lone-extra-word special case now multiplies the nonzero lane against the empty lane, so the extra word is effectively discarded in the reduction.",
+   "observable_effect": "Messages that end with exactly one padded extra word hash as if that final word contributed nothing.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -233,7 +233,7 @@\n     const __m128i temp1 = _mm_load_si128(randomsource);\n     const __m128i temp2 = _mm_loadl_epi64((__m128i const*)&extraword);\n     const __m128i add1 = _mm_xor_si128(temp1, temp2);\n-    const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x01);\n+    const __m128i clprod1 = _mm_clmulepi64_si128(add1, add1, 0x11);\n     return clprod1;\n }\n \n"
+  },
+  {
+   "id": "m87",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The leftover bytes are written into the high end of the 64-bit word instead of the low end, as if the tail were being interpreted in the opposite byte order.",
+   "observable_effect": "Any message with a partial final word hashes differently from the correct zero-padded little-endian tail.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -262,7 +262,7 @@\n static inline uint64_t createLastWord(const size_t lengthbyte, const uint64_t * lastw) {\n     const int significantbytes = lengthbyte % sizeof(uint64_t);\n     uint64_t lastword = 0;\n-    memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n+    memcpy(((char *)&lastword) + (sizeof(uint64_t) - significantbytes),lastw,significantbytes); // could possibly be faster?\n     return lastword;\n }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "createLastWord",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The tail word is byte-swapped after zero padding, so the remaining bytes are interpreted in big-endian order instead of the format used everywhere else.",
+   "observable_effect": "Partial-word messages produce a different hash even when the trailing bytes are the same.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -263,7 +263,7 @@\n     const int significantbytes = lengthbyte % sizeof(uint64_t);\n     uint64_t lastword = 0;\n     memcpy(&lastword,lastw,significantbytes); // could possibly be faster?\n-    return lastword;\n+    return __builtin_bswap64(lastword);\n }\n \n \n"
+  },
+  {
+   "id": "m89",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "boundary",
+   "semantic_change": "The rounded-up word count now always adds one extra word, even when the input length is already an exact multiple of eight bytes.",
+   "observable_effect": "Exact multiples of eight bytes are classified as if they had an additional tail word, so they take the wrong hashing path.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -281,7 +281,7 @@\n     polyvalue = _mm_and_si128(polyvalue,_mm_setr_epi32(0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0x3fffffff));// setting two highest bits to zero\n     // we should check that polyvalue is non-zero, though this is best done outside the function and highly unlikely\n     const size_t length = lengthbyte / sizeof(uint64_t); // # of complete words\n-    const size_t lengthinc = (lengthbyte + sizeof(uint64_t) - 1) / sizeof(uint64_t); // # of words, including partial ones\n+    const size_t lengthinc = (lengthbyte / sizeof(uint64_t)) + 1; // # of words, including partial ones\n \n     const uint64_t * string = (const uint64_t *)  stringbyte;\n     if (m < lengthinc) { // long strings // modified from length to lengthinc to address issue #3 raised by Eik List\n"
+  },
+  {
+   "id": "m90",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The final masking key is taken from the polynomial-key slot instead of the dedicated final-key slot, so the closing hash step uses the wrong random material.",
+   "observable_effect": "Long-input hashes change because the accumulator is combined with the wrong final key.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -321,7 +321,7 @@\n             acc = _mm_xor_si128(acc, h1);\n         }\n \n-        const __m128i finalkey = _mm_load_si128(rs64 + m128neededperblock + 1);\n+        const __m128i finalkey = _mm_load_si128(rs64 + m128neededperblock + 0);\n         const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 2);\n         return simple128to64hashwithlength(acc,finalkey,keylength, (uint64_t)lengthbyte);\n     } else { // short strings\n"
+  },
+  {
+   "id": "m91",
+   "function": "clhash",
+   "reachable_via": "clhash",
+   "fault_class": "ordering",
+   "semantic_change": "The short-input path now throws away the data-dependent accumulator and returns only the length correction term after reduction.",
+   "observable_effect": "Short messages with the same length but different contents can hash to the same value.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -328,7 +328,7 @@\n         if(lengthbyte % sizeof(uint64_t) == 0) {\n             __m128i  acc = __clmulhalfscalarproductwithtailwithoutreduction(rs64, string, length);\n             const uint64_t keylength = *(const uint64_t *)(rs64 + m128neededperblock + 2);\n-            acc = _mm_xor_si128(acc,lazyLengthHash(keylength, (uint64_t)lengthbyte));\n+            acc = lazyLengthHash(keylength, (uint64_t)lengthbyte);\n #ifdef BITMIX\n             return fmix64(precompReduction64(acc)) ;\n #else\n"
+  },
+  {
+   "id": "m92",
+   "function": "xorshift128plus_init",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "type_width",
+   "semantic_change": "The second seed is truncated to 32 bits before it is stored, so the generator loses the upper half of that seed value.",
+   "observable_effect": "Key generation differs for any seed pair where the second seed has nonzero high 32 bits.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -387,7 +387,7 @@\n */\n static inline void xorshift128plus_init(uint64_t key1, uint64_t key2, xorshift128plus_key_t *key) {\n     key->part1 = key1;\n-    key->part2 = key2;\n+    key->part2 = (uint32_t) key2;\n }\n \n \n"
+  },
+  {
+   "id": "m93",
+   "function": "xorshift128plus",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "return_value",
+   "semantic_change": "The generator now returns the rotated-in old state word instead of the freshly computed pseudo-random sum.",
+   "observable_effect": "Any caller that samples the generator sees a completely different sequence of 64-bit values.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -400,7 +400,7 @@\n     key->part1 = s0;\n     s1 ^= s1 << 23; // a\n     key->part2 = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5); // b, c\n-    return key->part2 + s0;\n+    return key->part1;\n }\n \n void * get_random_key_for_clhash(uint64_t seed1, uint64_t seed2) {\n"
+  },
+  {
+   "id": "m94",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "condition",
+   "semantic_change": "The sentinel check now rejects any key that matches either forbidden half instead of only the exact forbidden pair.",
+   "observable_effect": "Some seed pairs produce a different returned key buffer because the generator reruns more often than before.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -415,7 +415,7 @@\n     for(uint32_t i = 0; i < RANDOM_64BITWORDS_NEEDED_FOR_CLHASH; ++i) {\n         a64[i] =  xorshift128plus(&k);\n     }\n-    while((a64[128]==0) && (a64[129]==1)) {\n+    while((a64[128]==0) || (a64[129]==1)) {\n         a64[128] =  xorshift128plus(&k);\n         a64[129] =  xorshift128plus(&k);\n     }\n"
+  },
+  {
+   "id": "m95",
+   "function": "get_random_key_for_clhash",
+   "reachable_via": "get_random_key_for_clhash",
+   "fault_class": "state_update",
+   "semantic_change": "When the forbidden sentinel pair is encountered, only the first half is refreshed and the second half is left unchanged, so the regenerated key can still contain the banned sentinel value.",
+   "observable_effect": "For some seeds, the returned key still includes the forbidden second word instead of being fully regenerated.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -417,7 +417,6 @@\n     }\n     while((a64[128]==0) && (a64[129]==1)) {\n         a64[128] =  xorshift128plus(&k);\n-        a64[129] =  xorshift128plus(&k);\n     }\n     return answer;\n \n"
+  },
+  {
+   "id": "m96",
+   "function": "lazymod127",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reduction now keeps only the shifted carry terms and drops the unshifted low part entirely, as if the original 254-bit value did not matter.",
+   "observable_effect": "Any long-path reduction with a nonzero low half hashes differently because that low half no longer contributes to the remainder.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -52,7 +52,7 @@\n     // credit for simplified implementation : Jan Wassenberg\n     __m128i shift1 = leftshift1(Ahigh);\n     __m128i shift2 = leftshift2(Ahigh);\n-    __m128i final =  _mm_xor_si128(_mm_xor_si128(Alow, shift1),shift2);\n+    __m128i final =  _mm_xor_si128(shift1, shift2);\n     return final;\n }\n \n"
+  },
+  {
+   "id": "m97",
+   "function": "precompReduction64_si128",
+   "reachable_via": "clhash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The modular reduction returns only the precomputed correction term and drops the original 128-bit input from the fold-down result.",
+   "observable_effect": "Reduced 64-bit values differ whenever the input word itself should have survived the final XOR with the correction term.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -93,7 +93,7 @@\n     __m128i Q3 = _mm_shuffle_epi8(_mm_setr_epi8(0, 27, 54, 45, 108, 119, 90, 65, (char)216, (char)195, (char)238, (char)245, (char)180, (char)175, (char)130, (char)153),\n                                   _mm_srli_si128(Q2,8));\n     __m128i Q4 = _mm_xor_si128(Q2,A);\n-    const __m128i final = _mm_xor_si128(Q3,Q4);\n+    const __m128i final = _mm_xor_si128(Q3,Q2);\n     return final;/// WARNING: HIGH 64 BITS CONTAIN GARBAGE\n }\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "lazyLengthHash",
+   "reachable_via": "clhash",
+   "fault_class": "arithmetic",
+   "semantic_change": "The length hash now mixes the original packed length vector back into the product, so the correction term is no longer a pure carry-less multiplication result.",
+   "observable_effect": "The final hash changes for any message length because the byte count and key-derived length word are injected twice.",
+   "diff": "--- a/src/clhash.c\n+++ b/src/clhash.c\n@@ -80,7 +80,7 @@\n static __m128i lazyLengthHash(uint64_t keylength, uint64_t length) {\n     const __m128i lengthvector = _mm_set_epi64x(keylength,length);\n     const __m128i clprod1  = _mm_clmulepi64_si128( lengthvector, lengthvector, 0x10);\n-    return clprod1;\n+    return _mm_xor_si128(clprod1, lengthvector);\n }\n \n \n"
+  }
+ ]
+}

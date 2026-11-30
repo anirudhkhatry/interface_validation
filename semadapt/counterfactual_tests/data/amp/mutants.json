@@ -1,0 +1,952 @@
+{
+ "project": "amp",
+ "baseline": "amp",
+ "cbench": "amp",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "read_u32_be / write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 4-byte argument-length field is serialised and parsed in little-endian byte order instead of the network (big-endian) order the format mandates. Both the writer and the reader are changed the same way, so a message produced and consumed by this library still round-trips; the difference shows up whenever the byte stream itself is inspected, or whenever a stream produced elsewhere (or a hand-written test vector) is decoded. Any length below 256 now places its value in the first of the four prefix bytes and zeros in the last, instead of the reverse.",
+   "observable_effect": "Encoding [\"hello\"] yields the prefix bytes 05 00 00 00 rather than 00 00 00 05; decoding a correctly encoded buffer whose argument is 5 bytes long yields a declared length of 0x05000000, so the argument read fails or returns garbage.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -17,10 +17,10 @@\n static uint32_t\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n-  n |= buf[0] << 24;\n-  n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n-  n |= buf[3];\n+  n |= buf[3] << 24;\n+  n |= buf[2] << 16;\n+  n |= buf[1] << 8;\n+  n |= buf[0];\n   return n;\n }\n \n@@ -30,10 +30,10 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n-  buf[0] = n >> 24 & 0xff;\n-  buf[1] = n >> 16 & 0xff;\n-  buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[3] = n >> 24 & 0xff;\n+  buf[2] = n >> 16 & 0xff;\n+  buf[1] = n >> 8 & 0xff;\n+  buf[0] = n & 0xff;\n }\n \n /*\n"
+  },
+  {
+   "id": "m02",
+   "function": "amp_decode / amp_encode",
+   "reachable_via": "decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two nibbles of the header byte are swapped: the argument count is now stored in the high nibble and the protocol version in the low nibble, in both the encoder and the decoder. The library remains self-consistent, but the header byte on the wire is wrong and any header byte produced elsewhere is interpreted with version and count exchanged.",
+   "observable_effect": "Encoding two arguments with version 1 emits header byte 0x21 instead of 0x12; decoding the correct header byte 0x12 reports version 2 and argument count 1 instead of version 1 and 2 arguments.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,8 +42,8 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->version = buf[0] & 0xf;\n+  msg->argc = buf[0] >> 4;\n   msg->buf = buf + 1;\n }\n \n@@ -94,7 +94,7 @@\n   if (!buf) return NULL;\n \n   // ver/argc\n-  *buf++ = AMP_VERSION << 4 | argc;\n+  *buf++ = argc << 4 | AMP_VERSION;\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n"
+  },
+  {
+   "id": "m03",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "boundary",
+   "semantic_change": "After parsing the header byte, the decoder's argument cursor is left pointing at the header byte itself rather than at the first byte after it. The header byte is therefore consumed a second time, as the most significant byte of the first argument's 4-byte length prefix, and the whole argument stream is read shifted one byte earlier than it actually starts.",
+   "observable_effect": "The first call to decode_arg on any message returns a wildly wrong length (the header byte becomes the top byte of the length) and copies data from one byte before the real payload; every subsequent argument is misparsed or the read runs off the end of the buffer.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,7 +44,7 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n-  msg->buf = buf + 1;\n+  msg->buf = buf;\n }\n \n /*\n"
+  },
+  {
+   "id": "m04",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "ordering",
+   "semantic_change": "The read cursor is advanced past the argument payload before the payload is copied out, so the bytes returned are the `len` bytes that follow the argument (the next argument's length prefix and data), not the argument itself. The cursor ends up in the correct place, so the framing of later arguments is unaffected \u2014 only the contents returned are wrong, and for the final argument the copy reads beyond the end of the message buffer.",
+   "observable_effect": "Decoding a two-argument message returns, for the first argument, bytes taken from the second argument's header/data instead of the first argument's text; decoding the last argument reads past the end of the input (garbage, or an out-of-bounds error in a bounds-checked port).",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,8 +61,8 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n+  msg->buf += len;\n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "alloc_size",
+   "semantic_change": "The size computed for the output message no longer includes the one-byte version/argc header; it accounts only for the per-argument 4-byte length prefixes and their data. The message is then written as before (header byte first), so exactly one byte more is written than was reserved: the last byte of the final argument falls outside the allocated region (in a bounds-respecting port, the produced message is one byte shorter than it should be and loses the final data byte).",
+   "observable_effect": "Encoding [\"hello\"] produces a 9-byte message ending in 'hell' plus one byte written past the end, instead of a correct 10-byte message; the encoded output's total length is one less than 1 + sum(4 + len(arg)).",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -78,7 +78,7 @@\n \n char *\n amp_encode(char **argv, int argc) {\n-  size_t len = 1;\n+  size_t len = 0;\n   size_t lens[argc];\n \n   // length\n"
+  },
+  {
+   "id": "m06",
+   "function": "amp_encode / amp_decode_arg",
+   "reachable_via": "amp_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The per-argument length field is reinterpreted as the size of the whole argument record including its own 4-byte prefix, rather than the size of the payload alone. The encoder writes payload length + 4 into the field (while still emitting only the payload bytes), and the decoder subtracts 4 from the field before using it as the payload size and as the cursor advance. The two changes cancel for messages produced and consumed by this library, so the byte count emitted for a message is unchanged; only the value of the length field on the wire, and the interpretation of externally produced messages, differ.",
+   "observable_effect": "Encoding [\"hi\"] writes a length field of 6 for a 2-byte payload; decoding a spec-conformant message whose argument is 2 bytes long yields a 0-byte (or underflowed) argument and leaves the cursor 4 bytes short, so any following argument is misparsed.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -55,7 +55,7 @@\n \n char *\n amp_decode_arg(amp_t *msg) {\n-  uint32_t len = read_u32_be(msg->buf);\n+  uint32_t len = read_u32_be(msg->buf) - 4;\n   msg->buf += 4;\n \n   char *buf = malloc(len);\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, len + 4);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m07",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decoded argument is returned as a NUL-terminated string rather than as exactly the bytes the length field describes: the returned buffer is one byte longer than the declared length and its final byte is a zero terminator that was never present in the message. The cursor advance is unchanged, so framing is still correct; only the size and contents of every returned argument change.",
+   "observable_effect": "Decoding the argument \"hi\" returns 3 bytes, ['h','i',0], instead of 2 bytes ['h','i']; comparing a decoded argument against the original input fails on length, and a zero-length argument comes back as one zero byte instead of an empty buffer.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -58,8 +58,9 @@\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n \n-  char *buf = malloc(len);\n+  char *buf = malloc(len + 1);\n   if (!buf) return NULL;\n+  buf[len] = '\\0';\n \n   memcpy(buf, msg->buf, len);\n   msg->buf += len;\n"
+  },
+  {
+   "id": "m08",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "Encoding a message with zero arguments is now treated as an error: the function refuses to build the message and reports failure (returns no buffer) instead of producing the valid one-byte message consisting only of the version/argc header with an argument count of zero. All other argument counts behave as before.",
+   "observable_effect": "Encoding an empty argument list yields a failure/None instead of a single header byte (0x10 for version 1); a round-trip of the empty message is impossible.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -89,6 +89,8 @@\n   }\n \n   // alloc\n+  if (0 == argc) return NULL;\n+\n   char *buf = malloc(len);\n   char *ret = buf;\n   if (!buf) return NULL;\n"
+  },
+  {
+   "id": "m09",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "type_width",
+   "semantic_change": "The argument count is extracted from only the low three bits of the header byte instead of the low four bits, so any message declaring eight or more arguments reports a count eight too small.",
+   "observable_effect": "Decoding a header that encodes 9 arguments reports 1 argument; counts 0 through 7 are unaffected.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = buf[0] & 0x7;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "arithmetic",
+   "semantic_change": "When serialising a 32-bit length, the least significant byte keeps only its low four bits; bits 4 through 7 of the value are dropped from the written prefix.",
+   "observable_effect": "Encoding an argument of length 21 writes a length prefix of 5; any argument whose length modulo 256 is 16 or more gets a too-small length field, so decoding the message truncates that argument and misaligns everything after it.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -33,7 +33,7 @@\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[3] = n & 0xf;\n }\n \n /*\n"
+  },
+  {
+   "id": "m100",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "condition",
+   "semantic_change": "Odd-numbered arguments get one extra marker byte, so the serialized length alternates based on position rather than payload content.",
+   "observable_effect": "Every second argument is longer on the wire and ends with 0x7f instead of matching the caller's exact bytes.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + (i & 1);\n   }\n \n   // alloc\n@@ -98,12 +98,13 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + (i & 1);\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n+    memcpy(buf, argv[i], lens[i]);\n+    if (i & 1) buf[len - 1] = 0x7f;\n     buf += len;\n   }\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "type_width",
+   "semantic_change": "The four bytes of the length prefix are assembled one byte position too far toward the low end, so the first three bytes no longer occupy their intended significance and the last byte becomes the high byte. Any non-symmetric prefix decodes to a different numeric length.",
+   "observable_effect": "decode_arg will return the wrong number of bytes for any argument whose length bytes are not all identical, and the cursor will advance by that wrong amount before the next argument is read.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -17,10 +17,10 @@\n static uint32_t\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n-  n |= buf[0] << 24;\n-  n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n-  n |= buf[3];\n+  n |= buf[0] << 16;\n+  n |= buf[1] << 8;\n+  n |= buf[2];\n+  n |= buf[3] << 24;\n   return n;\n }\n \n"
+  },
+  {
+   "id": "m102",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "type_width",
+   "semantic_change": "The four bytes of a serialized length are emitted in the wrong positions, shifted one slot toward the end of the word. The same numeric length therefore produces a different wire encoding.",
+   "observable_effect": "amp_encode will write a length prefix that downstream readers decode to a different size, so encoded arguments no longer round-trip correctly through the format.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,10 +30,10 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n-  buf[0] = n >> 24 & 0xff;\n-  buf[1] = n >> 16 & 0xff;\n-  buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[0] = n >> 16 & 0xff;\n+  buf[1] = n >> 8 & 0xff;\n+  buf[2] = n & 0xff;\n+  buf[3] = n >> 24 & 0xff;\n }\n \n /*\n"
+  },
+  {
+   "id": "m103",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "The decoder copies the protocol-version nibble into the argument-count field instead of the count nibble, so the reported arity equals the message version rather than the number of arguments present.",
+   "observable_effect": "decode reports the wrong number of arguments whenever the version and arity differ, and any caller that loops over argc will stop too early or continue too far.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = buf[0] >> 4;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m104",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "memory_bound",
+   "semantic_change": "The decoder keeps the declared payload length, but the last byte returned for any nonempty argument is taken from the following byte in the message instead of from the payload itself. The cursor still advances by the declared length.",
+   "observable_effect": "decode_arg returns a buffer whose final byte is wrong whenever the argument is nonempty and the byte after the argument differs from the payload's last byte.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,10 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  if (len) {\n+    memcpy(buf, msg->buf, len - 1);\n+    buf[len - 1] = msg->buf[len];\n+  }\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m105",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "A zero-length input string is no longer serialized as an empty payload; it is written as a one-byte payload containing NUL, and the length prefix for that argument becomes 1. Nonempty arguments are unchanged.",
+   "observable_effect": "Encoding a list that contains an empty string yields a different byte stream, and decoding that stream returns a one-byte NUL argument instead of an empty one.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] ? lens[i] : 1;\n   }\n \n   // alloc\n@@ -100,11 +100,15 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, len ? len : 1);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n-    buf += len;\n+    if (len) {\n+      memcpy(buf, argv[i], len);\n+      buf += len;\n+    } else {\n+      *buf++ = '\\0';\n+    }\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m11",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "type_width",
+   "semantic_change": "The 4-byte length reader now ignores the least significant byte entirely, so decoded lengths are rounded down to a multiple of 256.",
+   "observable_effect": "Any argument whose encoded length is not divisible by 256 is decoded with the wrong size, so the cursor lands at the wrong place and later arguments are misread.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -20,7 +20,6 @@\n   n |= buf[0] << 24;\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n-  n |= buf[3];\n   return n;\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "The length field is read starting from the second byte, with the first byte treated as the low byte instead of the first byte of the record.",
+   "observable_effect": "Every decoded length comes from the wrong four bytes, so valid messages are framed incorrectly and argument decoding desynchronizes immediately.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -17,10 +17,10 @@\n static uint32_t\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n-  n |= buf[0] << 24;\n-  n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n-  n |= buf[3];\n+  n |= buf[1] << 24;\n+  n |= buf[2] << 16;\n+  n |= buf[3] << 8;\n+  n |= buf[0];\n   return n;\n }\n \n"
+  },
+  {
+   "id": "m13",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two middle bytes of the 32-bit length are consumed in the wrong order, so the numeric value changes whenever those bytes differ.",
+   "observable_effect": "Arguments whose length uses different middle bytes decode to the wrong size, which shifts the payload boundary and corrupts any following argument.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -18,8 +18,8 @@\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n   n |= buf[0] << 24;\n-  n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n+  n |= buf[2] << 16;\n+  n |= buf[1] << 8;\n   n |= buf[3];\n   return n;\n }\n"
+  },
+  {
+   "id": "m14",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "edge_case",
+   "semantic_change": "The decoded length is treated as one-based and decremented after parsing, so every nonempty length becomes one byte smaller.",
+   "observable_effect": "Any nonempty argument is reported one byte too short, which drops the last byte of its payload and misaligns later reads.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -21,7 +21,7 @@\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n   n |= buf[3];\n-  return n;\n+  return n ? n - 1 : 0;\n }\n \n /*\n"
+  },
+  {
+   "id": "m15",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The least significant byte of every serialized length is forced to zero, so the stored length is rounded down to a multiple of 256.",
+   "observable_effect": "Encoded messages with argument lengths that are not multiples of 256 decode to the wrong size, causing the payload cursor to land in the wrong place.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -33,7 +33,7 @@\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[3] = 0;\n }\n \n /*\n"
+  },
+  {
+   "id": "m16",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "type_width",
+   "semantic_change": "The middle two bytes of the serialized length are written in the wrong order, so the wire representation no longer matches the intended 32-bit value.",
+   "observable_effect": "Length fields decode to a different value whenever the middle bytes matter, which makes messages with larger payloads frame incorrectly.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -31,8 +31,8 @@\n static void\n write_u32_be(char *buf, uint32_t n) {\n   buf[0] = n >> 24 & 0xff;\n-  buf[1] = n >> 16 & 0xff;\n-  buf[2] = n >> 8 & 0xff;\n+  buf[1] = n >> 8 & 0xff;\n+  buf[2] = n >> 16 & 0xff;\n   buf[3] = n & 0xff;\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The low byte of every serialized length is incremented before storage, so the encoded length is always one larger than the real payload size.",
+   "observable_effect": "Decoding reads one byte past the end of each argument and shifts the start of the next field, corrupting multi-argument messages.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -33,7 +33,7 @@\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[3] = (n + 1) & 0xff;\n }\n \n /*\n"
+  },
+  {
+   "id": "m18",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 32-bit value is serialized with its high and low 16-bit halves placed in the wrong positions, as if the number were split into two unrelated words.",
+   "observable_effect": "Any nonzero length decodes to a different number, so encoded argument boundaries are wrong even when the data bytes themselves are unchanged.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,10 +30,10 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n-  buf[0] = n >> 24 & 0xff;\n-  buf[1] = n >> 16 & 0xff;\n-  buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[0] = n >> 16 & 0xff;\n+  buf[1] = n >> 24 & 0xff;\n+  buf[2] = n & 0xff;\n+  buf[3] = n >> 8 & 0xff;\n }\n \n /*\n"
+  },
+  {
+   "id": "m19",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The decoder skips an extra byte after the header, as if there were a reserved byte between the header and the first argument.",
+   "observable_effect": "The first argument starts one byte late, so every decoded payload is shifted and subsequent length reads become invalid.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,7 +44,7 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n-  msg->buf = buf + 1;\n+  msg->buf = buf + 2;\n }\n \n /*\n"
+  },
+  {
+   "id": "m20",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "boundary",
+   "semantic_change": "The decoder reads the version and argument count from the second byte of the message instead of the first.",
+   "observable_effect": "Every message is misparsed from the start, because the real header is ignored and the first argument bytes are treated as header data.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,9 +42,9 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n-  msg->buf = buf + 1;\n+  msg->version = buf[1] >> 4;\n+  msg->argc = buf[1] & 0xf;\n+  msg->buf = buf + 2;\n }\n \n /*\n"
+  },
+  {
+   "id": "m21",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "The argument count is reported as one more than what the header encodes.",
+   "observable_effect": "A caller sees an extra argument and will attempt one more decode than the message actually contains, so later reads fail or return garbage.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = (buf[0] & 0xf) + 1;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "state_update",
+   "semantic_change": "The cursor advances by the version number as well as the header byte, so higher protocol versions skip extra bytes before the first argument.",
+   "observable_effect": "Messages with a nonzero version start decoding at the wrong offset, making the first argument length and payload incorrect.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,7 +44,7 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n-  msg->buf = buf + 1;\n+  msg->buf = buf + 1 + msg->version;\n }\n \n /*\n"
+  },
+  {
+   "id": "m23",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "edge_case",
+   "semantic_change": "The decoder silently drops one argument from every nonempty message.",
+   "observable_effect": "A message with one or more arguments reports one fewer argument than was encoded, so the last argument is never decoded.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,6 +44,8 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n+  if (msg->argc)\n+    msg->argc--;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "The decoder reports protocol version 1 for every message, regardless of what the header says.",
+   "observable_effect": "Callers that inspect the version field will accept or reject the wrong messages, because version information from the wire is discarded.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,7 +42,7 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n+  msg->version = 1;\n   msg->argc = buf[0] & 0xf;\n   msg->buf = buf + 1;\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The cursor skips as many bytes as there are arguments, rather than skipping just the one-byte header.",
+   "observable_effect": "Any nonempty message starts decoding at the wrong offset, so the first length field is read from payload bytes instead of the start of the first argument.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,7 +44,7 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n-  msg->buf = buf + 1;\n+  msg->buf = buf + 1 + msg->argc;\n }\n \n /*\n"
+  },
+  {
+   "id": "m26",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "condition",
+   "semantic_change": "The decoder discards the argument count entirely and always reports zero arguments.",
+   "observable_effect": "Every decoded message appears empty, so callers never attempt to read the payload even when the wire message contains arguments.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = 0;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m27",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "The returned argument is copied from four bytes after the actual payload start, as if the payload itself still had a hidden length prefix.",
+   "observable_effect": "The first four bytes of every decoded argument are lost and bytes from the following record are pulled into the returned buffer.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,7 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  memcpy(buf, msg->buf + 4, len);\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "memory_bound",
+   "semantic_change": "After each argument is copied out, the cursor skips one extra byte beyond the payload.",
+   "observable_effect": "The next argument is read from the wrong offset, so multi-argument messages become misframed after the first decode.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -62,7 +62,7 @@\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n+  msg->buf += len + 1;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "error_path",
+   "semantic_change": "Zero-length arguments are now treated as an error instead of as a valid empty payload.",
+   "observable_effect": "Decoding an empty argument returns no buffer and aborts the parse, even though empty arguments are valid in the format.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -59,7 +59,7 @@\n   msg->buf += 4;\n \n   char *buf = malloc(len);\n-  if (!buf) return NULL;\n+  if (!buf || len == 0) return NULL;\n \n   memcpy(buf, msg->buf, len);\n   msg->buf += len;\n"
+  },
+  {
+   "id": "m30",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "edge_case",
+   "semantic_change": "The last byte of every nonempty argument is omitted from the returned buffer, while the cursor still advances by the full declared length.",
+   "observable_effect": "Decoded arguments are truncated by one byte, so the caller sees a different payload even though later arguments stay aligned.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,7 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  memcpy(buf, msg->buf, len ? len - 1 : 0);\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m31",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "memory_bound",
+   "semantic_change": "The cursor stops one byte before the declared end of the argument instead of moving past the full payload.",
+   "observable_effect": "The final byte of each argument is read again as if it were the start of the next field, so subsequent decodes begin in the middle of the previous payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -62,7 +62,7 @@\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n+  msg->buf += len ? len - 1 : 0;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "The decoded payload starts one byte after the actual payload start, so the first byte of every argument is dropped.",
+   "observable_effect": "Every returned argument is shifted left by one byte, and the byte following the payload is pulled in at the end.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,7 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  memcpy(buf, msg->buf + 1, len);\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m33",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "spec_misread",
+   "semantic_change": "The cursor now skips an extra four bytes after each argument, as if the payload itself already included another length prefix.",
+   "observable_effect": "Only the first argument can be decoded correctly; later arguments are read from the wrong offset because their prefixes are skipped.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -62,7 +62,7 @@\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n+  msg->buf += len + 4;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "state_update",
+   "semantic_change": "The decoder advances past only the length field and never consumes the payload bytes.",
+   "observable_effect": "Repeated calls keep returning the same argument data, because the payload cursor never reaches the end of the current record.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -62,7 +62,7 @@\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n+  msg->buf += 4;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "ordering",
+   "semantic_change": "Arguments are serialized in reverse order instead of the order supplied by the caller.",
+   "observable_effect": "Any message with more than one argument decodes to the same values in the wrong sequence.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -97,7 +97,7 @@\n   *buf++ = AMP_VERSION << 4 | argc;\n \n   // encode\n-  for (int i = 0; i < argc; ++i) {\n+  for (int i = argc - 1; i >= 0; --i) {\n     size_t len = lens[i];\n \n     write_u32_be(buf, len);\n"
+  },
+  {
+   "id": "m36",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "ordering",
+   "semantic_change": "Each argument's payload is written before its length prefix, so the message fields appear in the wrong order on the wire.",
+   "observable_effect": "Decoders expecting a length first will read payload bytes as a size and fail to recover the original arguments.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,11 +100,11 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n+    memcpy(buf, argv[i], len);\n+    buf += len;\n+\n     write_u32_be(buf, len);\n     buf += 4;\n-\n-    memcpy(buf, argv[i], len);\n-    buf += len;\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m37",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "return_value",
+   "semantic_change": "The header advertises one more argument than the caller supplied.",
+   "observable_effect": "A decoder will attempt to read an extra argument after the real ones, so the message appears longer than it really is.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -94,7 +94,7 @@\n   if (!buf) return NULL;\n \n   // ver/argc\n-  *buf++ = AMP_VERSION << 4 | argc;\n+  *buf++ = AMP_VERSION << 4 | (argc + 1);\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n"
+  },
+  {
+   "id": "m38",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "return_value",
+   "semantic_change": "The header advertises one fewer argument than the caller supplied.",
+   "observable_effect": "A decoder will stop before the last real argument, leaving bytes unread at the end of the message.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -94,7 +94,7 @@\n   if (!buf) return NULL;\n \n   // ver/argc\n-  *buf++ = AMP_VERSION << 4 | argc;\n+  *buf++ = AMP_VERSION << 4 | (argc ? argc - 1 : 0);\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "Each argument is encoded one byte shorter than its actual string length, so the last byte is never transmitted.",
+   "observable_effect": "Decoding returns truncated arguments, and the missing byte becomes part of the framing for whatever follows.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -98,7 +98,7 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] ? lens[i] - 1 : 0;\n \n     write_u32_be(buf, len);\n     buf += 4;\n"
+  },
+  {
+   "id": "m40",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The encoder rotates the argument list left by one position, writing arguments 1..n-1 first and argument 0 last.",
+   "observable_effect": "Messages with at least three arguments decode to the same values in the wrong order, while two-argument messages still come back swapped.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -97,7 +97,7 @@\n   *buf++ = AMP_VERSION << 4 | argc;\n \n   // encode\n-  for (int i = 0; i < argc; ++i) {\n+  for (int i = 1; i < argc; ++i) {\n     size_t len = lens[i];\n \n     write_u32_be(buf, len);\n@@ -107,5 +107,15 @@\n     buf += len;\n   }\n \n+  if (argc > 0) {\n+    size_t len = lens[0];\n+\n+    write_u32_be(buf, len);\n+    buf += 4;\n+\n+    memcpy(buf, argv[0], len);\n+    buf += len;\n+  }\n+\n   return ret;\n }"
+  },
+  {
+   "id": "m41",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "arithmetic",
+   "semantic_change": "The least-significant byte is treated as if it were worth two units instead of one, so any decoded length with a nonzero final byte comes out too large.",
+   "observable_effect": "An argument whose length ends in a nonzero low byte is decoded with the wrong size and the caller sees extra bytes bleed into the returned payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -20,7 +20,7 @@\n   n |= buf[0] << 24;\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n-  n |= buf[3];\n+  n |= ((uint32_t)(unsigned char)buf[3]) << 1;\n   return n;\n }\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "type_width",
+   "semantic_change": "The top byte is shifted into the wrong bit lane, so any length that depends on that byte is decoded one power of two too small.",
+   "observable_effect": "Lengths with a nonzero most-significant byte decode to the wrong value, changing how much payload the caller reads back.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -17,7 +17,7 @@\n static uint32_t\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n-  n |= buf[0] << 24;\n+  n |= ((uint32_t)(unsigned char)buf[0]) << 23;\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n   n |= buf[3];\n"
+  },
+  {
+   "id": "m43",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "arithmetic",
+   "semantic_change": "The third byte is shifted one bit too far left, so any decoded length with that byte set becomes a different value.",
+   "observable_effect": "Arguments whose encoded length uses the third byte are copied with the wrong size, so the returned payload is misframed.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -19,7 +19,7 @@\n   uint32_t n = 0;\n   n |= buf[0] << 24;\n   n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n+  n |= ((uint32_t)(unsigned char)buf[2]) << 9;\n   n |= buf[3];\n   return n;\n }\n"
+  },
+  {
+   "id": "m44",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "edge_case",
+   "semantic_change": "The reconstructed length is incremented after decoding, so every decoded payload length is one byte larger than what was encoded.",
+   "observable_effect": "Even correctly encoded arguments are read back with one extra byte from the following data.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -21,7 +21,7 @@\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n   n |= buf[3];\n-  return n;\n+  return n + 1;\n }\n \n /*\n"
+  },
+  {
+   "id": "m45",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "type_width",
+   "semantic_change": "The reader discards the high bit of every input byte, so any length encoded with bytes at or above 128 decodes too small.",
+   "observable_effect": "Payloads whose length prefix contains bytes with the top bit set are returned truncated compared with the original message.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -17,10 +17,10 @@\n static uint32_t\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n-  n |= buf[0] << 24;\n-  n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n-  n |= buf[3];\n+  n |= ((uint32_t)(buf[0] & 0x7f)) << 24;\n+  n |= ((uint32_t)(buf[1] & 0x7f)) << 16;\n+  n |= ((uint32_t)(buf[2] & 0x7f)) << 8;\n+  n |= (uint32_t)(buf[3] & 0x7f);\n   return n;\n }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "write_u32_be",
+   "reachable_via": "encode",
+   "fault_class": "boundary",
+   "semantic_change": "The length is rounded up to the next even value before it is serialized, so odd-length payloads are advertised as one byte larger than they are.",
+   "observable_effect": "Decoders read one extra byte for odd-length arguments and consume the start of the next field as payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,6 +30,7 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n+  n = (n + 1u) & ~1u;\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n"
+  },
+  {
+   "id": "m47",
+   "function": "write_u32_be",
+   "reachable_via": "encode",
+   "fault_class": "boundary",
+   "semantic_change": "The length is rounded up to the next 4-byte boundary before serialization, so any payload whose size is not already aligned is overstated.",
+   "observable_effect": "When such a message is decoded, the receiver reads past the end of the actual argument into the next encoded field.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,6 +30,7 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n+  n = (n + 3u) & ~3u;\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n"
+  },
+  {
+   "id": "m48",
+   "function": "write_u32_be",
+   "reachable_via": "encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The length is rounded up to the next 8-byte boundary before serialization, so short payloads are advertised much larger than they are.",
+   "observable_effect": "The decoder reads several bytes beyond the actual payload whenever the argument length is not already a multiple of eight.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,6 +30,7 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n+  n = (n + 7u) & ~7u;\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n"
+  },
+  {
+   "id": "m49",
+   "function": "write_u32_be",
+   "reachable_via": "encode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The length is divided by two before being serialized, as if the prefix counted 16-bit words rather than bytes.",
+   "observable_effect": "Every encoded argument is advertised as only half its real size, so decoders stop too early and split the message incorrectly.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,6 +30,7 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n+  n >>= 1;\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n"
+  },
+  {
+   "id": "m50",
+   "function": "write_u32_be",
+   "reachable_via": "encode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The length is doubled before it is written, so every payload is advertised as twice its actual size.",
+   "observable_effect": "A decoder reads too many bytes for each argument and consumes bytes that belong to the next field or the message trailer.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,6 +30,7 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n+  n <<= 1;\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n"
+  },
+  {
+   "id": "m51",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "The version field is reported one higher than the version encoded in the header.",
+   "observable_effect": "Callers that inspect the decoded version see a different protocol version from the one that was actually transmitted.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,7 +42,7 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n+  msg->version = (buf[0] >> 4) + 1;\n   msg->argc = buf[0] & 0xf;\n   msg->buf = buf + 1;\n }\n"
+  },
+  {
+   "id": "m52",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero argument count is misread as sixteen arguments instead of none.",
+   "observable_effect": "Messages with no arguments are decoded as if they contained a full set of sixteen empty slots.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,6 +44,8 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n+  if (msg->argc == 0)\n+    msg->argc = 16;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "condition",
+   "semantic_change": "If the header version does not match the library's version, the decoded argument count is forced to zero.",
+   "observable_effect": "Malformed-version messages lose all of their arguments when decoded, even though the raw bytes are present.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,6 +44,8 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n+  if (msg->version != AMP_VERSION)\n+    msg->argc = 0;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m54",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "Any nonzero version nibble is collapsed to the library's supported version value, so different unsupported versions become indistinguishable.",
+   "observable_effect": "Callers that inspect the decoded version cannot tell one unsupported header version from another.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,7 +42,7 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n+  msg->version = (buf[0] >> 4) ? AMP_VERSION : 0;\n   msg->argc = buf[0] & 0xf;\n   msg->buf = buf + 1;\n }\n"
+  },
+  {
+   "id": "m55",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The argument count is interpreted as the number of unused header slots rather than the number of present arguments.",
+   "observable_effect": "A header that advertises N arguments is reported as 16 minus N arguments instead.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = 16 - (buf[0] & 0xf);\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "type_width",
+   "semantic_change": "The decoded length is doubled before allocation and copying, so the returned argument is treated as twice as long as declared.",
+   "observable_effect": "Decoding an argument pulls in bytes from following fields and returns a buffer longer than the encoded payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -57,6 +57,7 @@\n amp_decode_arg(amp_t *msg) {\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n+  len *= 2;\n \n   char *buf = malloc(len);\n   if (!buf) return NULL;\n"
+  },
+  {
+   "id": "m57",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "The decoded length is rounded up to the next 4-byte boundary before the payload is copied, so padded lengths read extra bytes beyond the real argument.",
+   "observable_effect": "Arguments whose length is not already aligned are returned with bytes borrowed from the following encoded field.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -57,6 +57,7 @@\n amp_decode_arg(amp_t *msg) {\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n+  len = (len + 3u) & ~3u;\n \n   char *buf = malloc(len);\n   if (!buf) return NULL;\n"
+  },
+  {
+   "id": "m58",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "edge_case",
+   "semantic_change": "A zero-length argument returns a one-byte buffer containing zero instead of an empty buffer.",
+   "observable_effect": "Empty arguments are no longer empty when decoded; the caller receives a buffer with an extra zero byte.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -58,6 +58,13 @@\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n \n+  if (len == 0) {\n+    char *buf = malloc(1);\n+    if (!buf) return NULL;\n+    buf[0] = 0;\n+    return buf;\n+  }\n+\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "invariant",
+   "semantic_change": "If the payload ends in a zero byte, that final byte is stripped from the returned buffer even though it was part of the declared payload.",
+   "observable_effect": "Binary arguments that legitimately end with zero lose their last byte when decoded.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -58,10 +58,14 @@\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n \n-  char *buf = malloc(len);\n+  size_t out_len = len;\n+  if (len > 0 && msg->buf[len - 1] == 0)\n+    --out_len;\n+\n+  char *buf = malloc(out_len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  memcpy(buf, msg->buf, out_len);\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m60",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "ordering",
+   "semantic_change": "The decoded payload is reversed byte-for-byte instead of being copied in its original order.",
+   "observable_effect": "Every decoded argument comes back backwards, which is immediately visible for multi-byte payloads.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,8 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  for (uint32_t i = 0; i < len; ++i)\n+    buf[i] = msg->buf[len - 1 - i];\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m61",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each argument length is computed as payload size plus one, and that extra byte is copied too, so every encoded argument carries a terminator that was not in the caller's data.",
+   "observable_effect": "Decoding the encoded message yields an extra zero byte at the end of each argument.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -84,7 +84,7 @@\n   // length\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n-    lens[i] = strlen(argv[i]);\n+    lens[i] = strlen(argv[i]) + 1;\n     len += lens[i];\n   }\n \n"
+  },
+  {
+   "id": "m62",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "boundary",
+   "semantic_change": "The stored length is rounded up to the next even value, but the copied payload remains unchanged, so odd-length arguments are advertised as longer than they really are.",
+   "observable_effect": "A decoder reads one extra byte after odd-length arguments and consumes the next field as part of the payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, (len + 1u) & ~1u);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m63",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The stored length is rounded up to the next 4-byte boundary, but the payload bytes copied remain unchanged, so non-multiples of four are advertised too large.",
+   "observable_effect": "The receiver reads into the next argument's prefix whenever an encoded argument is not already 4-byte aligned.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, (len + 3u) & ~3u);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m64",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "boundary",
+   "semantic_change": "The stored length is rounded up to the next 8-byte boundary, but the payload is not padded, so short arguments are advertised as much larger than they are.",
+   "observable_effect": "Decoding such a message makes the next argument start in the middle of what should have been the current argument.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, (len + 7u) & ~7u);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m65",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "stale_state",
+   "semantic_change": "Each argument is labeled with the length of the previous argument instead of its own length, so the framing lags one step behind the data stream.",
+   "observable_effect": "On a multi-argument message, every field after the first is decoded with the wrong size and the argument boundaries shift.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -97,14 +97,16 @@\n   *buf++ = AMP_VERSION << 4 | argc;\n \n   // encode\n+  size_t prev = 0;\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = prev;\n+    prev = lens[i];\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n-    buf += len;\n+    memcpy(buf, argv[i], lens[i]);\n+    buf += lens[i];\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m66",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "boundary",
+   "semantic_change": "The first argument alone is advertised as one byte longer than it really is, so its length prefix consumes one byte from the next field.",
+   "observable_effect": "Only the first decoded argument in a message is misframed; later arguments start one byte late relative to their prefixes.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -98,13 +98,13 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + (i == 0);\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n-    buf += len;\n+    memcpy(buf, argv[i], lens[i]);\n+    buf += lens[i];\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m67",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "return_value",
+   "semantic_change": "Each argument's stored length is halved before being written, so the wire format counts bytes as if they were 16-bit units.",
+   "observable_effect": "Decoders stop halfway through each argument and treat the second half of the payload as the start of the next field.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, len / 2);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m68",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each argument's stored length is doubled before being written, so the wire format overstates every payload size.",
+   "observable_effect": "A decoder reads past the real payload and pulls bytes from subsequent encoded fields into the current argument.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, len * 2);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m69",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each argument is truncated to an even number of bytes before encoding, so odd-length inputs lose their last byte.",
+   "observable_effect": "Odd-length arguments decode back missing their final byte, while even-length arguments are unaffected.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -98,7 +98,7 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] & ~1u;\n \n     write_u32_be(buf, len);\n     buf += 4;\n"
+  },
+  {
+   "id": "m70",
+   "function": "amp_encode",
+   "reachable_via": "encode",
+   "fault_class": "boundary",
+   "semantic_change": "Each argument's stored length is rounded up to the next 16-byte boundary, but the payload bytes copied stay at the original size, so shorter payloads are heavily overstated.",
+   "observable_effect": "Decoding such a message makes the receiver consume bytes that belong to the following field, especially for short arguments.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -100,7 +100,7 @@\n   for (int i = 0; i < argc; ++i) {\n     size_t len = lens[i];\n \n-    write_u32_be(buf, len);\n+    write_u32_be(buf, (len + 15u) & ~15u);\n     buf += 4;\n \n     memcpy(buf, argv[i], len);\n"
+  },
+  {
+   "id": "m71",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "The second byte of the 4-byte length is treated as padding instead of data, so the decoded value no longer depends on that byte at all.",
+   "observable_effect": "Any argument length whose second byte is nonzero is parsed too small, which shifts the boundaries for following arguments.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -18,7 +18,7 @@\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n   n |= buf[0] << 24;\n-  n |= buf[1] << 16;\n+  n |= (uint32_t)0;\n   n |= buf[2] << 8;\n   n |= buf[3];\n   return n;\n"
+  },
+  {
+   "id": "m72",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "The third byte of the length prefix is ignored, so values that differ only in that byte decode to the same length.",
+   "observable_effect": "Arguments whose third length byte is set are decoded too small and subsequent arguments are read from the wrong position.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -19,7 +19,7 @@\n   uint32_t n = 0;\n   n |= buf[0] << 24;\n   n |= buf[1] << 16;\n-  n |= buf[2] << 8;\n+  n |= (uint32_t)0;\n   n |= buf[3];\n   return n;\n }\n"
+  },
+  {
+   "id": "m73",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "type_width",
+   "semantic_change": "The most significant byte is discarded, so the length prefix is effectively treated as a 24-bit value.",
+   "observable_effect": "Lengths at or above 16 MB decode too small, so messages with large payloads are framed incorrectly.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -17,7 +17,7 @@\n static uint32_t\n read_u32_be(char *buf) {\n   uint32_t n = 0;\n-  n |= buf[0] << 24;\n+  n |= (uint32_t)0;\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n   n |= buf[3];\n"
+  },
+  {
+   "id": "m74",
+   "function": "read_u32_be",
+   "reachable_via": "decode_arg",
+   "fault_class": "arithmetic",
+   "semantic_change": "The low byte is taken from the second byte of the field instead of the last byte, so the tail of the decoded number is built from the wrong source byte.",
+   "observable_effect": "Lengths whose middle and final bytes differ decode to a different numeric value, changing how much payload is consumed.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -20,7 +20,7 @@\n   n |= buf[0] << 24;\n   n |= buf[1] << 16;\n   n |= buf[2] << 8;\n-  n |= buf[3];\n+  n |= (uint32_t)(unsigned char)buf[1];\n   return n;\n }\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "boundary",
+   "semantic_change": "The most significant byte of the serialized length is always written as zero, so large lengths are truncated on output.",
+   "observable_effect": "Any payload of 16 MB or larger is advertised as much smaller than it really is.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -30,7 +30,7 @@\n \n static void\n write_u32_be(char *buf, uint32_t n) {\n-  buf[0] = n >> 24 & 0xff;\n+  buf[0] = 0;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n   buf[3] = n & 0xff;\n"
+  },
+  {
+   "id": "m76",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "type_width",
+   "semantic_change": "The second serialized byte is copied from the top byte instead of its own position, so the high half of the length field is compressed into the wrong slot.",
+   "observable_effect": "Lengths whose top two bytes differ are encoded with the wrong middle byte and decode to a different size.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -31,7 +31,7 @@\n static void\n write_u32_be(char *buf, uint32_t n) {\n   buf[0] = n >> 24 & 0xff;\n-  buf[1] = n >> 16 & 0xff;\n+  buf[1] = n >> 24 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n   buf[3] = n & 0xff;\n }\n"
+  },
+  {
+   "id": "m77",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "The third serialized byte is always cleared, so the written length loses the low byte of the high 16-bit half.",
+   "observable_effect": "Lengths with a nonzero third byte are rounded down on the wire and decoded too small by readers.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -32,7 +32,7 @@\n write_u32_be(char *buf, uint32_t n) {\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n-  buf[2] = n >> 8 & 0xff;\n+  buf[2] = 0;\n   buf[3] = n & 0xff;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "write_u32_be",
+   "reachable_via": "amp_encode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The low byte is populated from the next-higher byte, so the tail of the serialized length is copied from the wrong part of the number.",
+   "observable_effect": "Any length whose lowest two bytes differ is encoded with the wrong final byte and decodes incorrectly.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -33,7 +33,7 @@\n   buf[0] = n >> 24 & 0xff;\n   buf[1] = n >> 16 & 0xff;\n   buf[2] = n >> 8 & 0xff;\n-  buf[3] = n & 0xff;\n+  buf[3] = n >> 8 & 0xff;\n }\n \n /*\n"
+  },
+  {
+   "id": "m79",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "The version reported to callers no longer comes from the message header and is always set to the library's own version.",
+   "observable_effect": "Different wire versions become indistinguishable to the caller, even when the message header says otherwise.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,7 +42,7 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n+  msg->version = AMP_VERSION;\n   msg->argc = buf[0] & 0xf;\n   msg->buf = buf + 1;\n }\n"
+  },
+  {
+   "id": "m80",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The whole header byte is interpreted as the argument count instead of just the count nibble, so version bits are folded into the arity.",
+   "observable_effect": "Messages report far too many arguments whenever the version nibble is nonzero.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = (unsigned char)buf[0];\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The argument count is doubled when decoded, so each declared argument is reported as two.",
+   "observable_effect": "Any nonempty message appears to have too many arguments, and callers will try to decode past the end of the buffer.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = ((unsigned char)buf[0] & 0xf) << 1;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "arithmetic",
+   "semantic_change": "The argument count is halved when decoded, so messages lose arguments instead of reporting the full arity.",
+   "observable_effect": "Messages with an odd number of arguments are reported too small and the final argument is never reached.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = ((unsigned char)buf[0] & 0xf) >> 1;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "condition",
+   "semantic_change": "Any nonzero header byte is forced to report an odd argument count, so even counts are inflated by one.",
+   "observable_effect": "Messages with an even number of arguments are decoded as having one extra argument.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = ((unsigned char)buf[0]) ? (((unsigned char)buf[0]) | 1) : 0;\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "return_value",
+   "semantic_change": "A zero version nibble is rewritten to the library's supported version, so a real version-0 message is normalized instead of preserved.",
+   "observable_effect": "Wire messages that actually advertise version 0 are reported as the local version instead.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -42,7 +42,7 @@\n \n void\n amp_decode(amp_t *msg, char *buf) {\n-  msg->version = buf[0] >> 4;\n+  msg->version = ((unsigned char)buf[0] >> 4) ? ((unsigned char)buf[0] >> 4) : AMP_VERSION;\n   msg->argc = buf[0] & 0xf;\n   msg->buf = buf + 1;\n }\n"
+  },
+  {
+   "id": "m85",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reported argument count is taken to be the sum of the version nibble and the count nibble, so the protocol version changes the apparent arity.",
+   "observable_effect": "Messages with the same count but different versions no longer decode to the same number of arguments.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -43,7 +43,7 @@\n void\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n-  msg->argc = buf[0] & 0xf;\n+  msg->argc = (buf[0] & 0xf) + ((unsigned char)buf[0] >> 4);\n   msg->buf = buf + 1;\n }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "amp_decode",
+   "reachable_via": "decode",
+   "fault_class": "boundary",
+   "semantic_change": "Messages with at least one argument now start decoding one byte too late, so the first payload byte is skipped on nonempty messages.",
+   "observable_effect": "The first decoded argument is corrupted whenever the message contains any arguments at all.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -44,7 +44,7 @@\n amp_decode(amp_t *msg, char *buf) {\n   msg->version = buf[0] >> 4;\n   msg->argc = buf[0] & 0xf;\n-  msg->buf = buf + 1;\n+  msg->buf = buf + 1 + (msg->argc ? 1 : 0);\n }\n \n /*\n"
+  },
+  {
+   "id": "m87",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "boundary",
+   "semantic_change": "A leading zero byte is treated as structural padding and removed before the payload is returned, reducing the declared length by one in that case.",
+   "observable_effect": "Arguments that legitimately begin with zero lose their first byte, while later argument boundaries still advance as if the original length had been consumed.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -57,8 +57,12 @@\n amp_decode_arg(amp_t *msg) {\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n+  if (len && msg->buf[0] == 0) {\n+    ++msg->buf;\n+    --len;\n+  }\n \n-  char *buf = malloc(len);\n+  char *buf = malloc(len ? len : 1);\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n"
+  },
+  {
+   "id": "m88",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "control_flow",
+   "semantic_change": "Copying stops at the first zero byte and the rest of the returned buffer is zero-filled, so embedded NUL bytes truncate the visible payload.",
+   "observable_effect": "Binary arguments containing zero bytes no longer round-trip; everything after the first zero comes back as zeroes.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,12 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  size_t i = 0;\n+  while (i < len && msg->buf[i]) {\n+    buf[i] = msg->buf[i];\n+    ++i;\n+  }\n+  memset(buf + i, 0, len - i);\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m89",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "ordering",
+   "semantic_change": "Adjacent byte pairs are copied in swapped order, so the payload is preserved only at pair granularity rather than byte-for-byte.",
+   "observable_effect": "Any argument with different neighboring bytes comes back with each pair reversed.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -61,7 +61,11 @@\n   char *buf = malloc(len);\n   if (!buf) return NULL;\n \n-  memcpy(buf, msg->buf, len);\n+  for (size_t i = 0; i + 1 < len; i += 2) {\n+    buf[i] = msg->buf[i + 1];\n+    buf[i + 1] = msg->buf[i];\n+  }\n+  if (len & 1) buf[len - 1] = msg->buf[len - 1];\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m90",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "alloc_size",
+   "semantic_change": "The returned buffer gets one extra byte containing a copy of the first payload byte, so the decoded argument is one byte longer than declared.",
+   "observable_effect": "Callers that observe the decoded byte sequence see an extra trailing byte and a different payload length.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -58,10 +58,11 @@\n   uint32_t len = read_u32_be(msg->buf);\n   msg->buf += 4;\n \n-  char *buf = malloc(len);\n+  char *buf = malloc(len + 1);\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n+  buf[len] = len ? msg->buf[0] : 0;\n   msg->buf += len;\n   return buf;\n }\n"
+  },
+  {
+   "id": "m91",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "state_update",
+   "semantic_change": "The cursor advances only over the even portion of the payload length, so odd-length arguments leave one byte behind.",
+   "observable_effect": "Decoding a following argument after an odd-length payload starts from the wrong byte and returns corrupted data.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -62,7 +62,7 @@\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n+  msg->buf += len & ~1;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "amp_decode_arg",
+   "reachable_via": "decode_arg",
+   "fault_class": "state_update",
+   "semantic_change": "The cursor advances to the next even boundary instead of the exact end of the payload, so odd-length arguments skip one byte too many.",
+   "observable_effect": "After an odd-length argument, the next decode starts one byte late and sees the wrong prefix.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -62,7 +62,7 @@\n   if (!buf) return NULL;\n \n   memcpy(buf, msg->buf, len);\n-  msg->buf += len;\n+  msg->buf += (len + 1) & ~1;\n   return buf;\n }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each argument gains a trailing marker byte that is counted in its advertised length, so the encoded payload is one byte longer than the caller supplied.",
+   "observable_effect": "Decoded arguments come back with an extra 0xff byte at the end.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + 1;\n   }\n \n   // alloc\n@@ -98,12 +98,13 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + 1;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n+    memcpy(buf, argv[i], len - 1);\n+    buf[len - 1] = 0xff;\n     buf += len;\n   }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each argument is serialized with two trailing marker bytes that are also included in its length prefix.",
+   "observable_effect": "Every encoded argument is two bytes longer than the caller's input and decodes with a two-byte 0xff trailer.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + 2;\n   }\n \n   // alloc\n@@ -98,12 +98,14 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + 2;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n+    memcpy(buf, argv[i], len - 2);\n+    buf[len - 2] = 0xff;\n+    buf[len - 1] = 0xff;\n     buf += len;\n   }\n \n"
+  },
+  {
+   "id": "m95",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each argument is prefixed with a zero marker byte that is counted in its advertised length, so the payload begins one byte later than expected.",
+   "observable_effect": "Decoded arguments gain a leading zero byte before the caller's original payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + 1;\n   }\n \n   // alloc\n@@ -98,13 +98,14 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + 1;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n-    buf += len;\n+    *buf++ = 0x00;\n+    memcpy(buf, argv[i], len - 1);\n+    buf += len - 1;\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m96",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each argument is prefixed with two marker bytes that are counted in its length, so the serialized record grows by two bytes per argument.",
+   "observable_effect": "Decoded arguments begin with two 0xff bytes before the caller's original payload.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + 2;\n   }\n \n   // alloc\n@@ -98,13 +98,15 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + 2;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n-    buf += len;\n+    *buf++ = 0xff;\n+    *buf++ = 0xff;\n+    memcpy(buf, argv[i], len - 2);\n+    buf += len - 2;\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m97",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "Each argument repeats its first byte as an extra trailing byte, so the encoded record is one byte longer than the original payload.",
+   "observable_effect": "Decoded arguments end with a duplicate of their first byte instead of ending exactly where the caller's data ended.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + 1;\n   }\n \n   // alloc\n@@ -98,12 +98,13 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + 1;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n+    memcpy(buf, argv[i], len - 1);\n+    buf[len - 1] = len > 1 ? argv[i][0] : 0;\n     buf += len;\n   }\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "edge_case",
+   "semantic_change": "Each argument is prefixed with a copy of its last byte, so the payload is shifted right by one byte and the extra byte is counted in the length prefix.",
+   "observable_effect": "Decoded arguments start with a duplicate of their final byte instead of starting with the caller's first byte.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + 1;\n   }\n \n   // alloc\n@@ -98,13 +98,14 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + 1;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n-    buf += len;\n+    *buf++ = len > 1 ? argv[i][len - 2] : 0;\n+    memcpy(buf, argv[i], len - 1);\n+    buf += len - 1;\n   }\n \n   return ret;\n"
+  },
+  {
+   "id": "m99",
+   "function": "amp_encode",
+   "reachable_via": "amp_encode",
+   "fault_class": "stale_state",
+   "semantic_change": "The encoded length for each argument accumulates its position in the list, so later arguments are padded more heavily than earlier ones.",
+   "observable_effect": "The on-wire length of an argument depends on how many arguments came before it, not just on its own contents.",
+   "diff": "--- a/src/amp.c\n+++ b/src/amp.c\n@@ -85,7 +85,7 @@\n   for (int i = 0; i < argc; ++i) {\n     len += 4;\n     lens[i] = strlen(argv[i]);\n-    len += lens[i];\n+    len += lens[i] + i;\n   }\n \n   // alloc\n@@ -98,12 +98,13 @@\n \n   // encode\n   for (int i = 0; i < argc; ++i) {\n-    size_t len = lens[i];\n+    size_t len = lens[i] + i;\n \n     write_u32_be(buf, len);\n     buf += 4;\n \n-    memcpy(buf, argv[i], len);\n+    memcpy(buf, argv[i], lens[i]);\n+    memset(buf + lens[i], 0, i);\n     buf += len;\n   }\n \n"
+  }
+ ]
+}

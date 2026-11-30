@@ -1,0 +1,1114 @@
+{
+ "project": "matrix_multiplication",
+ "baseline": "matrix_multiplication",
+ "cbench": "matrix_multiplication",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the deterministic (non-random) matrix is filled, the linear value assigned to the entry at (row i, column j) is computed as if the storage were laid out column by column instead of row by row: the entry gets `row + column * dimension` rather than `column + row * dimension`. The generated matrix is therefore the transpose of the intended one; the difference is invisible only for 1x1 matrices.",
+   "observable_effect": "A deterministically generated matrix has its values mirrored across the main diagonal: for a 3x3 matrix the first row is 0,3,6 instead of 0,1,2. Any product computed from such a matrix is correspondingly different.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(i + j * x);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m02",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "alloc_size",
+   "semantic_change": "In the random-fill path, each row of the matrix is allocated with room for as many elements as there are rows (the first dimension) instead of as many elements as there are columns (the second dimension), while the fill loop still writes one value per column. For a matrix with more columns than rows, the fill writes past the end of every row buffer.",
+   "observable_effect": "Generating a random matrix whose column count exceeds its row count writes outside each row's storage: values are lost/corrupted, neighbouring rows are clobbered, or the program aborts. Square matrices behave normally.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -19,7 +19,7 @@\n         }\n     }else{\n         for (int i = 0; i < x; ++i) {\n-            (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n+            (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n                 (*matrix)[i][j] = (ARRAY_TYPE)rand();\n             }\n"
+  },
+  {
+   "id": "m03",
+   "function": "free_matrix",
+   "reachable_via": "free_matrix",
+   "fault_class": "ordering",
+   "semantic_change": "The release order of the two-level structure is inverted: the outer table of row handles is released first, and only afterwards is that already-released table read back to obtain and release each individual row. The row handles are therefore read from storage that has already been given up, and the rows themselves are released using whatever those stale slots now contain.",
+   "observable_effect": "Freeing a matrix reads freed memory and releases pointers taken from it; the rows are typically leaked or an invalid/double release is performed, which shows up as heap corruption, an allocator abort, or a sanitizer use-after-free report on any call to free_matrix.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -29,10 +29,10 @@\n }\n \n int free_matrix(ARRAY_TYPE*** matrix, int x){\n+    free(*matrix);\n     for (int i = 0; i < x; ++i) {\n         free((*matrix)[i]);\n     }\n-    free(*matrix);\n     *matrix = NULL;\n     return 0;\n }\n"
+  },
+  {
+   "id": "m04",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "condition",
+   "semantic_change": "The dimension-compatibility guard checks the wrong pair of dimensions: instead of requiring the first matrix's column count to equal the second matrix's row count, it requires the first matrix's row count to equal the second matrix's column count (i.e. it checks that the result would be square). Compatible non-square operands whose result is not square are rejected with the error message and the failure code, while incompatible operand pairs whose outer dimensions happen to match are accepted and multiplied anyway.",
+   "observable_effect": "Multiplying a 2x3 by a 3x4 matrix now prints the dimension-mismatch message and returns the failure code without touching the result, whereas multiplying a 3x2 by a 3x3 matrix is accepted and produces garbage. Square-by-square calls are unaffected.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -37,7 +37,7 @@\n     return 0;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n-    if(y1 - x2){\n+    if(x1 - y2){\n         printf(\"The number of columns in the first matrix must be equal to the number of rows in the second matrix. \\n\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m05",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1, multiply",
+   "fault_class": "spec_misread",
+   "semantic_change": "The naive triple-loop product indexes the second operand with the summation index as the column and the output column as the row, i.e. it pairs row i of the first matrix with row j (not column j) of the second. The routine therefore computes the product of the first matrix with the transpose of the second.",
+   "observable_effect": "For square operands the returned matrix equals first x second-transposed: e.g. multiplying by a non-symmetric matrix gives entries that are correct only when the second operand is symmetric. For non-square operands the access can also fall outside the second matrix's row range.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -62,7 +62,7 @@\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] += m1[i][k] * m2[j][k];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m06",
+   "function": "algorithm2",
+   "reachable_via": "algorithm2, multiply",
+   "fault_class": "boundary",
+   "semantic_change": "In the vectorised routine, the loop over the result's rows treats the matrix dimension as the index of the last row rather than as the row count, so it stops one row early. The final row of the result is never accumulated; it keeps the zero value written during the setup pass.",
+   "observable_effect": "The vectorised multiplication returns a result whose last row is entirely zero while all other rows are correct. For a 1-row (or any single-row-blocked) input the entire result is zero.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -101,7 +101,7 @@\n         }\n     }\n \n-    for (int i = 0; i < size; ++i) {\n+    for (int i = 0; i < size - 1; ++i) {\n         for (int j = 0; j < size; j+=8) {\n             __m256 m_a =  _mm256_loadu_ps(a[i] + j);\n             for (int k = 0; k < size; k++) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3, multiply",
+   "fault_class": "state_update",
+   "semantic_change": "The clearing of the result row is folded into the middle (summation) loop instead of being done once before accumulation begins: the whole output row is reset to zero at the start of every step of the shared-dimension loop. Consequently only the contribution of the last shared index survives, and all earlier partial sums are discarded.",
+   "observable_effect": "The cache-friendly multiplication returns, for every entry, only the product of the last column of the first matrix with the last row of the second matrix, instead of the full sum over the shared dimension. Results agree with a reference implementation only when the shared dimension is 1.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -505,14 +505,11 @@\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n-        for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n-        }\n-    }\n-\n-    for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n+                r[i][j] = 0;\n+            }\n+            for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m08",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "error_path",
+   "semantic_change": "The element-type dispatch reads the string-comparison result as a boolean 'equal' flag rather than as a difference code, so the sense of the test is inverted: a request to print a float matrix takes the unsupported-type path and prints the 'unsupported' notice, while a request naming any other type falls through to the float printer and dumps the data.",
+   "observable_effect": "print_array with the type name \"float\" prints only the header line followed by 'unsupported float' and no numbers; print_array with any other type name prints the full numeric matrix instead of reporting that the type is unsupported.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(strcmp(type, \"float\")){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m09",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array, print_array",
+   "fault_class": "memory_bound",
+   "semantic_change": "The column loop of the matrix printer runs one position too far, reading and printing an element at the index equal to the column count, i.e. one past the end of every row.",
+   "observable_effect": "Every printed row contains one extra number beyond the real columns, whose value is whatever lies past the row's storage (garbage, or a fault/panic when the read is checked).",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -9,7 +9,7 @@\n \n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n-        for (int j = 0; j < y; ++j) {\n+        for (int j = 0; j <= y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n"
+  },
+  {
+   "id": "m10",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1, multiply",
+   "fault_class": "arithmetic",
+   "semantic_change": "The inner accumulation of the naive multiplication adds the two operand elements together instead of multiplying them before accumulating, so each result entry becomes the sum of a row of the first matrix plus a column of the second rather than their dot product.",
+   "observable_effect": "The naive multiplication returns sums instead of dot products; results differ from a reference multiplication for essentially every non-trivial input.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -62,7 +62,7 @@\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] += m1[i][k] + m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m100",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "boundary",
+   "semantic_change": "Columns are emitted in reverse order instead of left to right.",
+   "observable_effect": "Each printed row appears mirrored horizontally compared with the matrix in memory.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -9,7 +9,7 @@\n \n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n-        for (int j = 0; j < y; ++j) {\n+        for (int j = y - 1; j >= 0; --j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n"
+  },
+  {
+   "id": "m101",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "boundary",
+   "semantic_change": "The printer advances through the rows two at a time, so every other row is skipped.",
+   "observable_effect": "Only rows 0, 2, 4, and so on are printed; the intervening rows never appear in the output.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -8,7 +8,7 @@\n \n \n int print_float_array(float ** matrix, int x, int y){\n-    for (int i = 0; i < x; ++i) {\n+    for (int i = 0; i < x; i += 2) {\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n"
+  },
+  {
+   "id": "m102",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "boundary",
+   "semantic_change": "The printer advances through the columns two at a time, so every other value in each row is skipped.",
+   "observable_effect": "Each row prints only the even-positioned entries, leaving the alternating columns out of the text output.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -9,7 +9,7 @@\n \n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n-        for (int j = 0; j < y; ++j) {\n+        for (int j = 0; j < y; j += 2) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n"
+  },
+  {
+   "id": "m103",
+   "function": "free_matrix",
+   "reachable_via": "free_matrix",
+   "fault_class": "return_value",
+   "semantic_change": "The release routine now reports the number of rows it was asked to free instead of a success code.",
+   "observable_effect": "Callers that check the return value see a nonzero result for any nonempty matrix, even though the storage was released normally.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -34,7 +34,7 @@\n     }\n     free(*matrix);\n     *matrix = NULL;\n-    return 0;\n+    return x;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n     if(y1 - x2){\n"
+  },
+  {
+   "id": "m104",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "alloc_size",
+   "semantic_change": "The outer row-pointer table is sized from the column count instead of the row count.",
+   "observable_effect": "Rectangular matrices are built with the wrong number of row slots, so later row writes or reads can hit the wrong extent or leave rows missing.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -9,7 +9,7 @@\n \n \n int generate_matrix(ARRAY_TYPE*** matrix, int x, int y, bool random){\n-    *matrix = malloc(sizeof(ARRAY_TYPE*) * x);\n+    *matrix = malloc(sizeof(ARRAY_TYPE*) * y);\n     if(!random){\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n"
+  },
+  {
+   "id": "m105",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deterministic fill no longer uses a row-major linear index; it now stores the simple row-plus-column sum in each cell.",
+   "observable_effect": "On deterministic matrices, different positions on the same anti-diagonal collapse to the same value instead of forming a unique increasing sequence.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(i + j);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m106",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "boundary",
+   "semantic_change": "The random-fill branch iterates over the column count when choosing how many rows to create.",
+   "observable_effect": "Rectangular matrices are given the wrong number of rows: some calls leave rows uninitialized, and others write past the row-pointer table.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -18,7 +18,7 @@\n             }\n         }\n     }else{\n-        for (int i = 0; i < x; ++i) {\n+        for (int i = 0; i < y; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n             for (int j = 0; j < y; ++j) {\n                 (*matrix)[i][j] = (ARRAY_TYPE)rand();\n"
+  },
+  {
+   "id": "m107",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "state_update",
+   "semantic_change": "The random generator result is biased by the row index before being stored.",
+   "observable_effect": "Even with the same RNG seed, rows no longer contain independent random draws; later rows are systematically shifted upward.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -21,7 +21,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)rand();\n+                (*matrix)[i][j] = (ARRAY_TYPE)(rand() + i);\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m108",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "return_value",
+   "semantic_change": "Matrix creation now returns the requested row count instead of a success code.",
+   "observable_effect": "Callers that inspect the return value see a nonzero result for nonempty matrices, even though allocation and filling succeeded.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -25,7 +25,7 @@\n             }\n         }\n     }\n-    return 0;\n+    return x;\n }\n \n int free_matrix(ARRAY_TYPE*** matrix, int x){\n"
+  },
+  {
+   "id": "m109",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "condition",
+   "semantic_change": "The dimension-compatibility test now treats matching inner dimensions as an error and mismatching ones as acceptable.",
+   "observable_effect": "Valid matrix pairs are rejected with an error message, while invalid pairs fall through to the selected algorithm.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -37,7 +37,7 @@\n     return 0;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n-    if(y1 - x2){\n+    if(y1 == x2){\n         printf(\"The number of columns in the first matrix must be equal to the number of rows in the second matrix. \\n\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m11",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "spec_misread",
+   "semantic_change": "The multiply dispatcher misinterprets the algorithm selector as a 0-based index into the list of available multiplication strategies instead of the documented 1-based selector. Selector value 0 (previously rejected as invalid) now runs the naive triple-loop algorithm and reports success; selector 1 now runs the vectorised/transposed algorithm (the one intended for selector 2), selector 2 now runs the loop-reordered algorithm (the one intended for selector 3), and selector 3 \u2014 previously valid \u2014 now falls through to the invalid-selector path, prints the 'choose the correct method' notice and returns the failure code without writing anything into the result matrix. The dimension-compatibility check in front of the dispatch is unchanged.",
+   "observable_effect": "Calling multiply with selector 3 on dimensionally compatible matrices returns the error code (-1) and leaves the destination matrix untouched instead of returning success with the product; calling it with selector 0 returns success and fills the destination instead of returning the error code. Calling it with selector 1 runs the strategy that assumes a square matrix whose dimension is a multiple of eight, so on other shapes it produces wrong values or reads outside the operands rather than computing the plain product.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -42,13 +42,13 @@\n         return -1;\n     }\n     switch (method) {\n-        case 1:\n+        case 0:\n             algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n-        case 2:\n+        case 1:\n             algorithm2(m1, m2, r, x1);\n             break;\n-        case 3:\n+        case 2:\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n             break;\n         default:\n"
+  },
+  {
+   "id": "m110",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector 1 now runs the loop-reordered algorithm instead of the straightforward nested-loop algorithm.",
+   "observable_effect": "A caller asking for method 1 gets the results and performance characteristics of method 3 instead of method 1.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -43,7 +43,7 @@\n     }\n     switch (method) {\n         case 1:\n-            algorithm1(m1, m2, r, x1, y1, x2, y2);\n+            algorithm3(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 2:\n             algorithm2(m1, m2, r, x1);\n"
+  },
+  {
+   "id": "m111",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector 2 now runs the naive algorithm instead of the vectorized one.",
+   "observable_effect": "Method 2 no longer computes with the intended implementation, so its output and runtime profile differ from what callers requested.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -46,7 +46,7 @@\n             algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 2:\n-            algorithm2(m1, m2, r, x1);\n+            algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 3:\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n"
+  },
+  {
+   "id": "m112",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector 3 now routes to the vectorized algorithm instead of the loop-reordered algorithm.",
+   "observable_effect": "Method 3 no longer produces the same output path the API documents for selector 3, and it inherits the vectorized routine's behavior.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -49,7 +49,7 @@\n             algorithm2(m1, m2, r, x1);\n             break;\n         case 3:\n-            algorithm3(m1, m2, r, x1, y1, x2, y2);\n+            algorithm2(m1, m2, r, x1);\n             break;\n         default:\n             printf(\"Choose the correct method!\\n\");\n"
+  },
+  {
+   "id": "m113",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "error_path",
+   "semantic_change": "An unsupported selector no longer stops as an error; it silently falls back to the basic algorithm and reports success.",
+   "observable_effect": "Passing an invalid method value now produces a computed result instead of an error return, so callers cannot detect the misuse from the status code.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -52,8 +52,8 @@\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n             break;\n         default:\n-            printf(\"Choose the correct method!\\n\");\n-            return -1;\n+            algorithm1(m1, m2, r, x1, y1, x2, y2);\n+            break;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m114",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "memory_bound",
+   "semantic_change": "The outer row loop runs one step too far and processes a row index equal to the row count.",
+   "observable_effect": "The routine writes one row past the intended result matrix, so callers can see corrupted output or a crash on nonempty inputs.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -58,7 +58,7 @@\n     return 0;\n }\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 0; i <= x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n"
+  },
+  {
+   "id": "m115",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "memory_bound",
+   "semantic_change": "The output-column loop includes the column count itself instead of stopping before it.",
+   "observable_effect": "The algorithm writes one cell past the end of each result row, which callers can observe as corrupted results or a fault.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -59,7 +59,7 @@\n }\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n-        for (int j = 0; j < y2; ++j) {\n+        for (int j = 0; j <= y2; ++j) {\n             r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n"
+  },
+  {
+   "id": "m116",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "state_update",
+   "semantic_change": "Each result cell is seeded with its row index instead of being reset to zero before accumulation starts.",
+   "observable_effect": "Every output entry is biased by its row number, so even multiplying by a zero matrix no longer yields all zeros.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,7 +60,7 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = i;\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m12",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loop-reordered multiplication routine believes the result matrix has as many columns as the shared inner dimension (the column count of the first operand / row count of the second) rather than as many columns as the second operand. Both the pass that clears the result and the pass that accumulates products now sweep columns 0..sharedDim instead of 0..secondOperandColumns. When the second operand has more columns than the shared dimension, the trailing result columns are neither cleared nor accumulated and keep whatever they held before the call; when the second operand has fewer columns than the shared dimension, the routine writes and reads past the end of each result row (and past the end of each row of the second operand).",
+   "observable_effect": "For square operands the result is unchanged. For a rectangular product such as 2x3 times 3x4, the last column of the 2x4 result is left untouched (zero / previous contents) instead of holding the correct dot products. For a product such as 3x4 times 4x2, the routine indexes column 2 and 3 of a 2-column result row and of the second operand's rows, i.e. an out-of-range access past the end of those rows.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -505,14 +505,14 @@\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n-        for (int j = 0; j < y2; ++j) {\n+        for (int j = 0; j < y1; ++j) {\n             r[i][j] = 0;\n         }\n     }\n \n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n-            for (int j = 0; j < y2; ++j) {\n+            for (int j = 0; j < y1; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m120",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "memory_bound",
+   "semantic_change": "The initial clearing pass runs one row too far and writes a row at index equal to the row count.",
+   "observable_effect": "The reordered algorithm clears memory past the bottom of the result matrix, which can corrupt adjacent data or crash.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -504,7 +504,7 @@\n }\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 0; i <= x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n         }\n"
+  },
+  {
+   "id": "m121",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "memory_bound",
+   "semantic_change": "The clearing pass writes one column past the declared result width.",
+   "observable_effect": "The result buffer is cleared beyond its end, so callers can observe memory corruption or a fault on nontrivial sizes.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -505,7 +505,7 @@\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n-        for (int j = 0; j < y2; ++j) {\n+        for (int j = 0; j <= y2; ++j) {\n             r[i][j] = 0;\n         }\n     }\n"
+  },
+  {
+   "id": "m122",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "state_update",
+   "semantic_change": "The clearing pass seeds each output cell with its row index instead of zeroing it.",
+   "observable_effect": "Every later multiplication is offset by the row number, so even a zero input no longer yields an all-zero result.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,7 +506,7 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = i;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m123",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "memory_bound",
+   "semantic_change": "The accumulation phase processes one row too many.",
+   "observable_effect": "The routine writes past the final row of the result matrix during the second pass, which callers can observe as corrupted output or a crash.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -510,7 +510,7 @@\n         }\n     }\n \n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 0; i <= x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n"
+  },
+  {
+   "id": "m124",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "memory_bound",
+   "semantic_change": "The accumulation pass includes the column count itself instead of stopping before it.",
+   "observable_effect": "The reordered algorithm writes one result column beyond the buffer on every row.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -512,7 +512,7 @@\n \n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n-            for (int j = 0; j < y2; ++j) {\n+            for (int j = 0; j <= y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m125",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reordered algorithm subtracts each partial product instead of adding it.",
+   "observable_effect": "The final matrix entries become the negated dot products rather than the intended sums.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -513,7 +513,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] -= m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m126",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "condition",
+   "semantic_change": "The supported-type check compares pointer identity instead of string contents.",
+   "observable_effect": "A caller that passes an equal but separately stored type string is rejected as unsupported even though the spelling matches.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(type == \"float\"){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m127",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "return_value",
+   "semantic_change": "Unsupported element types now report a failure return instead of always claiming success.",
+   "observable_effect": "Callers can detect the unsupported-type branch from the return code rather than only from the printed message.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -24,6 +24,7 @@\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n+        return -1;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m128",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "memory_bound",
+   "semantic_change": "The printer emits one row beyond the declared height.",
+   "observable_effect": "Printing a matrix with the final row boundary included reads past the end of the row array and can expose garbage or crash.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -8,7 +8,7 @@\n \n \n int print_float_array(float ** matrix, int x, int y){\n-    for (int i = 0; i < x; ++i) {\n+    for (int i = 0; i <= x; ++i) {\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n"
+  },
+  {
+   "id": "m129",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "memory_bound",
+   "semantic_change": "The printer reads one element past the declared end of every row.",
+   "observable_effect": "Each row printout includes an extra out-of-bounds value at the end, which a caller can see in the textual output.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -9,7 +9,7 @@\n \n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n-        for (int j = 0; j < y; ++j) {\n+        for (int j = 0; j <= y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n"
+  },
+  {
+   "id": "m13",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "control_flow",
+   "semantic_change": "The boolean mode flag is interpreted backwards: callers asking for deterministic data get random data, and callers asking for random data get the indexed fill pattern.",
+   "observable_effect": "The same dimensions produce the opposite kind of matrix depending on the flag, so tests that inspect the generated contents see the wrong fill pattern.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -10,7 +10,7 @@\n \n int generate_matrix(ARRAY_TYPE*** matrix, int x, int y, bool random){\n     *matrix = malloc(sizeof(ARRAY_TYPE*) * x);\n-    if(!random){\n+    if(random){\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n"
+  },
+  {
+   "id": "m130",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "type_width",
+   "semantic_change": "Each value is printed in scientific notation instead of fixed-point with two decimal places.",
+   "observable_effect": "The textual representation changes for every nonzero value, so callers comparing output strings will see a different format.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -10,7 +10,7 @@\n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n         for (int j = 0; j < y; ++j) {\n-            printf(\"%10.2f \", matrix[i][j]);\n+            printf(\"%10.2e \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n     }\n"
+  },
+  {
+   "id": "m131",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "ordering",
+   "semantic_change": "Each row now ends with a visible separator marker before the newline instead of just ending the row.",
+   "observable_effect": "The serialized matrix text gains an extra marker on every line, so callers reading the printed form see different row endings.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -12,7 +12,7 @@\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n-        printf(\"\\n\");\n+        printf(\" |\\n\");\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m132",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "return_value",
+   "semantic_change": "The printer reports the row count instead of a success code.",
+   "observable_effect": "Callers that inspect the return value see a nonzero result for any nonempty matrix, even though the text was printed.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -14,7 +14,7 @@\n         }\n         printf(\"\\n\");\n     }\n-    return 0;\n+    return x;\n }\n \n \n"
+  },
+  {
+   "id": "m14",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "alloc_size",
+   "semantic_change": "In the deterministic fill path, each row is allocated to match the number of columns instead of the number of rows.",
+   "observable_effect": "Rectangular matrices with more columns than rows now overrun their row storage during the fill step, so generated values can be corrupted or the call can fail.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -12,7 +12,7 @@\n     *matrix = malloc(sizeof(ARRAY_TYPE*) * x);\n     if(!random){\n         for (int i = 0; i < x; ++i) {\n-            (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n+            (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n             for (int j = 0; j < y; ++j) {\n                 (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n             }\n"
+  },
+  {
+   "id": "m15",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "state_update",
+   "semantic_change": "A random value is sampled once per row instead of once per element, so each row becomes constant even though a caller requested random contents.",
+   "observable_effect": "Random matrices now contain repeated values across each row, which is easy to detect by inspecting the generated data.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -20,8 +20,9 @@\n     }else{\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n+            ARRAY_TYPE value = (ARRAY_TYPE)rand();\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)rand();\n+                (*matrix)[i][j] = value;\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m16",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deterministic fill pattern is shifted by one, so the sequence no longer starts at zero.",
+   "observable_effect": "Every generated entry in the non-random matrix is one larger than expected, making the whole matrix contents different while keeping the same shape.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x + 1);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m17",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "memory_bound",
+   "semantic_change": "The random-fill loop is driven by the row count instead of the column count, so it writes too few elements when there are more columns than rows and too many when there are more rows than columns.",
+   "observable_effect": "Non-square random matrices end up partially filled or overflow their row storage, producing incorrect contents or a crash.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -20,7 +20,7 @@\n     }else{\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n-            for (int j = 0; j < y; ++j) {\n+            for (int j = 0; j < x; ++j) {\n                 (*matrix)[i][j] = (ARRAY_TYPE)rand();\n             }\n         }\n"
+  },
+  {
+   "id": "m18",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deterministic numbering formula uses the wrong stride, so the generated sequence is laid out as if the second dimension were the row step.",
+   "observable_effect": "The non-random matrix values are still predictable, but the pattern no longer matches the documented row-major numbering and differs on any non-square shape.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(i + j * y);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m19",
+   "function": "free_matrix",
+   "reachable_via": "free_matrix",
+   "fault_class": "stale_state",
+   "semantic_change": "The caller-visible matrix handle is no longer cleared after release, so the freed structure still looks live to the rest of the program.",
+   "observable_effect": "After freeing, the caller can still observe a non-null matrix pointer instead of being told that the handle has been invalidated.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -33,7 +33,7 @@\n         free((*matrix)[i]);\n     }\n     free(*matrix);\n-    *matrix = NULL;\n+    return 0;\n     return 0;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n"
+  },
+  {
+   "id": "m21",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "condition",
+   "semantic_change": "The compatibility check compares the wrong dimensions, so it accepts and rejects matrix pairs based on their row counts rather than the shared inner dimension.",
+   "observable_effect": "Valid rectangular multiplications can be rejected, while some invalid shapes are allowed to proceed into the selected algorithm.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -37,7 +37,7 @@\n     return 0;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n-    if(y1 - x2){\n+    if(x1 - x2){\n         printf(\"The number of columns in the first matrix must be equal to the number of rows in the second matrix. \\n\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m22",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 2 runs the naive algorithm instead of the vectorized one.",
+   "observable_effect": "Calling multiply with method 2 now produces the slower algorithm-1 result path, so callers can detect the different implementation by its behavior and output on inputs that expose bugs in that path.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -46,7 +46,7 @@\n             algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 2:\n-            algorithm2(m1, m2, r, x1);\n+            algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 3:\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n"
+  },
+  {
+   "id": "m23",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 3 dispatches to the vectorized implementation instead of the loop-reordered one.",
+   "observable_effect": "A caller asking for method 3 gets a different algorithm and therefore different behavior on inputs where the implementations are not equivalent.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -49,7 +49,7 @@\n             algorithm2(m1, m2, r, x1);\n             break;\n         case 3:\n-            algorithm3(m1, m2, r, x1, y1, x2, y2);\n+            algorithm2(m1, m2, r, x1);\n             break;\n         default:\n             printf(\"Choose the correct method!\\n\");\n"
+  },
+  {
+   "id": "m24",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "return_value",
+   "semantic_change": "An unsupported method is reported as success instead of as an error.",
+   "observable_effect": "Callers that pass an invalid selector now receive a success code even though no multiplication strategy was run.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -53,7 +53,7 @@\n             break;\n         default:\n             printf(\"Choose the correct method!\\n\");\n-            return -1;\n+            return 0;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m25",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "state_update",
+   "semantic_change": "Each output cell starts from one instead of zero before the dot-product accumulation begins.",
+   "observable_effect": "Every result entry is biased upward by one, so even correct matrix products come back with an extra offset.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,7 +60,7 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = 1;\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m26",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "boundary",
+   "semantic_change": "The accumulation skips the first output row entirely.",
+   "observable_effect": "Row 0 of the product is left at whatever value it had before the call instead of being computed from the input matrices.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -510,7 +510,7 @@\n         }\n     }\n \n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 1; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n"
+  },
+  {
+   "id": "m27",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "boundary",
+   "semantic_change": "The product skips the first shared-dimension term in every dot product.",
+   "observable_effect": "Any contribution from column 0 of the first matrix and row 0 of the second matrix is missing from the result.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -511,7 +511,7 @@\n     }\n \n     for (int i = 0; i < x1; ++i) {\n-        for (int k = 0; k < y1; ++k){\n+        for (int k = 1; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m29",
+   "function": "algorithm2",
+   "reachable_via": "algorithm2",
+   "fault_class": "boundary",
+   "semantic_change": "The transposed working buffer is built starting from the second row, leaving the first row of the temporary matrix uninitialized.",
+   "observable_effect": "Method 2 now produces corrupted output or crashes on inputs that depend on the missing first row of the transpose buffer.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -71,7 +71,7 @@\n \n int algorithm2( ARRAY_TYPE **a,  ARRAY_TYPE **bb, ARRAY_TYPE **c, int size){\n     ARRAY_TYPE** b = malloc(sizeof(ARRAY_TYPE*) * size);\n-    for (int i = 0; i < size; ++i) {\n+    for (int i = 1; i < size; ++i) {\n         b[i] = malloc(sizeof(ARRAY_TYPE) * size);\n         for (int j = 0; j < size;) {\n             b[i][j] = bb[j][i];\n"
+  },
+  {
+   "id": "m30",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "state_update",
+   "semantic_change": "The loop-reordered algorithm initializes the result matrix to one instead of zero.",
+   "observable_effect": "Every output cell carries an extra one before accumulation, so the reported product is systematically shifted.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,7 +506,7 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = 1;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The accumulation pass skips the first row of the output matrix.",
+   "observable_effect": "Row 0 is left unchanged while later rows are computed normally, which a caller can detect by inspecting the product.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -510,7 +510,7 @@\n         }\n     }\n \n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 1; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n"
+  },
+  {
+   "id": "m32",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "arithmetic",
+   "semantic_change": "The inner accumulation adds the two operand elements together instead of multiplying them.",
+   "observable_effect": "The result is no longer a matrix product; every entry becomes a sum over paired elements rather than a dot product.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -513,7 +513,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] += m1[i][k] + m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m33",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The clearing pass leaves the first result column untouched.",
+   "observable_effect": "Column 0 retains stale values from before the call instead of being reset and recomputed.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -505,7 +505,7 @@\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n-        for (int j = 0; j < y2; ++j) {\n+        for (int j = 1; j < y2; ++j) {\n             r[i][j] = 0;\n         }\n     }\n"
+  },
+  {
+   "id": "m34",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "ordering",
+   "semantic_change": "The title banner is emitted only after the type has already been accepted, so unsupported types no longer get the heading.",
+   "observable_effect": "A request with an unsupported type now omits the banner line that used to precede every call.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -19,8 +19,8 @@\n \n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n-    printf(\"-------------%s--------------\\n\", name);\n     if(!strcmp(type, \"float\")){\n+        printf(\"-------------%s--------------\\n\", name);\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m35",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "error_path",
+   "semantic_change": "The unsupported-type path still prints the matrix instead of stopping after the error notice.",
+   "observable_effect": "Callers that pass a non-float type now receive formatted matrix output when they previously got only the unsupported-type message.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -24,6 +24,7 @@\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n+        print_float_array(matrix, x, y);\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m36",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "spec_misread",
+   "semantic_change": "The error message reports the matrix name instead of the unsupported type string.",
+   "observable_effect": "When the type is rejected, the diagnostic text names the wrong field, so callers see a misleading message.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -23,7 +23,7 @@\n     if(!strcmp(type, \"float\")){\n         print_float_array(matrix, x, y);\n     }else{\n-        printf(\"unsupported %s\", type);\n+        printf(\"unsupported %s\", name);\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m37",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "condition",
+   "semantic_change": "Any type name beginning with 'f' is accepted as a float matrix, not just the exact supported spelling.",
+   "observable_effect": "Inputs like \"f\" or \"float32\" now take the float-printing path even though they are not the supported type name.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(!strncmp(type, \"f\", 1)){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m38",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "spec_misread",
+   "semantic_change": "The printer iterates as if the matrix were transposed and reads elements through swapped indices.",
+   "observable_effect": "Non-square matrices print in the wrong orientation and can expose out-of-bounds reads when the dimensions differ.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -8,9 +8,9 @@\n \n \n int print_float_array(float ** matrix, int x, int y){\n-    for (int i = 0; i < x; ++i) {\n-        for (int j = 0; j < y; ++j) {\n-            printf(\"%10.2f \", matrix[i][j]);\n+    for (int i = 0; i < y; ++i) {\n+        for (int j = 0; j < x; ++j) {\n+            printf(\"%10.2f \", matrix[j][i]);\n         }\n         printf(\"\\n\");\n     }\n"
+  },
+  {
+   "id": "m40",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "type_width",
+   "semantic_change": "Values are rendered without any fractional part instead of with two decimal places.",
+   "observable_effect": "Printed numbers lose their decimal precision, so callers can distinguish the mutant by its text formatting.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -10,7 +10,7 @@\n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n         for (int j = 0; j < y; ++j) {\n-            printf(\"%10.2f \", matrix[i][j]);\n+            printf(\"%10.0f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n     }\n"
+  },
+  {
+   "id": "m41",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "ordering",
+   "semantic_change": "The row separator newline is emitted after every element instead of once per row.",
+   "observable_effect": "The output becomes one number per line rather than one row per line, which callers can detect immediately.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -10,9 +10,8 @@\n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n         for (int j = 0; j < y; ++j) {\n-            printf(\"%10.2f \", matrix[i][j]);\n+            printf(\"%10.2f \\n\", matrix[i][j]);\n         }\n-        printf(\"\\n\");\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m42",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each row is followed by an extra blank line.",
+   "observable_effect": "Printed matrices gain visible empty lines between rows, so the textual layout no longer matches the original routine.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -12,7 +12,7 @@\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n-        printf(\"\\n\");\n+        printf(\"\\n\\n\");\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deterministic fill no longer writes a row-major sequence; each cell is computed from the row and column indices directly, so equal anti-diagonals receive the same value instead of a strictly increasing numbering.",
+   "observable_effect": "A caller that inspects a generated non-random matrix sees repeated values across diagonals instead of the expected progression of distinct entries.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(i + j);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m44",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "state_update",
+   "semantic_change": "The random-fill path samples randomness once for the whole matrix instead of once per element, so every entry in the generated matrix gets the same random value.",
+   "observable_effect": "A caller requesting random contents receives a matrix whose cells are all identical rather than independently varying values.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -18,10 +18,11 @@\n             }\n         }\n     }else{\n+        ARRAY_TYPE value = (ARRAY_TYPE)rand();\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * y);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)rand();\n+                (*matrix)[i][j] = value;\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m45",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "boundary",
+   "semantic_change": "The deterministic fill stops one column early and then forces the final column to zero, instead of giving every column its numbered value.",
+   "observable_effect": "For any matrix with at least one column, the last element of each row becomes zero rather than part of the expected sequence.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -13,8 +13,11 @@\n     if(!random){\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n-            for (int j = 0; j < y; ++j) {\n+            for (int j = 0; j < y - 1; ++j) {\n                 (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+            }\n+            if (y > 0) {\n+                (*matrix)[i][y - 1] = 0;\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m46",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "memory_bound",
+   "semantic_change": "The deterministic fill loop now runs one step past the declared column count, so each row gets an extra write beyond the intended end.",
+   "observable_effect": "Matrices with any positive width can have the cell immediately after the last valid column overwritten, which may corrupt later results or crash when the matrix is used.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -13,7 +13,7 @@\n     if(!random){\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n-            for (int j = 0; j < y; ++j) {\n+            for (int j = 0; j <= y; ++j) {\n                 (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n             }\n         }\n"
+  },
+  {
+   "id": "m47",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "condition",
+   "semantic_change": "The compatibility test now rejects matrices whenever the first matrix has no more columns than the second has rows, instead of accepting only exact matches.",
+   "observable_effect": "Valid multiplications where the inner dimensions are equal are rejected with an error instead of being computed.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -37,7 +37,7 @@\n     return 0;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n-    if(y1 - x2){\n+    if(y1 <= x2){\n         printf(\"The number of columns in the first matrix must be equal to the number of rows in the second matrix. \\n\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m48",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 1 now takes the vectorized path instead of the naive path.",
+   "observable_effect": "Calls that request method 1 can produce the vectorized routine's behavior, which differs from the documented naive implementation on many matrix sizes.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -43,7 +43,7 @@\n     }\n     switch (method) {\n         case 1:\n-            algorithm1(m1, m2, r, x1, y1, x2, y2);\n+            algorithm2(m1, m2, r, x1);\n             break;\n         case 2:\n             algorithm2(m1, m2, r, x1);\n"
+  },
+  {
+   "id": "m49",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 2 now takes the loop-reordered implementation instead of the vectorized implementation.",
+   "observable_effect": "Calls that request method 2 no longer run the intended optimized routine and instead produce the loop-reordered routine's results.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -46,7 +46,7 @@\n             algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 2:\n-            algorithm2(m1, m2, r, x1);\n+            algorithm3(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 3:\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n"
+  },
+  {
+   "id": "m50",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "error_path",
+   "semantic_change": "The dimension mismatch is still reported, but the function no longer stops there and continues into the method dispatch.",
+   "observable_effect": "Incompatible matrix pairs now fall through to an algorithm call instead of returning an immediate error, so the caller sees computation or a later failure instead of a clean rejection.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -39,7 +39,6 @@\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n     if(y1 - x2){\n         printf(\"The number of columns in the first matrix must be equal to the number of rows in the second matrix. \\n\");\n-        return -1;\n     }\n     switch (method) {\n         case 1:\n"
+  },
+  {
+   "id": "m52",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "ordering",
+   "semantic_change": "The zeroing step happens after the dot product instead of before it, so every computed cell is wiped out at the end.",
+   "observable_effect": "The product matrix comes back all zeros even when both inputs contain nonzero values.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,10 +60,10 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n+            r[i][j] = 0;\n         }\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m53",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each product term overwrites the running total instead of being accumulated into it, so only the last term survives.",
+   "observable_effect": "Every output cell becomes just the final multiplication term from its dot product rather than the full sum.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -62,7 +62,7 @@\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] = m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m54",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "boundary",
+   "semantic_change": "The dot product stops one shared-dimension step too early, so the final multiplicative contribution is missing from every output cell.",
+   "observable_effect": "Any matrix product with a nonzero last inner term comes back too small by exactly that omitted contribution.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -61,7 +61,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n-            for (int k = 0; k < y1; ++k) {\n+            for (int k = 0; k < y1 - 1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m55",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "memory_bound",
+   "semantic_change": "The inner accumulation now performs one extra step past the shared dimension, so it reads one element beyond the end of the logical row pair.",
+   "observable_effect": "For nonempty inputs, the product can incorporate out-of-range data or crash when the final extra access is evaluated.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -61,7 +61,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n-            for (int k = 0; k < y1; ++k) {\n+            for (int k = 0; k <= y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m56",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The accumulator is preloaded with the first shared-dimension product, but the loop still starts from the first element, so that first term is counted twice.",
+   "observable_effect": "Every output cell is larger than the correct dot product by exactly the first multiplicative contribution.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,7 +60,7 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m1[i][0] * m2[0][j];\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m57",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The clearing pass starts at the second row, so the first result row is never reset before accumulation.",
+   "observable_effect": "The first row of the output can retain stale values from whatever was already in the result buffer.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -504,7 +504,7 @@\n }\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 1; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n         }\n"
+  },
+  {
+   "id": "m58",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The clearing pass starts at the second column, so the first output column is left untouched.",
+   "observable_effect": "The first column of the result matrix can contain stale data instead of being reset to zero.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -505,7 +505,7 @@\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n-        for (int j = 0; j < y2; ++j) {\n+        for (int j = 1; j < y2; ++j) {\n             r[i][j] = 0;\n         }\n     }\n"
+  },
+  {
+   "id": "m59",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The clearing pass stops one row early, so the last result row is never initialized before the accumulation phase.",
+   "observable_effect": "The last row of the output can retain preexisting values from the caller's buffer instead of the product result.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -504,7 +504,7 @@\n }\n \n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n-    for (int i = 0; i < x1; ++i) {\n+    for (int i = 0; i < x1 - 1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n         }\n"
+  },
+  {
+   "id": "m61",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The accumulation skips the last shared-dimension term, so the final contribution to each dot product is never added.",
+   "observable_effect": "Any nonzero value in the last inner position is missing from every output cell.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -511,7 +511,7 @@\n     }\n \n     for (int i = 0; i < x1; ++i) {\n-        for (int k = 0; k < y1; ++k){\n+        for (int k = 0; k < y1 - 1; ++k){\n             for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m62",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each partial product overwrites the running total instead of accumulating into it, so only the final shared-dimension term remains.",
+   "observable_effect": "The result matrix contains only the last contribution from each dot product rather than the full sum.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -513,7 +513,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] = m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m63",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "memory_bound",
+   "semantic_change": "The inner result-column loop now runs one position past the declared width, so it writes beyond the end of each output row.",
+   "observable_effect": "The multiplication can corrupt the element immediately after the last valid column or fail when that extra write is attempted.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -512,7 +512,7 @@\n \n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n-            for (int j = 0; j < y2; ++j) {\n+            for (int j = 0; j <= y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m64",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "condition",
+   "semantic_change": "The type check now looks at the matrix name instead of the declared element type.",
+   "observable_effect": "A matrix is printed as a float only when its name happens to be the word 'float'; otherwise the function takes the unsupported-type path.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(!strcmp(name, \"float\")){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m65",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "spec_misread",
+   "semantic_change": "The heading now uses the type label where the matrix name should appear.",
+   "observable_effect": "The banner printed before the matrix changes from the caller-provided name to the type string, which a caller can read back from the output.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -19,7 +19,7 @@\n \n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n-    printf(\"-------------%s--------------\\n\", name);\n+    printf(\"-------------%s--------------\\n\", type);\n     if(!strcmp(type, \"float\")){\n         print_float_array(matrix, x, y);\n     }else{\n"
+  },
+  {
+   "id": "m66",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "return_value",
+   "semantic_change": "Unsupported element types now report a failure return instead of always claiming success.",
+   "observable_effect": "Callers can detect that the function rejects unsupported types through its return value instead of treating the call as successful.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -24,6 +24,7 @@\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n+        return -1;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m67",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dimensions passed to the float printer are swapped, so rows are printed as if they were columns and vice versa.",
+   "observable_effect": "The printed output for a rectangular matrix is laid out with the wrong shape, which is visible in the number of values per line.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -21,7 +21,7 @@\n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n     if(!strcmp(type, \"float\")){\n-        print_float_array(matrix, x, y);\n+        print_float_array(matrix, y, x);\n     }else{\n         printf(\"unsupported %s\", type);\n     }\n"
+  },
+  {
+   "id": "m68",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "error_path",
+   "semantic_change": "The unsupported-type message is emitted even on the supported float path.",
+   "observable_effect": "A caller that asks to print a float matrix sees both the matrix contents and an erroneous unsupported-type notice.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -22,6 +22,7 @@\n     printf(\"-------------%s--------------\\n\", name);\n     if(!strcmp(type, \"float\")){\n         print_float_array(matrix, x, y);\n+        printf(\"unsupported %s\", type);\n     }else{\n         printf(\"unsupported %s\", type);\n     }\n"
+  },
+  {
+   "id": "m69",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "boundary",
+   "semantic_change": "The printer stops one row early, so the last row is never emitted.",
+   "observable_effect": "A matrix with at least one row prints fewer rows than requested, leaving the final row invisible to the caller.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -8,7 +8,7 @@\n \n \n int print_float_array(float ** matrix, int x, int y){\n-    for (int i = 0; i < x; ++i) {\n+    for (int i = 0; i < x - 1; ++i) {\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n"
+  },
+  {
+   "id": "m70",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "boundary",
+   "semantic_change": "The printer stops one column early, so the last value in every row is omitted.",
+   "observable_effect": "Each printed row contains one fewer number than expected, making the final column invisible.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -9,7 +9,7 @@\n \n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n-        for (int j = 0; j < y; ++j) {\n+        for (int j = 0; j < y - 1; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n"
+  },
+  {
+   "id": "m71",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "type_width",
+   "semantic_change": "The printer rounds each value to one decimal place instead of two.",
+   "observable_effect": "Callers see less precise numeric output, so values that differ only in the hundredths place become indistinguishable.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -10,7 +10,7 @@\n int print_float_array(float ** matrix, int x, int y){\n     for (int i = 0; i < x; ++i) {\n         for (int j = 0; j < y; ++j) {\n-            printf(\"%10.2f \", matrix[i][j]);\n+            printf(\"%10.1f \", matrix[i][j]);\n         }\n         printf(\"\\n\");\n     }\n"
+  },
+  {
+   "id": "m72",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "ordering",
+   "semantic_change": "The row terminator becomes a space instead of a newline, so rows are no longer separated line by line.",
+   "observable_effect": "The printed matrix loses its row breaks and becomes a run-on stream of values separated only by spaces.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -12,7 +12,7 @@\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n-        printf(\"\\n\");\n+        printf(\" \");\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m73",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deterministic fill no longer starts its numbering at zero. Every row is shifted upward by one whole row-span, so the generated values are all too large by a fixed offset.",
+   "observable_effect": "A caller that asks for the deterministic matrix sees the first row begin at x instead of 0, and every later entry is offset by the same amount.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x + x);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m74",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deterministic fill drops the row contribution entirely, so every row repeats the same 0-based column sequence instead of being advanced by row.",
+   "observable_effect": "Two different rows now contain identical values where the correct matrix would have different row offsets.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(j);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m75",
+   "function": "generate_matrix",
+   "reachable_via": "generate_matrix",
+   "fault_class": "state_update",
+   "semantic_change": "The deterministic fill stops updating the value within a row, so each row becomes constant instead of increasing across columns.",
+   "observable_effect": "A row that should read as an increasing sequence now prints the same value in every column.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -14,7 +14,7 @@\n         for (int i = 0; i < x; ++i) {\n             (*matrix)[i] = malloc(sizeof(ARRAY_TYPE) * x);\n             for (int j = 0; j < y; ++j) {\n-                (*matrix)[i][j] = (ARRAY_TYPE)(j + i * x);\n+                (*matrix)[i][j] = (ARRAY_TYPE)(i * x);\n             }\n         }\n     }else{\n"
+  },
+  {
+   "id": "m76",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "condition",
+   "semantic_change": "The compatibility check now rejects only the case where the first matrix has more columns than the second has rows, instead of requiring an exact match.",
+   "observable_effect": "Matrices that are too narrow for multiplication are incorrectly accepted, while some mismatched pairs that should fail are no longer rejected.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -37,7 +37,7 @@\n     return 0;\n }\n int multiply(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2, int method){\n-    if(y1 - x2){\n+    if(y1 > x2){\n         printf(\"The number of columns in the first matrix must be equal to the number of rows in the second matrix. \\n\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m77",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 1 now routes to the vectorized algorithm instead of the straightforward nested-loop algorithm.",
+   "observable_effect": "Calling the dispatcher with method 1 produces the vectorized path's result pattern rather than the naive algorithm's output.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -43,7 +43,7 @@\n     }\n     switch (method) {\n         case 1:\n-            algorithm1(m1, m2, r, x1, y1, x2, y2);\n+            algorithm2(m1, m2, r, x1);\n             break;\n         case 2:\n             algorithm2(m1, m2, r, x1);\n"
+  },
+  {
+   "id": "m78",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 2 now routes to the loop-reordered algorithm instead of the vectorized algorithm.",
+   "observable_effect": "A method-2 call returns the row-wise accumulation pattern of the third algorithm rather than the vectorized method's output.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -46,7 +46,7 @@\n             algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 2:\n-            algorithm2(m1, m2, r, x1);\n+            algorithm3(m1, m2, r, x1, y1, x2, y2);\n             break;\n         case 3:\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n"
+  },
+  {
+   "id": "m79",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "Selector value 3 now routes back to the naive algorithm instead of the loop-reordered algorithm.",
+   "observable_effect": "A caller asking for method 3 sees the slower, row-by-row product rather than the intended reordered accumulation.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -49,7 +49,7 @@\n             algorithm2(m1, m2, r, x1);\n             break;\n         case 3:\n-            algorithm3(m1, m2, r, x1, y1, x2, y2);\n+            algorithm1(m1, m2, r, x1, y1, x2, y2);\n             break;\n         default:\n             printf(\"Choose the correct method!\\n\");\n"
+  },
+  {
+   "id": "m80",
+   "function": "multiply",
+   "reachable_via": "multiply",
+   "fault_class": "control_flow",
+   "semantic_change": "An unsupported method no longer stops before computation; it performs a multiplication first and only then reports the selector error.",
+   "observable_effect": "A caller passing an invalid method still gets a filled result matrix even though the return value says the selector was wrong.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -52,6 +52,7 @@\n             algorithm3(m1, m2, r, x1, y1, x2, y2);\n             break;\n         default:\n+            algorithm1(m1, m2, r, x1, y1, x2, y2);\n             printf(\"Choose the correct method!\\n\");\n             return -1;\n     }\n"
+  },
+  {
+   "id": "m82",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "state_update",
+   "semantic_change": "All products are accumulated into the first result row instead of the row that is currently being computed.",
+   "observable_effect": "The first row becomes a mixture of all rows' dot products, while the remaining rows stay unchanged.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,9 +60,9 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[0][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[0][j] += m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m83",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "state_update",
+   "semantic_change": "Every computed dot product is written into the first column instead of the current output column.",
+   "observable_effect": "The result matrix collapses into its first column, while the rest of the columns remain at their previous contents.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,9 +60,9 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][0] = 0;\n             for (int k = 0; k < y1; ++k) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][0] += m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m84",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "boundary",
+   "semantic_change": "The inner accumulation now advances through the shared dimension two elements at a time, so every other term is skipped.",
+   "observable_effect": "Each output cell is missing half of the products that should contribute to its dot product.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -61,7 +61,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n-            for (int k = 0; k < y1; ++k) {\n+            for (int k = 0; k < y1; k += 2) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n         }\n"
+  },
+  {
+   "id": "m85",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dot product now always uses the first row of the left matrix instead of the row currently being multiplied.",
+   "observable_effect": "Every result row becomes a copy of the same left-matrix row contribution, so different input rows no longer produce different outputs.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -62,7 +62,7 @@\n         for (int j = 0; j < y2; ++j) {\n             r[i][j] = 0;\n             for (int k = 0; k < y1; ++k) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] += m1[0][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m86",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "boundary",
+   "semantic_change": "Each output cell starts from the first element of its source row instead of from zero, so the first row entry is counted twice and every later dot product is biased.",
+   "observable_effect": "The product is systematically too large by the value in column 0 of the left matrix, plus an extra copy of that term when k reaches zero.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,7 +60,7 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m1[i][0];\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m87",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each output cell starts from the first row of the right matrix instead of from zero, so the result includes an extra copy of that row before any multiplication happens.",
+   "observable_effect": "Every output value is shifted by the corresponding entry from the right-hand matrix's first row.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,7 +60,7 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m2[0][j];\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m88",
+   "function": "algorithm1",
+   "reachable_via": "algorithm1",
+   "fault_class": "state_update",
+   "semantic_change": "Every output cell is seeded with the top-left input value before the dot product is accumulated.",
+   "observable_effect": "All cells in the product are uniformly too large by the same fixed amount from the left matrix's first entry.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -60,7 +60,7 @@\n int algorithm1(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m1[0][0];\n             for (int k = 0; k < y1; ++k) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m89",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "state_update",
+   "semantic_change": "The reordered algorithm writes every contribution into the first result row instead of the row currently being processed.",
+   "observable_effect": "The first output row accumulates all of the products, while the remaining rows are left at their cleared value.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,14 +506,14 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[0][j] = 0;\n         }\n     }\n \n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[0][j] += m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m90",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "state_update",
+   "semantic_change": "The reordered algorithm writes every contribution into the first result column instead of the current output column.",
+   "observable_effect": "The result matrix collapses into its first column, with the other columns left at their cleared value.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,14 +506,14 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][0] = 0;\n         }\n     }\n \n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][0] += m1[i][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m91",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "state_update",
+   "semantic_change": "The explicit clearing pass now seeds every output cell with the first element of its corresponding input row instead of zeroing it.",
+   "observable_effect": "Each result cell starts out biased by the left matrix's first column before any products are accumulated.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,7 +506,7 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m1[i][0];\n         }\n     }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "state_update",
+   "semantic_change": "The clearing pass seeds each result cell with the first row of the right-hand matrix rather than resetting it to zero.",
+   "observable_effect": "Every output value is shifted by the corresponding entry from the second matrix's top row before accumulation begins.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,7 +506,7 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m2[0][j];\n         }\n     }\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The clearing pass fills the output with the top-left input value instead of zero, so the result starts with a constant offset everywhere.",
+   "observable_effect": "Even when the later accumulation is correct, every cell is uniformly too large by the same starting constant.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -506,7 +506,7 @@\n int algorithm3(ARRAY_TYPE** m1, ARRAY_TYPE** m2, ARRAY_TYPE** r, int x1, int y1, int x2, int y2){\n     for (int i = 0; i < x1; ++i) {\n         for (int j = 0; j < y2; ++j) {\n-            r[i][j] = 0;\n+            r[i][j] = m1[0][0];\n         }\n     }\n \n"
+  },
+  {
+   "id": "m94",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "spec_misread",
+   "semantic_change": "The accumulation uses the first row of the left matrix for every output row, instead of the row currently being processed.",
+   "observable_effect": "Different output rows become indistinguishable because they all reuse the same left-hand operand row.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -513,7 +513,7 @@\n     for (int i = 0; i < x1; ++i) {\n         for (int k = 0; k < y1; ++k){\n             for (int j = 0; j < y2; ++j) {\n-                r[i][j] += m1[i][k] * m2[k][j];\n+                r[i][j] += m1[0][k] * m2[k][j];\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m95",
+   "function": "algorithm3",
+   "reachable_via": "algorithm3",
+   "fault_class": "boundary",
+   "semantic_change": "The accumulation visits only every other shared-dimension term, so half of the dot product is silently skipped.",
+   "observable_effect": "The reordered product is systematically smaller because alternate multiplicative contributions never reach the sum.",
+   "diff": "--- a/matrix.c\n+++ b/matrix.c\n@@ -511,7 +511,7 @@\n     }\n \n     for (int i = 0; i < x1; ++i) {\n-        for (int k = 0; k < y1; ++k){\n+        for (int k = 0; k < y1; k += 2){\n             for (int j = 0; j < y2; ++j) {\n                 r[i][j] += m1[i][k] * m2[k][j];\n             }\n"
+  },
+  {
+   "id": "m96",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "condition",
+   "semantic_change": "The type check now recognises a different spelling of the supported element type, so the documented float type is rejected.",
+   "observable_effect": "A caller that asks to print a float matrix gets the unsupported-type message instead of the formatted matrix.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(!strcmp(type, \"float32\")){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m97",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "condition",
+   "semantic_change": "The string comparison is interpreted as an ordering test, so exact matches no longer count as supported and only lexicographically later strings do.",
+   "observable_effect": "Passing the documented type string now falls into the unsupported branch even though it should print the matrix.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(strcmp(type, \"float\") > 0){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m98",
+   "function": "print_array",
+   "reachable_via": "print_array",
+   "fault_class": "condition",
+   "semantic_change": "The type comparison now accepts only strings that compare as less than \"float\", so the exact supported spelling is rejected.",
+   "observable_effect": "The public print wrapper refuses a valid float matrix and prints the unsupported notice instead.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -20,7 +20,7 @@\n \n int print_array(float **matrix, int x, int y, char* name, char* type){\n     printf(\"-------------%s--------------\\n\", name);\n-    if(!strcmp(type, \"float\")){\n+    if(strcmp(type, \"float\") < 0){\n         print_float_array(matrix, x, y);\n     }else{\n         printf(\"unsupported %s\", type);\n"
+  },
+  {
+   "id": "m99",
+   "function": "print_float_array",
+   "reachable_via": "print_float_array",
+   "fault_class": "boundary",
+   "semantic_change": "Rows are emitted in reverse order instead of top to bottom.",
+   "observable_effect": "The printed matrix appears upside down relative to the caller's row ordering.",
+   "diff": "--- a/utils.c\n+++ b/utils.c\n@@ -8,7 +8,7 @@\n \n \n int print_float_array(float ** matrix, int x, int y){\n-    for (int i = 0; i < x; ++i) {\n+    for (int i = x - 1; i >= 0; --i) {\n         for (int j = 0; j < y; ++j) {\n             printf(\"%10.2f \", matrix[i][j]);\n         }\n"
+  }
+ ]
+}

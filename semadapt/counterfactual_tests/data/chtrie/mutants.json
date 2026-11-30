@@ -1,0 +1,1096 @@
+{
+ "project": "chtrie",
+ "baseline": "chtrie",
+ "cbench": "chtrie",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The counter that hands out fresh node identifiers is initialised to 0 instead of 1, i.e. the implementation forgets that node id 0 is permanently reserved for the root of the trie. The first node created by a walk-with-create therefore receives id 0, the same id as the root, the second receives 1, and so on; every id is shifted down by one. Because the root's id is reissued, the newly created child is indistinguishable from the root, so a subsequent walk starting from that child follows the root's outgoing edges. It also means one more node than the declared maximum can be created before the capacity error triggers.",
+   "observable_effect": "The very first successful create-walk from the root returns node id 0 rather than 1; walking from the returned id then finds edges that belong to the root, and the trie appears to contain cycles.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -29,7 +29,7 @@\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n-\ttr->idxmax = 1;\n+\ttr->idxmax = 0;\n \ttr->idxptr = tr->idxpool;\n \treturn tr;\n free_ecap:\n"
+  },
+  {
+   "id": "m02",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The hash-bucket capacity is still computed with the load-factor slack (number of edges plus a third), and that inflated value is still the modulus used to map an (node, symbol) pair to a bucket, but the bucket array itself is only allocated with `max_nodes - 1` slots \u2014 the raw edge count, without the slack. Producer and consumer of the capacity field now disagree: any key whose hash falls in the range [max_nodes-1, capacity) addresses a bucket that does not exist.",
+   "observable_effect": "For a trie with max_nodes >= 4, roughly a quarter of all (node, symbol) keys index past the end of the bucket table: in a bounds-checked port every walk or delete on such a key panics with an out-of-bounds index; in C it reads and writes past the allocation.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -25,7 +25,7 @@\n \ttr->maxn = n;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n-\tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n+\tif (!(tr->etab = calloc(n-1, sizeof tr->etab[0])))\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n"
+  },
+  {
+   "id": "m03",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "boundary",
+   "semantic_change": "The stored maximum node count is treated as the largest valid node id rather than as the number of nodes, so the exhaustion check only fires once the next id would exceed the maximum. One extra node is therefore created beyond the trie's declared capacity: with a capacity of n nodes, ids 1..n are issued (n non-root nodes plus the root) instead of 1..n-1, and the recycling pool, which is sized for n entries, can be asked to hold that extra id.",
+   "observable_effect": "Creating nodes until the trie reports exhaustion yields one node more than the capacity passed at construction, and the last returned node id equals the capacity itself \u2014 an id outside the intended 0..capacity-1 range, which in a port that indexes fixed-size per-node storage by id is an out-of-range index.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -51,7 +51,7 @@\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n-\t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n+\t\tif (tr->idxptr == tr->idxpool && tr->idxmax > tr->maxn) {\n \t\t\terrno = ENOMEM;\n \t\t\treturn -1;\n \t\t}\n"
+  },
+  {
+   "id": "m05",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "state_update",
+   "semantic_change": "When a node id is taken from the pool of recycled (previously deleted) ids, the top entry of the pool is read but the pool is never popped: the free list keeps the id and its length never shrinks. Consequently the same recycled id is handed out again to every subsequent node creation while the pool is non-empty, so several distinct edges point at the same child node, and the fresh-id counter is never advanced again once anything has been deleted.",
+   "observable_effect": "After deleting one edge, every following create-walk returns the same node id (the id of the deleted node), even for different (node, symbol) keys; two sibling edges then share a child, and edges added under one of them are visible from the other.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -62,7 +62,7 @@\n \t\tp->from = from;\n \t\tp->sym = sym;\n \t\tif (tr->idxptr != tr->idxpool)\n-\t\t\tp->to = *--tr->idxptr;\n+\t\t\tp->to = tr->idxptr[-1];\n \t\telse\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n"
+  },
+  {
+   "id": "m06",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "control_flow",
+   "semantic_change": "The 'create' flag is understood as 'always create a new child' rather than 'create only if the edge is missing'. The lookup over the existing edges of the bucket is now performed only when the flag is false; when it is true the function skips the lookup entirely and unconditionally inserts a brand-new edge with a brand-new node id, shadowing any edge that already existed for the same (node, symbol) pair.",
+   "observable_effect": "Walking the same (node, symbol) pair twice with create enabled returns two different node ids instead of the same one, so inserting the same key twice consumes two nodes and the second insertion loses the subtree built under the first; node capacity is exhausted far earlier than expected.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -47,9 +47,10 @@\n \n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n-\tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\tif (!creat)\n+\t\tfor (p = tr->etab[h]; p; p = p->next)\n+\t\t\tif (p->from == from && p->sym == sym)\n+\t\t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m07",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "invariant",
+   "semantic_change": "Deletion computes the bucket index with the roles of the source node and the symbol swapped (symbol scaled by the alphabet size and node added, instead of node scaled by the alphabet size and symbol added). Insertion/lookup still uses the original formula, so the two disagree: deletion searches a bucket that almost never contains the requested edge and therefore finds nothing to remove. It becomes a silent no-op: the edge stays in the trie and the child's node id is never returned to the recycling pool.",
+   "observable_effect": "After deleting an edge, a plain lookup of that same (node, symbol) pair still returns the child node id instead of reporting absence, and the trie fills to its node capacity even though edges were deleted. The two formulas coincide only when the alphabet size is 1, where the mutant is invisible.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -75,7 +75,7 @@\n \tstruct chtrie_edge *p, *q;\n \tunsigned long h;\n \n-\th = (unsigned long)from*tr->alphsz + sym;\n+\th = (unsigned long)sym*tr->alphsz + from;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n"
+  },
+  {
+   "id": "m08",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "spec_misread",
+   "semantic_change": "When an edge is removed, the id pushed onto the pool of reusable node ids is the id of the edge's source (parent) node instead of the id of the destination (child) node that has just become unreachable. The child's id is leaked forever, while the parent's id \u2014 still very much alive and still referenced by other edges \u2014 is offered for reuse.",
+   "observable_effect": "The next create-walk returns the id of a node that is still in use (the parent of the deleted edge), so two different keys resolve to the same node: edges added under the new node immediately appear as outgoing edges of the old parent, and vice versa. Deleting the root's only child, for example, makes the next created node be the root itself.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->from;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "chtrie_free",
+   "reachable_via": "free",
+   "fault_class": "memory_bound",
+   "semantic_change": "Teardown walks the bucket table using the maximum node count as the number of buckets, instead of the bucket-table capacity (which is the edge count plus a third). The two are different numbers: for small tries the node count exceeds the bucket count, so teardown iterates past the end of the bucket array; for larger tries the node count is smaller than the bucket count, so the chains hanging off the trailing buckets are never released.",
+   "observable_effect": "Destroying a trie created with a small maximum node count (up to 3) indexes the bucket table out of bounds \u2014 a panic in a bounds-checked port, a wild read/free in C; destroying a larger trie silently leaks all edges stored in the last quarter of the bucket table.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -95,7 +95,7 @@\n \tstruct chtrie_edge *p, *q;\n \tint i;\n \n-\tfor (i = 0; i < tr->ecap; i++) {\n+\tfor (i = 0; i < tr->maxn; i++) {\n \t\tp = tr->etab[i];\n \t\twhile (p) {\n \t\t\tq = p->next;\n"
+  },
+  {
+   "id": "m10",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "The match test used while scanning a bucket during deletion accepts an edge whose source node matches OR whose symbol matches, instead of requiring both. The first edge in the bucket that agrees on either component is unlinked and its child id recycled.",
+   "observable_effect": "Deleting a key can remove a different edge that merely shares the source node or the symbol and happens to sit earlier in the same bucket: the requested edge survives while an unrelated one disappears and its node id is recycled while still reachable.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from || p->sym == sym)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m100",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "state_update",
+   "semantic_change": "The recycle-stack cursor is advanced before the deleted id is stored, leaving a hole in the free-id pool.",
+   "observable_effect": "After a delete/create cycle, the freed id is not the one that gets reused because the save and read positions no longer line up.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*++tr->idxptr = p->to;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m101",
+   "function": "chtrie_free",
+   "reachable_via": "free",
+   "fault_class": "memory_bound",
+   "semantic_change": "Teardown walks one bucket past the end of the hash table.",
+   "observable_effect": "Freeing a trie can read or free memory beyond the bucket array, so a normal destructor call can crash instead of completing cleanly.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -95,7 +95,7 @@\n \tstruct chtrie_edge *p, *q;\n \tint i;\n \n-\tfor (i = 0; i < tr->ecap; i++) {\n+\tfor (i = 0; i <= tr->ecap; i++) {\n \t\tp = tr->etab[i];\n \t\twhile (p) {\n \t\t\tq = p->next;\n"
+  },
+  {
+   "id": "m102",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor now rounds the node count up to two whenever the caller asks for the minimum size of one. A trie that should start with a single usable node instead starts with two.",
+   "observable_effect": "Creating the smallest trie and then inserting into it succeeds one step later than before, because the trie now reserves an extra node of capacity.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -10,7 +10,7 @@\n {\n \tchtrie *tr;\n \n-\tif (n < 1) n = 1;\n+\tif (n < 2) n = 2;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n"
+  },
+  {
+   "id": "m103",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "alloc_size",
+   "semantic_change": "The recycle pool for freed node ids is sized by the alphabet size instead of by the number of nodes the trie can hold.",
+   "observable_effect": "With more deletions than the alphabet size, the pool runs out early and freed ids stop being reused even though the trie still has node capacity left.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -27,7 +27,7 @@\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n \t\tgoto free_tr;\n-\tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n+\tif (!(tr->idxpool = calloc(m, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n \ttr->idxmax = 1;\n \ttr->idxptr = tr->idxpool;\n"
+  },
+  {
+   "id": "m104",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The slack check now uses the raw node count in the right-hand term instead of the count minus one, so the constructor rejects some sizes that previously fit exactly.",
+   "observable_effect": "A trie size that used to be accepted can now fail construction with ERANGE at the upper boundary of the allowed range.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -16,7 +16,7 @@\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n-\tif (MIN(INT_MAX, SZ_MAX) - (n-1) < (n-1) / 3) {\n+\tif (MIN(INT_MAX, SZ_MAX) - (n-1) < n / 3) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m105",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first fresh node id starts one step too high, so the reserved root id is still skipped but the first usable id is skipped as well.",
+   "observable_effect": "The first node created by a walk-with-create gets id 2 instead of 1, and the whole id sequence is shifted upward from there.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -29,7 +29,7 @@\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n-\ttr->idxmax = 1;\n+\ttr->idxmax = 2;\n \ttr->idxptr = tr->idxpool;\n \treturn tr;\n free_ecap:\n"
+  },
+  {
+   "id": "m106",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The trie records two extra node slots as if they had been requested, so its declared node capacity is larger than the caller asked for.",
+   "observable_effect": "The trie accepts two additional node creations beyond the requested size before reporting exhaustion.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -22,7 +22,7 @@\n \t}\n \tif (!(tr = calloc(1, sizeof *tr)))\n \t\tgoto err;\n-\ttr->maxn = n;\n+\ttr->maxn = n + 2;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n"
+  },
+  {
+   "id": "m108",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "edge_case",
+   "semantic_change": "The lookup loop stops one node too early and never examines the last edge in a collision chain.",
+   "observable_effect": "An edge that happens to sit at the tail of a bucket chain can no longer be found, so a valid walk starts failing on collision-heavy tries.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -47,7 +47,7 @@\n \n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n-\tfor (p = tr->etab[h]; p; p = p->next)\n+\tfor (p = tr->etab[h]; p && p->next; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n"
+  },
+  {
+   "id": "m109",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup reports a node id that is two higher than the real destination.",
+   "observable_effect": "Walking an existing edge returns the wrong node id, so any caller that follows the result will jump ahead by two ids.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to + 2;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m11",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "arithmetic",
+   "semantic_change": "When a fresh node id is minted, the counter is incremented before its value is taken rather than after, so the id handed to the new node is one greater than it should be: ids start at 2 and the value 1 is never used, while the counter still stops at the same limit, so one fewer node fits and the last id issued equals the declared node capacity.",
+   "observable_effect": "The first node created returns id 2 instead of 1; the number of nodes creatable before exhaustion is one fewer than the configured maximum, and the largest issued id is out of the intended 0..capacity-1 range.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = ++tr->idxmax;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m110",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup reports a node id that is two lower than the real destination.",
+   "observable_effect": "Walking an existing edge returns the wrong node id, so later traversals can land on a completely different node.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to - 2;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m111",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A lookup miss now returns the source node id instead of the not-found sentinel.",
+   "observable_effect": "A failed walk looks like it succeeded at the starting node, which can mask missing edges as valid paths.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -67,7 +67,7 @@\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n \t}\n-\treturn -1;\n+\treturn from;\n }\n \n void chtrie_del(chtrie *tr, int from, int sym)\n"
+  },
+  {
+   "id": "m112",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A lookup miss now returns the next fresh node id instead of the not-found sentinel.",
+   "observable_effect": "A failed walk yields a number that looks like a valid node id, so callers can mistake a miss for a real endpoint.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -67,7 +67,7 @@\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n \t}\n-\treturn -1;\n+\treturn tr->idxmax;\n }\n \n void chtrie_del(chtrie *tr, int from, int sym)\n"
+  },
+  {
+   "id": "m113",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "state_update",
+   "semantic_change": "Re-walking an existing edge while creation is enabled no longer preserves the existing destination; instead, it retargets the edge to a new fresh id.",
+   "observable_effect": "Calling walk with create enabled on the same edge twice changes the edge's destination the second time, so the path is no longer stable.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,8 +48,11 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->sym == sym) {\n+\t\t\tif (creat)\n+\t\t\t\tp->to = tr->idxmax++;\n \t\t\treturn p->to;\n+\t\t}\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m116",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "error_path",
+   "semantic_change": "A failed allocation now reports node id zero instead of the not-found / out-of-memory sentinel.",
+   "observable_effect": "When insertion cannot allocate memory, the caller receives a value that looks like the reserved root node rather than a failure.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -56,7 +56,7 @@\n \t\t\treturn -1;\n \t\t}\n \t\tif (!(p = malloc(sizeof *p)))\n-\t\t\treturn -1;\n+\t\t\treturn 0;\n \t\tp->next = tr->etab[h];\n \t\ttr->etab[h] = p;\n \t\tp->from = from;\n"
+  },
+  {
+   "id": "m117",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "invariant",
+   "semantic_change": "A new edge is chained only to what used to be the second element in the bucket, so the previous head edge is dropped from the collision chain.",
+   "observable_effect": "After inserting into a bucket that already holds edges, the first old edge can no longer be found by lookup or deletion.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -57,7 +57,7 @@\n \t\t}\n \t\tif (!(p = malloc(sizeof *p)))\n \t\t\treturn -1;\n-\t\tp->next = tr->etab[h];\n+\t\tp->next = tr->etab[h] ? tr->etab[h]->next : NULL;\n \t\ttr->etab[h] = p;\n \t\tp->from = from;\n \t\tp->sym = sym;\n"
+  },
+  {
+   "id": "m118",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup returns the destination id shifted upward by the trie capacity.",
+   "observable_effect": "A caller that follows the returned node id lands far beyond the actual node created for that edge.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to + tr->maxn;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m119",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup returns the destination id shifted downward by the trie capacity.",
+   "observable_effect": "A caller that follows the returned node id lands on a nonsensical negative or wrapped result instead of the actual destination.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to - tr->maxn;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m12",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A requested node count of zero is no longer normalized up to one. The constructor now treats that lower bound as invalid and fails instead of building the smallest trie.",
+   "observable_effect": "Calls that used to succeed for node count 0 now return failure immediately.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -10,7 +10,7 @@\n {\n \tchtrie *tr;\n \n-\tif (n < 1) n = 1;\n+\tif (n < 1) goto err;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n"
+  },
+  {
+   "id": "m120",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "control_flow",
+   "semantic_change": "Freshly minted node ids now start two steps too high even when no recycled id is available.",
+   "observable_effect": "The first few created nodes have ids that skip over the legal ids the caller would normally expect, so the numbering sequence is shifted upward.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = tr->idxmax++ + 2;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m121",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "edge_case",
+   "semantic_change": "The deletion search stops one node too early and never examines the tail of a collision chain.",
+   "observable_effect": "Removing an edge that happens to be the last edge in its bucket fails, even though the edge is present.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -77,7 +77,7 @@\n \n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n-\tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n+\tfor (p = tr->etab[h], q = NULL; p && p->next; q = p, p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\tbreak;\n \tif (!p)\n"
+  },
+  {
+   "id": "m122",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "invariant",
+   "semantic_change": "Removing a non-head edge now skips one extra successor node when it reconnects the collision chain.",
+   "observable_effect": "Deleting one middle edge can make the next edge in the bucket disappear as well, so a later lookup misses an edge that was never deleted.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -83,7 +83,7 @@\n \tif (!p)\n \t\treturn;\n \tif (q)\n-\t\tq->next = p->next;\n+\t\tq->next = p->next ? p->next->next : NULL;\n \telse\n \t\ttr->etab[h] = NULL;\n \t*tr->idxptr++ = p->to;\n"
+  },
+  {
+   "id": "m123",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "invariant",
+   "semantic_change": "Removing the head of a bucket now skips over the next edge as well instead of promoting it to the new head.",
+   "observable_effect": "After deleting a head edge from a bucket that contains more than one edge, the next edge becomes unreachable too.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -85,7 +85,7 @@\n \tif (q)\n \t\tq->next = p->next;\n \telse\n-\t\ttr->etab[h] = NULL;\n+\t\ttr->etab[h] = p->next ? p->next->next : NULL;\n \t*tr->idxptr++ = p->to;\n \tfree(p);\n }\n"
+  },
+  {
+   "id": "m124",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "state_update",
+   "semantic_change": "Only deletions of the bucket head return the freed node id to the recycle pool; non-head deletions leak the id from the pool's point of view.",
+   "observable_effect": "Deleting a middle edge and then inserting a new one fails to reuse the freed id, so the trie burns fresh ids faster than before.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,8 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\tif (!q)\n+\t\t*tr->idxptr++ = p->to;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m125",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The freed node id is stored in the recycle pool three steps too high.",
+   "observable_effect": "The next node created from recycled storage gets the wrong id, so a deletion followed by an insertion no longer restores the freed identifier.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to + 3;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m126",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The freed node id is stored in the recycle pool three steps too low.",
+   "observable_effect": "A later create that reuses the pool returns a node id unrelated to the one that was actually deleted.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to - 3;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m127",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion now recycles the trie capacity value instead of the id of the node that was actually removed.",
+   "observable_effect": "The next recycled node id becomes the trie limit rather than the deleted child id, so reuse produces the wrong node number.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = tr->maxn;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m128",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion now recycles the alphabet size instead of the deleted node id.",
+   "observable_effect": "A later allocation from the recycle pool hands out the alphabet size as though it were a freed node id, so reused ids become unrelated to the deleted edge.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = tr->alphsz;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m129",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "error_path",
+   "semantic_change": "A failed deletion still mutates the recycle pool by storing a value derived from the query instead of leaving the trie unchanged.",
+   "observable_effect": "After trying to delete a missing edge, the next node created can receive a bogus recycled id even though nothing was removed.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -80,8 +80,10 @@\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\tbreak;\n-\tif (!p)\n+\tif (!p) {\n+\t\t*tr->idxptr++ = from + sym;\n \t\treturn;\n+\t}\n \tif (q)\n \t\tq->next = p->next;\n \telse\n"
+  },
+  {
+   "id": "m13",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A requested alphabet size of zero is no longer normalized to one. The constructor now rejects that input instead of creating the minimal alphabet.",
+   "observable_effect": "Calls that used to succeed for alphabet size 0 now fail at construction time.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -11,7 +11,7 @@\n \tchtrie *tr;\n \n \tif (n < 1) n = 1;\n-\tif (m < 1) m = 1;\n+\tif (m < 1) goto err;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n"
+  },
+  {
+   "id": "m130",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "error_path",
+   "semantic_change": "A failed deletion now writes a capacity-derived value into the recycle pool instead of doing nothing.",
+   "observable_effect": "Deleting a non-existent edge changes later reuse behavior, because the free-id pool now contains a value that was never actually freed.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -80,8 +80,10 @@\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\tbreak;\n-\tif (!p)\n+\tif (!p) {\n+\t\t*tr->idxptr++ = tr->maxn + tr->alphsz;\n \t\treturn;\n+\t}\n \tif (q)\n \t\tq->next = p->next;\n \telse\n"
+  },
+  {
+   "id": "m131",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "error_path",
+   "semantic_change": "A failed deletion now writes a query-derived value into the recycle pool that is offset by the trie capacity.",
+   "observable_effect": "When deletion misses, the next recycled node id becomes a value derived from the lookup arguments instead of an actually freed id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -80,8 +80,10 @@\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\tbreak;\n-\tif (!p)\n+\tif (!p) {\n+\t\t*tr->idxptr++ = from + tr->maxn;\n \t\treturn;\n+\t}\n \tif (q)\n \t\tq->next = p->next;\n \telse\n"
+  },
+  {
+   "id": "m132",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "Requests where the requested node count is smaller than the alphabet size are now treated as out of range and construction aborts instead of building the trie.",
+   "observable_effect": "Calling the constructor with n < m now fails immediately, whereas the original code would accept the request and return a usable trie.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -13,6 +13,10 @@\n \tif (n < 1) n = 1;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n+\t\terrno = ERANGE;\n+\t\tgoto err;\n+\t}\n+\tif (n < m) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m133",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "condition",
+   "semantic_change": "Lookup now compares the stored symbol against the caller's source node and the stored source against the caller's symbol, so a normal edge no longer matches unless the arguments are accidentally transposed.",
+   "observable_effect": "An edge that was inserted cannot be found again with the same source-and-symbol pair, and a create-enabled walk may allocate a duplicate edge instead of reusing the existing one.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,7 +48,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->sym == from && p->from == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n"
+  },
+  {
+   "id": "m135",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "condition",
+   "semantic_change": "The creation path now refuses to allocate once the fresh-id counter reaches the limit, even if there are recycled ids available to reuse.",
+   "observable_effect": "After deleting an edge to free a node id, a later create can still fail with out-of-memory even though the trie has reusable space.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -51,7 +51,7 @@\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n-\t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n+\t\tif (tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n \t\t\treturn -1;\n \t\t}\n"
+  },
+  {
+   "id": "m136",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "Bucket selection now uses the current next-fresh-id value as the table size instead of the fixed edge-table capacity, so the hash function changes as the trie grows.",
+   "observable_effect": "An edge inserted before more nodes are created can later become unreachable for lookup or deletion even though its key never changed.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -46,7 +46,7 @@\n \tunsigned long h;\n \n \th = (unsigned long)from*tr->alphsz + sym;\n-\th %= tr->ecap;\n+\th %= tr->idxmax;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n"
+  },
+  {
+   "id": "m138",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "edge_case",
+   "semantic_change": "Deletion starts scanning at the second edge in the bucket, so the head edge can never be selected for removal.",
+   "observable_effect": "Deleting the only edge in a bucket silently does nothing, leaving the edge reachable through later walks.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -77,7 +77,7 @@\n \n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n-\tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n+\tfor (p = tr->etab[h] ? tr->etab[h]->next : NULL, q = tr->etab[h]; p; q = p, p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\tbreak;\n \tif (!p)\n"
+  },
+  {
+   "id": "m139",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting an edge no longer unlinks it from the bucket chain; the edge remains reachable while its node id is still returned to the reuse pool.",
+   "observable_effect": "After a delete, walking the same key still succeeds because the edge never left the trie, and later inserts may reuse the same node id while the old edge is still present.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -83,11 +83,10 @@\n \tif (!p)\n \t\treturn;\n \tif (q)\n-\t\tq->next = p->next;\n+\t\tq->next = p;\n \telse\n-\t\ttr->etab[h] = NULL;\n+\t\ttr->etab[h] = p;\n \t*tr->idxptr++ = p->to;\n-\tfree(p);\n }\n \n void chtrie_free(chtrie *tr)\n"
+  },
+  {
+   "id": "m14",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor now rejects a trie whose node count is exactly the largest representable signed integer. The previous code only rejected counts above that limit.",
+   "observable_effect": "A construction request at exactly the maximum signed node count now fails instead of being accepted.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -12,7 +12,7 @@\n \n \tif (n < 1) n = 1;\n \tif (m < 1) m = 1;\n-\tif (n > INT_MAX || m > INT_MAX) {\n+\tif (n >= INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m15",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor now rejects a trie whose alphabet size is exactly the largest representable signed integer. The previous code only rejected larger values.",
+   "observable_effect": "A construction request at exactly the maximum signed alphabet size now fails instead of being accepted.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -12,7 +12,7 @@\n \n \tif (n < 1) n = 1;\n \tif (m < 1) m = 1;\n-\tif (n > INT_MAX || m > INT_MAX) {\n+\tif (n > INT_MAX || m >= INT_MAX) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m16",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity check now rejects the exact fit case instead of only rejecting sizes that exceed the limit. A trie whose size lands exactly on the computed slack threshold is treated as too large.",
+   "observable_effect": "A trie size that previously fit exactly now fails construction with an out-of-range error.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -16,7 +16,7 @@\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n-\tif (MIN(INT_MAX, SZ_MAX) - (n-1) < (n-1) / 3) {\n+\tif (MIN(INT_MAX, SZ_MAX) - (n-1) <= (n-1) / 3) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m17",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The trie stores the alphabet size in the field that governs maximum node capacity. Later insertions will therefore believe the trie is full after only the alphabet-size count of nodes, not the requested node count.",
+   "observable_effect": "Walk-with-create starts failing early once the number of created nodes reaches the alphabet size instead of the requested node limit.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -22,7 +22,7 @@\n \t}\n \tif (!(tr = calloc(1, sizeof *tr)))\n \t\tgoto err;\n-\ttr->maxn = n;\n+\ttr->maxn = m;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n"
+  },
+  {
+   "id": "m18",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The trie records one node fewer than was requested as its maximum capacity. The final permitted insertion is rejected one step too early.",
+   "observable_effect": "A trie that should accept exactly n nodes now reports full after n-1 nodes.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -22,7 +22,7 @@\n \t}\n \tif (!(tr = calloc(1, sizeof *tr)))\n \t\tgoto err;\n-\ttr->maxn = n;\n+\ttr->maxn = n - 1;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n"
+  },
+  {
+   "id": "m19",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The first freshly minted node identifier starts at 2 instead of 1. The reserved root id is still 0, but id 1 is skipped entirely.",
+   "observable_effect": "The first successful create returns 2 rather than 1, and all later fresh ids are shifted upward.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -29,7 +29,7 @@\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n-\ttr->idxmax = 1;\n+\ttr->idxmax = 2;\n \ttr->idxptr = tr->idxpool;\n \treturn tr;\n free_ecap:\n"
+  },
+  {
+   "id": "m20",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "The bucket table is allocated at only about half the required size, while hashing still uses the full bucket index range. The structure can therefore write past the end of the bucket array once inserts reach the missing buckets.",
+   "observable_effect": "Later inserts and lookups can corrupt memory or misbehave when they land in bucket indexes beyond the shortened allocation.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -25,7 +25,7 @@\n \ttr->maxn = n;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n-\tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n+\tif (!(tr->etab = calloc(tr->ecap / 2 + 1, sizeof tr->etab[0])))\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n"
+  },
+  {
+   "id": "m21",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "The pool used to recycle deleted node identifiers is allocated at only about half the requested size. Once enough nodes are deleted, returning ids to the pool can overrun the shortened storage.",
+   "observable_effect": "Repeated delete-and-recreate cycles eventually corrupt the recycled-id pool or cause a crash earlier than the original code.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -27,7 +27,7 @@\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n \t\tgoto free_tr;\n-\tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n+\tif (!(tr->idxpool = calloc((n + 1) / 2, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n \ttr->idxmax = 1;\n \ttr->idxptr = tr->idxpool;\n"
+  },
+  {
+   "id": "m22",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "condition",
+   "semantic_change": "The lookup now accepts an edge when either the source node or the symbol matches, instead of requiring both. In a bucket with collisions, a partially matching edge can be returned as if it were the exact one requested.",
+   "observable_effect": "A walk through a hash collision can return the wrong destination id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,7 +48,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from || p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n"
+  },
+  {
+   "id": "m23",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "condition",
+   "semantic_change": "The lookup now treats the right source combined with the wrong symbol as a match. Another edge from the same node can be returned instead of the requested edge.",
+   "observable_effect": "Looking up one symbol can return the destination for a different symbol from the same source.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,7 +48,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->sym != sym)\n \t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n"
+  },
+  {
+   "id": "m24",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup now returns the source node id rather than the destination node id. The path exists, but the reported result is the wrong endpoint.",
+   "observable_effect": "A call that should follow an edge returns the starting node instead of the child node.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->from;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m25",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup now returns the symbol value rather than the destination node id. The caller gets the edge label back instead of the node it leads to.",
+   "observable_effect": "A path lookup yields the symbol that was searched for, not the child node identifier.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->sym;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m26",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "control_flow",
+   "semantic_change": "The create flag is interpreted backwards. Calls that are supposed to create a missing edge now fall through to the not-found path, while read-only calls can allocate a new edge.",
+   "observable_effect": "A walk request with creation enabled can fail on a miss, and a request with creation disabled can unexpectedly mutate the trie.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -50,7 +50,7 @@\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n-\tif (creat) {\n+\tif (!creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n \t\t\treturn -1;\n"
+  },
+  {
+   "id": "m27",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "condition",
+   "semantic_change": "Creation is now refused whenever either the recycle pool is empty or the fresh-id counter reaches the limit, instead of only when both conditions hold. The trie stops allocating new nodes as soon as the recycle pool runs dry.",
+   "observable_effect": "After the last recycled id is used, further create-walk calls start failing even though fresh ids are still available.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -51,7 +51,7 @@\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n-\t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n+\t\tif (tr->idxptr == tr->idxpool || tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n \t\t\treturn -1;\n \t\t}\n"
+  },
+  {
+   "id": "m28",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge stores the symbol in the source-node field. Later lookups and deletions keyed by the real source node can no longer find that edge.",
+   "observable_effect": "After inserting an edge, searching or deleting it by the original source node fails.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -59,7 +59,7 @@\n \t\t\treturn -1;\n \t\tp->next = tr->etab[h];\n \t\ttr->etab[h] = p;\n-\t\tp->from = from;\n+\t\tp->from = sym;\n \t\tp->sym = sym;\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n"
+  },
+  {
+   "id": "m29",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge stores the source node in the symbol field. The edge is then keyed by the wrong symbol and can no longer be reached using the original input symbol.",
+   "observable_effect": "After inserting an edge, looking it up by the intended symbol does not find it.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -60,7 +60,7 @@\n \t\tp->next = tr->etab[h];\n \t\ttr->etab[h] = p;\n \t\tp->from = from;\n-\t\tp->sym = sym;\n+\t\tp->sym = from;\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n"
+  },
+  {
+   "id": "m30",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "state_update",
+   "semantic_change": "When a recycled identifier is available, the allocator ignores it and advances the fresh-id counter instead. Deleted node ids are never reused, so the trie consumes new ids faster than necessary.",
+   "observable_effect": "Deleting a node and creating another one does not return the freed id; the new node gets a fresh id instead.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -62,7 +62,7 @@\n \t\tp->from = from;\n \t\tp->sym = sym;\n \t\tif (tr->idxptr != tr->idxpool)\n-\t\t\tp->to = *--tr->idxptr;\n+\t\t\tp->to = tr->idxmax++;\n \t\telse\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n"
+  },
+  {
+   "id": "m31",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "state_update",
+   "semantic_change": "On the fresh-allocation path, the counter is read but never advanced. The same identifier is handed out repeatedly whenever no recycled id is available.",
+   "observable_effect": "Two successive create-walk calls can return the same new node id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = tr->idxmax;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m32",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "arithmetic",
+   "semantic_change": "Fresh identifiers advance in steps of two instead of one. Every other node id is skipped, so the trie reaches its declared limit earlier than expected.",
+   "observable_effect": "Create-walk returns 3, 5, 7, and so on instead of a consecutive sequence.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = tr->idxmax += 2;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m33",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "invariant",
+   "semantic_change": "A newly created edge is no longer chained to the previous occupants of the hash bucket. Older colliding edges disappear from future traversals because the bucket chain is cut off.",
+   "observable_effect": "After inserting colliding edges, only the most recently inserted one remains reachable.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -57,7 +57,7 @@\n \t\t}\n \t\tif (!(p = malloc(sizeof *p)))\n \t\t\treturn -1;\n-\t\tp->next = tr->etab[h];\n+\t\tp->next = NULL;\n \t\ttr->etab[h] = p;\n \t\tp->from = from;\n \t\tp->sym = sym;\n"
+  },
+  {
+   "id": "m34",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "stale_state",
+   "semantic_change": "The bucket head is left pointing at the old chain head instead of the newly created edge. The inserted edge becomes unreachable even though the allocation succeeded.",
+   "observable_effect": "A create-walk call can return a new node id, but a later lookup of the same edge cannot find it.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -58,7 +58,7 @@\n \t\tif (!(p = malloc(sizeof *p)))\n \t\t\treturn -1;\n \t\tp->next = tr->etab[h];\n-\t\ttr->etab[h] = p;\n+\t\ttr->etab[h] = p->next;\n \t\tp->from = from;\n \t\tp->sym = sym;\n \t\tif (tr->idxptr != tr->idxpool)\n"
+  },
+  {
+   "id": "m35",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A lookup miss now returns 0 instead of the not-found sentinel. That makes a failed walk look like it reached the reserved root node.",
+   "observable_effect": "Missing edges produce 0 rather than the normal failure value.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -67,7 +67,7 @@\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n \t}\n-\treturn -1;\n+\treturn 0;\n }\n \n void chtrie_del(chtrie *tr, int from, int sym)\n"
+  },
+  {
+   "id": "m36",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion now matches an edge with the correct source but the wrong symbol. Removing one edge can therefore target a sibling edge from the same parent instead of the requested edge.",
+   "observable_effect": "Deleting one symbol from a node can remove a different symbol from that same node.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->sym != sym)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m38",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "invariant",
+   "semantic_change": "Deleting a non-head edge now cuts the rest of the bucket chain off instead of splicing around the removed node. Any edges that followed it become unreachable.",
+   "observable_effect": "After deleting one edge from a collision bucket, later edges in the same bucket disappear too.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -83,7 +83,7 @@\n \tif (!p)\n \t\treturn;\n \tif (q)\n-\t\tq->next = p->next;\n+\t\tq->next = NULL;\n \telse\n \t\ttr->etab[h] = NULL;\n \t*tr->idxptr++ = p->to;\n"
+  },
+  {
+   "id": "m39",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The identifier returned to the recycle pool is incremented before storage. The next reused node id is therefore one higher than the deleted id rather than the freed identifier itself.",
+   "observable_effect": "Deleting a node and then creating another one reuses the wrong id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to + 1;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The identifier returned to the recycle pool is decremented before storage. Reused ids drift downward, so the next created node can get an id that was never actually freed.",
+   "observable_effect": "A deleted node can be recreated as a different, smaller id instead of the one that was removed.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to - 1;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The identifier returned to the recycle pool is shifted upward by two before storage. Recreated nodes no longer receive the freed id and can collide with the active id range sooner.",
+   "observable_effect": "After deletion, the next recreated node gets an id two higher than the one that was freed.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to + 2;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The trie records one fewer node of capacity than was requested, so the final node that should fit is treated as over-capacity.",
+   "observable_effect": "After a sequence of inserts that should exactly fill the trie, the last insertion is rejected one step too early.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -22,7 +22,7 @@\n \t}\n \tif (!(tr = calloc(1, sizeof *tr)))\n \t\tgoto err;\n-\ttr->maxn = n;\n+\ttr->maxn = n - 1;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n"
+  },
+  {
+   "id": "m44",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The trie records one extra node of capacity, so it accepts one more node than the caller asked for.",
+   "observable_effect": "An insertion that should be the last admissible one still succeeds, and only the following insertion hits the limit.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -22,7 +22,7 @@\n \t}\n \tif (!(tr = calloc(1, sizeof *tr)))\n \t\tgoto err;\n-\ttr->maxn = n;\n+\ttr->maxn = n + 1;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n"
+  },
+  {
+   "id": "m45",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fresh-node counter starts at the last legal id instead of the first available id.",
+   "observable_effect": "The first created node consumes the wrong id, and later inserts run out of ids earlier than they should.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -29,7 +29,7 @@\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n-\ttr->idxmax = 1;\n+\ttr->idxmax = tr->maxn - 1;\n \ttr->idxptr = tr->idxpool;\n \treturn tr;\n free_ecap:\n"
+  },
+  {
+   "id": "m46",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The recycle pool starts one slot into its storage instead of at the beginning, so one reusable id is permanently skipped.",
+   "observable_effect": "After deletions and reinsertions, the freed ids are not reused in the expected order and the pool runs out one step sooner.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -30,7 +30,7 @@\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n \ttr->idxmax = 1;\n-\ttr->idxptr = tr->idxpool;\n+\ttr->idxptr = tr->idxpool + 1;\n \treturn tr;\n free_ecap:\n \tfree(tr->etab);\n"
+  },
+  {
+   "id": "m47",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "The recycle pool is sized for one fewer node than the trie can contain, so not all deleted ids can be retained for reuse.",
+   "observable_effect": "After enough delete/reinsert cycles, an id that should have been recycled can no longer be stored in the free list.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -27,7 +27,7 @@\n \ttr->ecap = (n-1) + (n-1)/3;\n \tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n \t\tgoto free_tr;\n-\tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n+\tif (!(tr->idxpool = calloc(n - 1, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n \ttr->idxmax = 1;\n \ttr->idxptr = tr->idxpool;\n"
+  },
+  {
+   "id": "m48",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The constructor now rejects the exact-fit case instead of only rejecting sizes that truly overflow the slack formula.",
+   "observable_effect": "A trie size that used to allocate successfully now fails when it lands exactly on the computed limit.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -16,7 +16,7 @@\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n-\tif (MIN(INT_MAX, SZ_MAX) - (n-1) < (n-1) / 3) {\n+\tif (MIN(INT_MAX, SZ_MAX) - (n-1) <= (n-1) / 3) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m49",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The hard upper bound is moved inward by one, so values just below the previous maximum are now treated as out of range.",
+   "observable_effect": "Near-maximum construction requests that previously succeeded are now rejected with a range error.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -12,7 +12,7 @@\n \n \tif (n < 1) n = 1;\n \tif (m < 1) m = 1;\n-\tif (n > INT_MAX || m > INT_MAX) {\n+\tif (n > INT_MAX - 1 || m > INT_MAX - 1) {\n \t\terrno = ERANGE;\n \t\tgoto err;\n \t}\n"
+  },
+  {
+   "id": "m50",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "memory_bound",
+   "semantic_change": "The bucket table is allocated one slot smaller than the hash function can address.",
+   "observable_effect": "For sufficiently large tries, some hashes can index past the allocated bucket table and corrupt or misread memory.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -25,7 +25,7 @@\n \ttr->maxn = n;\n \ttr->alphsz = m;\n \ttr->ecap = (n-1) + (n-1)/3;\n-\tif (!(tr->etab = calloc(tr->ecap, sizeof tr->etab[0])))\n+\tif (!(tr->etab = calloc(tr->ecap - 1, sizeof tr->etab[0])))\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n"
+  },
+  {
+   "id": "m51",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "state_update",
+   "semantic_change": "The fresh-id cursor is initialized to the full capacity instead of the first free id, so the trie starts out looking full.",
+   "observable_effect": "The first attempt to create a node fails as if the container were already at capacity.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -29,7 +29,7 @@\n \t\tgoto free_tr;\n \tif (!(tr->idxpool = calloc(n, sizeof tr->idxpool[0])))\n \t\tgoto free_ecap;\n-\ttr->idxmax = 1;\n+\ttr->idxmax = tr->maxn;\n \ttr->idxptr = tr->idxpool;\n \treturn tr;\n free_ecap:\n"
+  },
+  {
+   "id": "m52",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "condition",
+   "semantic_change": "Bucket chains are treated as if only the first edge could ever matter.",
+   "observable_effect": "When two edges hash to the same bucket, lookups and create-with-lookup can miss the desired edge unless it happens to be at the head.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -47,9 +47,9 @@\n \n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n-\tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\tp = tr->etab[h];\n+\tif (p && p->from == from && p->sym == sym)\n+\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m53",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "control_flow",
+   "semantic_change": "A matching edge is only reused on read-only calls; requests that are meant to ensure an edge exists will now skip the existing edge and create another one.",
+   "observable_effect": "Repeated walk-with-create calls for the same edge allocate duplicate nodes instead of returning the original target.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,7 +48,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->sym == sym && !creat)\n \t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n"
+  },
+  {
+   "id": "m54",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "boundary",
+   "semantic_change": "The insertion-capacity check fires one node too early, treating the last admissible id as already exhausted.",
+   "observable_effect": "The final node that should fit is rejected with an out-of-memory error.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -51,7 +51,7 @@\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n-\t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n+\t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn - 1) {\n \t\t\terrno = ENOMEM;\n \t\t\treturn -1;\n \t\t}\n"
+  },
+  {
+   "id": "m55",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "stale_state",
+   "semantic_change": "The recycle pool is treated as a fixed head element instead of a stack, so the same freed id keeps being reused while newer freed ids are ignored.",
+   "observable_effect": "After several deletions, reinserting edges keeps returning the first recycled id rather than the most recently freed one.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -61,9 +61,10 @@\n \t\ttr->etab[h] = p;\n \t\tp->from = from;\n \t\tp->sym = sym;\n-\t\tif (tr->idxptr != tr->idxpool)\n-\t\t\tp->to = *--tr->idxptr;\n-\t\telse\n+\t\tif (tr->idxptr != tr->idxpool) {\n+\t\t\tp->to = tr->idxpool[0];\n+\t\t\ttr->idxptr--;\n+\t\t} else\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n \t}\n"
+  },
+  {
+   "id": "m56",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "ordering",
+   "semantic_change": "Recycled ids are handed out oldest-first instead of last-deleted-first, because the free list is compacted like a queue.",
+   "observable_effect": "If several ids have been deleted, the next insertion reuses the oldest freed id rather than the most recently freed one.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -61,9 +61,13 @@\n \t\ttr->etab[h] = p;\n \t\tp->from = from;\n \t\tp->sym = sym;\n-\t\tif (tr->idxptr != tr->idxpool)\n-\t\t\tp->to = *--tr->idxptr;\n-\t\telse\n+\t\tif (tr->idxptr != tr->idxpool) {\n+\t\t\tsize_t i;\n+\t\t\tp->to = tr->idxpool[0];\n+\t\t\tfor (i = 1; i < (size_t)(tr->idxptr - tr->idxpool); i++)\n+\t\t\t\ttr->idxpool[i - 1] = tr->idxpool[i];\n+\t\t\ttr->idxptr--;\n+\t\t} else\n \t\t\tp->to = tr->idxmax++;\n \t\treturn p->to;\n \t}\n"
+  },
+  {
+   "id": "m57",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "Edge labels are treated as if they were stored one higher than the caller supplied them.",
+   "observable_effect": "An exact lookup by the label that was used to create an edge no longer finds that edge unless the caller compensates by shifting the symbol.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,7 +48,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->sym == sym + 1)\n \t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n"
+  },
+  {
+   "id": "m58",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "Source-node ids are treated as if they were one-based at lookup time.",
+   "observable_effect": "Edges created from a given node cannot be found again by that same node id unless the caller increments the source id first.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -48,7 +48,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from + 1 && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n"
+  },
+  {
+   "id": "m60",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful lookup reports the predecessor id instead of the actual destination id.",
+   "observable_effect": "Existing edges appear to lead to the wrong node, and using the returned id in later calls targets the wrong place.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to - 1;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m62",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion now only considers the first edge in a bucket and gives up immediately if that head edge is not the target.",
+   "observable_effect": "When a bucket contains collisions, deleting any non-head edge silently fails even though the edge exists.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -77,10 +77,8 @@\n \n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n-\tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n-\t\t\tbreak;\n-\tif (!p)\n+\tp = tr->etab[h], q = NULL;\n+\tif (!p || p->from != from || p->sym != sym)\n \t\treturn;\n \tif (q)\n \t\tq->next = p->next;\n"
+  },
+  {
+   "id": "m63",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion now matches edges by source node alone and ignores the symbol when deciding what to remove.",
+   "observable_effect": "If several edges leave the same node, deleting one symbol can remove the wrong sibling edge instead.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m64",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion now matches edges by symbol alone and ignores the source node when deciding what to remove.",
+   "observable_effect": "Edges from unrelated nodes that happen to use the same label can be deleted by mistake.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->sym == sym)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m65",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "invariant",
+   "semantic_change": "Removing a non-head edge now rewires the bucket head instead of the predecessor link, so the chain before the removed edge is lost.",
+   "observable_effect": "After deleting an interior collision, earlier edges in the same bucket disappear from later lookups.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -83,7 +83,7 @@\n \tif (!p)\n \t\treturn;\n \tif (q)\n-\t\tq->next = p->next;\n+\t\ttr->etab[h] = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n \t*tr->idxptr++ = p->to;\n"
+  },
+  {
+   "id": "m66",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "state_update",
+   "semantic_change": "Only non-head deletions return their ids to the recycle pool; deleting the bucket head leaks the freed id from the pool's point of view.",
+   "observable_effect": "Deleting the most recently inserted edge does not make its id available for reuse, so a later insert gets a fresh id instead.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,8 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\tif (q)\n+\t\t*tr->idxptr++ = p->to;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m67",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "state_update",
+   "semantic_change": "The recycle pool becomes a single-slot cache that always overwrites any older freed ids.",
+   "observable_effect": "After two deletions, only the most recently deleted id can be reused; earlier freed ids are lost.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,8 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\ttr->idxpool[0] = p->to;\n+\ttr->idxptr = tr->idxpool + 1;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "ordering",
+   "semantic_change": "The recycle pool is maintained in sorted order instead of stack order, so smaller freed ids are reused before larger ones.",
+   "observable_effect": "When several ids have been deleted, the next insertion reuses the smallest freed id rather than the most recently freed one.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,15 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t{\n+\t\tsize_t i = (size_t)(tr->idxptr - tr->idxpool);\n+\t\twhile (i > 0 && tr->idxpool[i - 1] > p->to) {\n+\t\t\ttr->idxpool[i] = tr->idxpool[i - 1];\n+\t\t\ti--;\n+\t\t}\n+\t\ttr->idxpool[i] = p->to;\n+\t\ttr->idxptr++;\n+\t}\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion now expects one-based node and symbol values at match time instead of the actual stored ids and labels.",
+   "observable_effect": "Edges can no longer be removed by the ids and symbols that were used to create them; callers would have to offset both inputs to make deletion work.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from + 1 && p->sym == sym + 1)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m71",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "control_flow",
+   "semantic_change": "Splicing a non-head node now reconnects the predecessor to the bucket head instead of to the removed node's successor, creating a loop in the collision chain.",
+   "observable_effect": "After deleting from the middle of a bucket, later traversals can repeat edges or fail to terminate instead of seeing a cleanly shortened chain.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -83,7 +83,7 @@\n \tif (!p)\n \t\treturn;\n \tif (q)\n-\t\tq->next = p->next;\n+\t\tq->next = tr->etab[h];\n \telse\n \t\ttr->etab[h] = NULL;\n \t*tr->idxptr++ = p->to;\n"
+  },
+  {
+   "id": "m72",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A zero-sized node request is now rounded up to 2 instead of 1, so the smallest trie is built with one extra node of capacity.",
+   "observable_effect": "Calling new with n = 0 now allows one more node to be created before exhaustion than the original implementation.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -10,7 +10,7 @@\n {\n \tchtrie *tr;\n \n-\tif (n < 1) n = 1;\n+\tif (n < 1) n = 2;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n"
+  },
+  {
+   "id": "m73",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A zero-sized node request is now rounded up to 3 instead of 1, so the constructor gives a larger-than-minimal trie for the smallest legal input.",
+   "observable_effect": "Calling new with n = 0 now permits two node creations where the original trie only allowed one.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -10,7 +10,7 @@\n {\n \tchtrie *tr;\n \n-\tif (n < 1) n = 1;\n+\tif (n < 1) n = 3;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n"
+  },
+  {
+   "id": "m74",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A zero-sized node request is now rounded up to 4 instead of 1, so the minimal trie starts with substantially more node capacity than intended.",
+   "observable_effect": "Calling new with n = 0 now leaves room for three node creations instead of one.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -10,7 +10,7 @@\n {\n \tchtrie *tr;\n \n-\tif (n < 1) n = 1;\n+\tif (n < 1) n = 4;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n"
+  },
+  {
+   "id": "m75",
+   "function": "chtrie_alloc",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A zero-sized node request is now rounded up to 5 instead of 1, so the smallest constructed trie carries four extra nodes of capacity.",
+   "observable_effect": "Calling new with n = 0 now allows four more node creations before the trie reports exhaustion.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -10,7 +10,7 @@\n {\n \tchtrie *tr;\n \n-\tif (n < 1) n = 1;\n+\tif (n < 1) n = 5;\n \tif (m < 1) m = 1;\n \tif (n > INT_MAX || m > INT_MAX) {\n \t\terrno = ERANGE;\n"
+  },
+  {
+   "id": "m82",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "boundary",
+   "semantic_change": "Creation now refuses only when the trie is both full and already holding recycled ids, so a full trie with reusable ids is treated as unusable.",
+   "observable_effect": "After deleting a node from a full trie, a new walk-with-create can spuriously fail with ENOMEM instead of reusing the freed id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -51,7 +51,7 @@\n \t\tif (p->from == from && p->sym == sym)\n \t\t\treturn p->to;\n \tif (creat) {\n-\t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n+\t\tif (tr->idxptr != tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n \t\t\treturn -1;\n \t\t}\n"
+  },
+  {
+   "id": "m83",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful walk now reports the destination id plus one instead of the destination itself.",
+   "observable_effect": "Any existing edge appears to lead to the next numeric node id, so chaining walks off that result follows the wrong node.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to + 1;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m84",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "return_value",
+   "semantic_change": "A successful walk now reports the destination id minus one instead of the destination itself.",
+   "observable_effect": "Any existing edge is reported as one node earlier than it really is, so later traversals and comparisons use the wrong id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -49,7 +49,7 @@\n \th %= tr->ecap;\n \tfor (p = tr->etab[h]; p; p = p->next)\n \t\tif (p->from == from && p->sym == sym)\n-\t\t\treturn p->to;\n+\t\t\treturn p->to - 1;\n \tif (creat) {\n \t\tif (tr->idxptr == tr->idxpool && tr->idxmax >= tr->maxn) {\n \t\t\terrno = ENOMEM;\n"
+  },
+  {
+   "id": "m85",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge stores the source node as its destination instead of a fresh node id.",
+   "observable_effect": "Walking with create no longer moves away from the current node; the returned id collapses to the parent.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = from;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m86",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge stores the symbol value as its destination id instead of a fresh node id.",
+   "observable_effect": "Different labels can end up reporting the same node number, so the trie no longer preserves unique child identifiers.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = sym;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m87",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge derives its destination id from the source node and symbol instead of taking a fresh id from the allocator.",
+   "observable_effect": "Two different inserts can produce the same destination number, so later walks no longer identify a unique child.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = from + sym;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m88",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge is assigned the reserved root id instead of a fresh node id.",
+   "observable_effect": "Every successful create appears to return the root, so the trie never truly descends and later inserts collide with node 0.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = 0;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m89",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge is assigned the trie capacity as its destination id instead of the next available node id.",
+   "observable_effect": "The first create on a nonempty trie returns the capacity limit itself, so callers can observe a node id that should never be produced.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = tr->maxn;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m90",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "spec_misread",
+   "semantic_change": "A newly created edge is assigned the alphabet size as its destination id instead of a fresh node id.",
+   "observable_effect": "The reported node number depends on the alphabet size, so changing the alphabet changes node numbering even when the trie shape is unchanged.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = tr->alphsz;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m91",
+   "function": "chtrie_walk",
+   "reachable_via": "walk",
+   "fault_class": "arithmetic",
+   "semantic_change": "A recycled id is handed out one higher than the freed id instead of the freed id itself.",
+   "observable_effect": "After deleting a node and creating a replacement, the freed id stays unused and the new edge reports the wrong node number.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -64,7 +64,7 @@\n \t\tif (tr->idxptr != tr->idxpool)\n \t\t\tp->to = *--tr->idxptr;\n \t\telse\n-\t\t\tp->to = tr->idxmax++;\n+\t\t\tp->to = *--tr->idxptr + 1;\n \t\treturn p->to;\n \t}\n \treturn -1;\n"
+  },
+  {
+   "id": "m92",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion keys on the edge's destination id instead of its source node, while still checking the symbol.",
+   "observable_effect": "Removing an edge by its parent and label usually fails because the search is looking at the wrong field.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->to == from && p->sym == sym)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m93",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion compares the source node and destination id, ignoring the label that should distinguish siblings.",
+   "observable_effect": "A valid delete misses unless the child id happens to equal the requested symbol, so ordinary removals fail.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->to == sym)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m94",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion now decides which edge to remove from the destination id alone.",
+   "observable_effect": "Edges that lead to the same node become indistinguishable, so deleting one can target or miss the wrong edge.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->to == from)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m95",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "condition",
+   "semantic_change": "Deletion now only accepts self-loop edges, requiring the source and destination to be the same node.",
+   "observable_effect": "Normal trie edges cannot be deleted at all, because their child id is almost never equal to their parent id.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -78,7 +78,7 @@\n \th = (unsigned long)from*tr->alphsz + sym;\n \th %= tr->ecap;\n \tfor (p = tr->etab[h], q = NULL; p; q = p, p = p->next)\n-\t\tif (p->from == from && p->sym == sym)\n+\t\tif (p->from == from && p->to == from)\n \t\t\tbreak;\n \tif (!p)\n \t\treturn;\n"
+  },
+  {
+   "id": "m97",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "spec_misread",
+   "semantic_change": "Deletion saves the edge label in the free-id pool instead of the freed child id.",
+   "observable_effect": "Later creates can reuse small symbol values as node ids, so the trie starts handing out ids that were never actually freed.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->sym;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m98",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deleted node id is incremented before being pushed back into the free-id pool.",
+   "observable_effect": "The replacement node after a delete is always one higher than the freed id, so the actual freed id is skipped.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to + 1;\n \tfree(p);\n }\n \n"
+  },
+  {
+   "id": "m99",
+   "function": "chtrie_del",
+   "reachable_via": "del",
+   "fault_class": "arithmetic",
+   "semantic_change": "The deleted node id is decremented before being pushed back into the free-id pool.",
+   "observable_effect": "Reused ids drift downward, so a later create can return an id that was never the one that was deleted.",
+   "diff": "--- a/src/chtrie.c\n+++ b/src/chtrie.c\n@@ -86,7 +86,7 @@\n \t\tq->next = p->next;\n \telse\n \t\ttr->etab[h] = NULL;\n-\t*tr->idxptr++ = p->to;\n+\t*tr->idxptr++ = p->to - 1;\n \tfree(p);\n }\n \n"
+  }
+ ]
+}

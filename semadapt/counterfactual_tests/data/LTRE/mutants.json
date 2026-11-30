@@ -1,0 +1,907 @@
+{
+ "project": "LTRE",
+ "baseline": "LTRE",
+ "cbench": "LTRE",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "symset_fmt",
+   "reachable_via": "symset_fmt",
+   "fault_class": "condition",
+   "semantic_change": "When formatting a set of characters, the routine builds two equivalent textual forms \u2014 a positive character class listing the members, and a complemented class listing the non-members \u2014 and is supposed to return whichever is shorter. The comparison is inverted, so it now returns whichever form is longer. The set denoted is unchanged, but the printed text is different for every set whose two forms differ in length.",
+   "observable_effect": "Formatting the set {a,b} yields the long complemented form (something like `[^\\x00-`c-\\xff]`) instead of `[ab]`; likewise every dump/decompile that prints character classes prints the bulkier alternative.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -97,7 +97,7 @@\n   }\n \n   // return a complemented character class if it is shorter\n-  return (bufp - buf < nbufp - nbuf) ? buf : nbuf;\n+  return (bufp - buf > nbufp - nbuf) ? buf : nbuf;\n }\n \n static struct nstate *nstate_alloc(void) {\n"
+  },
+  {
+   "id": "m02",
+   "function": "nfa_pad_initial",
+   "reachable_via": "nfa_pad_initial",
+   "fault_class": "state_update",
+   "semantic_change": "Each automaton state has two spontaneous (epsilon) transitions: a primary one reserved for chaining, and a secondary one used by callers for branching. When a fresh state is prepended in front of an automaton, the link from the new state to the old start state is now stored in the secondary slot instead of the primary slot. Every caller that prepends a state and then writes its own branch into the secondary slot silently overwrites the chaining link, so that branch of the automaton becomes unreachable.",
+   "observable_effect": "Alternation loses its left branch and starred subexpressions lose their body: the pattern `a|b` no longer matches \"a\" (only \"b\"), and `a*` matches only the empty string.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -165,7 +165,7 @@\n \n static void nfa_pad_initial(struct nfa *nfa) {\n   struct nstate *initial = nstate_alloc();\n-  initial->epsilon0 = nfa->initial;\n+  initial->epsilon1 = nfa->initial;\n   initial->next = nfa->initial;\n   nfa->initial = initial;\n }\n"
+  },
+  {
+   "id": "m03",
+   "function": "parse_symset",
+   "reachable_via": "ltre_parse",
+   "fault_class": "boundary",
+   "semantic_change": "A character range `x-y` in a pattern is specified to be inclusive of both endpoints. The parser fills the member set by walking from the lower endpoint up to an exclusive limit; the limit is now taken to be the upper endpoint itself rather than one past it, so the range is treated as half-open and the upper endpoint is left out. A single character (no dash) still yields exactly that character. A degenerate range whose endpoints are equal now has an empty span and, because the fill walks with wrap-around, ends up covering every character.",
+   "observable_effect": "The pattern `[a-z]` matches \"a\" through \"y\" but not \"z\"; `[0-9]` rejects \"9\". The pattern `[a-a]` matches every single-character input instead of only \"a\".",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -556,7 +556,7 @@\n \n   uint8_t begin = parse_symbol(regex, error);\n   if (!*error) {\n-    uint8_t end = begin;\n+    uint8_t end = begin + 1;\n     if (**regex == '-') {\n       ++*regex;\n       end = parse_symbol(regex, error);\n@@ -564,7 +564,6 @@\n         return;\n     }\n \n-    end++; // open upper bound\n     memset(symset, 0x00, sizeof(symset_t));\n     uint8_t chr = begin;\n     do\n"
+  },
+  {
+   "id": "m04",
+   "function": "nfa_concat",
+   "reachable_via": "nfa_concat",
+   "fault_class": "invariant",
+   "semantic_change": "Concatenating automaton B onto automaton A fuses B's start state into A's accept state, after which the combined automaton's accept state must become B's accept state. The fusion is still performed but the combined automaton keeps designating A's old accept state (the fused one) as its accept state. The resulting automaton therefore accepts the language of A alone (with B's states dangling), and further concatenations keep overwriting that same fused state instead of extending the chain.",
+   "observable_effect": "The pattern `ab` matches \"a\" and rejects \"ab\"; longer literal concatenations collapse similarly, so `abc` accepts a single character rather than the three-character string.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -158,7 +158,6 @@\n     nfa_free(*nfap), *nfap = nfa;\n   else if (nfa.initial != nfa.final) {\n     memcpy(nfap->final, nfa.initial, sizeof(struct nstate));\n-    nfap->final = nfa.final;\n     free(nfa.initial);\n   }\n }\n"
+  },
+  {
+   "id": "m05",
+   "function": "parse_factor",
+   "reachable_via": "ltre_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Making a subexpression optional is implemented by adding a spontaneous bypass from the subexpression's start state directly to its accept state, using the start state's secondary spontaneous-transition slot. The guard that first inserts a fresh start state when that slot is already occupied is removed, so the bypass overwrites whatever branch was stored there. Whenever the quantified subexpression's start state already used its secondary slot \u2014 an alternation, a starred or repeated group \u2014 that branch is destroyed.",
+   "observable_effect": "`(a|b)?` matches only \"\" and \"a\", rejecting \"b\"; `(a*)?` matches only the empty string; a plain `a?` still behaves correctly, so the fault only shows on quantified groups that already branch.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -646,8 +646,6 @@\n   if (**regex == '?') {\n     ++*regex;\n     nfa_uncomplement(&atom);\n-    if (atom.initial->epsilon1)\n-      nfa_pad_initial(&atom);\n     atom.initial->epsilon1 = atom.final;\n     return atom;\n   }\n"
+  },
+  {
+   "id": "m06",
+   "function": "ltre_partial",
+   "reachable_via": "ltre_partial",
+   "fault_class": "spec_misread",
+   "semantic_change": "Enabling partial (substring) matching should allow arbitrary text both before and after the matched region, i.e. surround the pattern with a wildcard-any-characters loop on both sides. Only the leading wildcard loop is installed; the trailing one is omitted. The pattern therefore behaves as a suffix match: unmatched text is tolerated before the match but the match must run to the end of the input.",
+   "observable_effect": "After enabling partial matching for the pattern `b`, the input \"ab\" still matches but \"ba\" no longer does; anchoring at the end of the input is now mandatory.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -830,9 +830,7 @@\n   nfa_uncomplement(nfa);\n   nfa_pad_initial(nfa), nfa_pad_final(nfa);\n   nfa->initial->target = nfa->initial;\n-  nfa->final->target = nfa->final;\n   memset(nfa->initial->label, 0xff, sizeof(symset_t));\n-  memset(nfa->final->label, 0xff, sizeof(symset_t));\n }\n \n void ltre_ignorecase(struct nfa *nfa) {\n"
+  },
+  {
+   "id": "m07",
+   "function": "ltre_ignorecase",
+   "reachable_via": "ltre_ignorecase",
+   "fault_class": "edge_case",
+   "semantic_change": "Case-insensitive matching is implemented by adding, for every character a transition accepts, that character's case-swapped counterpart. Only the lowercase counterpart is added; the uppercase counterpart is not. Consequently a transition that accepts an uppercase letter is extended to also accept the lowercase one, but a transition that accepts a lowercase letter is left alone. Case-insensitivity therefore works in one direction only.",
+   "observable_effect": "With case-insensitivity enabled, the pattern `A` matches both \"A\" and \"a\", but the pattern `a` matches only \"a\" and rejects \"A\".",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -843,7 +843,6 @@\n     for (int chr = 0; chr < 256; chr++) {\n       if (bitset_get(nstate->label, chr)) {\n         bitset_set(nstate->label, tolower(chr));\n-        bitset_set(nstate->label, toupper(chr));\n       }\n     }\n   }\n"
+  },
+  {
+   "id": "m08",
+   "function": "ltre_compile",
+   "reachable_via": "ltre_compile",
+   "fault_class": "condition",
+   "semantic_change": "A state is flagged 'terminating' \u2014 meaning the match result can no longer change, so scanning may stop early \u2014 only when *every* one of its transitions loops back to itself. The flag is now set when *any* transition loops back to itself. States that merely have a self-loop on some characters (which is extremely common) are wrongly declared final, and the matcher stops reading input at the first such state and reports that state's accept status.",
+   "observable_effect": "Matching stops prematurely: the pattern `a*b` reports no match for \"ab\" and for \"b\" is unaffected only by luck, because the start state has a self-loop on 'a' and is treated as a sink. The same wrong flag is also carried through serialize/deserialize round-trips.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -989,10 +989,10 @@\n     // distinguishable from all other states, it is terminating if and only if\n     // all its transitions point to itself because, by definition, no other\n     // state accepts the same set of words as it does (either all or none)\n-    ds1->terminating = true;\n+    ds1->terminating = false;\n     for (int chr = 0; chr < 256; chr++)\n-      if (ds1->transitions[chr] != ds1)\n-        ds1->terminating = false;\n+      if (ds1->transitions[chr] == ds1)\n+        ds1->terminating = true;\n   }\n \n   // nfa_dump(nfa);\n"
+  },
+  {
+   "id": "m09",
+   "function": "dfa_deserialize",
+   "reachable_via": "dfa_deserialize",
+   "fault_class": "invariant",
+   "semantic_change": "Each state's two boolean flags are packed into one byte by the serializer, with the 'accepting' flag in the upper bit and the 'early-termination' flag in the lower bit. The deserializer now unpacks them the other way round, reading the upper bit as 'terminating' and the lower bit as 'accepting'. Any state where the two flags differ comes back with both flags wrong.",
+   "observable_effect": "After a serialize/deserialize round-trip the automaton's decisions are corrupted: compiling `a`, serializing and deserializing yields an automaton that reports a match for \"b\" (the non-accepting dead state comes back accepting) and refuses to stop early where it should.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -301,8 +301,8 @@\n     dstates[id] = dstate_alloc(0);\n \n   for (int id = 0; id < dfa_size; id++) {\n-    dstates[id]->accepting = *p >> 1 & 1;\n-    dstates[id]->terminating = *p++ & 1;\n+    dstates[id]->terminating = *p >> 1 & 1;\n+    dstates[id]->accepting = *p++ & 1;\n     for (int chr = 0; chr < 256;) {\n       int len = *p++;\n       struct dstate *target = dstates[leb128_get(&p)];\n"
+  },
+  {
+   "id": "m10",
+   "function": "dfa_step",
+   "reachable_via": "ltre_compile",
+   "fault_class": "memory_bound",
+   "semantic_change": "During the subset construction, the set of currently-active source-automaton states is stored as a packed bit array whose byte count must be the state count rounded *up* to a whole number of bytes. The rounding is changed to truncation, so whenever the state count is not an exact multiple of eight the bit array is one byte too small: the bits belonging to the last up-to-seven states lie outside the storage, and the byte-wise comparison used to recognise an already-seen state set ignores those states entirely. With fewer than eight states the storage becomes empty and every state set compares equal.",
+   "observable_effect": "Compiling almost any pattern produces a wrong automaton \u2014 distinct state sets are merged into one, and the accept decision is read from storage that was never written \u2014 so matching returns arbitrary but consistently wrong answers (e.g. `ab` accepting everything or nothing). In a bounds-checked implementation the compile step aborts with an out-of-range bit index instead.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -876,7 +876,7 @@\n   // == NULL` to create a DFA state corresponding to the epsilon-closure of the\n   // NFA's initial state\n \n-  int bitset_size = (nfa_size + 7) / 8; // ceil\n+  int bitset_size = nfa_size / 8; // ceil\n   uint8_t bitset_union[bitset_size];\n   memset(bitset_union, 0x00, bitset_size);\n \n"
+  },
+  {
+   "id": "m100",
+   "function": "nfa_pad_final",
+   "reachable_via": "ltre_partial",
+   "fault_class": "state_update",
+   "semantic_change": "The newly appended final state is not linked into the state list from the old tail, so the automaton's designated final becomes unreachable by list traversal.",
+   "observable_effect": "State counting, dumping, and compilation can no longer see the padded final state, so wrapper-based transformations behave as if the tail pad were missing.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -173,7 +173,7 @@\n static void nfa_pad_final(struct nfa *nfa) {\n   struct nstate *final = nstate_alloc();\n   nfa->final->epsilon0 = final;\n-  nfa->final->next = final;\n+  final->next = nfa->final->next;\n   nfa->final = final;\n }\n \n"
+  },
+  {
+   "id": "m11",
+   "function": "bitset_get",
+   "reachable_via": "symset_fmt",
+   "fault_class": "arithmetic",
+   "semantic_change": "Bits within each byte are read in the opposite order, so membership checks now consult the wrong bit position for every character index.",
+   "observable_effect": "Any formatting, dump, or compiled automaton that depends on this helper can report unrelated characters as present or absent, especially for sets whose members are not symmetric within each byte.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -39,7 +39,7 @@\n // x86_64, `unsigned` saves us a `cdqe` instruction in the fragment `id / 8`\n // and speeds up the hot loop in `dfa_step` by 10%\n static bool bitset_get(uint8_t bitset[], unsigned id) {\n-  return bitset[id / 8] & 1 << id % 8;\n+  return bitset[id / 8] & 1 << 7 - id % 8;\n }\n \n static void bitset_set(uint8_t bitset[], unsigned id) {\n"
+  },
+  {
+   "id": "m12",
+   "function": "symset_fmt",
+   "reachable_via": "symset_fmt",
+   "fault_class": "condition",
+   "semantic_change": "A singleton character class is now formatted using the longer complemented spelling instead of the shorter positive spelling.",
+   "observable_effect": "Calls that format small character sets return a different, longer string even though the represented set is unchanged.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -90,7 +90,7 @@\n     return \"<>\";\n   } else if (nsym == 1) {\n     bufp[-2] = '\\0';\n-    return buf + 1;\n+    return nbuf + 1;\n   } else if (nnsym == 1) {\n     nbufp[-2] = '\\0', nbuf[1] = '^';\n     return nbuf + 1;\n"
+  },
+  {
+   "id": "m13",
+   "function": "nfa_clone",
+   "reachable_via": "nfa_clone",
+   "fault_class": "invariant",
+   "semantic_change": "The clone no longer preserves secondary epsilon links, so copied automata lose one of the spontaneous branches that the source automaton had.",
+   "observable_effect": "Cloning patterns that rely on optionality, repetition, or branching yields a weaker automaton that matches fewer inputs than the original.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -135,7 +135,6 @@\n     memcpy(nstates[nstate->id]->label, nstate->label, sizeof(symset_t));\n     MAYBE_COPY(target);\n     MAYBE_COPY(epsilon0);\n-    MAYBE_COPY(epsilon1);\n     MAYBE_COPY(next);\n   }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "nfa_pad_final",
+   "reachable_via": "nfa_pad_final",
+   "fault_class": "state_update",
+   "semantic_change": "The new terminal state is attached through the secondary epsilon slot instead of the primary one.",
+   "observable_effect": "Later concatenation and closure operations follow the wrong link when they expect the appended terminal state to be on the primary epsilon path.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -172,7 +172,7 @@\n \n static void nfa_pad_final(struct nfa *nfa) {\n   struct nstate *final = nstate_alloc();\n-  nfa->final->epsilon0 = final;\n+  nfa->final->epsilon1 = final;\n   nfa->final->next = final;\n   nfa->final = final;\n }\n"
+  },
+  {
+   "id": "m15",
+   "function": "nfa_uncomplement",
+   "reachable_via": "nfa_uncomplement",
+   "fault_class": "invariant",
+   "semantic_change": "A complemented automaton is no longer rebuilt into an equivalent uncomplemented structure; the flag is simply cleared in place.",
+   "observable_effect": "Operations that rely on normalization after complementation keep using the old complemented structure even though the metadata says otherwise.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -183,10 +183,8 @@\n   // to uncomplement it\n   if (!nfa->complemented)\n     return;\n-  struct dstate *dfa = ltre_compile(*nfa);\n-  struct nfa uncomplemented = ltre_uncompile(dfa);\n-  dfa_free(dfa), nfa_free(*nfa);\n-  memcpy(nfa, &uncomplemented, sizeof(struct nfa));\n+  nfa->complemented = false;\n+  return;\n }\n \n void nfa_dump(struct nfa nfa) {\n"
+  },
+  {
+   "id": "m16",
+   "function": "leb128_put",
+   "reachable_via": "dfa_serialize",
+   "fault_class": "type_width",
+   "semantic_change": "Each continuation byte now stores the next 7-bit chunk instead of the current one, so multi-byte integers are encoded incorrectly.",
+   "observable_effect": "Serializing identifiers or counts at or above 128 produces a different byte sequence that will decode to the wrong value.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -240,7 +240,7 @@\n \n static void leb128_put(uint8_t **p, int n) {\n   while (n >> 7)\n-    *(*p)++ = (n & 0x7f) | 0x80, n >>= 7;\n+    *(*p)++ = (n >> 7) | 0x80, n >>= 7;\n   *(*p)++ = n;\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "leb128_get",
+   "reachable_via": "dfa_deserialize",
+   "fault_class": "type_width",
+   "semantic_change": "The decoder shifts each 7-bit payload by 8 bits per byte instead of 7, so any continuation-encoded number is reconstructed incorrectly.",
+   "observable_effect": "Deserializing a DFA with multi-byte state counts or transition targets yields the wrong graph shape or the wrong target ids.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -247,7 +247,7 @@\n static int leb128_get(uint8_t **p) {\n   int n = 0, c = 0;\n   do\n-    n |= (**p & 0x7f) << c++ * 7;\n+    n |= (**p & 0x7f) << c++ * 8;\n   while (*(*p)++ & 0x80);\n \n   return n;\n"
+  },
+  {
+   "id": "m18",
+   "function": "dfa_serialize",
+   "reachable_via": "dfa_serialize",
+   "fault_class": "alloc_size",
+   "semantic_change": "The temporary serialization buffer is sized as if the per-state tag byte were already accounted for, so the writer is now one byte short for each state it emits.",
+   "observable_effect": "Serializing any non-empty DFA can overwrite memory or produce corrupted output instead of returning a stable byte vector.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -272,7 +272,7 @@\n     // 500 bytes larger than best case, so this is not too wasteful.\n     ptrdiff_t len = p - buf;\n     // len + <accepting_terminating> + 256 * (<run_length> + <leb128(dfa_size)>)\n-    uint8_t *new = realloc(buf, len + 1 + 256 * (1 + ceil_log128));\n+    uint8_t *new = realloc(buf, len + 256 * (1 + ceil_log128));\n     buf = new, p = new + len;\n \n     *p++ = dstate->accepting << 1 | dstate->terminating;\n"
+  },
+  {
+   "id": "m19",
+   "function": "dfa_deserialize",
+   "reachable_via": "dfa_deserialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "Run-length decoding now writes one fewer transition than the encoder produced for each block.",
+   "observable_effect": "A valid serialized DFA reconstructs with missing transitions, so round-tripping through serialize and deserialize changes its behavior.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -306,9 +306,8 @@\n     for (int chr = 0; chr < 256;) {\n       int len = *p++;\n       struct dstate *target = dstates[leb128_get(&p)];\n-      do // run length\n+      while (len--)\n         dstates[id]->transitions[chr++] = target;\n-      while (len--);\n     }\n \n     if (id != 0)\n"
+  },
+  {
+   "id": "m20",
+   "function": "parse_natural",
+   "reachable_via": "ltre_parse",
+   "fault_class": "error_path",
+   "semantic_change": "A decimal overflow is reported, but the returned sentinel now looks like a missing number instead of an overflow condition.",
+   "observable_effect": "Quantifiers with numbers too large to fit in an unsigned integer are parsed as if the bound were zero rather than being rejected as overflow.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -366,7 +366,7 @@\n \n     if (natural > UINT_MAX / 10 || natural * 10 > UINT_MAX - digit) {\n       *error = \"natural number overflow\";\n-      return UINT_MAX; // indicate overflow condition\n+      return 0;\n     }\n \n     natural *= 10, natural += digit;\n"
+  },
+  {
+   "id": "m21",
+   "function": "parse_hexbyte",
+   "reachable_via": "ltre_parse",
+   "fault_class": "arithmetic",
+   "semantic_change": "The two hex digits are accumulated into the same nibble instead of being separated into high and low nibbles.",
+   "observable_effect": "Escapes such as `\\xAB` no longer decode to the intended byte value, so the parsed automaton matches the wrong characters.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -377,7 +377,7 @@\n static uint8_t parse_hexbyte(char **regex, char **error) {\n   uint8_t byte = 0;\n   for (int i = 0; i < 2; i++) {\n-    byte <<= 4;\n+    byte <<= 0;\n     char chr = **regex;\n     if (isdigit(chr))\n       byte |= chr - '0';\n"
+  },
+  {
+   "id": "m22",
+   "function": "parse_escape",
+   "reachable_via": "ltre_parse",
+   "fault_class": "error_path",
+   "semantic_change": "An unknown escape sequence is accepted as a literal escaped character instead of being rejected.",
+   "observable_effect": "Inputs like `\\q` parse successfully and match `q` instead of producing an error at the escape site.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -419,8 +419,7 @@\n   }\n \n   --*regex;\n-  *error = \"unknown escape\";\n-  return 0;\n+  return *(*regex)++;\n }\n \n static uint8_t parse_symbol(char **regex, char **error) {\n"
+  },
+  {
+   "id": "m23",
+   "function": "parse_symbol",
+   "reachable_via": "ltre_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Unescaped metacharacters are now accepted as ordinary literal symbols.",
+   "observable_effect": "Malformed patterns that should be rejected, such as bare operators or brackets, are parsed as literal characters instead.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -439,8 +439,7 @@\n   }\n \n   if (strchr(METACHARS, **regex)) {\n-    *error = \"unexpected metacharacter\";\n-    return 0;\n+    return *(*regex)++;\n   }\n \n   if (!isprint(**regex)) {\n"
+  },
+  {
+   "id": "m24",
+   "function": "parse_shorthand",
+   "reachable_via": "ltre_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The wildcard `.` now includes newline instead of excluding it.",
+   "observable_effect": "Patterns that were meant to stop at line breaks now match across them.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -483,7 +483,7 @@\n \n   if (**regex == '.') {\n     ++*regex;\n-    RETURN_SYMSET(chr != '\\n')\n+    RETURN_SYMSET(true)\n   }\n \n #undef RETURN_SYMSET\n"
+  },
+  {
+   "id": "m25",
+   "function": "parse_atom",
+   "reachable_via": "ltre_parse",
+   "fault_class": "error_path",
+   "semantic_change": "An opening parenthesis no longer requires a matching closing parenthesis.",
+   "observable_effect": "Truncated groups like `(abc` are accepted and parsed as though the closing parenthesis had been present.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -590,9 +590,7 @@\n       return (struct nfa){NULL};\n \n     if (**regex != ')') {\n-      *error = \"expected ')'\";\n-      nfa_free(sub);\n-      return (struct nfa){NULL};\n+      return sub;\n     }\n \n     ++*regex;\n"
+  },
+  {
+   "id": "m26",
+   "function": "parse_factor",
+   "reachable_via": "ltre_parse",
+   "fault_class": "boundary",
+   "semantic_change": "A bounded repetition now includes one repetition too many at the upper end.",
+   "observable_effect": "Exact-upper-bound quantifiers such as `{m,n}` accept strings with one extra copy of the repeated atom.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -699,7 +699,7 @@\n     //                       <---\n     // -->...(atom)(atom)-->(atom)-->O-->\n     //                   ----------->\n-    for (unsigned i = 0; max_unbounded ? i <= min : i < max; i++) {\n+    for (unsigned i = 0; max_unbounded ? i <= min : i <= max; i++) {\n       struct nfa clone = nfa_clone(atom);\n       if (i >= min) {\n         if (max_unbounded) {\n"
+  },
+  {
+   "id": "m27",
+   "function": "ltre_complement",
+   "reachable_via": "ltre_complement",
+   "fault_class": "state_update",
+   "semantic_change": "Complementing no longer toggles the language; it only sets the complemented flag on.",
+   "observable_effect": "Calling complement twice does not restore the original language, so repeated inversion no longer behaves like a toggle.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -852,7 +852,7 @@\n void ltre_complement(struct nfa *nfa) {\n   // complement accepted language. `dfa_step` will read this flag when marking\n   // accepting states\n-  nfa->complemented = !nfa->complemented;\n+  nfa->complemented = true;\n }\n \n static void epsilon_closure(struct nstate *nstate, uint8_t bitset[]) {\n"
+  },
+  {
+   "id": "m28",
+   "function": "epsilon_closure",
+   "reachable_via": "ltre_compile",
+   "fault_class": "control_flow",
+   "semantic_change": "The closure walk no longer follows the secondary epsilon branch.",
+   "observable_effect": "Automata that rely on optional branches or alternation lose paths that were only reachable through that second epsilon edge.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -864,7 +864,6 @@\n \n   bitset_set(bitset, nstate->id);\n   epsilon_closure(nstate->epsilon0, bitset);\n-  epsilon_closure(nstate->epsilon1, bitset);\n }\n \n static void dfa_step(struct dstate **dfap, struct dstate *dstate, uint8_t chr,\n"
+  },
+  {
+   "id": "m29",
+   "function": "dfa_step",
+   "reachable_via": "ltre_compile",
+   "fault_class": "state_update",
+   "semantic_change": "A DFA state is marked accepting based on whether it contains the initial NFA state instead of the final one.",
+   "observable_effect": "Compiled automata accept the wrong set of strings because the acceptance test is anchored to the start of the NFA rather than its end.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -906,7 +906,7 @@\n     // a DFA state is accepting if and only if it contains the NFA's final state\n     // in its `bitset`. also make sure to swap accepting and non-accepting\n     // states if the NFA is complemented\n-    (*dstatep)->accepting = bitset_get(bitset_union, nfa.final->id);\n+    (*dstatep)->accepting = bitset_get(bitset_union, nfa.initial->id);\n     (*dstatep)->accepting ^= nfa.complemented;\n   }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "ltre_compile",
+   "reachable_via": "ltre_compile",
+   "fault_class": "condition",
+   "semantic_change": "States with the same accepting status are now treated as immediately distinguishable during minimization.",
+   "observable_effect": "Equivalent states are no longer merged, so the compiled DFA becomes larger and serializes to a different graph even when the recognized language is unchanged.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -949,7 +949,7 @@\n   // rule out the ones that aren't.\n   for (struct dstate *ds1 = dfa; ds1; ds1 = ds1->next)\n     for (struct dstate *ds2 = ds1->next; ds2; ds2 = ds2->next)\n-      if (ds1->accepting != ds2->accepting)\n+      if (ds1->accepting == ds2->accepting)\n         MAKE_DIS(ds1->id, ds2->id);\n   for (bool done = false; done = !done;)\n     for (int id1 = 0; id1 < dfa_size; id1++)\n"
+  },
+  {
+   "id": "m31",
+   "function": "ltre_matches",
+   "reachable_via": "ltre_matches",
+   "fault_class": "spec_misread",
+   "semantic_change": "Matching stops as soon as the current state is accepting, even if there is more input left.",
+   "observable_effect": "Inputs are accepted when a matching prefix is seen, so the routine behaves like prefix matching instead of full-string matching.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1004,7 +1004,7 @@\n \n bool ltre_matches(struct dstate *dfa, uint8_t *input) {\n   // time linear in the input length :)\n-  for (; !dfa->terminating && *input; input++)\n+  for (; !dfa->accepting && *input; input++)\n     dfa = dfa->transitions[*input];\n   return dfa->accepting;\n }\n"
+  },
+  {
+   "id": "m32",
+   "function": "ltre_matches_lazy",
+   "reachable_via": "ltre_matches_lazy",
+   "fault_class": "spec_misread",
+   "semantic_change": "The lazy matcher also stops on the first accepting prefix instead of scanning the whole input.",
+   "observable_effect": "Lazy matching can return true for strings that merely begin with a match, not only for strings that are fully matched.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1024,7 +1024,7 @@\n \n   // time linear in the input length :)\n   struct dstate *dstate = *dfap;\n-  for (; *input; dstate = dstate->transitions[*input++])\n+  for (; !dstate->accepting && *input; dstate = dstate->transitions[*input++])\n     if (!dstate->transitions[*input])\n       dfa_step(dfap, dstate, *input, nfa, nfa_size, nstates);\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "nfa_concat",
+   "reachable_via": "nfa_concat",
+   "fault_class": "invariant",
+   "semantic_change": "After splicing in the next automaton, the combined machine keeps designating its own start state as the final state.",
+   "observable_effect": "Concatenated expressions start accepting at the wrong boundary, so later appends and matches behave as if the left-hand side never advanced its end marker.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -158,7 +158,7 @@\n     nfa_free(*nfap), *nfap = nfa;\n   else if (nfa.initial != nfa.final) {\n     memcpy(nfap->final, nfa.initial, sizeof(struct nstate));\n-    nfap->final = nfa.final;\n+    nfap->final = nfap->initial;\n     free(nfa.initial);\n   }\n }\n"
+  },
+  {
+   "id": "m34",
+   "function": "ltre_fixed_string",
+   "reachable_via": "ltre_fixed_string",
+   "fault_class": "state_update",
+   "semantic_change": "Each character transition in the generated automaton now loops back to the start state instead of advancing to the next state.",
+   "observable_effect": "Fixed-string automata no longer consume the string in order; they can restart after each character and recognize the wrong language.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -818,7 +818,7 @@\n     struct nstate *initial = nfa.final;\n     nfa.final = nstate_alloc();\n     initial->next = nfa.final;\n-    initial->target = nfa.final;\n+    initial->target = nfa.initial;\n     bitset_set(initial->label, (uint8_t)*string);\n   }\n \n"
+  },
+  {
+   "id": "m35",
+   "function": "nfa_dump",
+   "reachable_via": "nfa_dump",
+   "fault_class": "spec_misread",
+   "semantic_change": "The graph dump labels each character edge with the next list node instead of the edge's actual destination.",
+   "observable_effect": "The Mermaid output no longer describes the real automaton structure, so visually inspecting the dump shows edges going to the wrong state ids.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -213,7 +213,7 @@\n     printf(\"  %d --\", nstate->id);\n     for (char *fmt = symset_fmt(nstate->label); *fmt; fmt++)\n       printf(strchr(\"\\\\\\\"#&{}()xo=- \", *fmt) ? \"#%hhu;\" : \"%c\", *fmt);\n-    printf(\"--> %d\\n\", nstate->target->id);\n+    printf(\"--> %d\\n\", nstate->next->id);\n   }\n }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "ltre_ignorecase",
+   "reachable_via": "ltre_ignorecase",
+   "fault_class": "edge_case",
+   "semantic_change": "Only lowercase-labeled transitions are case-folded; uppercase-only transitions are left unchanged.",
+   "observable_effect": "Patterns that contain uppercase letters remain case-sensitive unless the input also uses the original case, so case-insensitive matching is incomplete.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -841,7 +841,7 @@\n   nfa_uncomplement(nfa);\n   for (struct nstate *nstate = nfa->initial; nstate; nstate = nstate->next) {\n     for (int chr = 0; chr < 256; chr++) {\n-      if (bitset_get(nstate->label, chr)) {\n+      if (islower(chr)) {\n         bitset_set(nstate->label, tolower(chr));\n         bitset_set(nstate->label, toupper(chr));\n       }\n"
+  },
+  {
+   "id": "m37",
+   "function": "ltre_uncompile",
+   "reachable_via": "ltre_uncompile",
+   "fault_class": "state_update",
+   "semantic_change": "Acceptance markers are attached to the non-accepting DFA states instead of the accepting ones when rebuilding the NFA.",
+   "observable_effect": "Uncompiled automata recognize the wrong language because the accepting set is inverted during reconstruction.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1046,7 +1046,7 @@\n   nfa.initial->epsilon1 = nstates[dfa->id];\n   // use `epsilon1` transitions to `nfa.final` to model accepting states\n   for (struct dstate *dstate = dfa; dstate; dstate = dstate->next)\n-    if (dstate->accepting)\n+    if (!dstate->accepting)\n       nstates[dstate->id]->epsilon1 = nfa.final;\n \n   // the labeled transitions of a `dstate` may target multiple different states,\n"
+  },
+  {
+   "id": "m38",
+   "function": "ltre_decompile",
+   "reachable_via": "ltre_decompile",
+   "fault_class": "ordering",
+   "semantic_change": "When a state is eliminated, the bypass expression concatenates the outgoing segment before the incoming segment, reversing path order in the generated regex.",
+   "observable_effect": "The decompiled regular expression no longer denotes the same language as the DFA except in symmetric cases.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1306,15 +1306,15 @@\n           bypass.label =\n               malloc(strlen(first.label) + strlen(second.label) + 4 + 1);\n           char *p = bypass.label;\n+          if (second.prec < CONCAT)\n+            *p++ = '(';\n+          strcpy(p, second.label), p += strlen(second.label);\n+          if (second.prec < CONCAT)\n+            *p++ = ')';\n           if (first.prec < CONCAT)\n             *p++ = '(';\n           strcpy(p, first.label), p += strlen(first.label);\n           if (first.prec < CONCAT)\n-            *p++ = ')';\n-          if (second.prec < CONCAT)\n-            *p++ = '(';\n-          strcpy(p, second.label), p += strlen(second.label);\n-          if (second.prec < CONCAT)\n             *p++ = ')';\n           *p++ = '\\0';\n           bypass.prec = CONCAT;\n"
+  },
+  {
+   "id": "m39",
+   "function": "parse_regex",
+   "reachable_via": "ltre_parse",
+   "fault_class": "condition",
+   "semantic_change": "The parser now treats `|` as intersection and `&` as alternation.",
+   "observable_effect": "Expressions that use either binary operator combine subexpressions with the wrong boolean operation, so patterns with `|` or `&` match the wrong strings.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -757,7 +757,7 @@\n     return (struct nfa){NULL};\n \n   while (**regex == '|' || **regex == '&') {\n-    bool intersect = *(*regex)++ == '&';\n+    bool intersect = *(*regex)++ == '|';\n     struct nfa alt = parse_term(regex, error);\n     if (*error) {\n       nfa_free(re);\n"
+  },
+  {
+   "id": "m40",
+   "function": "ltre_parse",
+   "reachable_via": "ltre_parse",
+   "fault_class": "error_path",
+   "semantic_change": "Trailing input after a valid expression is ignored instead of causing a parse error.",
+   "observable_effect": "Patterns such as `abcxyz` can be accepted as if only the leading valid prefix had been written, so malformed inputs are no longer rejected.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -799,11 +799,8 @@\n   if (*error)\n     return (struct nfa){NULL};\n \n-  if (**regex != '\\0') {\n-    *error = \"expected end of input\";\n-    nfa_free(nfa);\n-    return (struct nfa){NULL};\n-  }\n+  if (**regex != '\\0')\n+    return nfa;\n \n   return nfa;\n }\n"
+  },
+  {
+   "id": "m41",
+   "function": "bitset_set",
+   "reachable_via": "new",
+   "fault_class": "arithmetic",
+   "semantic_change": "Writing a character-class bit now flips the bit in the opposite end of the byte instead of the intended position, so the stored set no longer corresponds to the characters the caller inserted.",
+   "observable_effect": "Regexes built from character classes or fixed strings start matching the wrong characters because membership tests consult a different bit than the one that was set.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -43,7 +43,7 @@\n }\n \n static void bitset_set(uint8_t bitset[], unsigned id) {\n-  bitset[id / 8] |= 1 << id % 8;\n+  bitset[id / 8] |= 1 << (7 - id % 8);\n }\n \n static char *symset_fmt(symset_t symset) {\n"
+  },
+  {
+   "id": "m42",
+   "function": "nfa_get_size",
+   "reachable_via": "fmt",
+   "fault_class": "ordering",
+   "semantic_change": "The automaton states are numbered in reverse traversal order instead of the encounter order used before, so any output or serialized form that reflects state numbering changes even though the language does not.",
+   "observable_effect": "Graph dumps, serialized bytes, and decompiled regexes can change solely because states are numbered differently.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -117,6 +117,8 @@\n   for (struct nstate *nstate = nfa.initial; nstate; nstate = nstate->next)\n     if ((nstate->id = nfa_size++) == INT_MAX)\n       abort();\n+  for (struct nstate *nstate = nfa.initial; nstate; nstate = nstate->next)\n+    nstate->id = nfa_size - 1 - nstate->id;\n   return nfa_size;\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "dfa_get_size",
+   "reachable_via": "fmt",
+   "fault_class": "ordering",
+   "semantic_change": "DFA state identifiers are assigned in reverse list order instead of forward list order, so any observable representation that includes IDs changes shape.",
+   "observable_effect": "DFA dumps and serializations use different state numbers, even when matching behavior is unchanged.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -235,6 +235,8 @@\n   for (struct dstate *dstate = dfa; dstate; dstate = dstate->next)\n     if ((dstate->id = dfa_size++) == INT_MAX)\n       abort();\n+  for (struct dstate *dstate = dfa; dstate; dstate = dstate->next)\n+    dstate->id = dfa_size - 1 - dstate->id;\n   return dfa_size;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "nfa_clone",
+   "reachable_via": "nfa_clone",
+   "fault_class": "invariant",
+   "semantic_change": "The clone stops rebuilding the linked list of states, so the copied automaton no longer exposes all of its states through normal traversal.",
+   "observable_effect": "Dumping or compiling a cloned automaton can miss states or behave as if the automaton were truncated.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -136,7 +136,6 @@\n     MAYBE_COPY(target);\n     MAYBE_COPY(epsilon0);\n     MAYBE_COPY(epsilon1);\n-    MAYBE_COPY(next);\n   }\n \n #undef MAYBE_COPY\n"
+  },
+  {
+   "id": "m45",
+   "function": "nfa_concat",
+   "reachable_via": "new",
+   "fault_class": "edge_case",
+   "semantic_change": "Concatenating with an empty right-hand automaton now discards the left-hand automaton instead of leaving it unchanged, so a neutral element is treated as a replacement.",
+   "observable_effect": "Expressions that concatenate something with `()` or another empty automaton lose the original language and behave like the empty operand alone.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -154,7 +154,7 @@\n   // nothing. performs a \"visual\" concatenation and therefore does not take into\n   // account the `nfa.complemented` flag. if `nfa` or `nfap` have it set, the\n   // result may not be what you expect\n-  if (nfap->initial == nfap->final)\n+  if (nfap->initial == nfap->final || nfa.initial == nfa.final)\n     nfa_free(*nfap), *nfap = nfa;\n   else if (nfa.initial != nfa.final) {\n     memcpy(nfap->final, nfa.initial, sizeof(struct nstate));\n"
+  },
+  {
+   "id": "m46",
+   "function": "parse_natural",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The parser now treats zero as not being a valid natural number, so bounds that should allow `0` are rejected instead.",
+   "observable_effect": "Quantifiers such as `{0}` or `{0,1}` fail to parse even though they used to be accepted.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -370,6 +370,10 @@\n     }\n \n     natural *= 10, natural += digit;\n+  }\n+  if (natural == 0) {\n+    *error = \"expected natural number\";\n+    return 0;\n   }\n   return natural;\n }\n"
+  },
+  {
+   "id": "m47",
+   "function": "parse_hexbyte",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "Hex escapes accept only uppercase A-F after the change, so lowercase hex digits are rejected even though they used to work.",
+   "observable_effect": "Escapes like `\\x0a` start failing to parse or produce the wrong byte, while `\\x0A` still works.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -381,8 +381,8 @@\n     char chr = **regex;\n     if (isdigit(chr))\n       byte |= chr - '0';\n-    else if (isxdigit(chr))\n-      byte |= tolower(chr) - 'a' + 10;\n+    else if (chr >= 'A' && chr <= 'F')\n+      byte |= chr - 'A' + 10;\n     else {\n       *error = \"expected hex digit\";\n       return 0;\n"
+  },
+  {
+   "id": "m48",
+   "function": "parse_symbol",
+   "reachable_via": "new",
+   "fault_class": "edge_case",
+   "semantic_change": "Raw control characters are now accepted as literal symbols instead of being rejected, so the parser no longer enforces the printable-character rule.",
+   "observable_effect": "A pattern containing a newline or other nonprintable byte can be parsed and matched as data instead of causing an error.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -443,10 +443,8 @@\n     return 0;\n   }\n \n-  if (!isprint(**regex)) {\n-    *error = \"unexpected nonprintable character\";\n-    return 0;\n-  }\n+  if (!isprint(**regex))\n+    return *(*regex)++;\n \n   return *(*regex)++;\n }\n"
+  },
+  {
+   "id": "m49",
+   "function": "parse_shorthand",
+   "reachable_via": "new",
+   "fault_class": "spec_misread",
+   "semantic_change": "The word-character shorthand no longer treats underscore as a word character, so `\\w` and its complement disagree with the documented definition.",
+   "observable_effect": "Patterns using `\\w` stop matching identifiers that contain `_`.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -473,7 +473,7 @@\n     case 'S':\n       RETURN_SYMSET(!isspace(chr))\n     case 'w':\n-      RETURN_SYMSET(chr == '_' || isalnum(chr))\n+      RETURN_SYMSET(isalnum(chr))\n     case 'W':\n       RETURN_SYMSET(chr != '_' && !isalnum(chr))\n     }\n"
+  },
+  {
+   "id": "m50",
+   "function": "parse_symset",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "A character range now keeps only its endpoints instead of filling in the characters between them, so ranges are treated as two isolated symbols.",
+   "observable_effect": "A class like `[a-z]` matches only `a` and `z` instead of the whole lowercase span.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -564,12 +564,9 @@\n         return;\n     }\n \n-    end++; // open upper bound\n     memset(symset, 0x00, sizeof(symset_t));\n-    uint8_t chr = begin;\n-    do\n-      bitset_set(symset, chr);\n-    while (++chr != end);\n+    bitset_set(symset, begin);\n+    bitset_set(symset, end);\n     goto process_complement;\n   }\n   return;\n"
+  },
+  {
+   "id": "m51",
+   "function": "parse_atom",
+   "reachable_via": "new",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty parenthesized group is now rejected instead of being treated as epsilon, so `()` no longer behaves as the neutral regex.",
+   "observable_effect": "Patterns that rely on empty groups fail to parse where they used to produce a valid automaton.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -589,7 +589,7 @@\n     if (*error)\n       return (struct nfa){NULL};\n \n-    if (**regex != ')') {\n+    if (**regex != ')' || sub.initial == sub.final) {\n       *error = \"expected ')'\";\n       nfa_free(sub);\n       return (struct nfa){NULL};\n"
+  },
+  {
+   "id": "m52",
+   "function": "parse_factor",
+   "reachable_via": "new",
+   "fault_class": "boundary",
+   "semantic_change": "The first repetition at the lower bound is treated as mandatory instead of optional, so bounded quantifiers require one more copy than before.",
+   "observable_effect": "A quantifier like `{2,4}` now demands three or more repetitions before the optional part begins.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -701,7 +701,7 @@\n     //                   ----------->\n     for (unsigned i = 0; max_unbounded ? i <= min : i < max; i++) {\n       struct nfa clone = nfa_clone(atom);\n-      if (i >= min) {\n+      if (i > min) {\n         if (max_unbounded) {\n           clone.final->epsilon1 = clone.initial;\n           nfa_pad_initial(&clone), nfa_pad_final(&clone);\n"
+  },
+  {
+   "id": "m53",
+   "function": "parse_term",
+   "reachable_via": "new",
+   "fault_class": "condition",
+   "semantic_change": "Negation is now applied only to an empty term, so a leading `~` stops affecting real expressions and only changes the degenerate empty case.",
+   "observable_effect": "Patterns like `~a` no longer match the complement of `a`; they behave as if the tilde were absent.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -745,7 +745,7 @@\n     nfa_concat(&term, factor);\n   }\n \n-  if (complement)\n+  if (complement && term.initial == term.final)\n     term.complemented = true;\n \n   return term;\n"
+  },
+  {
+   "id": "m54",
+   "function": "parse_regex",
+   "reachable_via": "new",
+   "fault_class": "control_flow",
+   "semantic_change": "Only the first alternation or intersection operator is processed, so chains of `|` or `&` stop combining after one step instead of associating across the whole expression.",
+   "observable_effect": "Expressions with more than two branches, such as `a|b|c`, parse differently or fail after the first operator.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -756,7 +756,7 @@\n   if (*error)\n     return (struct nfa){NULL};\n \n-  while (**regex == '|' || **regex == '&') {\n+  if (**regex == '|' || **regex == '&') {\n     bool intersect = *(*regex)++ == '&';\n     struct nfa alt = parse_term(regex, error);\n     if (*error) {\n"
+  },
+  {
+   "id": "m55",
+   "function": "ltre_fixed_string",
+   "reachable_via": "new_single",
+   "fault_class": "state_update",
+   "semantic_change": "Each character transition loops back to the same state instead of advancing, so the fixed-string builder produces a repetition on the first character rather than a proper sequence.",
+   "observable_effect": "A string automaton accepts repeated occurrences of the first character instead of requiring the caller's whole string in order.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -818,7 +818,7 @@\n     struct nstate *initial = nfa.final;\n     nfa.final = nstate_alloc();\n     initial->next = nfa.final;\n-    initial->target = nfa.final;\n+    initial->target = initial;\n     bitset_set(initial->label, (uint8_t)*string);\n   }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "ltre_partial",
+   "reachable_via": "ltre_partial",
+   "fault_class": "ordering",
+   "semantic_change": "The two wildcard boundary states point at each other instead of each pointing to itself, so the added wrapper no longer behaves like free text on both sides of the match.",
+   "observable_effect": "Substring matching accepts or rejects inputs differently, because the padding automaton alternates between boundaries rather than independently consuming arbitrary prefix and suffix text.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -829,8 +829,8 @@\n   // enable partial matching. effectively, surround the NFA by a pair of `<>*`s\n   nfa_uncomplement(nfa);\n   nfa_pad_initial(nfa), nfa_pad_final(nfa);\n-  nfa->initial->target = nfa->initial;\n-  nfa->final->target = nfa->final;\n+  nfa->initial->target = nfa->final;\n+  nfa->final->target = nfa->initial;\n   memset(nfa->initial->label, 0xff, sizeof(symset_t));\n   memset(nfa->final->label, 0xff, sizeof(symset_t));\n }\n"
+  },
+  {
+   "id": "m57",
+   "function": "ltre_ignorecase",
+   "reachable_via": "ltre_ignorecase",
+   "fault_class": "state_update",
+   "semantic_change": "Case folding is applied only to the first NFA state instead of every labeled state, so only the first segment of a pattern becomes case-insensitive.",
+   "observable_effect": "Patterns containing mixed-case literals later in the automaton still behave case-sensitively even after ignorecase is enabled.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -839,7 +839,8 @@\n   // enable case-insensitive matching. effectively, for any character a labeled\n   // transition contains, make it also contain its swapped-case counterpart\n   nfa_uncomplement(nfa);\n-  for (struct nstate *nstate = nfa->initial; nstate; nstate = nstate->next) {\n+  for (struct nstate *nstate = nfa->initial; nstate && nstate == nfa->initial;\n+       nstate = nstate->next) {\n     for (int chr = 0; chr < 256; chr++) {\n       if (bitset_get(nstate->label, chr)) {\n         bitset_set(nstate->label, tolower(chr));\n"
+  },
+  {
+   "id": "m58",
+   "function": "epsilon_closure",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "The secondary epsilon edge is treated as a fallback that only exists when the primary one is absent, instead of as an additional branch to explore.",
+   "observable_effect": "NFAs that rely on both epsilon transitions, such as alternation and optional pieces, lose one of their reachable states and match the wrong language.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -864,7 +864,8 @@\n \n   bitset_set(bitset, nstate->id);\n   epsilon_closure(nstate->epsilon0, bitset);\n-  epsilon_closure(nstate->epsilon1, bitset);\n+  if (!nstate->epsilon0)\n+    epsilon_closure(nstate->epsilon1, bitset);\n }\n \n static void dfa_step(struct dstate **dfap, struct dstate *dstate, uint8_t chr,\n"
+  },
+  {
+   "id": "m59",
+   "function": "dfa_step",
+   "reachable_via": "contains",
+   "fault_class": "control_flow",
+   "semantic_change": "Subset construction now stops after the first active source state that matches a character, instead of combining all matching source states into the next DFA state.",
+   "observable_effect": "Regexes with parallel NFA branches, such as alternation and character classes, start producing the wrong DFA transitions.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -887,8 +887,10 @@\n     // probably because it helps out the prefetches and breaks the memory load\n     // dependency chain\n     for (int id = 0; id < nfa_size; id++)\n-      if (bitset_get(dstate->bitset, id) && bitset_get(nstates[id]->label, chr))\n+      if (bitset_get(dstate->bitset, id) && bitset_get(nstates[id]->label, chr)) {\n         epsilon_closure(nstates[id]->target, bitset_union);\n+        break;\n+      }\n   } else\n     epsilon_closure(nfa.initial, bitset_union);\n \n"
+  },
+  {
+   "id": "m60",
+   "function": "ltre_compile",
+   "reachable_via": "ltre_compile",
+   "fault_class": "control_flow",
+   "semantic_change": "The distinguishability pass runs only once instead of iterating to a fixed point, so states that require transitive reasoning to separate can remain merged.",
+   "observable_effect": "The compiled DFA can keep extra equivalent-looking states and produce a different serialized or dumped form than the fully minimized machine.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -951,7 +951,7 @@\n     for (struct dstate *ds2 = ds1->next; ds2; ds2 = ds2->next)\n       if (ds1->accepting != ds2->accepting)\n         MAKE_DIS(ds1->id, ds2->id);\n-  for (bool done = false; done = !done;)\n+  for (bool done = false; !done; done = true)\n     for (int id1 = 0; id1 < dfa_size; id1++)\n       for (int id2 = id1 + 1; id2 < dfa_size; id2++)\n         if (!ARE_DIS(id1, id2))\n"
+  },
+  {
+   "id": "m61",
+   "function": "ltre_matches",
+   "reachable_via": "contains",
+   "fault_class": "condition",
+   "semantic_change": "Early termination is inverted, so scanning now continues only from states that were supposed to stop the search and stops immediately from ordinary states.",
+   "observable_effect": "Many inputs are classified from the wrong state, causing both false positives and false negatives depending on whether the current DFA state happens to be terminating.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1004,7 +1004,7 @@\n \n bool ltre_matches(struct dstate *dfa, uint8_t *input) {\n   // time linear in the input length :)\n-  for (; !dfa->terminating && *input; input++)\n+  for (; dfa->terminating && *input; input++)\n     dfa = dfa->transitions[*input];\n   return dfa->accepting;\n }\n"
+  },
+  {
+   "id": "m62",
+   "function": "ltre_matches_lazy",
+   "reachable_via": "contains",
+   "fault_class": "ordering",
+   "semantic_change": "The lazy matcher advances to the next cached transition before consulting the current input byte, so it skips the first character and processes the rest out of phase.",
+   "observable_effect": "Nonempty strings are matched as though their first byte were missing, and the cached DFA can be built for the wrong suffix.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1024,7 +1024,7 @@\n \n   // time linear in the input length :)\n   struct dstate *dstate = *dfap;\n-  for (; *input; dstate = dstate->transitions[*input++])\n+  for (; *input; dstate = dstate->transitions[*++input])\n     if (!dstate->transitions[*input])\n       dfa_step(dfap, dstate, *input, nfa, nfa_size, nstates);\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "ltre_uncompile",
+   "reachable_via": "ltre_uncompile",
+   "fault_class": "state_update",
+   "semantic_change": "Accepting DFA states are mapped to the wrong epsilon slot when rebuilding the NFA, so the reconstructed automaton no longer uses the intended accepting markers.",
+   "observable_effect": "Round-tripping through uncompile produces an NFA with different acceptance behavior or a broken branching structure.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1047,7 +1047,7 @@\n   // use `epsilon1` transitions to `nfa.final` to model accepting states\n   for (struct dstate *dstate = dfa; dstate; dstate = dstate->next)\n     if (dstate->accepting)\n-      nstates[dstate->id]->epsilon1 = nfa.final;\n+      nstates[dstate->id]->epsilon0 = nfa.final;\n \n   // the labeled transitions of a `dstate` may target multiple different states,\n   // but that of an `nstate` may only target one, namely `nstate.target`. to\n"
+  },
+  {
+   "id": "m64",
+   "function": "ltre_decompile",
+   "reachable_via": "ltre_decompile",
+   "fault_class": "spec_misread",
+   "semantic_change": "A Kleene star self-loop is emitted as one-or-more instead of zero-or-more, so the generated regex requires at least one pass through the loop.",
+   "observable_effect": "Decompiling a DFA with a self-loop changes expressions like `a*` into `a+`, which rejects the empty repetition that used to be accepted.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1280,7 +1280,7 @@\n             strcpy(p, self.label), p += strlen(self.label);\n             if (self.prec <= QUANT)\n               *p++ = ')';\n-            *p++ = '*';\n+            *p++ = '+';\n             if (out.prec < CONCAT)\n               *p++ = '(';\n             strcpy(p, out.label), p += strlen(out.label);\n"
+  },
+  {
+   "id": "m65",
+   "function": "dfa_serialize",
+   "reachable_via": "dfa_serialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each encoded run records one more byte than the transitions it actually spans, so serialized DFAs describe longer blocks than were present in memory.",
+   "observable_effect": "A serialize/deserialize round trip changes transition boundaries and can produce different matching behavior or malformed output bytes.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -281,7 +281,7 @@\n       while (chr < 255 &&\n              dstate->transitions[chr] == dstate->transitions[chr + 1])\n         chr++;\n-      *p++ = chr - start; // run length\n+      *p++ = chr - start + 1; // run length\n       leb128_put(&p, dstate->transitions[chr++]->id);\n     }\n   }\n"
+  },
+  {
+   "id": "m66",
+   "function": "dfa_deserialize",
+   "reachable_via": "dfa_deserialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "Run-length decoding now writes one fewer transition than the encoder produced for each block, leaving the tail of each run unset.",
+   "observable_effect": "Deserialized DFAs lose the last character of each transition block, so a serialized automaton no longer matches the same inputs after loading.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -306,9 +306,8 @@\n     for (int chr = 0; chr < 256;) {\n       int len = *p++;\n       struct dstate *target = dstates[leb128_get(&p)];\n-      do // run length\n+      while (len--)\n         dstates[id]->transitions[chr++] = target;\n-      while (len--);\n     }\n \n     if (id != 0)\n"
+  },
+  {
+   "id": "m67",
+   "function": "dfa_dump",
+   "reachable_via": "fmt",
+   "fault_class": "edge_case",
+   "semantic_change": "The dump skips the initial DFA state entirely, so a caller no longer sees the full automaton when printing it.",
+   "observable_effect": "Graphs produced by the dump omit the starting node and all of its transitions, especially visible on one-state DFAs.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -325,7 +325,7 @@\n   printf(\"graph LR\\n\");\n   printf(\"  I( ) --> %d\\n\", dfa->id);\n \n-  for (struct dstate *ds1 = dfa; ds1; ds1 = ds1->next) {\n+  for (struct dstate *ds1 = dfa->next; ds1; ds1 = ds1->next) {\n     if (ds1->accepting)\n       printf(\"  %d --> F( )\\n\", ds1->id);\n \n"
+  },
+  {
+   "id": "m68",
+   "function": "nfa_dump",
+   "reachable_via": "fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dump labels the start and final markers on the wrong states, so the printed graph describes the automaton backwards at the endpoints.",
+   "observable_effect": "A caller inspecting the dump sees the initial and final nodes swapped even though the underlying automaton has not been changed.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -193,8 +193,8 @@\n   (void)nfa_get_size(nfa);\n \n   printf(\"graph LR\\n\");\n-  printf(\"  I( ) --> %d\\n\", nfa.initial->id);\n-  printf(\"  %d --> F( )\\n\", nfa.final->id);\n+  printf(\"  I( ) --> %d\\n\", nfa.final->id);\n+  printf(\"  %d --> F( )\\n\", nfa.initial->id);\n \n   for (struct nstate *nstate = nfa.initial; nstate; nstate = nstate->next) {\n     if (nstate->epsilon0)\n"
+  },
+  {
+   "id": "m69",
+   "function": "ltre_complement",
+   "reachable_via": "invert",
+   "fault_class": "invariant",
+   "semantic_change": "Complementation now first normalizes the automaton into an uncomplemented form and then toggles the flag, so applying complement twice no longer restores the original language.",
+   "observable_effect": "Calling invert/complement twice leaves the automaton complemented instead of cancelling back to the starting behavior.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -852,6 +852,7 @@\n void ltre_complement(struct nfa *nfa) {\n   // complement accepted language. `dfa_step` will read this flag when marking\n   // accepting states\n+  nfa_uncomplement(nfa);\n   nfa->complemented = !nfa->complemented;\n }\n \n"
+  },
+  {
+   "id": "m70",
+   "function": "symset_fmt",
+   "reachable_via": "symset_fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "Closing brackets are no longer escaped when formatting character classes, so the printer can emit a class that looks syntactically closed too early.",
+   "observable_effect": "Formatting a set that contains `]` produces a string that is harder or impossible to parse back correctly.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -63,7 +63,7 @@\n   append_chr:\n     bitset_get(symset, chr) ? nsym++ : nnsym++;\n     char **p = bitset_get(symset, chr) ? &bufp : &nbufp;\n-    bool is_metachar = chr && strchr(METACHARS, chr);\n+    bool is_metachar = chr && strchr(METACHARS, chr) && chr != ']';\n     if (!isprint(chr) && !is_metachar)\n       *p += sprintf(*p, \"\\\\x%02hhx\", chr);\n     else {\n"
+  },
+  {
+   "id": "m71",
+   "function": "parse_natural",
+   "reachable_via": "ltre_parse",
+   "fault_class": "arithmetic",
+   "semantic_change": "Decimal naturals are accumulated as if they were octal, so multi-digit bounds and repetition counts are computed too small.",
+   "observable_effect": "A quantifier like {10} is interpreted as 8 instead of 10, changing which strings the parser accepts and what counts are reported.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -369,7 +369,7 @@\n       return UINT_MAX; // indicate overflow condition\n     }\n \n-    natural *= 10, natural += digit;\n+    natural *= 8, natural += digit;\n   }\n   return natural;\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "parse_hexbyte",
+   "reachable_via": "ltre_parse",
+   "fault_class": "type_width",
+   "semantic_change": "Hex escape digits are shifted in the wrong direction, so the accumulator no longer builds the high nibble first.",
+   "observable_effect": "Escapes such as \\x12 decode to the wrong byte value, so character classes and literals containing hex escapes match different inputs.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -377,7 +377,7 @@\n static uint8_t parse_hexbyte(char **regex, char **error) {\n   uint8_t byte = 0;\n   for (int i = 0; i < 2; i++) {\n-    byte <<= 4;\n+    byte >>= 4;\n     char chr = **regex;\n     if (isdigit(chr))\n       byte |= chr - '0';\n"
+  },
+  {
+   "id": "m73",
+   "function": "parse_escape",
+   "reachable_via": "ltre_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The newline escape is mapped to carriage return instead of line feed.",
+   "observable_effect": "A pattern containing \\n matches \\r characters and fails to match actual newlines.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -404,7 +404,7 @@\n   case 'f':\n     return '\\f';\n   case 'n':\n-    return '\\n';\n+    return '\\r';\n   case 'r':\n     return '\\r';\n   case 't':\n"
+  },
+  {
+   "id": "m74",
+   "function": "parse_symbol",
+   "reachable_via": "ltre_parse",
+   "fault_class": "condition",
+   "semantic_change": "Space is treated as a non-symbol even though it is printable.",
+   "observable_effect": "Regexes that contain literal spaces now fail to parse instead of matching spaces.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -443,7 +443,7 @@\n     return 0;\n   }\n \n-  if (!isprint(**regex)) {\n+  if (!isprint(**regex) || **regex == ' ') {\n     *error = \"unexpected nonprintable character\";\n     return 0;\n   }\n"
+  },
+  {
+   "id": "m75",
+   "function": "parse_shorthand",
+   "reachable_via": "ltre_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The wildcard shorthand now means \"any non-whitespace character\" instead of \"any character except newline\".",
+   "observable_effect": "A dot no longer matches tabs, spaces, or carriage returns, so many inputs that used to match now fail.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -483,7 +483,7 @@\n \n   if (**regex == '.') {\n     ++*regex;\n-    RETURN_SYMSET(chr != '\\n')\n+    RETURN_SYMSET(!isspace(chr))\n   }\n \n #undef RETURN_SYMSET\n"
+  },
+  {
+   "id": "m76",
+   "function": "parse_symset",
+   "reachable_via": "ltre_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Angle-bracket character classes are combined by union instead of intersection.",
+   "observable_effect": "A set like <ab> accepts either a or b rather than only characters common to both sides.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -541,7 +541,7 @@\n         return;\n \n       for (int i = 0; i < sizeof(symset_t); i++)\n-        symset[i] &= sub[i];\n+        symset[i] |= sub[i];\n     }\n \n     if (**regex != '>') {\n"
+  },
+  {
+   "id": "m77",
+   "function": "parse_atom",
+   "reachable_via": "ltre_parse",
+   "fault_class": "condition",
+   "semantic_change": "Parenthesized subexpressions are rejected when the closing parenthesis is present instead of when it is missing.",
+   "observable_effect": "Valid grouped regexes like (ab) now fail to parse, while malformed ones can slip through further before erroring.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -589,7 +589,7 @@\n     if (*error)\n       return (struct nfa){NULL};\n \n-    if (**regex != ')') {\n+    if (**regex == ')') {\n       *error = \"expected ')'\";\n       nfa_free(sub);\n       return (struct nfa){NULL};\n"
+  },
+  {
+   "id": "m78",
+   "function": "parse_factor",
+   "reachable_via": "ltre_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "An unbounded repetition stops after the minimum copy count instead of creating the extra copy that starts the open-ended tail.",
+   "observable_effect": "Patterns like a{2,} behave like exactly two a's, so longer strings that should match are rejected.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -699,7 +699,7 @@\n     //                       <---\n     // -->...(atom)(atom)-->(atom)-->O-->\n     //                   ----------->\n-    for (unsigned i = 0; max_unbounded ? i <= min : i < max; i++) {\n+    for (unsigned i = 0; max_unbounded ? i < min : i < max; i++) {\n       struct nfa clone = nfa_clone(atom);\n       if (i >= min) {\n         if (max_unbounded) {\n"
+  },
+  {
+   "id": "m79",
+   "function": "parse_term",
+   "reachable_via": "ltre_parse",
+   "fault_class": "condition",
+   "semantic_change": "Negation only takes effect for non-empty terms, so a standalone or empty complemented term is left unchanged.",
+   "observable_effect": "A regex like ~() no longer complements the empty language, so inputs that should be rejected can match.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -745,7 +745,7 @@\n     nfa_concat(&term, factor);\n   }\n \n-  if (complement)\n+  if (complement && term.initial != term.final)\n     term.complemented = true;\n \n   return term;\n"
+  },
+  {
+   "id": "m80",
+   "function": "ltre_parse",
+   "reachable_via": "ltre_parse",
+   "fault_class": "error_path",
+   "semantic_change": "The end-of-input check is inverted, so fully consumed parses are reported as errors and leftover trailing text is treated as acceptable.",
+   "observable_effect": "A valid regex now fails to parse at end of input, while inputs with extra trailing characters can be reported as successful parses.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -799,7 +799,7 @@\n   if (*error)\n     return (struct nfa){NULL};\n \n-  if (**regex != '\\0') {\n+  if (**regex == '\\0') {\n     *error = \"expected end of input\";\n     nfa_free(nfa);\n     return (struct nfa){NULL};\n"
+  },
+  {
+   "id": "m81",
+   "function": "ltre_fixed_string",
+   "reachable_via": "ltre_fixed_string",
+   "fault_class": "state_update",
+   "semantic_change": "Each character label is attached to the destination state instead of the source state, so transitions consume the wrong input position.",
+   "observable_effect": "Fixed strings no longer match the exact sequence they were built from; matches shift by one step and often fail outright.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -819,7 +819,7 @@\n     nfa.final = nstate_alloc();\n     initial->next = nfa.final;\n     initial->target = nfa.final;\n-    bitset_set(initial->label, (uint8_t)*string);\n+    bitset_set(nfa.final->label, (uint8_t)*string);\n   }\n \n   return nfa;\n"
+  },
+  {
+   "id": "m82",
+   "function": "ltre_partial",
+   "reachable_via": "ltre_partial",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only the trailing wildcard wrapper is installed, so partial matching is interpreted as prefix matching instead of substring matching.",
+   "observable_effect": "The matcher allows extra text after the pattern but still requires the match to begin at the start of the input.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -828,7 +828,7 @@\n void ltre_partial(struct nfa *nfa) {\n   // enable partial matching. effectively, surround the NFA by a pair of `<>*`s\n   nfa_uncomplement(nfa);\n-  nfa_pad_initial(nfa), nfa_pad_final(nfa);\n+  nfa_pad_final(nfa);\n   nfa->initial->target = nfa->initial;\n   nfa->final->target = nfa->final;\n   memset(nfa->initial->label, 0xff, sizeof(symset_t));\n"
+  },
+  {
+   "id": "m83",
+   "function": "ltre_ignorecase",
+   "reachable_via": "ltre_ignorecase",
+   "fault_class": "edge_case",
+   "semantic_change": "Case folding only adds the uppercase counterpart, so lowercase-labeled transitions remain case-insensitive but uppercase-labeled ones do not gain the lowercase form.",
+   "observable_effect": "A pattern containing uppercase letters still only matches uppercase input, while lowercase patterns broaden to include uppercase.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -842,7 +842,6 @@\n   for (struct nstate *nstate = nfa->initial; nstate; nstate = nstate->next) {\n     for (int chr = 0; chr < 256; chr++) {\n       if (bitset_get(nstate->label, chr)) {\n-        bitset_set(nstate->label, tolower(chr));\n         bitset_set(nstate->label, toupper(chr));\n       }\n     }\n"
+  },
+  {
+   "id": "m84",
+   "function": "ltre_complement",
+   "reachable_via": "ltre_complement",
+   "fault_class": "state_update",
+   "semantic_change": "Complementing an automaton always clears the complemented flag instead of toggling it.",
+   "observable_effect": "Calling complement has no lasting effect on the language, so a regex and its complement match the same inputs.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -852,7 +852,7 @@\n void ltre_complement(struct nfa *nfa) {\n   // complement accepted language. `dfa_step` will read this flag when marking\n   // accepting states\n-  nfa->complemented = !nfa->complemented;\n+  nfa->complemented = false;\n }\n \n static void epsilon_closure(struct nstate *nstate, uint8_t bitset[]) {\n"
+  },
+  {
+   "id": "m85",
+   "function": "epsilon_closure",
+   "reachable_via": "ltre_compile",
+   "fault_class": "control_flow",
+   "semantic_change": "The closure walk follows only the secondary epsilon branch and ignores the primary one.",
+   "observable_effect": "NFAs that rely on concatenation or other primary epsilon links lose reachable states during compilation and matching.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -863,7 +863,6 @@\n     return; // already visited\n \n   bitset_set(bitset, nstate->id);\n-  epsilon_closure(nstate->epsilon0, bitset);\n   epsilon_closure(nstate->epsilon1, bitset);\n }\n \n"
+  },
+  {
+   "id": "m86",
+   "function": "dfa_step",
+   "reachable_via": "ltre_compile",
+   "fault_class": "state_update",
+   "semantic_change": "The initial DFA state is seeded with the bare start state instead of its epsilon-closure, so epsilon-reachable states are omitted at the beginning of compilation.",
+   "observable_effect": "Regexes that can match through leading epsilon transitions stop matching correctly, especially empty matches and constructs built from wrappers.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -890,7 +890,7 @@\n       if (bitset_get(dstate->bitset, id) && bitset_get(nstates[id]->label, chr))\n         epsilon_closure(nstates[id]->target, bitset_union);\n   } else\n-    epsilon_closure(nfa.initial, bitset_union);\n+    bitset_set(bitset_union, nfa.initial->id);\n \n   // create a DFA state whose `bitset` corresponds to this \"superposition\",\n   // if it doesn't already exist. binary tree not necessary, linear search\n"
+  },
+  {
+   "id": "m87",
+   "function": "ltre_compile",
+   "reachable_via": "ltre_compile",
+   "fault_class": "condition",
+   "semantic_change": "A state is treated as terminating whenever all of its outgoing transitions preserve acceptance status, not only when every transition loops back to itself.",
+   "observable_effect": "Many states are marked as early-terminating too soon, so matching can stop before it has inspected the whole input.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -991,7 +991,7 @@\n     // state accepts the same set of words as it does (either all or none)\n     ds1->terminating = true;\n     for (int chr = 0; chr < 256; chr++)\n-      if (ds1->transitions[chr] != ds1)\n+      if (ds1->transitions[chr]->accepting != ds1->accepting)\n         ds1->terminating = false;\n   }\n \n"
+  },
+  {
+   "id": "m88",
+   "function": "ltre_matches",
+   "reachable_via": "ltre_matches",
+   "fault_class": "control_flow",
+   "semantic_change": "Any non-empty input short-circuits to the start state's acceptance result instead of being scanned through the DFA.",
+   "observable_effect": "Only empty strings are matched according to the automaton; every non-empty string inherits the initial state's answer.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1004,6 +1004,8 @@\n \n bool ltre_matches(struct dstate *dfa, uint8_t *input) {\n   // time linear in the input length :)\n+  if (*input)\n+    return dfa->accepting;\n   for (; !dfa->terminating && *input; input++)\n     dfa = dfa->transitions[*input];\n   return dfa->accepting;\n"
+  },
+  {
+   "id": "m89",
+   "function": "ltre_matches_lazy",
+   "reachable_via": "ltre_matches_lazy",
+   "fault_class": "error_path",
+   "semantic_change": "On a cache miss, the lazy matcher stops instead of constructing the missing DFA transition.",
+   "observable_effect": "Strings that require a newly discovered transition are rejected on the first encounter and only work after some other call happens to populate the cache.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1026,7 +1026,7 @@\n   struct dstate *dstate = *dfap;\n   for (; *input; dstate = dstate->transitions[*input++])\n     if (!dstate->transitions[*input])\n-      dfa_step(dfap, dstate, *input, nfa, nfa_size, nstates);\n+      break;\n \n   return dstate->accepting;\n }\n"
+  },
+  {
+   "id": "m90",
+   "function": "ltre_uncompile",
+   "reachable_via": "ltre_uncompile",
+   "fault_class": "state_update",
+   "semantic_change": "The reconstructed NFA enters the DFA's initial state through the primary epsilon slot instead of the secondary one.",
+   "observable_effect": "Rebuilt NFAs use the wrong branch for their entry transition, which changes how concatenation and branching interact after uncompile.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1043,7 +1043,7 @@\n   for (int id = 0; id < dfa_size; id++)\n     nstates[id] = tail->next = nstate_alloc(), tail = tail->next;\n \n-  nfa.initial->epsilon1 = nstates[dfa->id];\n+  nfa.initial->epsilon0 = nstates[dfa->id];\n   // use `epsilon1` transitions to `nfa.final` to model accepting states\n   for (struct dstate *dstate = dfa; dstate; dstate = dstate->next)\n     if (dstate->accepting)\n"
+  },
+  {
+   "id": "m91",
+   "function": "ltre_decompile",
+   "reachable_via": "ltre_decompile",
+   "fault_class": "ordering",
+   "semantic_change": "The decompiler eliminates the most connected state first instead of the least connected one.",
+   "observable_effect": "The generated regular expression changes shape and grouping order, even for the same DFA language.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -1171,7 +1171,7 @@\n   // work okay, sa that's the heuristic we're using\n   while (1) {\n     int best_fit;\n-    int min_degree = INT_MAX;\n+    int min_degree = 0;\n     for (int id1 = 0; id1 < dfa_size; id1++) {\n       int degree = 0;\n       // double-counts self-loops, which penalizes them, which is probably good\n@@ -1180,7 +1180,7 @@\n             (arrows[id1][id2].label != NULL) + (arrows[id2][id1].label != NULL);\n       if (degree == 0)\n         continue; // state has already been processed\n-      if (degree < min_degree)\n+      if (degree > min_degree)\n         min_degree = degree, best_fit = id1;\n     }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "nfa_dump",
+   "reachable_via": "nfa_dump",
+   "fault_class": "spec_misread",
+   "semantic_change": "The graph dump swaps the start and final markers.",
+   "observable_effect": "A caller inspecting the dump sees the automaton described backwards at its endpoints.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -193,8 +193,8 @@\n   (void)nfa_get_size(nfa);\n \n   printf(\"graph LR\\n\");\n-  printf(\"  I( ) --> %d\\n\", nfa.initial->id);\n-  printf(\"  %d --> F( )\\n\", nfa.final->id);\n+  printf(\"  I( ) --> %d\\n\", nfa.final->id);\n+  printf(\"  %d --> F( )\\n\", nfa.initial->id);\n \n   for (struct nstate *nstate = nfa.initial; nstate; nstate = nstate->next) {\n     if (nstate->epsilon0)\n"
+  },
+  {
+   "id": "m93",
+   "function": "dfa_dump",
+   "reachable_via": "dfa_dump",
+   "fault_class": "spec_misread",
+   "semantic_change": "Accepting states are printed as non-accepting and vice versa.",
+   "observable_effect": "The dump shows final markers on the wrong nodes, so the printed automaton no longer matches the actual acceptance behavior.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -326,7 +326,7 @@\n   printf(\"  I( ) --> %d\\n\", dfa->id);\n \n   for (struct dstate *ds1 = dfa; ds1; ds1 = ds1->next) {\n-    if (ds1->accepting)\n+    if (!ds1->accepting)\n       printf(\"  %d --> F( )\\n\", ds1->id);\n \n     for (struct dstate *ds2 = dfa; ds2; ds2 = ds2->next) {\n"
+  },
+  {
+   "id": "m94",
+   "function": "nfa_clone",
+   "reachable_via": "nfa_clone",
+   "fault_class": "invariant",
+   "semantic_change": "Labeled transitions in the clone point at the source state's successor in the list instead of at the copied target state.",
+   "observable_effect": "Cloned NFAs route characters to the wrong destinations, so matching on the clone differs from matching on the original automaton.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -133,7 +133,8 @@\n \n   for (struct nstate *nstate = nfa.initial; nstate; nstate = nstate->next) {\n     memcpy(nstates[nstate->id]->label, nstate->label, sizeof(symset_t));\n-    MAYBE_COPY(target);\n+    if (nstate->target)\n+      nstates[nstate->id]->target = nstate->next ? nstates[nstate->next->id] : NULL;\n     MAYBE_COPY(epsilon0);\n     MAYBE_COPY(epsilon1);\n     MAYBE_COPY(next);\n"
+  },
+  {
+   "id": "m95",
+   "function": "nfa_concat",
+   "reachable_via": "nfa_concat",
+   "fault_class": "invariant",
+   "semantic_change": "After splicing the right-hand automaton, the combined NFA advances its final pointer to the copied start state's successor instead of the actual final state.",
+   "observable_effect": "Concatenations that need more than one state from the right-hand side lose the first copied state as the designated end of the machine.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -158,7 +158,7 @@\n     nfa_free(*nfap), *nfap = nfa;\n   else if (nfa.initial != nfa.final) {\n     memcpy(nfap->final, nfa.initial, sizeof(struct nstate));\n-    nfap->final = nfa.final;\n+    nfap->final = nfap->final->next;\n     free(nfa.initial);\n   }\n }\n"
+  },
+  {
+   "id": "m96",
+   "function": "nfa_uncomplement",
+   "reachable_via": "ltre_partial",
+   "fault_class": "invariant",
+   "semantic_change": "Normalizing a complemented NFA rebuilds the structure, but the complemented flag is restored afterward instead of being cleared.",
+   "observable_effect": "Helpers that rely on uncomplementing before further edits still see the automaton as complemented, so later matching and composition behave as if the negation never disappeared.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -187,6 +187,7 @@\n   struct nfa uncomplemented = ltre_uncompile(dfa);\n   dfa_free(dfa), nfa_free(*nfa);\n   memcpy(nfa, &uncomplemented, sizeof(struct nfa));\n+  nfa->complemented = true;\n }\n \n void nfa_dump(struct nfa nfa) {\n"
+  },
+  {
+   "id": "m97",
+   "function": "dfa_serialize",
+   "reachable_via": "dfa_serialize",
+   "fault_class": "type_width",
+   "semantic_change": "The two boolean flags are packed into the opposite bit positions when serializing a DFA state.",
+   "observable_effect": "Serializing and then deserializing the same DFA changes which states are accepting and which states are early-terminating.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -275,7 +275,7 @@\n     uint8_t *new = realloc(buf, len + 1 + 256 * (1 + ceil_log128));\n     buf = new, p = new + len;\n \n-    *p++ = dstate->accepting << 1 | dstate->terminating;\n+    *p++ = dstate->accepting | dstate->terminating << 1;\n     for (int chr = 0; chr < 256;) {\n       int start = chr;\n       while (chr < 255 &&\n"
+  },
+  {
+   "id": "m98",
+   "function": "dfa_deserialize",
+   "reachable_via": "dfa_deserialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "The serialized state count is treated as the last valid index rather than the number of states, so deserialization allocates and reads one state too few.",
+   "observable_effect": "The final DFA state is silently dropped from the reconstructed automaton, changing both dumps and match results after a round-trip.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -294,7 +294,7 @@\n   // deserialize a DFA from a **trusted** buffer. `size` is an out parameter\n \n   uint8_t *p = buf;\n-  int dfa_size = leb128_get(&p);\n+  int dfa_size = leb128_get(&p) - 1;\n \n   struct dstate *dstates[dfa_size];\n   for (int id = 0; id < dfa_size; id++)\n"
+  },
+  {
+   "id": "m99",
+   "function": "nfa_pad_initial",
+   "reachable_via": "ltre_partial",
+   "fault_class": "state_update",
+   "semantic_change": "The prepended initial wrapper is not linked to the old head of the state list, so the original first state falls out of list-based traversals.",
+   "observable_effect": "Operations that enumerate or number NFA states skip the former start state after padding, which changes dumps and compiled behavior.",
+   "diff": "--- a/ltre.c\n+++ b/ltre.c\n@@ -166,7 +166,7 @@\n static void nfa_pad_initial(struct nfa *nfa) {\n   struct nstate *initial = nstate_alloc();\n   initial->epsilon0 = nfa->initial;\n-  initial->next = nfa->initial;\n+  initial->next = nfa->initial->next;\n   nfa->initial = initial;\n }\n \n"
+  }
+ ]
+}

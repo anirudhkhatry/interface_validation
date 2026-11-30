@@ -1,0 +1,385 @@
+{
+ "project": "gorilla-paper-encode",
+ "baseline": "gorilla_paper_encode",
+ "cbench": "gorilla-paper-encode",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "append_to_cache",
+   "reachable_via": "float_encode_write, float_encode_flush, write_bits, write_byte, float_cache_print",
+   "fault_class": "memory_bound",
+   "semantic_change": "The writer's byte position is treated as 'index of the last byte written' instead of 'index of the next free slot'. The position counter is advanced first and the completed byte is stored at the new position, so the very first completed byte lands in slot 1 and slot 0 is never written (it keeps its initial zero). Every emitted byte is therefore shifted one slot later in the output buffer, and the byte at the end of the used region is the last real byte rather than a spare slot.",
+   "observable_effect": "Encoded output begins with a spurious 0x00 byte and every real byte is displaced by one position; the reported encoded length stays the same but the trailing real byte is dropped from the copied region. A round-trip through the decoder produces wrong values or a decode error, and printing/inspecting the cache shows the leading zero byte.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -47,8 +47,8 @@\n {\n     if (w->pos > 1024 - 1)\n             return -1;\n+    w->pos++;\n     w->cache[w->pos] = w->byte;\n-    w->pos++;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "write_bit",
+   "reachable_via": "write_bit, write_bits, write_flush, float_encode_write, float_encode_flush",
+   "fault_class": "spec_misread",
+   "semantic_change": "Single-bit writes fill the current byte starting from the least-significant end instead of the most-significant end. With 8 free bits the bit goes to position 0 instead of position 7, with 7 free bits to position 1 instead of 6, and so on, so the bits of every partially built byte come out in reverse order within that byte.",
+   "observable_effect": "Any stream containing individually written bits (all the control bits of the compressed float format, and any tail bits of a non-multiple-of-8 field) is encoded with those bits mirrored inside their byte; the encoded bytes differ from the reference and decoding the result yields wrong values or an error.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -55,7 +55,7 @@\n int write_bit(bitwriter_t* w, bool bit)\n {\n     if (bit) {\n-        w->byte |= 1 << (w->bit_count - 1);\n+        w->byte |= 1 << (8 - w->bit_count);\n     }\n     w->bit_count--;\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "write_byte",
+   "reachable_via": "write_byte, write_bits, float_encode_write, float_encode_flush",
+   "fault_class": "arithmetic",
+   "semantic_change": "When a whole byte is written across a byte boundary, the leftover low bits that must start the next byte are shifted by the number of bits that were consumed rather than by the number of bits that were free. The high part of the byte is still spliced correctly into the current byte, but the residue is positioned wrongly in the new byte: when the writer is byte-aligned the whole byte is duplicated into the next byte instead of leaving it empty, and in every unaligned case the residue overlaps the bits that were already emitted.",
+   "observable_effect": "Encoded output contains duplicated or overlapping bit patterns; the byte stream produced for even a single float differs from the reference and a decode round-trip returns wrong values.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -73,7 +73,7 @@\n     w->byte |= b >> (8 - w->bit_count);\n     if (append_to_cache(w) != 0)\n             return -1;\n-    w->byte = b << w->bit_count;\n+    w->byte = b << (8 - w->bit_count);\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m04",
+   "function": "bit_readbuf",
+   "reachable_via": "bitread_reset, read_bits, read_bit, read_next, float_decode_setbytes, float_decode_block",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the reader refills its 64-bit window with fewer than 8 remaining bytes, the bytes are assembled as an ordinary right-aligned big-endian integer (last byte in the lowest 8 bits) instead of being packed against the most-significant end of the window. The reader always extracts bits from the top of the window, so after a short refill the bits handed out are the unused low padding rather than the actual data.",
+   "observable_effect": "Decoding works until the input's final partial 8-byte group, after which every value read is derived from zero padding: the tail values of a block come back wrong, the stream terminates early, or a decode error is reported. Only inputs whose length is not a multiple of 8 bytes after the header are affected.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -253,7 +253,7 @@\n \n     for (i = 0; i < byte_n; i++) {\n         br->n += 8;\n-        br->v |= (u64)(br->data[i]) << (64 - br->n);\n+        br->v |= (u64)(br->data[i]) << (8 * (byte_n - 1 - i));\n     }\n \n     br->data = br->data + byte_n;\n"
+  },
+  {
+   "id": "m05",
+   "function": "float_encode_write",
+   "reachable_via": "float_encode_write, float_encode_flush, float_decode_block",
+   "fault_class": "stale_state",
+   "semantic_change": "In the branch that reuses the previously stored leading/trailing-zero window (signalled to the decoder by a single control bit), the number of significant bits emitted is computed from the *current* value's own leading/trailing zero counts instead of from the stored window. The delta is still shifted down by the stored trailing count, so the encoder emits fewer bits than the decoder \u2014 which reconstructs the width from the stored window \u2014 will consume.",
+   "observable_effect": "As soon as a value takes the 'reuse previous window' path (its delta has strictly more leading zeros and at least as many trailing zeros as the stored window), the encoder writes a short field; the decoder then reads bits belonging to the next value, so that value and every value after it decode incorrectly or the stream ends in an error. Single-value and all-identical-value streams are unaffected.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -183,7 +183,7 @@\n         trailing >= s->trailing) {\n         write_bit(&s->w, 0);\n         write_bits(&s->w, vdelta >> s->trailing, \n-        64 - s->leading - s->trailing);\n+        64 - leading - trailing);\n     }\n     else {\n         s->leading = leading;\n"
+  },
+  {
+   "id": "m06",
+   "function": "float_encode_flush",
+   "reachable_via": "float_encode_flush, float_decode_block",
+   "fault_class": "boundary",
+   "semantic_change": "The finished block length is reported (and copied) as the writer's byte position alone rather than the position plus one slot, i.e. the buffer position is treated as an inclusive end rather than a count that must be extended by the extra slot the format reserves. One byte fewer is copied out and the returned/reported length is one smaller.",
+   "observable_effect": "Every encoded block is exactly one byte shorter than the reference encoding and its last byte is missing; feeding the result to the decoder truncates the final value(s) or produces a decode error.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -211,8 +211,8 @@\n         write_flush(&s->w, 0);\n     }\n \n-    *length = s->w.pos + 1;\n-    memcpy(dst, s->w.cache, s->w.pos + 1);\n+    *length = s->w.pos;\n+    memcpy(dst, s->w.cache, s->w.pos);\n     return *length;\n }\n \n"
+  },
+  {
+   "id": "m07",
+   "function": "float_decode_setbytes",
+   "reachable_via": "float_decode_setbytes, float_decode_block",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decoder starts the bit reader at the very beginning of the supplied block instead of one byte in, so the one-byte block header/marker that the encoder emits before the compressed payload is consumed as if it were the first bits of the first value. Every subsequent field is read one byte too early.",
+   "observable_effect": "Decoding a block produced by the encoder yields a completely wrong first value and then wrong or error-terminated subsequent values; the number of decoded values usually differs from the number encoded.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -436,7 +436,7 @@\n     memset(s->b, 0, sizeof(s->b));\n     memcpy(s->b, data, data_len);\n \n-    bitread_reset(&s->br, s->b + 1, data_len - 1);\n+    bitread_reset(&s->br, s->b, data_len);\n     u64 v = read_bits(&s->br, 64);\n     if (v == ~0) {\n         return -1;\n"
+  },
+  {
+   "id": "m08",
+   "function": "read_bits",
+   "reachable_via": "read_bits, read_bit, read_next, float_decode_block",
+   "fault_class": "ordering",
+   "semantic_change": "In the fast path where the requested number of bits is already buffered, the buffer is advanced before the requested bits are extracted, so the value returned is the *next* group of bits rather than the group at the current read position. Those next bits are then also returned by the following read, i.e. every field is read one field too late and one group of bits is consumed twice in effect.",
+   "observable_effect": "Any read of fewer than 64 bits from a non-empty buffer returns the wrong bits: decoding a compressed block misinterprets control bits, window widths and payloads, giving wrong values, a truncated result, or a decode error.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -287,8 +287,8 @@\n             return v;\n         }\n \n+        br->v = br->v << nbits;\n         v = br->v >> (64 - nbits);\n-        br->v = br->v << nbits;\n         br->n = br->n - nbits;\n         if (br->n == 0) {\n             bit_readbuf(br);\n"
+  },
+  {
+   "id": "m09",
+   "function": "leading_zero64",
+   "reachable_via": "leading_zero64, float_encode_write, float_encode_flush",
+   "fault_class": "arithmetic",
+   "semantic_change": "The count of leading zero bits in a 64-bit word is computed as one less than the true count for every input, including zero (which now reports 63 leading zeros instead of 64).",
+   "observable_effect": "Direct calls return a value one too small for every input. Inside the encoder, the leading-zero window is one bit too narrow, so the emitted window header and significant-bit count disagree with the true value layout and round-tripped values are wrong.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -141,7 +141,7 @@\n \n int leading_zero64(u64 u)\n {\n-    return 64 - bitslen(u);\n+    return 63 - bitslen(u);\n }\n \n \n"
+  },
+  {
+   "id": "m10",
+   "function": "can_read_bitfast",
+   "reachable_via": "can_read_bitfast, read_next, float_decode_block",
+   "fault_class": "boundary",
+   "semantic_change": "The predicate that reports whether a single bit can be taken directly from the buffered window now also reports true when exactly one bit remains. Callers then take the fast path, which consumes that last bit without triggering a refill, leaving the reader with an empty window.",
+   "observable_effect": "Direct calls return true instead of false when exactly one buffered bit remains. During decoding, hitting that state leaves the reader empty and the next read reports the end-of-data sentinel, so the decode aborts with an error instead of continuing with the remaining input.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -330,7 +330,7 @@\n \n bool can_read_bitfast(bitreader_t* br)\n {\n-    if (br->n > 1)\n+    if (br->n > 0)\n         return true;\n     else\n         return false;\n"
+  },
+  {
+   "id": "m11",
+   "function": "write_bits",
+   "reachable_via": "write_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Writing an n-bit field to the bit stream now emits its whole bytes starting from the least significant byte instead of the most significant one. Previously the value was treated as a big-endian field: the top 8 bits of the n-bit value were emitted first, then the next 8, and finally any leftover bits (fewer than 8) were emitted most-significant-bit first. Now the low 8 bits are emitted first, then the next 8 upward, and the leftover high bits (fewer than 8) are emitted last, still most-significant-bit first within themselves. Bit order inside each byte is unchanged, and fields shorter than 8 bits are unaffected, so only multi-byte writes differ \u2014 most visibly the 64-bit first value of a compressed block and any long significant-bit field, whose bytes come out in reverse order.",
+   "observable_effect": "The bytes produced for a block whose first value is written as a full 64-bit field are byte-reversed relative to the correct encoding, so the serialised buffer returned by the flush operation differs from the expected bytes, and decoding that buffer yields a completely different first value (and, because subsequent fields are still bit-packed against it, wrong later values too).",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -83,19 +83,17 @@\n         return -1;\n \n     u8 byte = 0;\n-    u <<= (64 - nbits);\n     while (nbits >= 8) {\n-        byte = u >> 56;\n+        byte = (u8)(u & 0xFF);\n         if (write_byte(w, byte) != 0)\n             return -1;\n-        u <<= 8;\n+        u >>= 8;\n         nbits -= 8;\n     }\n \n     while (nbits > 0) {\n-        if (write_bit(w, u >> 63) != 0)\n+        if (write_bit(w, (u >> (nbits - 1)) & 1) != 0)\n             return -2;\n-        u <<= 1;\n         nbits--;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m12",
+   "function": "read_next",
+   "reachable_via": "read_next",
+   "fault_class": "stale_state",
+   "semantic_change": "When the decoder sees the control bit that means 'the previous leading/trailing zero window still applies', it now clears the stored leading and trailing zero counts to zero instead of keeping them. As a result the number of significant bits it expects becomes the full 64 rather than the width the encoder actually wrote, so it consumes 64 bits from the stream for that value and applies no shift when XOR-ing the delta into the previous value.",
+   "observable_effect": "Any block in which a value reuses the previous zero-bit window decodes incorrectly: that value comes out as a wrong (usually huge or NaN-like) number, and because far too many bits were consumed the reader is left misaligned, so every following value in the block is wrong as well and the decode may terminate early or report an error. Blocks where every value writes a fresh window are unaffected.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -386,9 +386,9 @@\n         }\n \n         if (!bit) {\n-            // reuse leading/trailing zero bits\n-            // it.leading, it.trailing = it.leading, it.trailing\n-            ;\n+            // control bit 0 means no stored window, so the full delta follows\n+            s->leading = 0;\n+            s->trailing = 0;\n         } else {\n             bits = read_bits(&s->br, 5);\n             if (bits == ~0) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "bitwriter_init",
+   "reachable_via": "bitwriter_init",
+   "fault_class": "state_update",
+   "semantic_change": "The writer is initialized as if its current byte were already full instead of empty, so the first byte-oriented write is shifted and stored as though eight bits had already been consumed.",
+   "observable_effect": "Any encoding path that starts from a fresh writer produces a corrupted first byte, and the visible output differs immediately after the first write.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -39,7 +39,7 @@\n {\n     assert(w);\n     memset(w, 0, sizeof(*w));\n-    w->bit_count = 8;\n+    w->bit_count = 0;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "append_to_cache",
+   "reachable_via": "append_to_cache",
+   "fault_class": "memory_bound",
+   "semantic_change": "The cache is treated as having one slot fewer than it really does, so the final valid byte is rejected one step early.",
+   "observable_effect": "Streams that should fit exactly into 1024 cached bytes now fail or truncate at the 1023rd stored byte.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -45,7 +45,7 @@\n \n static int append_to_cache(bitwriter_t* w)\n {\n-    if (w->pos > 1024 - 1)\n+    if (w->pos > 1024 - 2)\n             return -1;\n     w->cache[w->pos] = w->byte;\n     w->pos++;\n"
+  },
+  {
+   "id": "m15",
+   "function": "write_bit",
+   "reachable_via": "write_bit",
+   "fault_class": "state_update",
+   "semantic_change": "After a byte is completed, the last bit written is carried forward into the next byte as its top bit instead of clearing the accumulator.",
+   "observable_effect": "Bit streams that cross a byte boundary repeat the final bit of the previous byte at the start of the next byte, so encoded bytes differ as soon as a full byte is emitted.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -62,7 +62,7 @@\n     if (w->bit_count == 0) {\n         if (append_to_cache(w) != 0)\n                 return -1;\n-        w->byte = 0;\n+        w->byte = bit ? (1 << 7) : 0;\n         w->bit_count = 8;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m16",
+   "function": "write_byte",
+   "reachable_via": "write_byte",
+   "fault_class": "arithmetic",
+   "semantic_change": "The remainder of a cross-boundary byte is shifted using the amount of space already consumed rather than the amount still free, so the carry bits are positioned in the wrong half of the next byte.",
+   "observable_effect": "Any byte written when the writer is partially filled produces different follow-on bytes, which is visible immediately in mixed bit/byte output.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -73,7 +73,7 @@\n     w->byte |= b >> (8 - w->bit_count);\n     if (append_to_cache(w) != 0)\n             return -1;\n-    w->byte = b << w->bit_count;\n+    w->byte = b << (8 - w->bit_count);\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "write_bits",
+   "reachable_via": "write_bits",
+   "fault_class": "boundary",
+   "semantic_change": "A 64-bit field is now treated as too wide to encode, so the maximum allowed width is one bit smaller than the API contract.",
+   "observable_effect": "Calls that try to write a full 64-bit value fail where they previously succeeded, which breaks the first value of every floating-point block.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -79,7 +79,7 @@\n \n int write_bits(bitwriter_t* w, u64 u, int nbits)\n {\n-    if (nbits > 64 || nbits < 0)\n+    if (nbits > 63 || nbits < 0)\n         return -1;\n \n     u8 byte = 0;\n"
+  },
+  {
+   "id": "m18",
+   "function": "write_flush",
+   "reachable_via": "write_flush",
+   "fault_class": "spec_misread",
+   "semantic_change": "The padding bit is interpreted backwards, so a flush that should fill with zeros fills with ones and vice versa.",
+   "observable_effect": "Any partially filled output byte acquires the opposite filler pattern from what the caller requested, changing the serialized bytes at the end of a block.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -104,7 +104,7 @@\n int write_flush(bitwriter_t* w, bool bit)\n {\n     while (w->bit_count != 8) {\n-        if (write_bit(w, bit) != 0)\n+        if (write_bit(w, !bit) != 0)\n             return -1;\n     }\n     return 0;\n"
+  },
+  {
+   "id": "m19",
+   "function": "float_encoder_init",
+   "reachable_via": "float_encoder_init",
+   "fault_class": "stale_state",
+   "semantic_change": "The encoder starts with an apparently valid leading-zero window instead of the sentinel meaning \"no previous window yet\".",
+   "observable_effect": "The second encoded value can reuse a window before one has actually been learned, so the serialized stream changes as soon as a second value is written.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -116,7 +116,7 @@\n \n     bitwriter_init(&s->w);\n     s->first = true;\n-    s->leading = ~0;\n+    s->leading = 0;\n     write_byte(&s->w, 0x10);\n     return 0;\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "bitslen",
+   "reachable_via": "bitslen",
+   "fault_class": "edge_case",
+   "semantic_change": "Zero is counted as having one bit instead of none, so the function treats the empty value as if it needed a digit.",
+   "observable_effect": "A caller asking for the bit length of 0 gets 1, and any code derived from that length reports one fewer leading zero than it should.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -123,6 +123,8 @@\n \n int bitslen(u64 x) \n {\n+    if (x == 0)\n+        return 1;\n     int n = 0;\n     if (x >= ((u64)1<<32)) {\n         x >>= 32;\n"
+  },
+  {
+   "id": "m21",
+   "function": "leading_zero64",
+   "reachable_via": "leading_zero64",
+   "fault_class": "edge_case",
+   "semantic_change": "The all-zero word is now treated as having no leading zeros at all rather than a full 64-bit run of zeros.",
+   "observable_effect": "Calling the function with 0 returns 0 instead of 64, which is directly visible to callers and changes any compression decisions based on it.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -141,6 +141,8 @@\n \n int leading_zero64(u64 u)\n {\n+    if (u == 0)\n+        return 0;\n     return 64 - bitslen(u);\n }\n \n"
+  },
+  {
+   "id": "m22",
+   "function": "trailing_zero64",
+   "reachable_via": "trailing_zero64",
+   "fault_class": "edge_case",
+   "semantic_change": "The zero input is treated as if it had no trailing zeros instead of the full-width sentinel value.",
+   "observable_effect": "A direct call with 0 returns 0 rather than 64, and any encoder logic that depends on that sentinel will choose the wrong bit window.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -148,7 +148,7 @@\n int trailing_zero64(u64 u)\n {\n     if (u == 0)\n-        return 64;\n+        return 0;\n \n     return de_bruijn64_tab[(u&-u)*de_bruijn64 >> (64 - 6)];\n }\n"
+  },
+  {
+   "id": "m23",
+   "function": "bit_readbuf",
+   "reachable_via": "bit_readbuf",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the remaining bytes would exactly fill the reader window, one byte is deliberately held back and never loaded.",
+   "observable_effect": "Reads from a buffer that should end exactly on a byte boundary stop one byte early or fail to decode the final byte.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -236,8 +236,8 @@\n     u32 i = 0;\n     u32 byte_n = 8 - (br->n / 8);\n \n-    if (br->len && byte_n > br->len) {\n-        byte_n = br->len;\n+    if (br->len && byte_n >= br->len) {\n+        byte_n = br->len - 1;\n     }\n \n     if (byte_n == 8) {\n"
+  },
+  {
+   "id": "m24",
+   "function": "bitread_reset",
+   "reachable_via": "bitread_reset",
+   "fault_class": "state_update",
+   "semantic_change": "Reset no longer primes the reader with the first window of bits, so the reader remains empty until some later refill happens.",
+   "observable_effect": "A caller that resets and then reads immediately gets an end-of-stream result instead of the first bits from the new buffer.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -267,7 +267,6 @@\n     br->len = len;\n     br->n = 0;\n     br->v = 0;\n-    bit_readbuf(br);\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "read_bits",
+   "reachable_via": "read_bits",
+   "fault_class": "state_update",
+   "semantic_change": "Reading exactly 64 buffered bits no longer consumes them or advances the reader to the next window.",
+   "observable_effect": "Two consecutive 64-bit reads return the same value instead of the second read moving on to the next data chunk.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -281,9 +281,6 @@\n     if (nbits <= br->n) {\n         if (nbits == 64) {\n             v = br->v;\n-            br->n = 0;\n-            br->v = 0;\n-            bit_readbuf(br);\n             return v;\n         }\n \n"
+  },
+  {
+   "id": "m26",
+   "function": "read_bit",
+   "reachable_via": "read_bit",
+   "fault_class": "spec_misread",
+   "semantic_change": "A set bit is reported as false and an unset bit is reported as true, reversing the meaning of the single-bit read.",
+   "observable_effect": "Direct callers see 1 become 0 and 0 become 1, and any decoder that uses this fallback path interprets control bits backwards.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -325,7 +325,7 @@\n \n u64  read_bit(bitreader_t* br)\n {\n-    return read_bits(br, 1);\n+    return !read_bits(br, 1);\n }\n \n bool can_read_bitfast(bitreader_t* br)\n"
+  },
+  {
+   "id": "m27",
+   "function": "read_bitfast",
+   "reachable_via": "read_bitfast",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fast reader takes bits from the low end of the window instead of the high end.",
+   "observable_effect": "Bit order is reversed whenever the fast path is used, so direct reads and decoded control bits differ from the expected stream.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -338,8 +338,8 @@\n \n bool read_bitfast(bitreader_t* br)\n {\n-    bool v = ((br->v & ((u64)1<<63)) != 0);\n-    br->v <<= 1;\n+    bool v = ((br->v & 1) != 0);\n+    br->v >>= 1;\n     br->n -= 1;\n     return v;\n }\n"
+  },
+  {
+   "id": "m28",
+   "function": "can_read_bitfast",
+   "reachable_via": "can_read_bitfast",
+   "fault_class": "boundary",
+   "semantic_change": "The fast-path predicate now insists on a whole byte being buffered instead of just enough bits for one more bit read.",
+   "observable_effect": "Calls that should return true when only a few bits remain now return false, and the decoder stops using the fast path much earlier.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -330,7 +330,7 @@\n \n bool can_read_bitfast(bitreader_t* br)\n {\n-    if (br->n > 1)\n+    if (br->n > 7)\n         return true;\n     else\n         return false;\n"
+  },
+  {
+   "id": "m29",
+   "function": "read_next",
+   "reachable_via": "read_next",
+   "fault_class": "control_flow",
+   "semantic_change": "The control bit that means \"reuse the previous zero window\" is treated as end-of-stream instead of a repeat marker.",
+   "observable_effect": "Decoding stops as soon as the stream asks to reuse a previous window, so repeated or slowly changing values disappear after the first such value.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -386,9 +386,8 @@\n         }\n \n         if (!bit) {\n-            // reuse leading/trailing zero bits\n-            // it.leading, it.trailing = it.leading, it.trailing\n-            ;\n+            s->finished = true;\n+            return false;\n         } else {\n             bits = read_bits(&s->br, 5);\n             if (bits == ~0) {\n"
+  },
+  {
+   "id": "m30",
+   "function": "float_encode_write",
+   "reachable_via": "float_encode_write",
+   "fault_class": "state_update",
+   "semantic_change": "The encoder never clears its \"first value\" flag, so every write is treated as a fresh absolute value instead of switching to delta encoding after the first sample.",
+   "observable_effect": "A sequence of values that should compress after the first item keeps emitting full-width values on every call, and the output stream grows much larger than expected.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -158,7 +158,6 @@\n     u64* vp = (u64*)&v;\n     if (s->first) {\n         s->val = *vp;\n-        s->first = false;\n         write_bits(&s->w, *vp, 64);\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m31",
+   "function": "float_encode_flush",
+   "reachable_via": "float_encode_flush",
+   "fault_class": "ordering",
+   "semantic_change": "The end-of-stream marker is written after the padding flush instead of before it, so the terminator no longer sits at the end of the last data byte.",
+   "observable_effect": "Flush output changes byte-for-byte and decoders no longer see the same terminating pattern at the end of the block.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -207,8 +207,8 @@\n     \n     if (!s->finished) {\n         s->finished = true;\n+        write_flush(&s->w, 0);\n         float_encode_write(s, *na);\n-        write_flush(&s->w, 0);\n     }\n \n     *length = s->w.pos + 1;\n"
+  },
+  {
+   "id": "m32",
+   "function": "float_decode_setbytes",
+   "reachable_via": "float_decode_setbytes",
+   "fault_class": "memory_bound",
+   "semantic_change": "The bit reader is told there is one more byte of payload than was actually supplied, so it will read an extra zero-filled byte from the internal scratch buffer.",
+   "observable_effect": "Decoding can consume phantom trailing zeros and interpret short or exactly sized blocks differently from the original implementation.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -436,7 +436,7 @@\n     memset(s->b, 0, sizeof(s->b));\n     memcpy(s->b, data, data_len);\n \n-    bitread_reset(&s->br, s->b + 1, data_len - 1);\n+    bitread_reset(&s->br, s->b + 1, data_len);\n     u64 v = read_bits(&s->br, 64);\n     if (v == ~0) {\n         return -1;\n"
+  },
+  {
+   "id": "m33",
+   "function": "float_decode_block",
+   "reachable_via": "float_decode_block",
+   "fault_class": "boundary",
+   "semantic_change": "The decoder now stops one value earlier than before when a block contains many values.",
+   "observable_effect": "A block with 21 decodable values now returns only 20 values in the result array and reports a shorter length.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -466,7 +466,7 @@\n         //printf(\"%f\\n\", val);\n         res[cnt] = val;\n         cnt++;\n-        if (cnt > 20) {\n+        if (cnt >= 20) {\n             break;\n         }\n     }\n"
+  },
+  {
+   "id": "m34",
+   "function": "float_cache_print",
+   "reachable_via": "float_cache_print",
+   "fault_class": "boundary",
+   "semantic_change": "The printed dump uses the current write position as the count of bytes to display rather than the index of the last valid byte.",
+   "observable_effect": "The final cached byte is omitted from the textual dump, so a caller comparing the printout to the encoded buffer sees one byte missing.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -221,7 +221,7 @@\n     int i = 0;\n     u8 *a = s->w.cache;\n     \n-    for (i = 0; i < s->w.pos + 1; i++) {\n+    for (i = 0; i < s->w.pos; i++) {\n         printf(\"%02x \", a[i]);\n         if ((i+1) % 16 == 0)\n                 printf(\"\\n\");\n"
+  },
+  {
+   "id": "m35",
+   "function": "append_to_cache",
+   "reachable_via": "append_to_cache",
+   "fault_class": "error_path",
+   "semantic_change": "The overflow case is silently accepted instead of being reported as an error, so writes past the cache limit are dropped without signaling failure.",
+   "observable_effect": "Once the cache fills, the caller keeps getting success responses while later bytes disappear from the output instead of causing an error.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -46,7 +46,7 @@\n static int append_to_cache(bitwriter_t* w)\n {\n     if (w->pos > 1024 - 1)\n-            return -1;\n+            return 0;\n     w->cache[w->pos] = w->byte;\n     w->pos++;\n     return 0;\n"
+  },
+  {
+   "id": "m36",
+   "function": "write_byte",
+   "reachable_via": "write_byte",
+   "fault_class": "state_update",
+   "semantic_change": "After a byte is appended, the carry buffer keeps the entire input byte instead of just the leftover bits that should spill into the next byte.",
+   "observable_effect": "Any later bit writes are contaminated by the previous full byte, so mixed byte/bit output diverges immediately after the first cross-boundary write.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -73,7 +73,7 @@\n     w->byte |= b >> (8 - w->bit_count);\n     if (append_to_cache(w) != 0)\n             return -1;\n-    w->byte = b << w->bit_count;\n+    w->byte = b;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "write_bits",
+   "reachable_via": "write_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "After emitting each full byte, the source value is advanced by only seven bits, so the next emitted byte overlaps the previous one by one bit.",
+   "observable_effect": "Multi-byte writes produce overlapping, shifted bytes instead of the intended contiguous bit field.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -88,7 +88,7 @@\n         byte = u >> 56;\n         if (write_byte(w, byte) != 0)\n             return -1;\n-        u <<= 8;\n+        u <<= 7;\n         nbits -= 8;\n     }\n \n"
+  },
+  {
+   "id": "m38",
+   "function": "read_bits",
+   "reachable_via": "read_bits",
+   "fault_class": "return_value",
+   "semantic_change": "An empty reader now returns zero instead of the error sentinel, making end-of-stream indistinguishable from a real zero bit pattern.",
+   "observable_effect": "Callers that expect ~0 to mean \"no bits available\" now see a successful zero value and may continue decoding as if the stream had valid zero data.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -275,7 +275,7 @@\n {\n     u64 v = 0, n = 0;\n     if (br->n == 0) {\n-        return ~0;\n+        return 0;\n     }\n \n     if (nbits <= br->n) {\n"
+  },
+  {
+   "id": "m39",
+   "function": "read_next",
+   "reachable_via": "read_next",
+   "fault_class": "error_path",
+   "semantic_change": "The normal end-of-stream marker is treated as a decoding error instead of a clean finish.",
+   "observable_effect": "A correctly terminated block now trips the decoder's error path at the end rather than ending normally.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -422,7 +422,7 @@\n         vbits ^= (bits << s->trailing);\n \n         if (vbits == Nan) { // IsNaN\n-            s->finished = true;\n+            s->err = 1;\n             return false;\n         }\n         s->val = vbits;\n"
+  },
+  {
+   "id": "m40",
+   "function": "float_encode_write",
+   "reachable_via": "float_encode_write",
+   "fault_class": "condition",
+   "semantic_change": "A zero delta is encoded as though it were a nonzero change, so repeated values no longer use the short repeat marker.",
+   "observable_effect": "Whenever two consecutive inputs are identical, the output stream grows and the encoded control bit pattern differs from the original format.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -166,7 +166,7 @@\n     u64 vdelta = *vp ^ s->val;\n \n     if (vdelta == 0) {\n-        write_bit(&s->w, 0);\n+        write_bit(&s->w, 1);\n     }\n     else {\n         write_bit(&s->w, 1);\n"
+  },
+  {
+   "id": "m41",
+   "function": "float_decode_block",
+   "reachable_via": "float_decode_block",
+   "fault_class": "error_path",
+   "semantic_change": "Decode failures are reported as success, so malformed or truncated input no longer produces an error return.",
+   "observable_effect": "A caller gets a zero return value even when decoding went wrong, and the only visible sign is a shortened result array.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -473,8 +473,8 @@\n     *res_len = cnt;\n     if (s->err) {\n         printf(\"Error when decode\\n\");\n-        return -1;\n-    }\n-\n-    return 0;\n-}\n+        return 0;\n+    }\n+\n+    return 0;\n+}\n"
+  },
+  {
+   "id": "m42",
+   "function": "float_decode_setbytes",
+   "reachable_via": "float_decode_setbytes",
+   "fault_class": "stale_state",
+   "semantic_change": "The decoder starts in the middle of the stream instead of treating the first 64 bits as the initial absolute value.",
+   "observable_effect": "The first call to decode after setting bytes skips the header value semantics and immediately tries to interpret payload bits as a delta.",
+   "diff": "--- a/gorilla.c\n+++ b/gorilla.c\n@@ -444,7 +444,7 @@\n     s->val = v;\n     s->leading = 0;\n     s->trailing = 0;\n-    s->first = true;\n+    s->first = false;\n     s->finished = false;\n     s->err = false;\n \n"
+  }
+ ]
+}

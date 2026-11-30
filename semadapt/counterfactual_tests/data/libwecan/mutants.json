@@ -1,0 +1,1033 @@
+{
+ "project": "libwecan",
+ "baseline": "libwecan",
+ "cbench": "libwecan",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "For big-endian (Motorola) signals the helper that walks from the signal's most-significant bit down to its least-significant bit now takes one step per bit of the signal instead of one step per gap between bits (length steps instead of length-1). The start bit is therefore treated as if it were not itself part of the signal, and the computed least-significant-bit position lands one bit below the true one. Because the walk uses DBC bit numbering (from bit 0 of a byte it jumps to bit 7 of the following byte), the extra step also shifts the reported lsb byte index and the intra-byte offset, sometimes into a completely different byte.",
+   "observable_effect": "Every big-endian extraction and insertion addresses a bit window shifted one bit lower than the signal actually occupies: extracted values are the neighbouring bits shifted by one, and inserted values land one bit off and corrupt an adjacent signal. Little-endian signals are unaffected.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -28,7 +28,7 @@\n                 msb =  startbit;\n                 current_bit_nr = startbit;\n \n-                for (i = 0; i < len - 1; i++) {\n+                for (i = 0; i < len; i++) {\n                         if (current_bit_nr % 8 == 0) {\n                                 current_bit_nr = current_bit_nr + 15;\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "When gathering the frame bytes that contain a big-endian signal into a local 64-bit word, the byte index of the most significant byte is now treated as an exclusive end of the range rather than the last byte to copy. The byte holding the signal's most significant bits is therefore never copied into the local word and reads as zero.",
+   "observable_effect": "Extracting a big-endian signal that spans two or more bytes returns a value whose highest bits are all zero (only the bits living in the lower-addressed... i.e. non-top bytes survive); for signed signals the sign bit is lost so negative values decode as small positives. Inserting such a signal also destroys the non-signal bits that shared the top byte, because those bits were read as zero and are written back as zero.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -71,7 +71,7 @@\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n         if (endianness == MOTOROLA) {\n-                for (i = byte_idx_lsb - 1; i >= byte_idx_msb; i--) {\n+                for (i = byte_idx_lsb - 1; i > byte_idx_msb; i--) {\n                         dest++;\n                         *dest = frame[i];\n                 }\n"
+  },
+  {
+   "id": "m03",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "The test that decides whether a signed signal is negative now inspects the bit one position above the signal's most significant bit instead of the most significant bit itself (bit index `len` rather than `len - 1` of the already-masked value). Since the value has just been masked down to `len` bits, that bit is always zero, so sign extension never happens.",
+   "observable_effect": "Signed extraction never sign-extends: a signal whose top bit is set comes back as a large positive number (e.g. an 8-bit signed signal holding -1 returns 255 instead of -1), so all signed decoders report wrong values for negative physical quantities. Unsigned extraction is unchanged.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -124,7 +124,7 @@\n                  * extension all bits higher than msb set to 1, so that a cast \n                  * of target to int64 will provide a correct negative value\n                  */\n-                if (((uint64_t)1 << (len - 1)) & target) {\n+                if (((uint64_t)1 << len) & target) {\n                         sign_ext_mask = ~mask;\n                         target = target | sign_ext_mask;\n                 }\n"
+  },
+  {
+   "id": "m04",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "When clearing the old contents of the signal before writing the new value, the clear mask is built from the signal width alone and is not shifted to the signal's bit offset inside its byte, while the new value is still shifted into place. Producer and consumer of the mask therefore disagree: the bits cleared are the lowest `len` bits of the local word, not the `len` bits starting at the signal's offset.",
+   "observable_effect": "For any signal that does not start at bit 0 of its lsb byte, insertion leaves the signal's previous bits in place and ORs the new value on top of them (so a read-back returns old-value OR new-value), and at the same time it zeroes the `offset` bits below the signal, wiping out whatever neighbouring signal lived there. Signals aligned to a byte boundary are written correctly.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -152,7 +152,7 @@\n \n         /* create mask to erase current signal value */\n         mask = ((uint64_t)1 << len) - 1;\n-        erase_mask = ~(mask << offset_lsb);\n+        erase_mask = ~mask;\n \n         /* erase and insert signal value into local data chunk */\n         target = (target & erase_mask) | (can_value << offset_lsb);\n"
+  },
+  {
+   "id": "m05",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "All four encoders invert the linear transform in the wrong order: instead of subtracting the offset from the physical value and then dividing by the factor, they divide the physical value by the factor and then subtract the offset. The decoders are unchanged and still compute physical = raw * factor + offset, so encode and decode no longer agree.",
+   "observable_effect": "Whenever the offset is non-zero and the factor is not 1, encoding a physical value stores a raw value that is wrong by offset*(1 - 1/factor)-worth of counts; encoding then decoding the same physical value no longer returns it. With offset 0, or factor 1, results are unchanged.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((phy_value / factor) - offset);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n@@ -199,7 +199,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value / factor) - offset);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n@@ -208,7 +208,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value / factor) - offset);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n@@ -217,7 +217,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value / factor) - offset);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m06",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The unsigned decoder asks the extraction step to interpret the raw bit field as a signed quantity, so the field is sign-extended before being scaled. A raw field whose most significant bit is set is therefore turned into a huge (wrapped) unsigned magnitude instead of its plain unsigned value.",
+   "observable_effect": "Decoding an unsigned signal whose top bit is set returns a value close to the top of the 64-bit range instead of the expected small number (e.g. an 8-bit field holding 0xFF decodes as an enormous number rather than 255). Signals whose top bit is clear decode correctly.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -228,7 +228,7 @@\n                 uint8_t endianness, double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n+        can_value = extract(frame, startbit, len, SIGNED, endianness);\n         return (uint64_t)((can_value * factor) + offset);\n }\n \n"
+  },
+  {
+   "id": "m07",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The signed integer decoder subtracts the offset from the scaled raw value instead of adding it.",
+   "observable_effect": "Any signed integer decode with a non-zero offset is off by twice the offset in the wrong direction; with offset 0 the result is unchanged.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return (int64_t)((can_value * factor) - offset);\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m08",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "spec_misread",
+   "semantic_change": "The floating-point decoder truncates the scaled physical value to a whole number (rounding toward zero) before returning it as a real number, as the integer decoders do, instead of returning the exact scaled value with its fractional part.",
+   "observable_effect": "Decoding with a fractional factor or offset loses everything after the decimal point: a raw value of 5 with factor 0.1 returns 0.0 instead of 0.5, and negative results truncate toward zero rather than staying exact. With integral factor and offset the result is unchanged.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -245,7 +245,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (double)((can_value * factor) + offset);\n+        return (double)(int64_t)((can_value * factor) + offset);\n }\n \n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m09",
+   "function": "decode_float",
+   "reachable_via": "decode_float",
+   "fault_class": "arithmetic",
+   "semantic_change": "The single-precision decoder divides the raw value by the scaling factor instead of multiplying by it.",
+   "observable_effect": "Every float decode with a factor other than 1 returns the reciprocal scaling (e.g. factor 0.1 makes the value ten times too large instead of ten times too small).",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -253,5 +253,5 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (float)((can_value * factor) + offset);\n-}\n+        return (float)((can_value / factor) + offset);\n+}\n"
+  },
+  {
+   "id": "m10",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "For little-endian (Intel) signals, the position of the most significant bit is computed as one past the end of the signal's bit range rather than as the last bit of it. The byte index derived from it therefore names one byte too many whenever the signal ends on a byte boundary, and the byte-copy loops that consume this index (both the gather before extraction and the scatter after insertion) run over that extra byte.",
+   "observable_effect": "For a little-endian signal whose last bit is the last bit of a byte, the library touches the byte immediately after the signal: it reads one byte beyond the signal (and beyond the end of the frame buffer when the signal ends at the frame's last byte) and, on insertion, writes that byte back \u2014 an out-of-bounds access past the end of the frame for signals ending at the frame boundary. Signals that do not end on a byte boundary behave as before.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -44,7 +44,7 @@\n         } else { \n                 /* little-endian, right to left bit numbering from lsb to msb */\n                 lsb = startbit;\n-                msb = lsb + len - 1;\n+                msb = lsb + len;\n                 *byte_idx_msb = msb / 8;\n                 *byte_idx_lsb = lsb / 8;\n                 *offset_lsb = lsb % 8;\n"
+  },
+  {
+   "id": "m100",
+   "function": "decode_float",
+   "reachable_via": "decode_float",
+   "fault_class": "spec_misread",
+   "semantic_change": "The offset is rounded to a whole number before being restored, so fractional calibration shifts are dropped from the float result.",
+   "observable_effect": "The float decoder cannot return values with sub-unit offset corrections and ends up rounded down.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -253,5 +253,5 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (float)((can_value * factor) + offset);\n-}\n+        return (float)((can_value * factor) + (int64_t)offset);\n+}\n"
+  },
+  {
+   "id": "m101",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "For Motorola signals, the intra-byte offset is taken from the most-significant bit's byte position instead of from the least-significant bit's byte position. Unaligned big-endian fields are therefore shifted to the wrong bit position before they are read or written.",
+   "observable_effect": "A non-byte-aligned Motorola signal decodes to a different numeric value, and the same field is packed into the wrong bit offset when encoded.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -39,7 +39,7 @@\n                 lsb = current_bit_nr;\n                 *byte_idx_lsb = lsb / 8;\n                 *byte_idx_msb = msb / 8;\n-                *offset_lsb = lsb % 8;\n+                *offset_lsb = msb % 8;\n \n         } else { \n                 /* little-endian, right to left bit numbering from lsb to msb */\n"
+  },
+  {
+   "id": "m103",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "In little-endian mode, the last byte index is now taken from the signal's starting byte instead of its ending byte. Multi-byte Intel-format signals are therefore treated as if they fit in a single byte span.",
+   "observable_effect": "Decoding or encoding a little-endian field wider than one byte drops the higher bytes, so the caller reads back the wrong value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -45,7 +45,7 @@\n                 /* little-endian, right to left bit numbering from lsb to msb */\n                 lsb = startbit;\n                 msb = lsb + len - 1;\n-                *byte_idx_msb = msb / 8;\n+                *byte_idx_msb = lsb / 8;\n                 *byte_idx_lsb = lsb / 8;\n                 *offset_lsb = lsb % 8;\n         }\n"
+  },
+  {
+   "id": "m104",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "In little-endian mode, the intra-byte offset is derived from the field's ending bit instead of its starting bit. Unaligned Intel-format signals are therefore positioned within the byte by the wrong offset.",
+   "observable_effect": "A non-byte-aligned little-endian signal decodes to the wrong value and is written back at the wrong bit offset on encode.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -47,7 +47,7 @@\n                 msb = lsb + len - 1;\n                 *byte_idx_msb = msb / 8;\n                 *byte_idx_lsb = lsb / 8;\n-                *offset_lsb = lsb % 8;\n+                *offset_lsb = msb % 8;\n         }\n }\n \n"
+  },
+  {
+   "id": "m105",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "The first gathered byte is seeded into the wrong byte slot of the temporary 64-bit word, leaving the low bytes empty and shifting the staged chunk upward before the remaining bytes are copied in.",
+   "observable_effect": "Any extracted or inserted multi-byte signal is byte-shifted in the staging word, so the public API returns or packs the wrong value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -66,7 +66,7 @@\n         int i = 0;\n         uint64_t target = 0;\n         uint8_t *dest = NULL;\n-        target = frame[byte_idx_lsb];\n+        target = ((uint64_t)frame[byte_idx_lsb]) << 16;\n         dest = (uint8_t*) &target;\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n"
+  },
+  {
+   "id": "m106",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "The destination pointer into the temporary word starts two bytes too far into the buffer, so copied frame bytes land in the wrong slots instead of beginning at the least-significant byte.",
+   "observable_effect": "Multi-byte signals are gathered or written back with their bytes displaced toward the high end of the 64-bit staging word.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -67,7 +67,7 @@\n         uint64_t target = 0;\n         uint8_t *dest = NULL;\n         target = frame[byte_idx_lsb];\n-        dest = (uint8_t*) &target;\n+        dest = ((uint8_t*) &target) + 2;\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n         if (endianness == MOTOROLA) {\n"
+  },
+  {
+   "id": "m107",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The mask now keeps the signal width plus the byte offset instead of keeping only the signal width after normalization. Unaligned fields therefore retain neighboring bits that should have been discarded.",
+   "observable_effect": "Extracting a signal that does not start on a byte boundary returns a value contaminated by adjacent bits from the staging word.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -114,7 +114,7 @@\n         target = target >> offset_lsb;\n \n         /* clear higher bits not in signal (higher than msb) */\n-        mask = ((uint64_t)1 << len) - 1;\n+        mask = ((uint64_t)1 << (len + offset_lsb)) - 1;\n         target = target & mask;\n \n         /* sign extension */\n"
+  },
+  {
+   "id": "m108",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "The sign test now looks at the bit position shifted by the byte offset instead of the normalized sign bit. For unaligned signed fields, the decision to extend the sign is made from the wrong bit.",
+   "observable_effect": "Some non-byte-aligned signed values are decoded with the wrong sign, so a negative raw field can come back positive or vice versa.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -124,7 +124,7 @@\n                  * extension all bits higher than msb set to 1, so that a cast \n                  * of target to int64 will provide a correct negative value\n                  */\n-                if (((uint64_t)1 << (len - 1)) & target) {\n+                if (((uint64_t)1 << (len - 1 + offset_lsb)) & target) {\n                         sign_ext_mask = ~mask;\n                         target = target | sign_ext_mask;\n                 }\n"
+  },
+  {
+   "id": "m109",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "type_width",
+   "semantic_change": "The extraction mask is stored in 32 bits instead of 64, so wide signals lose their upper mask bits before the final AND is applied.",
+   "observable_effect": "Decoding a signal wider than 32 bits truncates the returned value even when the staging word contains the full field.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -93,7 +93,7 @@\n         uint16_t byte_idx_lsb = 0;\n         uint16_t offset_lsb = 0;\n         uint64_t target = 0;\n-        uint64_t mask = 0;\n+        uint32_t mask = 0;\n         uint64_t sign_ext_mask = 0;\n \n         compute_indexes(startbit, len, endianness, &offset_lsb, \n"
+  },
+  {
+   "id": "m11",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The Motorola bit-walk now advances by one byte step instead of the larger wrap step needed by CAN bit numbering. Fields that cross a byte boundary are therefore mapped onto the wrong neighboring bits.",
+   "observable_effect": "Big-endian multi-byte signals that span more than one byte decode or encode to the wrong value once the walk reaches a byte boundary.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -30,7 +30,7 @@\n \n                 for (i = 0; i < len - 1; i++) {\n                         if (current_bit_nr % 8 == 0) {\n-                                current_bit_nr = current_bit_nr + 15;\n+                                current_bit_nr = current_bit_nr + 8;\n \n                         } else {\n                                 current_bit_nr--;\n"
+  },
+  {
+   "id": "m110",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "Normalization now shifts the staged value an extra whole byte to the right before masking. The extracted field is therefore displaced by eight bits too far toward the low end.",
+   "observable_effect": "Any non-byte-aligned signal decodes to a value that is off by a whole-byte factor instead of by just the in-byte offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -111,7 +111,7 @@\n #endif\n \n         /* remove lower bits not in signal (lower than offset lsb) */\n-        target = target >> offset_lsb;\n+        target = target >> (offset_lsb + 8);\n \n         /* clear higher bits not in signal (higher than msb) */\n         mask = ((uint64_t)1 << len) - 1;\n"
+  },
+  {
+   "id": "m111",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The clearing mask is shifted in the wrong direction before old bits are erased, so the wipeout window is moved to the wrong side of the field on unaligned inserts.",
+   "observable_effect": "Rewriting a non-byte-aligned signal leaves stale bits in the field itself while clearing unrelated neighboring bits instead.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -152,7 +152,7 @@\n \n         /* create mask to erase current signal value */\n         mask = ((uint64_t)1 << len) - 1;\n-        erase_mask = ~(mask << offset_lsb);\n+        erase_mask = ~(mask >> offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n         target = (target & erase_mask) | (can_value << offset_lsb);\n"
+  },
+  {
+   "id": "m112",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "The new value is shifted right instead of left before it is merged into the staging word, so the payload is packed toward the low end rather than into the field's offset.",
+   "observable_effect": "Non-byte-aligned inserts write the raw code into the wrong bit positions and the caller reads back a different value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -155,7 +155,7 @@\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n-        target = (target & erase_mask) | (can_value << offset_lsb);\n+        target = (target & erase_mask) | (can_value >> offset_lsb);\n \n #ifdef VERBOSE_DEBUG_\n         printf(\"len: %d\\n\", len);\n"
+  },
+  {
+   "id": "m113",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "The big-endian copy-back loop no longer advances through the packed source bytes, so each destination byte is written from the same least-significant source byte.",
+   "observable_effect": "Inserting a multi-byte Motorola field repeats one byte across the whole field instead of serializing the full packed value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -173,7 +173,6 @@\n                 /* big-endian, reverse order copy (copy and swap) */\n                 for (i = byte_idx_lsb; i >= byte_idx_msb; i--) {\n                         frame[i] = *src;\n-                        src++;\n                 }\n \n         } else {\n"
+  },
+  {
+   "id": "m114",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "The little-endian copy-back loop no longer advances through the packed source bytes, so every destination byte receives the same least-significant source byte.",
+   "observable_effect": "Inserting a multi-byte Intel field repeats one byte across the field instead of writing the whole packed value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -180,7 +180,6 @@\n                 /* little-endian, simple bytes copy */\n                 for (i = byte_idx_lsb; i <= byte_idx_msb; i++) {\n                         frame[i] = *src;\n-                        src++;\n                 }\n         }\n }\n"
+  },
+  {
+   "id": "m115",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The computed raw code is narrowed to 32 bits before it is inserted into the frame, so wide raw values wrap or truncate once they exceed 32 bits.",
+   "observable_effect": "Encoding a physical value that maps to a large raw count produces the wrong frame bytes, even though the 64-bit path could have represented it.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((uint32_t)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m116",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The physical value and configured offset are both truncated to 32 bits before the inverse calibration is computed, so the conversion loses high-order bits and any fractional part too early.",
+   "observable_effect": "Encoding a large or fractional physical value yields a different raw code from the full-precision formula, and that wrong code is what gets written into the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)(((uint32_t)phy_value - (uint32_t)offset) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m117",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The raw-code calculation is rounded through single precision before packing, so values near a quantization boundary can move to a neighboring raw code.",
+   "observable_effect": "A physical value that should encode to one raw count can instead encode to an adjacent count because the intermediate was narrowed to float precision.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((float)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m118",
+   "function": "encode_int64_t",
+   "reachable_via": "encode_int64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The signed raw code is narrowed to 32 bits after the inverse transform, so wide signed inputs wrap once the computed code exceeds the 32-bit range.",
+   "observable_effect": "Large signed engineering values encode to the wrong CAN bytes even though the 64-bit raw-code path could have represented them.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -199,7 +199,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((int32_t)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m119",
+   "function": "encode_int64_t",
+   "reachable_via": "encode_int64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The physical value is narrowed to 32-bit signed before the inverse calibration is computed, so large signed engineering values lose their upper bits before they are scaled.",
+   "observable_effect": "Encoding a value outside the 32-bit range produces a raw code that corresponds to the truncated 32-bit input rather than the caller's full 64-bit value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -199,7 +199,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)(((int32_t)phy_value - (int32_t)offset) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "The Motorola branch now reports the byte range in the opposite significance order. The later byte-gathering logic will therefore copy from the wrong frame span for big-endian signals.",
+   "observable_effect": "Any Motorola field wider than one byte is read from or written to the wrong bytes of the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -37,8 +37,8 @@\n                         }\n                 }\n                 lsb = current_bit_nr;\n-                *byte_idx_lsb = lsb / 8;\n-                *byte_idx_msb = msb / 8;\n+                *byte_idx_lsb = msb / 8;\n+                *byte_idx_msb = lsb / 8;\n                 *offset_lsb = lsb % 8;\n \n         } else { \n"
+  },
+  {
+   "id": "m120",
+   "function": "encode_double",
+   "reachable_via": "encode_double",
+   "fault_class": "type_width",
+   "semantic_change": "The double encoder narrows the computed raw code through single precision before packing it, so large or finely spaced values can round to the wrong raw count.",
+   "observable_effect": "A physical double value near a quantization boundary can encode to the neighboring raw code instead of the intended one.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -208,7 +208,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((float)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m121",
+   "function": "encode_double",
+   "reachable_via": "encode_double",
+   "fault_class": "type_width",
+   "semantic_change": "The computed raw code is narrowed to a 32-bit signed integer before it is inserted, so large floating-point inputs lose high-order raw bits before packing.",
+   "observable_effect": "A double that maps to a raw code outside the 32-bit range is encoded as if it had been truncated to 32 bits first.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -208,7 +208,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((int32_t)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m122",
+   "function": "encode_float",
+   "reachable_via": "encode_float",
+   "fault_class": "type_width",
+   "semantic_change": "The single-precision encoder narrows the computed raw code to a 32-bit signed integer before packing it, so large or high-resolution float inputs lose high-order raw bits.",
+   "observable_effect": "A float that should map to a large raw code encodes as the truncated 32-bit version of that code instead.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -217,7 +217,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((int32_t)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m123",
+   "function": "encode_float",
+   "reachable_via": "encode_float",
+   "fault_class": "type_width",
+   "semantic_change": "The float encoder rounds the inverse-calibrated raw code through single precision before truncation, so values near a raw-code boundary can quantize differently from the original calculation.",
+   "observable_effect": "A physical float that should encode to one raw count can instead encode to the neighboring count because the intermediate precision was reduced too early.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -217,7 +217,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((float)((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m124",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The extracted unsigned raw field is narrowed to 32 bits before scaling, so wide signals lose their upper half during decode.",
+   "observable_effect": "Decoding a wide unsigned signal returns the physical value of the truncated 32-bit raw code instead of the full 64-bit field.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)(((uint32_t)can_value * factor) + offset);\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m125",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The decoded physical value is rounded through single precision before being returned, so large results lose precision at the final step of conversion.",
+   "observable_effect": "A wide decoded value can round to the wrong physical integer once it is forced through float precision before the return cast.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)((float)((can_value * factor) + offset));\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m126",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The signed raw field is narrowed to 32 bits before the factor-and-offset conversion, so wide signed signals lose their high bits during decode.",
+   "observable_effect": "A signed field wider than 32 bits decodes to the physical value of its truncated 32-bit raw code instead of the original signal.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -236,7 +236,7 @@\n                 uint8_t endianness, double factor, double offset)\n {\n         int64_t can_value = 0;\n-        can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n+        can_value = (int64_t)(int32_t)extract(frame, startbit, len, SIGNED, endianness);\n         return (int64_t)((can_value * factor) + offset);\n }\n \n"
+  },
+  {
+   "id": "m127",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The scaled signed value is narrowed to 32 bits before the engineering offset is restored, so the final physical result loses high-order bits once the scaled value is large enough.",
+   "observable_effect": "Large decoded values return the wrong physical number even though the raw field itself was extracted correctly.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return (int64_t)((int32_t)(can_value * factor) + offset);\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m128",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "type_width",
+   "semantic_change": "The double decoder stores the extracted raw field in a 32-bit signed variable before scaling, so wide signals are decoded from a truncated raw code.",
+   "observable_effect": "A signed field wider than 32 bits no longer round-trips through the double API because the raw value is narrowed before calibration.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -243,7 +243,7 @@\n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n                 uint8_t endianness, double factor, double offset)\n {\n-        int64_t can_value = 0;\n+        int32_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n         return (double)((can_value * factor) + offset);\n }\n"
+  },
+  {
+   "id": "m129",
+   "function": "decode_float",
+   "reachable_via": "decode_float",
+   "fault_class": "type_width",
+   "semantic_change": "The float decoder stores the extracted raw field in a 32-bit signed variable before scaling, so wide signals are decoded from a truncated raw code.",
+   "observable_effect": "A signed field wider than 32 bits decodes incorrectly through the float API because the raw value was narrowed before the affine conversion.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -251,7 +251,7 @@\n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n                 uint8_t endianness, double factor, double offset)\n {\n-        int64_t can_value = 0;\n+        int32_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n         return (float)((can_value * factor) + offset);\n }\n"
+  },
+  {
+   "id": "m13",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The intra-byte offset for Intel-format signals is now taken from the field's top bit instead of its bottom bit. Unaligned little-endian fields are shifted within the byte by the wrong amount.",
+   "observable_effect": "Non-byte-aligned little-endian signals decode and encode with the bit offset of their end rather than their start.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -47,7 +47,7 @@\n                 msb = lsb + len - 1;\n                 *byte_idx_msb = msb / 8;\n                 *byte_idx_lsb = lsb / 8;\n-                *offset_lsb = lsb % 8;\n+                *offset_lsb = msb % 8;\n         }\n }\n \n"
+  },
+  {
+   "id": "m130",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "The Motorola boundary test now fires on bit 7 instead of bit 0, so the walk jumps to the next byte one bit too early.",
+   "observable_effect": "Big-endian signals that cross a byte boundary are indexed from the wrong byte span and therefore decode or encode the wrong value.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -29,7 +29,7 @@\n                 current_bit_nr = startbit;\n \n                 for (i = 0; i < len - 1; i++) {\n-                        if (current_bit_nr % 8 == 0) {\n+                        if (current_bit_nr % 8 == 7) {\n                                 current_bit_nr = current_bit_nr + 15;\n \n                         } else {\n"
+  },
+  {
+   "id": "m14",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "The helper now rounds the most-significant byte index up instead of down. A field that ends partway through a byte is treated as if it occupied the next byte too.",
+   "observable_effect": "Extracting or inserting an unaligned Intel-format signal can read or write one byte beyond the true field extent.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -45,7 +45,7 @@\n                 /* little-endian, right to left bit numbering from lsb to msb */\n                 lsb = startbit;\n                 msb = lsb + len - 1;\n-                *byte_idx_msb = msb / 8;\n+                *byte_idx_msb = (msb + 7) / 8;\n                 *byte_idx_lsb = lsb / 8;\n                 *offset_lsb = lsb % 8;\n         }\n"
+  },
+  {
+   "id": "m15",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "The Motorola branch now measures the bit offset from the left edge of the byte instead of the right edge used by the rest of the code. Big-endian signals with a nonzero in-byte position are shifted to the wrong bit positions.",
+   "observable_effect": "Motorola fields that are not byte-aligned are extracted and inserted with a reversed in-byte offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -39,7 +39,7 @@\n                 lsb = current_bit_nr;\n                 *byte_idx_lsb = lsb / 8;\n                 *byte_idx_msb = msb / 8;\n-                *offset_lsb = lsb % 8;\n+                *offset_lsb = 7 - (lsb % 8);\n \n         } else { \n                 /* little-endian, right to left bit numbering from lsb to msb */\n"
+  },
+  {
+   "id": "m16",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The reverse copy now starts on the byte already accounted for in the local word instead of the byte just above it. The least-significant byte is duplicated and the true most-significant byte is displaced.",
+   "observable_effect": "Big-endian multi-byte signals decode or encode with one byte repeated and one byte missing.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -71,7 +71,7 @@\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n         if (endianness == MOTOROLA) {\n-                for (i = byte_idx_lsb - 1; i >= byte_idx_msb; i--) {\n+                for (i = byte_idx_lsb; i >= byte_idx_msb; i--) {\n                         dest++;\n                         *dest = frame[i];\n                 }\n"
+  },
+  {
+   "id": "m17",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "The temporary little-endian word is now seeded from the most-significant frame byte instead of the least-significant one. The gathered bytes are therefore assembled in the wrong order.",
+   "observable_effect": "Multi-byte Motorola signals are decoded and reinserted with their byte order reversed inside the local word.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -66,7 +66,7 @@\n         int i = 0;\n         uint64_t target = 0;\n         uint8_t *dest = NULL;\n-        target = frame[byte_idx_lsb];\n+        target = frame[byte_idx_msb];\n         dest = (uint8_t*) &target;\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n"
+  },
+  {
+   "id": "m18",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "The first copied frame byte is written into the second byte slot of the temporary word. Every copied byte is shifted up by one position inside the local 64-bit buffer.",
+   "observable_effect": "Extracted values behave as if a zero byte were inserted at the bottom of the packed word.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -67,7 +67,7 @@\n         uint64_t target = 0;\n         uint8_t *dest = NULL;\n         target = frame[byte_idx_lsb];\n-        dest = (uint8_t*) &target;\n+        dest = (uint8_t*) &target + 1;\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n         if (endianness == MOTOROLA) {\n"
+  },
+  {
+   "id": "m19",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "The little-endian gather loop now stops before the byte holding the field's top bits. The final byte of an Intel-format multi-byte signal is never copied into the local word.",
+   "observable_effect": "Signals that span more than one byte lose their most-significant byte during extraction or insertion.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -78,7 +78,7 @@\n \n         } else {\n                 /* simple bytes copy little-endian -> little-endian */\n-                for (i = byte_idx_lsb + 1; i <= byte_idx_msb; i++) {\n+                for (i = byte_idx_lsb + 1; i < byte_idx_msb; i++) {\n                         dest++;\n                         *dest = frame[i];\n                 }\n"
+  },
+  {
+   "id": "m20",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The temporary value is shifted one bit too far before masking. Every extracted field is therefore displaced by one bit within its containing byte.",
+   "observable_effect": "Both signed and unsigned extraction return values that are off by one bit position whenever the field is not byte-aligned.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -111,7 +111,7 @@\n #endif\n \n         /* remove lower bits not in signal (lower than offset lsb) */\n-        target = target >> offset_lsb;\n+        target = target >> (offset_lsb + 1);\n \n         /* clear higher bits not in signal (higher than msb) */\n         mask = ((uint64_t)1 << len) - 1;\n"
+  },
+  {
+   "id": "m21",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The mask now keeps only the bit just above the field width instead of keeping the field bits themselves. Most extracted values collapse to zero, with only a bit-flipped outlier when that higher bit is set.",
+   "observable_effect": "Extracted values are usually wrong even when the bit field is otherwise packed correctly.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -114,7 +114,7 @@\n         target = target >> offset_lsb;\n \n         /* clear higher bits not in signal (higher than msb) */\n-        mask = ((uint64_t)1 << len) - 1;\n+        mask = ((uint64_t)1 << len);\n         target = target & mask;\n \n         /* sign extension */\n"
+  },
+  {
+   "id": "m22",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "The sign-extension step now runs when the sign bit is clear instead of when it is set. Positive signed values are turned into negative ones, while true negatives remain unextended.",
+   "observable_effect": "Signed extraction returns the wrong sign for values whose top bit is zero, and fails to extend actual negative fields.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -124,7 +124,7 @@\n                  * extension all bits higher than msb set to 1, so that a cast \n                  * of target to int64 will provide a correct negative value\n                  */\n-                if (((uint64_t)1 << (len - 1)) & target) {\n+                if (!(((uint64_t)1 << (len - 1)) & target)) {\n                         sign_ext_mask = ~mask;\n                         target = target | sign_ext_mask;\n                 }\n"
+  },
+  {
+   "id": "m23",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "Sign extension now runs for unsigned requests and is skipped for signed requests. The two extraction modes have effectively been swapped at the sign-extension step.",
+   "observable_effect": "Unsigned fields can become sign-extended garbage, while signed fields are returned without the negative-value fixup they need.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -118,7 +118,7 @@\n         target = target & mask;\n \n         /* sign extension */\n-        if (signedness == SIGNED) {\n+        if (signedness != SIGNED) {\n                 /* \n                  * we test if msb has value 1 (negative number), do sign bit \n                  * extension all bits higher than msb set to 1, so that a cast \n"
+  },
+  {
+   "id": "m24",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The clear mask now erases a window shifted one bit too far to the left before the new value is written. Bits adjacent to the signal are cleared instead of the signal's own low bit range.",
+   "observable_effect": "Inserting a value can destroy neighboring bits and leave part of the old signal behind.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -152,7 +152,7 @@\n \n         /* create mask to erase current signal value */\n         mask = ((uint64_t)1 << len) - 1;\n-        erase_mask = ~(mask << offset_lsb);\n+        erase_mask = ~(mask << (offset_lsb + 1));\n \n         /* erase and insert signal value into local data chunk */\n         target = (target & erase_mask) | (can_value << offset_lsb);\n"
+  },
+  {
+   "id": "m25",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The erase mask is built one bit too narrow, so the top bit of the old field is never cleared before the new value is merged in. Writes therefore preserve stale high-bit data from the previous contents.",
+   "observable_effect": "Updating a signal leaves its most-significant bit unchanged whenever the old and new values differ there.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -151,7 +151,7 @@\n                         endianness);\n \n         /* create mask to erase current signal value */\n-        mask = ((uint64_t)1 << len) - 1;\n+        mask = ((uint64_t)1 << (len - 1)) - 1;\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n"
+  },
+  {
+   "id": "m26",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The old signal bits are no longer cleared before the new value is ORed into place. Any zero bits in the new value leave the previous frame contents intact underneath them.",
+   "observable_effect": "Overwriting a signal with a smaller or zero-heavy value leaves stale bits from the old value in the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -155,7 +155,7 @@\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n-        target = (target & erase_mask) | (can_value << offset_lsb);\n+        target = target | (can_value << offset_lsb);\n \n #ifdef VERBOSE_DEBUG_\n         printf(\"len: %d\\n\", len);\n"
+  },
+  {
+   "id": "m27",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "The big-endian copy-back now runs in ascending byte order instead of the required reverse order. The packed local word is written back to the frame as if it were little-endian.",
+   "observable_effect": "Motorola inserts write the bytes of a multi-byte signal into the wrong frame positions.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -171,7 +171,7 @@\n         src = (uint8_t*)&target;\n         if (endianness == MOTOROLA) {\n                 /* big-endian, reverse order copy (copy and swap) */\n-                for (i = byte_idx_lsb; i >= byte_idx_msb; i--) {\n+                for (i = byte_idx_msb; i <= byte_idx_lsb; i++) {\n                         frame[i] = *src;\n                         src++;\n                 }\n"
+  },
+  {
+   "id": "m28",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The byte stream written back to the frame now starts from the second byte of the local word. The least-significant byte of the inserted value is skipped entirely.",
+   "observable_effect": "Inserted multi-byte values are shifted and lose their low byte when written into the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -168,7 +168,7 @@\n          * copy back data chunk containing signal into CAN frame by taken into\n          * account endianess\n          */\n-        src = (uint8_t*)&target;\n+        src = (uint8_t*)&target + 1;\n         if (endianness == MOTOROLA) {\n                 /* big-endian, reverse order copy (copy and swap) */\n                 for (i = byte_idx_lsb; i >= byte_idx_msb; i--) {\n"
+  },
+  {
+   "id": "m29",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The little-endian copy-back loop now stops before the most-significant byte of the local word. The final byte of an Intel-format multi-byte insert is never written into the frame.",
+   "observable_effect": "Little-endian inserts lose their top byte when the signal spans more than one byte.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -178,7 +178,7 @@\n \n         } else {\n                 /* little-endian, simple bytes copy */\n-                for (i = byte_idx_lsb; i <= byte_idx_msb; i++) {\n+                for (i = byte_idx_lsb; i < byte_idx_msb; i++) {\n                         frame[i] = *src;\n                         src++;\n                 }\n"
+  },
+  {
+   "id": "m30",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The unsigned encoder now adds the physical offset instead of subtracting it before scaling. Every encoded raw value is shifted in the wrong direction whenever the offset is nonzero.",
+   "observable_effect": "Unsigned physical values encode to the wrong CAN code whenever the signal uses a nonzero engineering offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((phy_value + offset) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "encode_int64_t",
+   "reachable_via": "encode_int64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The signed encoder now multiplies by the scale factor instead of dividing by it. Raw codes grow with the factor in the wrong direction instead of shrinking to compensate for it.",
+   "observable_effect": "Signed physical values encode to completely different raw numbers whenever the scale factor is not 1.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -199,7 +199,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value - offset) * factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m32",
+   "function": "encode_double",
+   "reachable_via": "encode_double",
+   "fault_class": "edge_case",
+   "semantic_change": "The double encoder now rounds the scaled raw code to the nearest integer instead of truncating toward zero. Values near half a step move to the adjacent code instead of the lower one.",
+   "observable_effect": "Floating-point inputs close to a code boundary encode differently from the original truncating behavior.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -208,7 +208,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)(((phy_value - offset) / factor) + 0.5);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m33",
+   "function": "encode_float",
+   "reachable_via": "encode_float",
+   "fault_class": "arithmetic",
+   "semantic_change": "The single-precision encoder now adds the offset before scaling instead of subtracting it. Every encoded raw value is shifted in the wrong direction when the engineering offset is used.",
+   "observable_effect": "Float inputs encode to the wrong raw code whenever the signal definition has a nonzero offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -217,7 +217,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value + offset) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m34",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "return_value",
+   "semantic_change": "The unsigned decoder now ignores the engineering offset on the way back to physical units. Raw codes are scaled but never shifted into the configured physical range.",
+   "observable_effect": "Unsigned decoding is wrong whenever the signal uses a nonzero offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)(can_value * factor);\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m35",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The unsigned decoder now divides the offset-adjusted raw code by the scale factor instead of multiplying the raw code and then adding the offset. The affine conversion is applied in the wrong order.",
+   "observable_effect": "Decoded physical values are wrong whenever the factor is not 1 or the offset is not 0.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,6 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n+        return (uint64_t)((can_value + offset) / factor);\n         return (uint64_t)((can_value * factor) + offset);\n }\n \n"
+  },
+  {
+   "id": "m37",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "return_value",
+   "semantic_change": "The signed decoder now drops the engineering offset from the returned physical value. The raw field is still scaled, but the final shift into physical units never happens.",
+   "observable_effect": "Signed decoding is wrong whenever the signal definition uses a nonzero offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return (int64_t)(can_value * factor);\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m38",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "arithmetic",
+   "semantic_change": "The floating-point decoder now subtracts the offset instead of adding it after scaling. Physical values are shifted in the opposite direction from the configured calibration.",
+   "observable_effect": "Double decoding is off by twice the offset whenever the signal uses a nonzero engineering shift.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -245,7 +245,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (double)((can_value * factor) + offset);\n+        return (double)((can_value * factor) - offset);\n }\n \n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m41",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The Motorola bit-walk now wraps from bit 0 to bit 7 of the same byte span instead of jumping into the next byte position, so big-endian signals that cross a byte boundary are assembled from the wrong bits.",
+   "observable_effect": "Any multi-byte Motorola signal now decodes and re-encodes with the bytes joined at the wrong boundary, so values that should span bytes come out corrupted.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -30,7 +30,7 @@\n \n                 for (i = 0; i < len - 1; i++) {\n                         if (current_bit_nr % 8 == 0) {\n-                                current_bit_nr = current_bit_nr + 15;\n+                                current_bit_nr = current_bit_nr + 7;\n \n                         } else {\n                                 current_bit_nr--;\n"
+  },
+  {
+   "id": "m42",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "The intra-byte bit offset is now derived from the byte index instead of the bit position inside that byte, so the signal is shifted by a whole-byte count rather than the true bit offset.",
+   "observable_effect": "Little-endian fields that are not byte-aligned are extracted and inserted at the wrong bit position, with the error growing as the field moves farther into the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -39,7 +39,7 @@\n                 lsb = current_bit_nr;\n                 *byte_idx_lsb = lsb / 8;\n                 *byte_idx_msb = msb / 8;\n-                *offset_lsb = lsb % 8;\n+                *offset_lsb = lsb / 8;\n \n         } else { \n                 /* little-endian, right to left bit numbering from lsb to msb */\n"
+  },
+  {
+   "id": "m43",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "The big-endian least-significant bit is now computed as if the signal extended upward from the start bit instead of downward from it, so the field span is placed on the wrong side of the start bit.",
+   "observable_effect": "Motorola signals decode and encode against the wrong byte range, especially when the field crosses a byte boundary or starts near the end of a byte.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -36,7 +36,7 @@\n                                 current_bit_nr--;\n                         }\n                 }\n-                lsb = current_bit_nr;\n+                lsb = startbit + len - 1;\n                 *byte_idx_lsb = lsb / 8;\n                 *byte_idx_msb = msb / 8;\n                 *offset_lsb = lsb % 8;\n"
+  },
+  {
+   "id": "m44",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "ordering",
+   "semantic_change": "The bytes of a Motorola signal are gathered in ascending frame order instead of reverse significance order, so the local 64-bit word is assembled as if the big-endian field were laid out like little-endian data.",
+   "observable_effect": "Big-endian multi-byte values are read back with their byte order scrambled, and writing the same physical value no longer reproduces the original frame bytes.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -71,7 +71,7 @@\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n         if (endianness == MOTOROLA) {\n-                for (i = byte_idx_lsb - 1; i >= byte_idx_msb; i--) {\n+                for (i = byte_idx_msb; i < byte_idx_lsb; i++) {\n                         dest++;\n                         *dest = frame[i];\n                 }\n"
+  },
+  {
+   "id": "m45",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "The local word is no longer seeded with the first byte of the signal span, so the lowest byte of the gathered chunk starts from zero instead of from frame data.",
+   "observable_effect": "Single-byte fields decode as zero and multi-byte fields lose their least-significant byte when extracted or merged back into the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -66,7 +66,7 @@\n         int i = 0;\n         uint64_t target = 0;\n         uint8_t *dest = NULL;\n-        target = frame[byte_idx_lsb];\n+        target = 0;\n         dest = (uint8_t*) &target;\n \n         /* big-endian => do a reverse copy of bytes (aka copy and swap) */\n"
+  },
+  {
+   "id": "m46",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each copied byte is written two slots above the previous one in the temporary word, leaving gaps between source bytes instead of packing them contiguously.",
+   "observable_effect": "Little-endian multi-byte signals decode to values with zeros inserted between bytes, and inserts reconstruct the wrong byte pattern in the frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -79,7 +79,7 @@\n         } else {\n                 /* simple bytes copy little-endian -> little-endian */\n                 for (i = byte_idx_lsb + 1; i <= byte_idx_msb; i++) {\n-                        dest++;\n+                        dest += 2;\n                         *dest = frame[i];\n                 }\n         }\n"
+  },
+  {
+   "id": "m47",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The field mask now keeps one bit fewer than the declared signal width, so the top bit of every extracted signal is discarded before sign handling.",
+   "observable_effect": "Unsigned values lose their highest field bit and signed values lose the bit that determines their magnitude, causing decoded numbers to be too small whenever that bit is set.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -114,7 +114,7 @@\n         target = target >> offset_lsb;\n \n         /* clear higher bits not in signal (higher than msb) */\n-        mask = ((uint64_t)1 << len) - 1;\n+        mask = ((uint64_t)1 << (len - 1)) - 1;\n         target = target & mask;\n \n         /* sign extension */\n"
+  },
+  {
+   "id": "m48",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "The sign test now looks at the least-significant bit instead of the sign bit, so odd values are treated as negative and even values are treated as positive regardless of the field's real sign.",
+   "observable_effect": "Signed fields decode with the wrong sign for about half of all raw codes, especially when the low bit is set but the high bit is not.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -124,7 +124,7 @@\n                  * extension all bits higher than msb set to 1, so that a cast \n                  * of target to int64 will provide a correct negative value\n                  */\n-                if (((uint64_t)1 << (len - 1)) & target) {\n+                if (((uint64_t)1) & target) {\n                         sign_ext_mask = ~mask;\n                         target = target | sign_ext_mask;\n                 }\n"
+  },
+  {
+   "id": "m49",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "spec_misread",
+   "semantic_change": "The sign-extension mask is built from the field bits themselves rather than the bits above them, so a negative raw value is turned into a fully set field instead of being extended into a negative signed integer.",
+   "observable_effect": "Signed fields whose sign bit is set decode as the maximum positive value representable in the field instead of as a negative number.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -125,7 +125,7 @@\n                  * of target to int64 will provide a correct negative value\n                  */\n                 if (((uint64_t)1 << (len - 1)) & target) {\n-                        sign_ext_mask = ~mask;\n+                        sign_ext_mask = mask;\n                         target = target | sign_ext_mask;\n                 }\n         }\n"
+  },
+  {
+   "id": "m50",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The inserted value is shifted by the signal's byte index instead of its bit offset inside that byte, so only byte-aligned signals are placed correctly.",
+   "observable_effect": "Any field that starts at a nonzero bit offset is written into the wrong bit positions in the CAN frame.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -155,7 +155,7 @@\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n-        target = (target & erase_mask) | (can_value << offset_lsb);\n+        target = (target & erase_mask) | (can_value << (byte_idx_lsb * 8));\n \n #ifdef VERBOSE_DEBUG_\n         printf(\"len: %d\\n\", len);\n"
+  },
+  {
+   "id": "m51",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "The packed bytes are copied back into the frame in descending address order, so a little-endian field is written as if its byte order were reversed.",
+   "observable_effect": "Multi-byte Intel-format inserts produce a byte-swapped frame, and decoding that frame yields a different physical value than the caller asked to encode.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -178,7 +178,7 @@\n \n         } else {\n                 /* little-endian, simple bytes copy */\n-                for (i = byte_idx_lsb; i <= byte_idx_msb; i++) {\n+                for (i = byte_idx_msb; i >= byte_idx_lsb; i--) {\n                         frame[i] = *src;\n                         src++;\n                 }\n"
+  },
+  {
+   "id": "m52",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "invariant",
+   "semantic_change": "The erase mask is shifted by the field's byte index instead of its bit offset, so the clearing step targets the wrong bit positions when the field is not byte-aligned.",
+   "observable_effect": "Writing an unaligned signal either leaves stale bits behind in the target field or clears neighboring bits outside the field, depending on where the field starts.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -152,7 +152,7 @@\n \n         /* create mask to erase current signal value */\n         mask = ((uint64_t)1 << len) - 1;\n-        erase_mask = ~(mask << offset_lsb);\n+        erase_mask = ~(mask << byte_idx_lsb);\n \n         /* erase and insert signal value into local data chunk */\n         target = (target & erase_mask) | (can_value << offset_lsb);\n"
+  },
+  {
+   "id": "m53",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The calibration factor is now applied as a multiplier instead of a divisor when converting physical units into raw CAN units.",
+   "observable_effect": "Any non-unit scale factor produces a raw code that grows in the wrong direction, so the encoded frame no longer matches the configured engineering conversion.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((phy_value - offset) * factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m54",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The engineering offset is now applied before scaling rather than after converting into raw units, so the offset is interpreted in physical units instead of raw counts.",
+   "observable_effect": "Every nonzero offset shifts the encoded raw value by the wrong amount, producing a systematic error in the stored frame bytes.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((phy_value + offset) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "edge_case",
+   "semantic_change": "The raw code is rounded to the nearest integer instead of truncated toward zero, so values near a quantization boundary move to the next code.",
+   "observable_effect": "Inputs just below a step boundary encode one count too high, and those just above the boundary may no longer round the same way as the decoders expect.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)(((phy_value - offset) / factor) + 0.5);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m56",
+   "function": "encode_int64_t",
+   "reachable_via": "encode_int64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The offset is added before scaling instead of being subtracted from the physical value, so the calibration shift is applied in the wrong direction.",
+   "observable_effect": "Signed physical values encode to the wrong raw code whenever the offset is nonzero, with the error visible in the stored frame bytes.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -199,7 +199,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value + offset) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "encode_double",
+   "reachable_via": "encode_double",
+   "fault_class": "arithmetic",
+   "semantic_change": "The calibration factor is applied as a multiplier instead of a divisor when converting the floating-point physical value to a raw code.",
+   "observable_effect": "For any factor other than one, the encoded frame stores a raw value that moves in the opposite direction from the intended engineering conversion.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -208,7 +208,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value - offset) * factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m61",
+   "function": "encode_float",
+   "reachable_via": "encode_float",
+   "fault_class": "arithmetic",
+   "semantic_change": "The floating-point encoder now multiplies by the scale factor instead of dividing by it, so larger engineering values no longer map to proportionally smaller raw steps.",
+   "observable_effect": "Any non-unit factor makes the encoded raw count drift in the wrong direction, producing a different on-wire byte pattern from the intended one.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -217,7 +217,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (int64_t)((phy_value - offset) / factor);\n+        can_value = (int64_t)((phy_value - offset) * factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The engineering offset is subtracted on decode instead of being added to the scaled raw value, so the calibration shift goes in the wrong direction.",
+   "observable_effect": "Any nonzero offset makes the decoded physical value too small by exactly the wrong amount, even though the raw bits were extracted correctly.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)((can_value * factor) - offset);\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m64",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "return_value",
+   "semantic_change": "The decoder now returns the raw extracted field directly and skips the engineering conversion back to physical units.",
+   "observable_effect": "Decoded values stop changing with the configured factor and offset, so callers see the on-wire code instead of the physical quantity.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)can_value;\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m65",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The scale factor is now treated as a divisor instead of a multiplier on decode, so the raw field is shrunk rather than expanded into physical units.",
+   "observable_effect": "Any factor other than one yields a decoded signed value with the wrong magnitude, even though the extracted raw bits are unchanged.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return (int64_t)((can_value / factor) + offset);\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m66",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "return_value",
+   "semantic_change": "The decoder now returns the signed raw code directly and drops the factor-and-offset conversion to physical units.",
+   "observable_effect": "Callers receive the sign-extended on-wire value instead of the configured engineering value, so all scaled results are wrong.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return can_value;\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m67",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "arithmetic",
+   "semantic_change": "The floating-point decoder divides the raw code by the factor instead of multiplying by it, so the engineering value shrinks as the scale increases.",
+   "observable_effect": "Any non-unit factor produces a floating-point result with the wrong magnitude, while the raw bit extraction still succeeds.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -245,7 +245,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (double)((can_value * factor) + offset);\n+        return (double)((can_value / factor) + offset);\n }\n \n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m68",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "return_value",
+   "semantic_change": "The decoder now returns the sign-extended raw field as a floating-point number and skips the calibration conversion entirely.",
+   "observable_effect": "Decoded doubles stop reflecting the configured factor and offset, so callers see the on-wire code instead of the physical quantity.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -245,7 +245,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (double)((can_value * factor) + offset);\n+        return (double)can_value;\n }\n \n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m69",
+   "function": "decode_float",
+   "reachable_via": "decode_float",
+   "fault_class": "arithmetic",
+   "semantic_change": "The offset is applied before scaling instead of after, so the float decoder treats the engineering offset as part of the raw count.",
+   "observable_effect": "Any nonzero offset produces a different float result from the matching double and integer decoders, even when the raw field is the same.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -253,5 +253,5 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (float)((can_value * factor) + offset);\n-}\n+        return (float)((can_value + offset) * factor);\n+}\n"
+  },
+  {
+   "id": "m70",
+   "function": "decode_float",
+   "reachable_via": "decode_float",
+   "fault_class": "return_value",
+   "semantic_change": "The float decoder now returns the raw signed field as a float and omits the factor and offset conversion back to physical units.",
+   "observable_effect": "Callers receive the sign-extended on-wire code instead of the configured physical value, so every calibrated result is wrong.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -253,5 +253,5 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (float)((can_value * factor) + offset);\n-}\n+        return (float)can_value;\n+}\n"
+  },
+  {
+   "id": "m72",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The byte-wrap in the Motorola bit walk happens one bit late, so a big-endian field that crosses a byte boundary is indexed from the wrong bit positions.",
+   "observable_effect": "Multi-byte Motorola signals decode and encode with their boundary-crossing bits shifted by one place, while byte-aligned fields are mostly unaffected.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -29,7 +29,7 @@\n                 current_bit_nr = startbit;\n \n                 for (i = 0; i < len - 1; i++) {\n-                        if (current_bit_nr % 8 == 0) {\n+                        if (current_bit_nr % 8 == 1) {\n                                 current_bit_nr = current_bit_nr + 15;\n \n                         } else {\n"
+  },
+  {
+   "id": "m73",
+   "function": "compute_indexes",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "Each Motorola wrap step skips one bit too far, so every time the walk crosses a byte boundary it overshoots the intended next bit.",
+   "observable_effect": "Big-endian signals that span more than one byte are extracted and inserted with an extra bit of displacement after each boundary crossing.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -30,7 +30,7 @@\n \n                 for (i = 0; i < len - 1; i++) {\n                         if (current_bit_nr % 8 == 0) {\n-                                current_bit_nr = current_bit_nr + 15;\n+                                current_bit_nr = current_bit_nr + 16;\n \n                         } else {\n                                 current_bit_nr--;\n"
+  },
+  {
+   "id": "m74",
+   "function": "frame_to_local",
+   "reachable_via": "extract",
+   "fault_class": "ordering",
+   "semantic_change": "The little-endian byte gather runs backward instead of forward, so the local word is assembled with the source bytes in reverse order.",
+   "observable_effect": "A multi-byte Intel-format signal is read back with its bytes swapped, giving different values for any field wider than one byte.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -78,7 +78,7 @@\n \n         } else {\n                 /* simple bytes copy little-endian -> little-endian */\n-                for (i = byte_idx_lsb + 1; i <= byte_idx_msb; i++) {\n+                for (i = byte_idx_msb; i >= byte_idx_lsb + 1; i--) {\n                         dest++;\n                         *dest = frame[i];\n                 }\n"
+  },
+  {
+   "id": "m76",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "ordering",
+   "semantic_change": "The mask is applied before the low-bit shift instead of after it, so unaligned fields have their low bits removed at the wrong stage.",
+   "observable_effect": "Any signal that starts at a nonzero bit offset is decoded with missing low bits, even when the field width is otherwise correct.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -111,10 +111,12 @@\n #endif\n \n         /* remove lower bits not in signal (lower than offset lsb) */\n-        target = target >> offset_lsb;\n-\n         /* clear higher bits not in signal (higher than msb) */\n         mask = ((uint64_t)1 << len) - 1;\n+        target = target & mask;\n+\n+        /* remove lower bits not in signal (lower than offset lsb) */\n+        target = target >> offset_lsb;\n         target = target & mask;\n \n         /* sign extension */\n"
+  },
+  {
+   "id": "m77",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "boundary",
+   "semantic_change": "The alignment shift runs in the opposite direction, so the extracted field is moved further into the high bits instead of being normalized down to bit zero.",
+   "observable_effect": "Unaligned signals decode to values that are shifted by the byte offset rather than being correctly aligned to the least-significant bit.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -111,7 +111,7 @@\n #endif\n \n         /* remove lower bits not in signal (lower than offset lsb) */\n-        target = target >> offset_lsb;\n+        target = target << offset_lsb;\n \n         /* clear higher bits not in signal (higher than msb) */\n         mask = ((uint64_t)1 << len) - 1;\n"
+  },
+  {
+   "id": "m78",
+   "function": "extract",
+   "reachable_via": "extract",
+   "fault_class": "condition",
+   "semantic_change": "The sign test looks one bit below the true sign bit, so the sign-extension decision is made from the wrong bit position.",
+   "observable_effect": "Some negative signed fields are left unextended and some positive fields are extended as if they were negative, especially when the top two bits differ.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -124,7 +124,7 @@\n                  * extension all bits higher than msb set to 1, so that a cast \n                  * of target to int64 will provide a correct negative value\n                  */\n-                if (((uint64_t)1 << (len - 1)) & target) {\n+                if (len > 1 && (((uint64_t)1 << (len - 2)) & target)) {\n                         sign_ext_mask = ~mask;\n                         target = target | sign_ext_mask;\n                 }\n"
+  },
+  {
+   "id": "m79",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "boundary",
+   "semantic_change": "The inserted raw value is shifted one bit too far into the local word before being written back to the frame.",
+   "observable_effect": "Every unaligned signal insertion lands one bit high, so the caller reads back a value different from the one supplied.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -155,7 +155,7 @@\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n-        target = (target & erase_mask) | (can_value << offset_lsb);\n+        target = (target & erase_mask) | (can_value << (offset_lsb + 1));\n \n #ifdef VERBOSE_DEBUG_\n         printf(\"len: %d\\n\", len);\n"
+  },
+  {
+   "id": "m80",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "spec_misread",
+   "semantic_change": "The raw value is merged as if it were already byte-aligned, so the bit offset inside the containing byte is ignored.",
+   "observable_effect": "Byte-aligned signals still work, but any field that starts mid-byte is written into the wrong bit positions.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -155,7 +155,7 @@\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n-        target = (target & erase_mask) | (can_value << offset_lsb);\n+        target = (target & erase_mask) | can_value;\n \n #ifdef VERBOSE_DEBUG_\n         printf(\"len: %d\\n\", len);\n"
+  },
+  {
+   "id": "m81",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "ordering",
+   "semantic_change": "The erase mask is applied after the new value has already been merged, so the clearing step can remove part of the freshly inserted field.",
+   "observable_effect": "Inserted signals lose bits instead of just replacing stale contents, especially when the old frame already contained ones in the same region.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -155,7 +155,7 @@\n         erase_mask = ~(mask << offset_lsb);\n \n         /* erase and insert signal value into local data chunk */\n-        target = (target & erase_mask) | (can_value << offset_lsb);\n+        target = ((target | (can_value << offset_lsb)) & erase_mask);\n \n #ifdef VERBOSE_DEBUG_\n         printf(\"len: %d\\n\", len);\n"
+  },
+  {
+   "id": "m82",
+   "function": "insert",
+   "reachable_via": "insert",
+   "fault_class": "memory_bound",
+   "semantic_change": "The big-endian writeback stops before the most-significant byte, so the top byte of a multi-byte Motorola field is never copied back into the frame.",
+   "observable_effect": "Motorola inserts spanning more than one byte leave the most-significant byte unchanged in the frame, producing stale data on readback.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -171,7 +171,7 @@\n         src = (uint8_t*)&target;\n         if (endianness == MOTOROLA) {\n                 /* big-endian, reverse order copy (copy and swap) */\n-                for (i = byte_idx_lsb; i >= byte_idx_msb; i--) {\n+                for (i = byte_idx_lsb; i > byte_idx_msb; i--) {\n                         frame[i] = *src;\n                         src++;\n                 }\n"
+  },
+  {
+   "id": "m83",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The physical value is truncated to an integer before the scale factor is applied, so fractional physical inputs are quantised too early.",
+   "observable_effect": "Values that differ only in the fractional part of the engineering unit can map to the same raw code instead of adjacent raw steps.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)(((int64_t)(phy_value - offset)) / factor);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "arithmetic",
+   "semantic_change": "The offset is treated as a raw-count adjustment after scaling instead of being removed from the physical value first.",
+   "observable_effect": "When the calibration offset is nonzero, encoded raw values are shifted by the wrong amount and no longer invert the decoder.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)((phy_value / factor) - offset);\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m85",
+   "function": "encode_uint64_t",
+   "reachable_via": "encode_uint64_t",
+   "fault_class": "edge_case",
+   "semantic_change": "Negative raw codes are clipped to zero instead of being converted with the unsigned wraparound produced by the cast.",
+   "observable_effect": "Physical values below the calibration origin no longer encode to a large unsigned raw value; they collapse to zero instead.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -190,7 +190,7 @@\n                 double factor, double offset)\n {\n         uint64_t can_value = 0;\n-        can_value = (uint64_t)((phy_value - offset) / factor);\n+        can_value = (uint64_t)(((phy_value - offset) / factor) < 0 ? 0 : ((phy_value - offset) / factor));\n         insert(frame, startbit, len, can_value, endianness);\n }\n \n"
+  },
+  {
+   "id": "m92",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The scaled raw value is truncated to a whole number before the physical offset is added back.",
+   "observable_effect": "With non-integer scale factors, decoded unsigned values lose the fractional contribution before the offset shift is restored.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)(((uint64_t)(can_value * factor)) + offset);\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m93",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "spec_misread",
+   "semantic_change": "The offset is converted to a whole raw count before it is added to the scaled value, so any fractional offset is lost.",
+   "observable_effect": "Decoded physical values cannot represent sub-unit calibration shifts and come back rounded down.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)((can_value * factor) + (uint64_t)offset);\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m94",
+   "function": "decode_uint64_t",
+   "reachable_via": "decode_uint64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The scale factor is rounded down to a whole-number multiplier before the raw value is converted back to physical units.",
+   "observable_effect": "Any fractional gain in the calibration is discarded, so decoded values are too small or collapse toward the offset.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -229,7 +229,7 @@\n {\n         uint64_t can_value = 0;\n         can_value = extract(frame, startbit, len, UNSIGNED, endianness);\n-        return (uint64_t)((can_value * factor) + offset);\n+        return (uint64_t)(((can_value * (uint64_t)factor) + offset));\n }\n \n int64_t decode_int64_t(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m95",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "type_width",
+   "semantic_change": "The scaled signed raw value is truncated before the engineering offset is restored.",
+   "observable_effect": "Signed decodes with non-integer factors lose the fractional part too early and come back rounded toward zero.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return (int64_t)(((int64_t)(can_value * factor)) + offset);\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m96",
+   "function": "decode_int64_t",
+   "reachable_via": "decode_int64_t",
+   "fault_class": "spec_misread",
+   "semantic_change": "The offset is rounded to an integer before being added back, so any fractional calibration shift is lost.",
+   "observable_effect": "The signed decoder cannot reproduce sub-unit offsets and returns values that are rounded in the wrong place.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -237,7 +237,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (int64_t)((can_value * factor) + offset);\n+        return (int64_t)((can_value * factor) + (int64_t)offset);\n }\n \n double decode_double(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m97",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "type_width",
+   "semantic_change": "The scaled raw value is truncated to a whole number before the physical offset is restored.",
+   "observable_effect": "Floating-point decodes lose the fractional part of the scale conversion and return a coarser result than intended.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -245,7 +245,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (double)((can_value * factor) + offset);\n+        return (double)(((int64_t)(can_value * factor)) + offset);\n }\n \n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m98",
+   "function": "decode_double",
+   "reachable_via": "decode_double",
+   "fault_class": "spec_misread",
+   "semantic_change": "The offset is converted to an integer before being added back, so fractional calibration shifts vanish from the returned double.",
+   "observable_effect": "Non-integer offsets are rounded down on decode, causing real-valued results to drift from the configured physical range.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -245,7 +245,7 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (double)((can_value * factor) + offset);\n+        return (double)((can_value * factor) + (int64_t)offset);\n }\n \n float decode_float(uint8_t *frame, uint16_t startbit, uint8_t len, \n"
+  },
+  {
+   "id": "m99",
+   "function": "decode_float",
+   "reachable_via": "decode_float",
+   "fault_class": "type_width",
+   "semantic_change": "The scaled raw value is truncated before the offset is added back, so the float result loses precision too early.",
+   "observable_effect": "Float decodes with non-integer factors return a coarser engineering value than the caller requested.",
+   "diff": "--- a/src/libwecan.c\n+++ b/src/libwecan.c\n@@ -253,5 +253,5 @@\n {\n         int64_t can_value = 0;\n         can_value = (int64_t)extract(frame, startbit, len, SIGNED, endianness);\n-        return (float)((can_value * factor) + offset);\n-}\n+        return (float)(((int64_t)(can_value * factor)) + offset);\n+}\n"
+  }
+ ]
+}

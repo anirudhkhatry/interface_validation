@@ -1,0 +1,961 @@
+{
+ "project": "kairoCompiler",
+ "baseline": "kairoCompiler",
+ "cbench": "kairoCompiler",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "buffer_read / buffer_peek",
+   "reachable_via": "buffer_read",
+   "fault_class": "memory_bound",
+   "semantic_change": "The end-of-data test for the byte buffer's sequential reader treats the stored length as the index of the last valid byte instead of as a count. Reading (and peeking) is therefore still permitted when the read cursor equals the length: after all written bytes have been consumed, one further read returns the byte sitting in the storage just past the written content (typically a zero byte from the zero-initialised allocation, or a leftover byte from an earlier longer content) instead of the end-of-data sentinel. Only after that extra byte is the sentinel produced. The same misunderstanding is applied to both the consuming read and the non-consuming peek, so they stay in agreement with each other.",
+   "observable_effect": "After writing N bytes into a buffer, N+1 reads succeed: the (N+1)th read yields 0 (or stale data) rather than the -1 end marker, and a peek at that position likewise reports a value instead of the end marker. A lexer driven from such a buffer sees one spurious extra character at the end of its input.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -69,7 +69,7 @@\n \n char buffer_read(struct buffer* buffer)\n {\n-    if (buffer->rindex >= buffer->len)\n+    if (buffer->rindex > buffer->len)\n     {\n         return -1;\n     }\n@@ -80,7 +80,7 @@\n \n char buffer_peek(struct buffer* buffer)\n {\n-    if (buffer->rindex >= buffer->len)\n+    if (buffer->rindex > buffer->len)\n     {\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m02",
+   "function": "buffer_printf",
+   "reachable_via": "buffer_printf",
+   "fault_class": "boundary",
+   "semantic_change": "Formatted appending into the buffer now counts the string terminator as part of the buffer's content length: the length grows by the number of formatted characters plus one. The terminator therefore becomes visible content \u2014 a subsequent formatted append starts after it instead of overwriting it, and the sequential reader will hand out a zero byte at the end of each appended chunk.",
+   "observable_effect": "After appending \"abc\" the buffer reports length 4; reading it out sequentially yields 'a','b','c','\\0' before the end marker, and two successive appends produce \"abc\\0def\" instead of \"abcdef\". A lexer fed by a buffer filled with a formatted append encounters a NUL character at the end of the text.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -37,7 +37,7 @@\n     int len = 2048;\n     buffer_extend(buffer, len);\n     int actual_len = vsnprintf(&buffer->data[index], len, fmt, args);\n-    buffer->len += actual_len;\n+    buffer->len += actual_len + 1;\n     va_end(args);\n }\n \n"
+  },
+  {
+   "id": "m03",
+   "function": "vector_clone",
+   "reachable_via": "vector_clone",
+   "fault_class": "alloc_size",
+   "semantic_change": "When duplicating a vector, the number of bytes copied from the old storage into the new storage is taken to be the element count rather than the count multiplied by the element size. The clone's bookkeeping (element count, indices, element size) is still copied faithfully, so the clone claims to hold every element, but only the first `count` bytes of payload are actually transferred; everything beyond that is the zero-filled fresh allocation.",
+   "observable_effect": "Cloning a vector whose elements are larger than one byte produces a vector with the correct reported element count but corrupted contents: for 4-byte elements and 3 stored elements only 3 bytes are copied, so element 0 is partially zeroed and elements 1 and 2 read back as zero. For byte-sized elements the clone is still correct, which is why the fault survives casual testing.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -47,7 +47,7 @@\n struct vector *vector_clone(struct vector *vector)\n {\n     void *new_data_address = calloc(vector->esize, vector->count + VECTOR_ELEMENT_INCREMENT);\n-    memcpy(new_data_address, vector->data, vector_total_size(vector));\n+    memcpy(new_data_address, vector->data, vector->count);\n     struct vector *new_vec = calloc(sizeof(struct vector), 1);\n     memcpy(new_vec, vector, sizeof(struct vector));\n     new_vec->data = new_data_address;\n"
+  },
+  {
+   "id": "m04",
+   "function": "vector_pop",
+   "reachable_via": "vector_pop",
+   "fault_class": "invariant",
+   "semantic_change": "Removing the last element now only decreases the logical element count; the internal write/back cursor that marks where the next push lands and which slot 'back' refers to is left pointing past the removed element. The two counters, which are supposed to move together, drift apart by one for every pop. Consequently: 'back' still reports the element that was just popped; a following push does not reuse the freed slot but appends after it, leaving a hole; and the reported count no longer matches the position of the last live element.",
+   "observable_effect": "Push A then B, pop, then push C: the vector reports 2 elements, but index 1 still holds B and C sits at index 2, and 'back' returns C while index 1 returns B (originally index 1 holds C). Immediately after a pop, 'back'/'back or null' still return the popped element instead of the previous one, and clearing then pushing leaves element 0 unwritten.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -399,10 +399,9 @@\n \n     // Popping from the vector will just decrement the index, no need to free memory\n     // the next push will overwrite it.\n-    vector->rindex -= 1;\n     vector->count -= 1;\n \n-    vector_assert_bounds_for_pop(vector, vector->rindex);\n+    vector_assert_bounds_for_pop(vector, vector->count);\n }\n \n void *vector_data_ptr(struct vector *vector)\n"
+  },
+  {
+   "id": "m05",
+   "function": "vector_peek_pop / vector_pop_last_peek",
+   "reachable_via": "vector_peek_pop",
+   "fault_class": "boundary",
+   "semantic_change": "The peek cursor's meaning is inverted in the two removal helpers: it is treated as naming the element that peek most recently returned, instead of the element peek will return next. The helper that removes 'the element at the peek cursor' now removes the element one before the cursor, and the helper that removes 'the element the last peek returned' now removes the element the next peek would return. Both helpers therefore delete the neighbour of the element they used to delete.",
+   "observable_effect": "With elements [A,B,C] and the peek cursor at 1 (one peek performed), removing at the peek position deletes A instead of B, leaving [B,C]; and 'pop last peek' deletes B instead of A, leaving [A,C]. With the cursor at 0, the 'pop at peek' path indexes before the start of the storage instead of removing the first element.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -230,8 +230,8 @@\n \n void vector_pop_last_peek(struct vector* vector)\n {\n-    assert(vector->pindex >= 1);\n-    vector_pop_at(vector, vector->pindex-1);\n+    assert(vector->pindex >= 0);\n+    vector_pop_at(vector, vector->pindex);\n }\n \n void vector_push(struct vector *vector, void *elem)\n@@ -363,7 +363,7 @@\n     // Popping at a peek is an akward one\n     // we will need to shift all the elements to the left, annoying...\n     // This will also invalidate any pointers pointing directly to the vector data\n-    vector_pop_at(vector, vector->pindex);\n+    vector_pop_at(vector, vector->pindex - 1);\n }\n \n void vector_push_multiple_at(struct vector *vector, int dst_index, void *ptr, int total)\n"
+  },
+  {
+   "id": "m06",
+   "function": "token_make_one_line_comment",
+   "reachable_via": "tokens_build_for_string",
+   "fault_class": "edge_case",
+   "semantic_change": "A single-line comment is now treated as owning its terminating line break: after collecting the comment body the lexer also consumes the newline character that ended it, instead of leaving that newline in the input for the next token. As a result the newline token that would normally follow a line comment is never produced.",
+   "observable_effect": "Lexing \"// hi\\n123\" yields a comment token immediately followed by the number token, with no newline token in between; the produced token count is one lower than expected, and any consumer that relies on newline tokens as separators after a comment no longer sees one there. Line/column position tracking for the following tokens is unaffected, so only the token stream reveals the difference.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -382,6 +382,10 @@\n     struct buffer* buffer=buffer_create();\n     char c=0;\n     LEX_GETC_IF(buffer,c,(c!='\\n' && c!=EOF));\n+    if(c=='\\n')\n+    {\n+        nextc();\n+    }\n \n     return token_create(&(struct token){.type=TOKEN_TYPE_COMMENT});\n }\n"
+  },
+  {
+   "id": "m07",
+   "function": "token_make_special_number",
+   "reachable_via": "lex",
+   "fault_class": "state_update",
+   "semantic_change": "When the lexer recognises a hexadecimal or binary literal, it reaches that point having already emitted a number token for the leading '0'. The provisional '0' token is no longer discarded before the real literal token is produced, so both survive in the token stream.",
+   "observable_effect": "Lexing \"0x1234\" produces two number tokens \u2014 a 0 followed by 4660 \u2014 instead of a single token with the value 4660; likewise \"0b101\" yields 0 then 5. Any consumer counting tokens or parsing the stream sees a stray zero literal before every hex/binary constant.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -519,7 +519,6 @@\n     {\n         return token_make_identifier_or_keyword();\n     }\n-     lexer_pop_token();\n      char c = peekc();\n      if(c == 'x')\n      {\n"
+  },
+  {
+   "id": "m08",
+   "function": "node_pop",
+   "reachable_via": "node_pop",
+   "fault_class": "state_update",
+   "semantic_change": "Popping a node used to remove it from the working node list and, only if that same node was also the most recent entry of the root/tree list, remove it from the root list too. Now the identity test is dropped: any pop from the working list also removes the last entry of the root list whenever that list is non-empty, even when the popped node is not the node recorded there.",
+   "observable_effect": "After registering both lists and pushing nodes, each pop shrinks the root/tree list by one as well: popping a node that was never a root silently deletes an unrelated root entry, so the tree list's count is too small and its last element is wrong. Popping several nodes empties the root list entirely.",
+   "diff": "--- a/node.c\n+++ b/node.c\n@@ -29,11 +29,10 @@\n struct node* node_pop()\n {\n     struct node* last_node =  vector_back_ptr(node_vector);\n-    struct node* last_node_root = vector_empty(node_vector) ? NULL : vector_back_ptr(node_vector_root);\n \n     vector_pop(node_vector);\n \n-    if(last_node == last_node_root)\n+    if(!vector_empty(node_vector_root))\n     {\n         vector_pop(node_vector_root);\n     }\n"
+  },
+  {
+   "id": "m09",
+   "function": "token_is_nl_or_comment_or_newline_separator",
+   "reachable_via": "token_is_nl_or_comment_or_newline_separator",
+   "fault_class": "condition",
+   "semantic_change": "The character that counts as an explicit line-continuation separator is changed from backslash to forward slash: a symbol token holding a backslash is no longer classified as a newline/comment/separator token, while a symbol token holding a forward slash now is.",
+   "observable_effect": "The classification predicate returns false for a backslash symbol token and true for a '/' symbol token, the reverse of before; the parser consequently skips '/' symbol tokens as if they were whitespace and stops skipping backslash tokens.",
+   "diff": "--- a/token.c\n+++ b/token.c\n@@ -14,5 +14,5 @@\n {\n     return token->type == TOKEN_TYPE_NEWLINE ||\n            token->type == TOKEN_TYPE_COMMENT ||\n-           token_is_symbol(token, '\\\\');\n+           token_is_symbol(token, '/');\n }"
+  },
+  {
+   "id": "m10",
+   "function": "is_hex_char",
+   "reachable_via": "tokens_build_for_string",
+   "fault_class": "boundary",
+   "semantic_change": "The set of characters accepted as hexadecimal digits is narrowed to 0-9 and a-e; the digit 'f' (in either letter case) is no longer treated as part of a hexadecimal literal, so scanning of a hex literal stops at the first 'f'.",
+   "observable_effect": "Lexing \"0xff\" no longer produces the number 255: the hex digit run is empty, so a zero-valued number token is emitted and the remaining \"ff\" is lexed as an identifier. Literals without an 'f' digit are unaffected.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -467,7 +467,7 @@\n bool is_hex_char(char c)\n {\n      c = tolower(c);\n-    return (c>='0' && c<='9') || (c>='a' && c<='f');\n+    return (c>='0' && c<='9') || (c>='a' && c<='e');\n }\n \n const char* read_hex_number_str()\n"
+  },
+  {
+   "id": "m100",
+   "function": "vector_pop_at_data_address",
+   "reachable_via": "vector_pop_at_data_address",
+   "fault_class": "arithmetic",
+   "semantic_change": "Converting an element address back into an index now lands one slot too early.",
+   "observable_effect": "Passing the address of an element removes its predecessor instead of the element at that address.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -328,7 +328,7 @@\n \n int vector_pop_at_data_address(struct vector *vector, void *address)\n {\n-    int index = (address - vector->data) / vector->esize;\n+    int index = ((address - vector->data) / vector->esize) - 1;\n     vector_pop_at(vector, index);\n     return index;\n }\n"
+  },
+  {
+   "id": "m101",
+   "function": "vector_push_at",
+   "reachable_via": "vector_push_at",
+   "fault_class": "boundary",
+   "semantic_change": "Insertion now happens one slot after the requested index.",
+   "observable_effect": "An insert at position i leaves position i unchanged and writes the new element at i+1.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -376,9 +376,9 @@\n \n void vector_push_at(struct vector *vector, int index, void *ptr)\n {\n-    vector_shift_right(vector, index, 1);\n-\n-    void *data_ptr = vector_at(vector, index);\n+    vector_shift_right(vector, index + 1, 1);\n+\n+    void *data_ptr = vector_at(vector, index + 1);\n     memcpy(data_ptr, ptr, vector->esize);\n }\n \n"
+  },
+  {
+   "id": "m102",
+   "function": "vector_restore",
+   "reachable_via": "vector_restore",
+   "fault_class": "stale_state",
+   "semantic_change": "Restoring a saved vector state no longer consumes that saved snapshot.",
+   "observable_effect": "After one restore, calling restore again reuses the same snapshot instead of stepping back through save history.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -220,7 +220,6 @@\n     struct vector save_vec = *((struct vector *)(vector_back(vector->saves)));\n     save_vec.saves = vector->saves;\n     *vector = save_vec;\n-    vector_pop(vector->saves);\n }\n \n void vector_save_purge(struct vector *vector)\n"
+  },
+  {
+   "id": "m103",
+   "function": "vector_save_purge",
+   "reachable_via": "vector_save_purge",
+   "fault_class": "ordering",
+   "semantic_change": "Purging a save now removes the oldest saved snapshot instead of the most recent one.",
+   "observable_effect": "With nested saves, a purge corrupts the save order and later restores no longer return to the expected state.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -225,7 +225,7 @@\n \n void vector_save_purge(struct vector *vector)\n {\n-    vector_pop(vector->saves);\n+    vector_pop_at(vector->saves, 0);\n }\n \n void vector_pop_last_peek(struct vector* vector)\n"
+  },
+  {
+   "id": "m104",
+   "function": "vector_string",
+   "reachable_via": "vector_string",
+   "fault_class": "boundary",
+   "semantic_change": "The string accessor now exposes the last stored character as the start of the string.",
+   "observable_effect": "A non-empty vector of characters is reported starting from its final character instead of from the beginning.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -262,7 +262,7 @@\n \n const char *vector_string(struct vector *vec)\n {\n-    return vec->data;\n+    return vec->data + (vec->rindex ? vec->rindex - 1 : 0);\n }\n \n void *vector_data_end(struct vector *vector)\n"
+  },
+  {
+   "id": "m105",
+   "function": "vector_unset_flag",
+   "reachable_via": "vector_unset_flag",
+   "fault_class": "state_update",
+   "semantic_change": "Removing one flag now clears the entire flag set.",
+   "observable_effect": "After unsetting a single flag, every other flag-dependent behavior disappears as well.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -164,7 +164,7 @@\n \n void vector_unset_flag(struct vector *vector, int flag)\n {\n-    vector->flags &= ~flag;\n+    vector->flags = 0;\n }\n \n void *vector_peek_ptr(struct vector *vector)\n"
+  },
+  {
+   "id": "m106",
+   "function": "vector_save",
+   "reachable_via": "vector_save",
+   "fault_class": "state_update",
+   "semantic_change": "The saved snapshot is taken one element too early, so the most recently pushed item is not part of the saved state.",
+   "observable_effect": "After saving, mutating, and restoring, the vector comes back missing its last element instead of exactly as it was.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -209,6 +209,11 @@\n {\n     // Let's save the state of this vector to its self\n     struct vector tmp_vec = *vector;\n+    if (tmp_vec.count > 0)\n+    {\n+        tmp_vec.rindex -= 1;\n+        tmp_vec.count -= 1;\n+    }\n     // We not allowed to modify the saves so set it to NULL\n     // when we push it to the save stack.\n     tmp_vec.saves = NULL;\n"
+  },
+  {
+   "id": "m11",
+   "function": "vector_insert",
+   "reachable_via": "vector_insert",
+   "fault_class": "condition",
+   "semantic_change": "Inserting one vector's contents into another is guarded by a compatibility check. That check used to compare the two vectors' per-element sizes (are they the same kind of element?). It now compares their total occupied byte sizes (element count multiplied by element size). Consequently two vectors that hold the same element type but a different number of elements are rejected with the failure code and nothing is inserted, while two vectors of different element types that happen to occupy the same total number of bytes are accepted and copied element-for-element anyway.",
+   "observable_effect": "Inserting a 2-element source vector into a 5-element destination vector of the identical element type now returns the error code -1 and leaves the destination unchanged (its count and contents are untouched), where previously it returned 0 and the destination grew by 2 elements. Insertion only succeeds when both vectors happen to hold exactly the same total number of bytes.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -384,7 +384,7 @@\n \n int vector_insert(struct vector *vector_dst, struct vector *vector_src, int dst_index)\n {\n-    if (vector_dst->esize != vector_src->esize)\n+    if (vector_total_size(vector_dst) != vector_total_size(vector_src))\n     {\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m12",
+   "function": "vector_elements_until_end",
+   "reachable_via": "vector_push_at",
+   "fault_class": "memory_bound",
+   "semantic_change": "The helper that answers 'how many elements lie from this index through the end of the vector' now treats the index as exclusive, returning one fewer than the true number of elements in that range. This helper is what decides how much data is relocated when room is made for an insertion in the middle of a vector, so every in-bounds insert now shifts one element too few to the right: the element that was last before the insertion is never carried to its new slot. The vector's reported element count still grows by the number of inserted elements, so the final slot ends up holding whatever the storage contained there (a stale/duplicated value or a default), and the previously-last element is lost.",
+   "observable_effect": "Given a vector holding [A, B, C] and inserting X at index 0, the result should be [X, A, B, C] with count 4; instead the count is 4 but reading the elements gives [X, A, B, <stale or default>] \u2014 the value C has disappeared from the vector. Inserting at the very end (index equal to the count) is unaffected.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -277,7 +277,7 @@\n \n int vector_elements_until_end(struct vector *vector, int index)\n {\n-    return vector->count - index;\n+    return vector->count - index - 1;\n }\n \n void vector_shift_right_in_bounds_no_increment(struct vector *vector, int index, int amount)\n"
+  },
+  {
+   "id": "m13",
+   "function": "vector_set_peek_pointer_end",
+   "reachable_via": "vector_set_peek_pointer_end",
+   "fault_class": "boundary",
+   "semantic_change": "Positioning the iteration cursor 'at the end' now places it one slot past the last element (the position where the next push would land) instead of on the last element itself. Because every read through the cursor is bounds-checked against the element count, the cursor starts out of range: the first read after seeking to the end yields nothing, and reverse iteration (cursor set to the end plus the decrementing-peek flag) silently skips the last element or, on the very first read, terminates immediately.",
+   "observable_effect": "After filling a vector with [A, B, C], seeking the peek cursor to the end and then peeking returns nothing (null/None) instead of C. With the decrement flag set, backwards iteration produces an empty sequence instead of C, B, A.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -111,7 +111,7 @@\n \n void vector_set_peek_pointer_end(struct vector *vector)\n {\n-    vector_set_peek_pointer(vector, vector->rindex - 1);\n+    vector_set_peek_pointer(vector, vector->rindex);\n }\n \n void *vector_peek_at(struct vector *vector, int index)\n"
+  },
+  {
+   "id": "m14",
+   "function": "vector_restore",
+   "reachable_via": "vector_restore",
+   "fault_class": "state_update",
+   "semantic_change": "Restoring a previously saved vector state now rewinds only the iteration (peek) cursor to the saved position; the element count and the write/back index are left at their current values. A save/restore pair therefore no longer undoes pushes or pops performed in between \u2014 the vector keeps every element that was added after the save, and elements removed after the save stay removed. The saved state is still consumed (popped off the save stack) exactly as before.",
+   "observable_effect": "Save a vector containing 2 elements, push 3 more, then restore: the vector's reported count remains 5 and the 3 extra elements are still readable at indices 2..4, whereas it should report 2 elements with the extras no longer part of the vector. Only the peek cursor returns to where it was at save time.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -218,8 +218,7 @@\n void vector_restore(struct vector *vector)\n {\n     struct vector save_vec = *((struct vector *)(vector_back(vector->saves)));\n-    save_vec.saves = vector->saves;\n-    *vector = save_vec;\n+    vector->pindex = save_vec.pindex;\n     vector_pop(vector->saves);\n }\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "token_make_string",
+   "reachable_via": "read_next_token",
+   "fault_class": "spec_misread",
+   "semantic_change": "A string token's stored text now includes its surrounding delimiters: the opening delimiter is written into the token's text before the body is scanned and the closing delimiter is appended after it. Previously the token carried only the characters between the delimiters. The scanning rules themselves (where the string ends, how backslashes are handled) are unchanged; only the text carried by the produced token differs, and it is now two characters longer.",
+   "observable_effect": "Lexing the input \"hello\" yields a string token whose value is the 7-character text \\\"hello\\\" (quotes included) instead of the 5-character hello; likewise an include-style <stdio.h> token comes back as <stdio.h> rather than stdio.h. Any parser node built from a string token carries the delimiters too.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -127,6 +127,7 @@\n {\n     struct buffer *buf = buffer_create();\n     assert(nextc() == start_delim);\n+    buffer_write(buf, start_delim);\n     char c = nextc();\n     for (; c != end_delim && c != EOF; c = nextc())\n     {\n@@ -136,6 +137,7 @@\n         }\n         buffer_write(buf, c);\n     }\n+    buffer_write(buf, end_delim);\n     buffer_write(buf, 0x00);\n     return token_create(&(struct token){.type = TOKEN_TYPE_STRING, .sval = buffer_ptr(buf)});\n }\n"
+  },
+  {
+   "id": "m16",
+   "function": "token_make_number_for_value",
+   "reachable_via": "read_next_token",
+   "fault_class": "edge_case",
+   "semantic_change": "When a numeric literal is turned into a token, the lexer inspects the character that follows it to classify the literal as long ('L'), float ('f') or plain. It now always consumes that following character, instead of consuming it only when it actually is a type suffix. The case of a number with no suffix was not considered: the character immediately after such a number \u2014 an operator, a separator, whitespace, a newline \u2014 is swallowed and never becomes a token of its own.",
+   "observable_effect": "Lexing 5+3 produces the tokens [number 5, number 3]: the '+' operator token has vanished. Similarly 10 20 loses the space (harmless) but 1,2 loses the comma and (7) loses the closing parenthesis, which additionally leaves the lexer's parenthesis-nesting depth unbalanced. Numbers carrying a real suffix, like 5L, still tokenise exactly as before.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -111,10 +111,7 @@\n struct token *token_make_number_for_value(unsigned long number)\n {\n     int number_type = lexer_number_type(peekc());\n-    if(number_type != NUMBER_TYPE_NORMAL)\n-    {\n-        nextc();\n-    }\n+    nextc();\n     return token_create(&(struct token){.type = TOKEN_TYPE_NUMBER, .llnum = number,.num.type=number_type});\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "buffer_create",
+   "reachable_via": "buffer_create",
+   "fault_class": "state_update",
+   "semantic_change": "A fresh buffer now starts with one byte already counted as part of its content, so the first append lands after an implicit leading slot instead of at the beginning.",
+   "observable_effect": "After creating a buffer and writing one character, buffer_ptr exposes a leading empty byte before the character that was written.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -7,7 +7,7 @@\n {\n     struct buffer* buf = calloc(sizeof(struct buffer), 1);\n     buf->data = calloc(BUFFER_REALLOC_AMOUNT, 1);\n-    buf->len = 0;\n+    buf->len = 1;\n     buf->msize = BUFFER_REALLOC_AMOUNT;\n     return buf;\n }\n"
+  },
+  {
+   "id": "m18",
+   "function": "buffer_need",
+   "reachable_via": "buffer_need",
+   "fault_class": "memory_bound",
+   "semantic_change": "The grow check no longer expands the buffer when the request exactly fits the remaining space; only a strict overrun triggers reallocation.",
+   "observable_effect": "A write that lands exactly on the old capacity is no longer protected and can overwrite past the end instead of growing the buffer first.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -20,7 +20,7 @@\n \n void buffer_need(struct buffer* buffer, size_t size)\n {\n-    if (buffer->msize <= (buffer->len+size))\n+    if (buffer->msize < (buffer->len+size))\n     {\n         size += BUFFER_REALLOC_AMOUNT;\n         buffer_extend(buffer, size);\n"
+  },
+  {
+   "id": "m19",
+   "function": "buffer_printf_no_terminator",
+   "reachable_via": "buffer_printf_no_terminator",
+   "fault_class": "spec_misread",
+   "semantic_change": "The helper now counts the formatted terminator as part of the logical content length instead of excluding it.",
+   "observable_effect": "A caller that appends with buffer_printf_no_terminator sees the buffer length advance by one extra byte and the NUL byte becomes part of the readable range.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -50,7 +50,7 @@\n     int len = 2048;\n     buffer_extend(buffer, len);\n     int actual_len = vsnprintf(&buffer->data[index], len, fmt, args);\n-    buffer->len += actual_len-1;\n+    buffer->len += actual_len;\n     va_end(args);\n }\n \n"
+  },
+  {
+   "id": "m20",
+   "function": "buffer_write",
+   "reachable_via": "buffer_write",
+   "fault_class": "ordering",
+   "semantic_change": "The write cursor is advanced before the byte is stored, so each appended byte lands one slot later than intended and the original slot is skipped.",
+   "observable_effect": "After the first write, buffer_ptr still shows a leading empty byte instead of the character that was just written.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -58,8 +58,8 @@\n {\n     buffer_need(buffer, sizeof(char));\n \n+    buffer->len++;\n     buffer->data[buffer->len] = c;\n-    buffer->len++;\n }\n \n void* buffer_ptr(struct buffer* buffer)\n"
+  },
+  {
+   "id": "m21",
+   "function": "compile_process_next_char",
+   "reachable_via": "compile_process_next_char",
+   "fault_class": "return_value",
+   "semantic_change": "Line breaks are normalized into spaces before being returned, even though the source position still advances as if a newline was read.",
+   "observable_effect": "Calling compile_process_next_char on a newline now returns a space character instead of the newline itself.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -39,6 +39,7 @@\n     {\n         compiler->pos.line +=1;\n         compiler->pos.col = 1;\n+        c = ' ';\n     }\n     return c;\n }\n"
+  },
+  {
+   "id": "m22",
+   "function": "compile_process_peek_char",
+   "reachable_via": "compile_process_peek_char",
+   "fault_class": "stale_state",
+   "semantic_change": "Peeking now consumes the next byte instead of leaving it available for a later read.",
+   "observable_effect": "A caller that peeks and then reads gets the following character, not the character that was peeked.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -47,7 +47,6 @@\n {\n     struct compile_process* compiler = lex_process->compiler;\n     char c =getc(compiler->cfile.fp);\n-    ungetc(c,compiler->cfile.fp);\n     return c;\n }\n \n"
+  },
+  {
+   "id": "m23",
+   "function": "compile_process_push_char",
+   "reachable_via": "compile_process_push_char",
+   "fault_class": "edge_case",
+   "semantic_change": "Pushback is silently ignored for newline bytes, so only non-newline characters can be restored to the stream.",
+   "observable_effect": "After pushing back a newline, the next read does not return that newline.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -54,6 +54,7 @@\n void compile_process_push_char(struct lex_process* lex_process,char c)\n {\n      struct compile_process* compiler = lex_process->compiler;\n-     ungetc(c,compiler->cfile.fp);\n+     if (c != '\\n')\n+         ungetc(c,compiler->cfile.fp);\n \n }"
+  },
+  {
+   "id": "m24",
+   "function": "compiler_warning",
+   "reachable_via": "compiler_warning",
+   "fault_class": "error_path",
+   "semantic_change": "A warning is treated as fatal and aborts the process after printing instead of letting execution continue.",
+   "observable_effect": "Code that expects to recover after compiler_warning now terminates immediately.",
+   "diff": "--- a/compiler.c\n+++ b/compiler.c\n@@ -27,6 +27,7 @@\n     va_end(args);\n \n     fprintf(stderr, \" on line %i, col %i in file %s\\n\",compiler->pos.line,compiler->pos.col,compiler->pos.filename);\n+    exit(-1);\n }\n \n int compile_file(const char* filename,const char* out_filename,int flags)\n"
+  },
+  {
+   "id": "m25",
+   "function": "lex_process_private",
+   "reachable_via": "lex_process_private",
+   "fault_class": "return_value",
+   "semantic_change": "The accessor returns the token vector instead of the private payload supplied at creation time.",
+   "observable_effect": "A caller retrieving the private object gets a token container pointer rather than the original private value.",
+   "diff": "--- a/lex_process.c\n+++ b/lex_process.c\n@@ -22,7 +22,7 @@\n \n void* lex_process_private(struct lex_process* process)\n {\n-    return process->private;\n+    return process->token_vec;\n }\n \n struct vector* lex_process_tokens(struct lex_process* process)\n"
+  },
+  {
+   "id": "m26",
+   "function": "lex_process_tokens",
+   "reachable_via": "lex_process_tokens",
+   "fault_class": "return_value",
+   "semantic_change": "The token accessor exposes the private payload as if it were the token vector.",
+   "observable_effect": "Code that asks for the token vector receives the private pointer instead of a container of tokens.",
+   "diff": "--- a/lex_process.c\n+++ b/lex_process.c\n@@ -27,5 +27,5 @@\n \n struct vector* lex_process_tokens(struct lex_process* process)\n {\n-    return process->token_vec;\n+    return (struct vector*)process->private;\n }"
+  },
+  {
+   "id": "m27",
+   "function": "tokens_build_for_string",
+   "reachable_via": "tokens_build_for_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Building a lexer process from a string now appends an implicit newline to the source text before tokenization.",
+   "observable_effect": "Tokenizing a string without a trailing newline behaves as if the caller had supplied an extra line break at the end.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -654,7 +654,7 @@\n struct lex_process* tokens_build_for_string(struct compile_process* compiler,const char* str)\n {\n     struct buffer* buffer = buffer_create();\n-    buffer_printf(buffer,str);\n+    buffer_printf(buffer,\"%s\\n\",str);\n     struct lex_process* lex_process = lex_process_create(compiler,&lexer_string_buffer_functions,buffer);\n     if(!lex_process)\n     {\n"
+  },
+  {
+   "id": "m28",
+   "function": "token_is_keyword",
+   "reachable_via": "token_is_keyword",
+   "fault_class": "condition",
+   "semantic_change": "The keyword test now rejects exact textual matches and only reports success when the token text differs from the requested keyword.",
+   "observable_effect": "Real keywords are reported as non-keywords, while non-matching strings can be accepted as keywords.",
+   "diff": "--- a/token.c\n+++ b/token.c\n@@ -2,7 +2,7 @@\n \n bool token_is_keyword(struct token *token, const char *value)\n {\n-    return token->type = TOKEN_TYPE_KEYWORD && S_EQ(token->sval, value);\n+    return token->type = TOKEN_TYPE_KEYWORD && !S_EQ(token->sval, value);\n }\n \n bool token_is_symbol(struct token* token, char c)\n"
+  },
+  {
+   "id": "m29",
+   "function": "token_is_symbol",
+   "reachable_via": "token_is_symbol",
+   "fault_class": "condition",
+   "semantic_change": "A symbol token matches only when its character differs from the requested one.",
+   "observable_effect": "Asking whether a token is '+' returns false for '+' and true for any other symbol token.",
+   "diff": "--- a/token.c\n+++ b/token.c\n@@ -7,7 +7,7 @@\n \n bool token_is_symbol(struct token* token, char c)\n {\n-    return token->type == TOKEN_TYPE_SYMBOL && token->cval == c;\n+    return token->type == TOKEN_TYPE_SYMBOL && token->cval != c;\n }\n \n bool token_is_nl_or_comment_or_newline_separator(struct token *token)\n"
+  },
+  {
+   "id": "m30",
+   "function": "node_create",
+   "reachable_via": "node_create",
+   "fault_class": "state_update",
+   "semantic_change": "Creating a node no longer registers it in the active node stack; the allocation still succeeds, but the global node lists are left unchanged.",
+   "observable_effect": "After node_create, node_peek_or_null does not see the newly created node.",
+   "diff": "--- a/node.c\n+++ b/node.c\n@@ -46,7 +46,6 @@\n     struct node* node = malloc(sizeof(struct node));\n     memcpy(node,_node,sizeof(struct node));\n     #warning \"we should set the binded owner and binded function here\"\n-    node_push(node);\n     return node;\n }\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "node_peek_or_null",
+   "reachable_via": "node_peek_or_null",
+   "fault_class": "return_value",
+   "semantic_change": "Peeking for the current node consults the root/tree stack instead of the working node stack.",
+   "observable_effect": "When the working stack and root stack differ, the peeked node comes from the wrong history.",
+   "diff": "--- a/node.c\n+++ b/node.c\n@@ -18,7 +18,7 @@\n \n struct node* node_peek_or_null()\n {\n-    return vector_back_ptr_or_null(node_vector);\n+    return vector_back_ptr_or_null(node_vector_root);\n }\n \n struct node* node_peek()\n"
+  },
+  {
+   "id": "m32",
+   "function": "node_push",
+   "reachable_via": "node_push",
+   "fault_class": "state_update",
+   "semantic_change": "New nodes are recorded in the root/tree stack instead of the active working stack.",
+   "observable_effect": "After node_push, node_peek_or_null on the working stack does not see the pushed node, while the root stack changes instead.",
+   "diff": "--- a/node.c\n+++ b/node.c\n@@ -13,7 +13,7 @@\n \n void node_push(struct node* node)\n {\n-    vector_push(node_vector, &node);\n+    vector_push(node_vector_root, &node);\n }\n \n struct node* node_peek_or_null()\n"
+  },
+  {
+   "id": "m33",
+   "function": "vector_current_index",
+   "reachable_via": "vector_current_index",
+   "fault_class": "return_value",
+   "semantic_change": "The reported current index becomes the peek cursor rather than the write/back cursor.",
+   "observable_effect": "After moving the peek cursor, vector_current_index changes even though no elements were inserted or removed.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -72,7 +72,7 @@\n \n int vector_current_index(struct vector *vector)\n {\n-    return vector->rindex;\n+    return vector->pindex;\n }\n \n void vector_resize_for_index(struct vector *vector, int start_index, int total_elements)\n"
+  },
+  {
+   "id": "m34",
+   "function": "vector_data_ptr",
+   "reachable_via": "vector_data_ptr",
+   "fault_class": "boundary",
+   "semantic_change": "The base-data accessor skips the first element and points at the second slot in the backing storage.",
+   "observable_effect": "A caller reading through the returned pointer sees the vector contents shifted by one element.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -407,7 +407,7 @@\n \n void *vector_data_ptr(struct vector *vector)\n {\n-    return vector->data;\n+    return vector_at(vector, 1);\n }\n \n bool vector_empty(struct vector *vector)\n"
+  },
+  {
+   "id": "m35",
+   "function": "vector_element_size",
+   "reachable_via": "vector_element_size",
+   "fault_class": "type_width",
+   "semantic_change": "The element-size accessor reports the number of stored elements instead of the byte size of one element.",
+   "observable_effect": "Callers that use the reported size to compute offsets or serialisation lengths get values that vary with the container contents.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -41,7 +41,7 @@\n \n size_t vector_element_size(struct vector *vector)\n {\n-    return vector->esize;\n+    return vector->count;\n }\n \n struct vector *vector_clone(struct vector *vector)\n"
+  },
+  {
+   "id": "m36",
+   "function": "vector_count",
+   "reachable_via": "vector_count",
+   "fault_class": "return_value",
+   "semantic_change": "The count accessor returns capacity instead of the number of live elements.",
+   "observable_effect": "A newly created vector reports a large non-zero count even though it is empty.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -455,5 +455,5 @@\n \n int vector_count(struct vector *vector)\n {\n-    return vector->count;\n-}\n+    return vector->mindex;\n+}\n"
+  },
+  {
+   "id": "m37",
+   "function": "vector_empty",
+   "reachable_via": "vector_empty",
+   "fault_class": "boundary",
+   "semantic_change": "A vector holding exactly one element is treated as empty.",
+   "observable_effect": "After one push, vector_empty still reports true and callers may keep inserting or skipping work.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -412,7 +412,7 @@\n \n bool vector_empty(struct vector *vector)\n {\n-    return vector_count(vector) == 0;\n+    return vector_count(vector) < 2;\n }\n \n void vector_clear(struct vector *vector)\n"
+  },
+  {
+   "id": "m38",
+   "function": "vector_fread",
+   "reachable_via": "vector_fread",
+   "fault_class": "control_flow",
+   "semantic_change": "The file read now stops after the requested amount of iterations instead of continuing until end-of-file.",
+   "observable_effect": "Reading a file with more bytes than amount leaves the remainder unread and absent from the vector.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -251,9 +251,11 @@\n int vector_fread(struct vector *vector, int amount, FILE *fp)\n {\n     size_t read_amount = fread(vector->data, 1, 1, fp);\n-    while (read_amount)\n+    int total = 0;\n+    while (read_amount && total < amount)\n     {\n         vector_push(vector, &read_amount);\n+        total++;\n         read_amount = fread(vector->data, 1, 1, fp);\n     }\n \n"
+  },
+  {
+   "id": "m39",
+   "function": "vector_peek_at",
+   "reachable_via": "vector_peek_at",
+   "fault_class": "boundary",
+   "semantic_change": "Peeking at a given index now returns the following slot rather than the requested one.",
+   "observable_effect": "Asking for element 0 returns element 1, and asking for the last valid index can run off the end.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -121,7 +121,7 @@\n         return NULL;\n     }\n \n-    void* ptr = vector_at(vector, index);\n+    void* ptr = vector_at(vector, index + 1);\n     return ptr;\n }\n \n"
+  },
+  {
+   "id": "m40",
+   "function": "vector_peek_back",
+   "reachable_via": "vector_peek_back",
+   "fault_class": "state_update",
+   "semantic_change": "Moving the peek cursor back advances it toward later elements instead of toward earlier ones.",
+   "observable_effect": "After calling vector_peek_back, subsequent peeks move forward through the vector rather than backward.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -138,7 +138,7 @@\n \n void vector_peek_back(struct vector* vector)\n {\n-    vector->pindex--;\n+    vector->pindex++;\n }\n \n void *vector_peek(struct vector *vector)\n"
+  },
+  {
+   "id": "m41",
+   "function": "vector_peek_no_increment",
+   "reachable_via": "vector_peek_no_increment",
+   "fault_class": "boundary",
+   "semantic_change": "The no-increment peek returns the element after the current peek cursor instead of the one at the cursor.",
+   "observable_effect": "Repeated non-advancing peeks skip the current element and expose the following one.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -132,7 +132,7 @@\n         return NULL;\n     }\n \n-    void *ptr = vector_at(vector, vector->pindex);\n+    void *ptr = vector_at(vector, vector->pindex + 1);\n     return ptr;\n }\n \n"
+  },
+  {
+   "id": "m42",
+   "function": "vector_peek_ptr_at",
+   "reachable_via": "vector_peek_ptr_at",
+   "fault_class": "boundary",
+   "semantic_change": "Pointer peeking is now one-based, so index 0 is rejected and only positive indices are considered valid.",
+   "observable_effect": "The first element of a non-empty vector cannot be retrieved through vector_peek_ptr_at.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -180,7 +180,7 @@\n \n void *vector_peek_ptr_at(struct vector *vector, int index)\n {\n-    if (index < 0 || index > vector->count)\n+    if (index <= 0 || index > vector->count)\n     {\n         return NULL;\n     }\n"
+  },
+  {
+   "id": "m43",
+   "function": "vector_pop_at_data_address",
+   "reachable_via": "vector_pop_at_data_address",
+   "fault_class": "arithmetic",
+   "semantic_change": "Converting an element address back into an index now lands on the following element before popping.",
+   "observable_effect": "Supplying the address of element i removes element i+1 instead of the addressed one.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -328,7 +328,7 @@\n \n int vector_pop_at_data_address(struct vector *vector, void *address)\n {\n-    int index = (address - vector->data) / vector->esize;\n+    int index = (address - vector->data) / vector->esize + 1;\n     vector_pop_at(vector, index);\n     return index;\n }\n"
+  },
+  {
+   "id": "m44",
+   "function": "vector_save_purge",
+   "reachable_via": "vector_save_purge",
+   "fault_class": "stale_state",
+   "semantic_change": "Purging a save drops the entire save stack rather than only the most recent saved state.",
+   "observable_effect": "After nested saves, a single purge destroys every earlier save and makes later restore calls fail or restore the wrong snapshot.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -225,7 +225,7 @@\n \n void vector_save_purge(struct vector *vector)\n {\n-    vector_pop(vector->saves);\n+    vector_clear(vector->saves);\n }\n \n void vector_pop_last_peek(struct vector* vector)\n"
+  },
+  {
+   "id": "m45",
+   "function": "vector_set_flag",
+   "reachable_via": "vector_set_flag",
+   "fault_class": "state_update",
+   "semantic_change": "Setting a flag no longer turns the requested bit on; it masks the existing flags down to bits that were already present.",
+   "observable_effect": "On a fresh vector, calling vector_set_flag leaves the flags unchanged, so later behavior that depends on the flag never activates.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -159,7 +159,7 @@\n \n void vector_set_flag(struct vector *vector, int flag)\n {\n-    vector->flags |= flag;\n+    vector->flags &= flag;\n }\n \n void vector_unset_flag(struct vector *vector, int flag)\n"
+  },
+  {
+   "id": "m46",
+   "function": "vector_string",
+   "reachable_via": "vector_string",
+   "fault_class": "boundary",
+   "semantic_change": "The string accessor skips the first stored character and exposes the string starting at the second byte.",
+   "observable_effect": "The first character of a stored string is invisible to callers using vector_string.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -262,7 +262,7 @@\n \n const char *vector_string(struct vector *vec)\n {\n-    return vec->data;\n+    return vector_at(vec, 1);\n }\n \n void *vector_data_end(struct vector *vector)\n"
+  },
+  {
+   "id": "m47",
+   "function": "compile_file",
+   "reachable_via": "compile_file",
+   "fault_class": "return_value",
+   "semantic_change": "A parser rejection is no longer propagated as a compilation failure. The function now reports success even when parsing did not complete successfully.",
+   "observable_effect": "Calling compile_file on syntactically invalid input returns the success code instead of a failure code.",
+   "diff": "--- a/compiler.c\n+++ b/compiler.c\n@@ -51,7 +51,7 @@\n     // perform parsing\n     if(parse(process)!=PARSE_ALL_OK)\n     {\n-        return COMPILER_FAILED_WITH_ERRORS; \n+        return COMPILER_FILE_COMPILED_OK; \n     }\n \n     // perform code generation.. \n"
+  },
+  {
+   "id": "m48",
+   "function": "compile_process_create",
+   "reachable_via": "compile_process_create",
+   "fault_class": "error_path",
+   "semantic_change": "An unwritable output path no longer aborts process creation. The process is returned with no output file attached instead of signalling failure.",
+   "observable_effect": "compile_process_create returns a non-NULL process even when the requested output file cannot be opened.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -16,7 +16,7 @@\n     out_file = fopen(filename_out,\"w\");\n     if(!out_file)\n     {\n-        return NULL;\n+        out_file = NULL;\n     }\n     }\n \n"
+  },
+  {
+   "id": "m49",
+   "function": "buffer_extend",
+   "reachable_via": "buffer_extend",
+   "fault_class": "alloc_size",
+   "semantic_change": "Growing the buffer now treats the requested growth amount as the total allocation size instead of as an increment on top of the existing capacity.",
+   "observable_effect": "After a grow request, later writes can overrun the backing storage because the buffer no longer reserves its old contents plus the new space.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -14,7 +14,7 @@\n \n void buffer_extend(struct buffer* buffer, size_t size)\n {\n-    buffer->data = realloc(buffer->data, buffer->msize+size);\n+    buffer->data = realloc(buffer->data, size);\n     buffer->msize+=size;\n }\n \n"
+  },
+  {
+   "id": "m50",
+   "function": "buffer_ptr",
+   "reachable_via": "buffer_ptr",
+   "fault_class": "boundary",
+   "semantic_change": "The buffer accessor now returns the logical end of the content instead of the start of the data.",
+   "observable_effect": "Callers that treat the returned pointer as a string see an empty string or a truncated suffix instead of the buffer contents.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -64,7 +64,7 @@\n \n void* buffer_ptr(struct buffer* buffer)\n {\n-    return buffer->data;\n+    return buffer->data + buffer->len;\n }\n \n char buffer_read(struct buffer* buffer)\n"
+  },
+  {
+   "id": "m51",
+   "function": "buffer_printf",
+   "reachable_via": "buffer_printf",
+   "fault_class": "invariant",
+   "semantic_change": "Formatted appends now advance the logical length by one byte too few, so the terminator is treated as if it were still outside the used portion of the buffer.",
+   "observable_effect": "After one formatted append, a later append starts one byte too early and overwrites the previous terminator instead of appending cleanly.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -37,7 +37,7 @@\n     int len = 2048;\n     buffer_extend(buffer, len);\n     int actual_len = vsnprintf(&buffer->data[index], len, fmt, args);\n-    buffer->len += actual_len;\n+    buffer->len += actual_len-1;\n     va_end(args);\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "read_next_token",
+   "reachable_via": "read_next_token",
+   "fault_class": "condition",
+   "semantic_change": "The lexer now treats every identifier starting with x or b as the start of a special numeric literal instead of checking whether a leading zero actually introduced the prefix.",
+   "observable_effect": "Inputs such as xray or binary_flag are tokenized as numbers or errors instead of ordinary identifiers.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -576,11 +576,11 @@\n         break;\n \n     case 'b':\n-        token = token_make_special_number();\n+        token = token_make_special_number_binary();\n         break;\n \n     case 'x':\n-        token = token_make_special_number();\n+        token = token_make_special_number_hexadecimal();\n         break;\n \n     case '\\'':\n"
+  },
+  {
+   "id": "m53",
+   "function": "read_op",
+   "reachable_via": "read_next_token",
+   "fault_class": "control_flow",
+   "semantic_change": "Valid multi-character operators are now treated as if they were invalid and are backtracked into separate characters.",
+   "observable_effect": "Sequences such as ==, ++, or && no longer produce a single operator token; the lexer splits them back into their component characters.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -229,7 +229,7 @@\n     // check if its valid like ++ and its not like +-\n     if (!single_operator)\n     {\n-        if (!op_valid(ptr))\n+        if (op_valid(ptr))\n         {\n             read_op_flush_back_keep_first(buffer);\n             ptr[1] = 0x00;\n"
+  },
+  {
+   "id": "m54",
+   "function": "op_valid",
+   "reachable_via": "read_next_token",
+   "fault_class": "condition",
+   "semantic_change": "The operator whitelist forgets that != is a valid compound operator.",
+   "observable_effect": "An input tokenized as != is no longer recognised as that operator and falls back to the lexer\u2019s invalid-operator recovery path.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -178,7 +178,6 @@\n            S_EQ(op, \"++\") ||\n            S_EQ(op, \"--\") ||\n            S_EQ(op, \"= \") ||\n-           S_EQ(op, \"!=\") ||\n            S_EQ(op, \"==\") ||\n            S_EQ(op, \"->\") ||\n            S_EQ(op, \"(\") ||\n"
+  },
+  {
+   "id": "m55",
+   "function": "read_op_flush_back_keep_first",
+   "reachable_via": "read_next_token",
+   "fault_class": "edge_case",
+   "semantic_change": "When a compound operator is rejected, the backtracking loop now restores too few of the trailing characters.",
+   "observable_effect": "For a rejected two-character operator, the second character is lost from the stream instead of being pushed back for later lexing.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -196,7 +196,7 @@\n     //+*\n     const char *data = buffer_ptr(buffer);\n     int len = buffer->len;\n-    for (int i = len - 1; i >= 1; i--)\n+    for (int i = len - 1; i > 1; i--)\n     {\n         if (data[i] == 0x00)\n         {\n"
+  },
+  {
+   "id": "m56",
+   "function": "token_make_operator_or_string",
+   "reachable_via": "read_next_token",
+   "fault_class": "spec_misread",
+   "semantic_change": "A leading < is now always treated as the start of a header-style string, regardless of whether it actually follows an include directive.",
+   "observable_effect": "Ordinary less-than comparisons are tokenized as strings instead of operators.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -317,11 +317,7 @@\n     char op = peekc();\n     if (op == '<') // <stdio.h>\n     {\n-        struct token *last_token = lexer_last_token();\n-        if (token_is_keyword(last_token, \"include\"))\n-        {\n-            return token_make_string('<', '>');\n-        }\n+        return token_make_string('<', '>');\n     }\n     struct token *token = token_create(&(struct token){.type = TOKEN_TYPE_OPERATOR, .sval = read_op()});\n     if (op == '(')\n"
+  },
+  {
+   "id": "m57",
+   "function": "token_make_newline",
+   "reachable_via": "read_next_token",
+   "fault_class": "return_value",
+   "semantic_change": "Line breaks are no longer emitted as dedicated newline tokens; they are emitted as ordinary symbol tokens that carry the newline character.",
+   "observable_effect": "A caller iterating over tokens sees a different token kind for newlines, so newline-sensitive filtering no longer recognises them.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -374,7 +374,7 @@\n struct token* token_make_newline()\n {\n     nextc();\n-    return token_create(&(struct token){.type=TOKEN_TYPE_NEWLINE});\n+    return token_create(&(struct token){.type=TOKEN_TYPE_SYMBOL, .cval='\\n'});\n }\n \n struct token* token_make_one_line_comment()\n"
+  },
+  {
+   "id": "m58",
+   "function": "token_make_identifier_or_keyword",
+   "reachable_via": "read_next_token",
+   "fault_class": "boundary",
+   "semantic_change": "Digits are no longer accepted as part of an identifier after the first character.",
+   "observable_effect": "Names such as foo2 or version1 are split into an identifier followed by a numeric token instead of staying a single identifier.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -348,7 +348,7 @@\n {\n     struct buffer *buffer = buffer_create();\n     char c = 0;\n-    LEX_GETC_IF(buffer, c, (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');\n+    LEX_GETC_IF(buffer, c, (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_');\n \n     buffer_write(buffer, 0x00);\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "token_make_multiline_comment",
+   "reachable_via": "read_next_token",
+   "fault_class": "edge_case",
+   "semantic_change": "The closing slash of a block comment is no longer consumed once the terminator is detected.",
+   "observable_effect": "A /* ... */ comment leaves a stray / behind in the input, so the next token becomes an extra division operator.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -402,7 +402,6 @@\n             nextc();\n             if(peekc()=='/')\n             {\n-                nextc();\n                 break; \n             }\n         }\n"
+  },
+  {
+   "id": "m60",
+   "function": "handle_comment",
+   "reachable_via": "read_next_token",
+   "fault_class": "stale_state",
+   "semantic_change": "A solitary / is no longer pushed back when it is not the start of a comment, so the slash is consumed and forgotten.",
+   "observable_effect": "Division operators disappear from the token stream because the lexer advances past the slash without returning it.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -426,7 +426,6 @@\n             nextc();\n             return token_make_multiline_comment();\n         }\n-        pushc('/');\n         return token_make_operator_or_string();\n     }\n     return NULL;\n"
+  },
+  {
+   "id": "m61",
+   "function": "lex_get_escaped_char",
+   "reachable_via": "read_next_token",
+   "fault_class": "spec_misread",
+   "semantic_change": "The newline escape is left as the literal character n instead of being translated into a line-feed character.",
+   "observable_effect": "A quoted escape such as '\\n' produces the byte for n rather than an actual newline.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -437,7 +437,7 @@\n     switch (c)\n     {\n     case 'n':\n-        co = '\\n';\n+        co = 'n';\n         break;\n     \n     case '\\\\':\n"
+  },
+  {
+   "id": "m62",
+   "function": "is_hex_char",
+   "reachable_via": "read_next_token",
+   "fault_class": "condition",
+   "semantic_change": "Uppercase hexadecimal digits are no longer normalised before testing, so they stop being recognised as hex digits.",
+   "observable_effect": "Inputs like 0xFF or 0xA1 are tokenized incorrectly or rejected once uppercase letters appear.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -466,7 +466,6 @@\n \n bool is_hex_char(char c)\n {\n-     c = tolower(c);\n     return (c>='0' && c<='9') || (c>='a' && c<='f');\n }\n \n"
+  },
+  {
+   "id": "m63",
+   "function": "read_hex_number_str",
+   "reachable_via": "read_next_token",
+   "fault_class": "edge_case",
+   "semantic_change": "After the hex digits are collected, the scanner consumes one additional character before finishing the token.",
+   "observable_effect": "The character immediately following a hexadecimal literal disappears from the input stream and is not available to the next token.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -475,6 +475,7 @@\n     struct buffer* buffer = buffer_create();\n     char c = peekc(); \n     LEX_GETC_IF(buffer,c,is_hex_char(c));\n+    nextc();\n     buffer_write(buffer,0x00);\n     return buffer_ptr(buffer);\n }\n"
+  },
+  {
+   "id": "m64",
+   "function": "token_make_special_number_hexadecimal",
+   "reachable_via": "read_next_token",
+   "fault_class": "arithmetic",
+   "semantic_change": "Hex digits are interpreted using decimal conversion rules instead of hexadecimal ones.",
+   "observable_effect": "A literal such as 0x1A is converted to the wrong numeric value because the letter part no longer contributes as a base-16 digit.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -485,7 +485,7 @@\n     nextc();\n     unsigned long number = 0;\n     const char* number_str = read_hex_number_str();\n-    number = strtol(number_str,0,16);\n+    number = strtol(number_str,0,10);\n     return token_make_number_for_value(number);\n }\n \n"
+  },
+  {
+   "id": "m65",
+   "function": "lexer_validate_binary_string",
+   "reachable_via": "read_next_token",
+   "fault_class": "condition",
+   "semantic_change": "The first digit of a binary string is never validated.",
+   "observable_effect": "A malformed binary literal whose first digit is invalid can slip through validation because only the later characters are checked.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -492,7 +492,7 @@\n void lexer_validate_binary_string(const char* str)\n {\n     size_t len = strlen(str);\n-    for(int i=0;i<len;i++)\n+    for(int i=1;i<len;i++)\n     {\n         if(str[i]!='0' && str[i]!='1')\n         {\n"
+  },
+  {
+   "id": "m66",
+   "function": "token_make_special_number_binary",
+   "reachable_via": "read_next_token",
+   "fault_class": "arithmetic",
+   "semantic_change": "Binary digits are converted as if they were octal digits.",
+   "observable_effect": "Multi-digit binary literals produce the wrong numeric value even though the digit string itself is accepted.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -507,7 +507,7 @@\n     unsigned long number = 0;\n     const char* number_str = read_number_str();\n     lexer_validate_binary_string(number_str);\n-    number = strtol(number_str,0,2);\n+    number = strtol(number_str,0,8);\n \n     return token_make_number_for_value(number);\n }\n"
+  },
+  {
+   "id": "m67",
+   "function": "token_make_quote",
+   "reachable_via": "read_next_token",
+   "fault_class": "spec_misread",
+   "semantic_change": "Escaped character literals keep the raw escaped character instead of being translated to the intended value.",
+   "observable_effect": "A literal like '\\n' yields the character n rather than a newline character.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -539,7 +539,6 @@\n     if(c=='\\\\')\n     {\n         c = nextc();\n-        c = lex_get_escaped_char(c);\n     }\n \n     if(nextc()!='\\'')\n"
+  },
+  {
+   "id": "m68",
+   "function": "lex",
+   "reachable_via": "lex",
+   "fault_class": "control_flow",
+   "semantic_change": "The lexer stops after the first token instead of scanning the entire input.",
+   "observable_effect": "Only the first token from the source file appears in the token vector; all later tokens are silently ignored.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -619,10 +619,9 @@\n     process->pos.filename = process->compiler->cfile.abs_path;\n \n     struct token *token = read_next_token();\n-    while (token)\n+    if (token)\n     {\n         vector_push(process->token_vec, token);\n-        token = read_next_token();\n     }\n     return LEXICAL_ANALYSIS_ALL_OK;\n }\n"
+  },
+  {
+   "id": "m69",
+   "function": "parse",
+   "reachable_via": "parse",
+   "fault_class": "boundary",
+   "semantic_change": "Parsing now begins at the second token instead of the first.",
+   "observable_effect": "The first syntactic item in the token stream is skipped and never becomes part of the parsed node tree.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -83,7 +83,7 @@\n     parser_last_token = NULL;\n     node_set_vector(process->node_vec,process->node_tree_vec);\n     struct node* node = NULL;\n-    vector_set_peek_pointer(process->token_vec, 0);\n+    vector_set_peek_pointer(process->token_vec, 1);\n \n     while(parse_next() == 0)\n     {\n"
+  },
+  {
+   "id": "m70",
+   "function": "token_peek_next",
+   "reachable_via": "parse",
+   "fault_class": "ordering",
+   "semantic_change": "Peeking now advances the token cursor, so the parser consumes a token every time it merely looks ahead.",
+   "observable_effect": "The parser skips tokens while deciding what to parse next, so every lookahead changes the stream.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -26,7 +26,7 @@\n \n static struct token* token_peek_next()\n {\n-    struct token* next_token = vector_peek_no_increment(current_process->token_vec);\n+    struct token* next_token = vector_peek(current_process->token_vec);\n     parser_ignore_nl_or_comment(next_token);\n     return vector_peek_no_increment(current_process->token_vec);\n }\n"
+  },
+  {
+   "id": "m71",
+   "function": "parse_single_token_to_node",
+   "reachable_via": "parse",
+   "fault_class": "state_update",
+   "semantic_change": "String tokens are recorded in the parse tree with the wrong node kind.",
+   "observable_effect": "A parsed string literal is indistinguishable from an identifier node to later consumers of the node tree.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -47,7 +47,7 @@\n         break;  \n     \n     case TOKEN_TYPE_STRING:\n-        node = node_create(&(struct node){.type =  NODE_TYPE_STRING, .sval = token->sval});\n+        node = node_create(&(struct node){.type =  NODE_TYPE_IDENTIFIER, .sval = token->sval});\n         break; \n     default:\n         compiler_error(current_process,\"This is not a token that can be converted to a node\");\n"
+  },
+  {
+   "id": "m72",
+   "function": "parse_next",
+   "reachable_via": "parse",
+   "fault_class": "control_flow",
+   "semantic_change": "After converting one token, the parser reports end-of-input immediately.",
+   "observable_effect": "parse builds at most one node, even when the token stream contains many parseable tokens.",
+   "diff": "--- a/parser.c\n+++ b/parser.c\n@@ -74,7 +74,7 @@\n     default:\n         break;\n     }\n-    return 0;\n+    return -1;\n }\n \n int parse(struct compile_process *process)\n"
+  },
+  {
+   "id": "m73",
+   "function": "node_peek",
+   "reachable_via": "node_peek",
+   "fault_class": "return_value",
+   "semantic_change": "Peeking now reads from the saved root/tree stack instead of the active working stack.",
+   "observable_effect": "node_peek returns the wrong node or NULL when the working stack has elements but the root stack does not.",
+   "diff": "--- a/node.c\n+++ b/node.c\n@@ -23,7 +23,7 @@\n \n struct node* node_peek()\n {\n-    return *(struct node**)(vector_back(node_vector));\n+    return vector_back_ptr_or_null(node_vector_root);\n };\n \n struct node* node_pop()\n"
+  },
+  {
+   "id": "m74",
+   "function": "vector_push",
+   "reachable_via": "vector_push",
+   "fault_class": "memory_bound",
+   "semantic_change": "The grow check no longer fires when the vector is exactly full.",
+   "observable_effect": "Pushing the element that fills the last free slot writes past the allocated storage before the resize happens.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -242,7 +242,7 @@\n     vector->rindex++;\n     vector->count++;\n \n-    if (vector->rindex >= vector->mindex)\n+    if (vector->rindex > vector->mindex)\n     {\n         vector_resize(vector);\n     }\n"
+  },
+  {
+   "id": "m75",
+   "function": "token_make_symbol",
+   "reachable_via": "read_next_token",
+   "fault_class": "condition",
+   "semantic_change": "Punctuation tokens are classified as operators instead of symbols.",
+   "observable_effect": "Consumers that test for symbols no longer recognise punctuation tokens like closing parentheses.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -340,7 +340,7 @@\n         lex_finish_expression();\n     }\n \n-    struct token *token = token_create(&(struct token){.type = TOKEN_TYPE_SYMBOL, .cval = c});\n+    struct token *token = token_create(&(struct token){.type = TOKEN_TYPE_OPERATOR, .cval = c});\n     return token;\n }\n \n"
+  },
+  {
+   "id": "m76",
+   "function": "read_special_token",
+   "reachable_via": "read_next_token",
+   "fault_class": "boundary",
+   "semantic_change": "The lexer now accepts @ as a valid identifier-start character.",
+   "observable_effect": "Inputs like @name are tokenized as identifiers instead of triggering an unexpected-token error.",
+   "diff": "--- a/lexer.c\n+++ b/lexer.c\n@@ -363,7 +363,7 @@\n struct token *read_special_token()\n {\n     char c = peekc();\n-    if (isalpha(c) || c == '_')\n+    if (isalpha(c) || c == '_' || c == '@')\n     {\n         return token_make_identifier_or_keyword();\n     }\n"
+  },
+  {
+   "id": "m77",
+   "function": "buffer_peek",
+   "reachable_via": "buffer_peek",
+   "fault_class": "boundary",
+   "semantic_change": "The peek operation now reads the byte just before the current cursor instead of the byte at the cursor.",
+   "observable_effect": "After at least one read, peeking returns an already-consumed byte rather than the next unread byte.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -84,7 +84,7 @@\n     {\n         return -1;\n     }\n-    char c = buffer->data[buffer->rindex];\n+    char c = buffer->rindex ? buffer->data[buffer->rindex - 1] : -1;\n     return c;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "buffer_read",
+   "reachable_via": "buffer_read",
+   "fault_class": "state_update",
+   "semantic_change": "Reading no longer advances the buffer cursor, so the same byte remains available for the next read.",
+   "observable_effect": "Two consecutive reads return the same byte instead of consuming the first byte and then the next one.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -74,7 +74,6 @@\n         return -1;\n     }\n     char c = buffer->data[buffer->rindex];\n-    buffer->rindex++;\n     return c;\n }\n \n"
+  },
+  {
+   "id": "m79",
+   "function": "buffer_printf",
+   "reachable_via": "buffer_printf",
+   "fault_class": "boundary",
+   "semantic_change": "Formatted text is written one byte after the current logical end instead of at the end itself.",
+   "observable_effect": "Appending to an empty buffer leaves a leading NUL at the front, so the formatted text is not visible when read back as a string.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -32,7 +32,7 @@\n {\n     va_list args;\n     va_start(args, fmt);\n-    int index = buffer->len;\n+    int index = buffer->len + 1;\n     // Temporary, this is a limitation we are guessing the size is no more than 2048\n     int len = 2048;\n     buffer_extend(buffer, len);\n"
+  },
+  {
+   "id": "m80",
+   "function": "buffer_printf_no_terminator",
+   "reachable_via": "buffer_printf_no_terminator",
+   "fault_class": "spec_misread",
+   "semantic_change": "The helper now trims one byte too many from the recorded length after formatting.",
+   "observable_effect": "The final payload byte disappears from the logical buffer contents, so the resulting string is shorter than the formatted text by one extra character.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -50,7 +50,7 @@\n     int len = 2048;\n     buffer_extend(buffer, len);\n     int actual_len = vsnprintf(&buffer->data[index], len, fmt, args);\n-    buffer->len += actual_len-1;\n+    buffer->len += actual_len-2;\n     va_end(args);\n }\n \n"
+  },
+  {
+   "id": "m81",
+   "function": "buffer_extend",
+   "reachable_via": "buffer_extend",
+   "fault_class": "alloc_size",
+   "semantic_change": "Each growth request allocates and records one byte less capacity than was requested.",
+   "observable_effect": "A buffer that should have just enough room can now overflow or force another growth one byte early.",
+   "diff": "--- a/helpers/buffer.c\n+++ b/helpers/buffer.c\n@@ -14,8 +14,8 @@\n \n void buffer_extend(struct buffer* buffer, size_t size)\n {\n-    buffer->data = realloc(buffer->data, buffer->msize+size);\n-    buffer->msize+=size;\n+    buffer->data = realloc(buffer->data, buffer->msize+size-1);\n+    buffer->msize+=size-1;\n }\n \n void buffer_need(struct buffer* buffer, size_t size)\n"
+  },
+  {
+   "id": "m82",
+   "function": "compile_process_next_char",
+   "reachable_via": "compile_process_next_char",
+   "fault_class": "return_value",
+   "semantic_change": "A newline is now reported as end-of-file instead of as a newline byte.",
+   "observable_effect": "Callers that read source directly stop at the first line break even though more input remains.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -39,6 +39,7 @@\n     {\n         compiler->pos.line +=1;\n         compiler->pos.col = 1;\n+        c = EOF;\n     }\n     return c;\n }\n"
+  },
+  {
+   "id": "m83",
+   "function": "compile_process_peek_char",
+   "reachable_via": "compile_process_peek_char",
+   "fault_class": "boundary",
+   "semantic_change": "Peeking now returns the following byte instead of the byte currently at the stream position.",
+   "observable_effect": "A caller that peeks and then reads sees the next character twice skipped past the true lookahead byte.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -46,9 +46,10 @@\n char compile_process_peek_char(struct lex_process* lex_process)\n {\n     struct compile_process* compiler = lex_process->compiler;\n-    char c =getc(compiler->cfile.fp);\n-    ungetc(c,compiler->cfile.fp);\n-    return c;\n+    char c = getc(compiler->cfile.fp);\n+    char d = getc(compiler->cfile.fp);\n+    ungetc(d,compiler->cfile.fp);\n+    return d;\n }\n \n void compile_process_push_char(struct lex_process* lex_process,char c)\n"
+  },
+  {
+   "id": "m84",
+   "function": "compile_process_push_char",
+   "reachable_via": "compile_process_push_char",
+   "fault_class": "edge_case",
+   "semantic_change": "Pushback always restores a newline byte, regardless of which byte the caller asked to unread.",
+   "observable_effect": "After pushing a character back, the next read replays a newline instead of the original byte.",
+   "diff": "--- a/cprocess.c\n+++ b/cprocess.c\n@@ -54,6 +54,6 @@\n void compile_process_push_char(struct lex_process* lex_process,char c)\n {\n      struct compile_process* compiler = lex_process->compiler;\n-     ungetc(c,compiler->cfile.fp);\n+     ungetc('\\n',compiler->cfile.fp);\n \n }"
+  },
+  {
+   "id": "m85",
+   "function": "compiler_error",
+   "reachable_via": "compiler_error",
+   "fault_class": "error_path",
+   "semantic_change": "A fatal compiler error no longer terminates execution after printing its message.",
+   "observable_effect": "Code that expected the error path to abort can continue running and observe later effects instead of immediate termination.",
+   "diff": "--- a/compiler.c\n+++ b/compiler.c\n@@ -16,7 +16,7 @@\n     va_end(args);\n \n     fprintf(stderr, \" on line %i, col %i in file %s\\n\",compiler->pos.line,compiler->pos.col,compiler->pos.filename);\n-    exit(-1);\n+    return;\n }\n \n void compiler_warning(struct compile_process* compiler,const char* msg, ...)\n"
+  },
+  {
+   "id": "m86",
+   "function": "compiler_warning",
+   "reachable_via": "compiler_warning",
+   "fault_class": "ordering",
+   "semantic_change": "The warning message now reports the source location with line and column reversed.",
+   "observable_effect": "Callers reading diagnostic output see the wrong position, even though the underlying warning is the same.",
+   "diff": "--- a/compiler.c\n+++ b/compiler.c\n@@ -26,7 +26,7 @@\n     vfprintf(stderr,msg,args);\n     va_end(args);\n \n-    fprintf(stderr, \" on line %i, col %i in file %s\\n\",compiler->pos.line,compiler->pos.col,compiler->pos.filename);\n+    fprintf(stderr, \" on line %i, col %i in file %s\\n\",compiler->pos.col,compiler->pos.line,compiler->pos.filename);\n }\n \n int compile_file(const char* filename,const char* out_filename,int flags)\n"
+  },
+  {
+   "id": "m87",
+   "function": "lex_process_create",
+   "reachable_via": "lex_process_create",
+   "fault_class": "state_update",
+   "semantic_change": "The lexer process silently drops the private payload supplied by the caller.",
+   "observable_effect": "A later private-data lookup returns nothing even when the process was created with a non-null private object.",
+   "diff": "--- a/lex_process.c\n+++ b/lex_process.c\n@@ -8,7 +8,7 @@\n     process->function = functions;\n     process->token_vec = vector_create(sizeof(struct token));\n     process->compiler = compiler;\n-    process->private = private;\n+    process->private = NULL;\n     process->pos.line = 1;\n     process->pos.col = 1;\n     return process; \n"
+  },
+  {
+   "id": "m88",
+   "function": "lex_process_tokens",
+   "reachable_via": "lex_process_tokens",
+   "fault_class": "return_value",
+   "semantic_change": "The token accessor now returns the node list owned by the compiler instead of the token list owned by the lexer.",
+   "observable_effect": "Callers iterating the returned vector see the wrong collection, typically empty or unrelated to the lexed input.",
+   "diff": "--- a/lex_process.c\n+++ b/lex_process.c\n@@ -27,5 +27,5 @@\n \n struct vector* lex_process_tokens(struct lex_process* process)\n {\n-    return process->token_vec;\n+    return process->compiler->node_vec;\n }"
+  },
+  {
+   "id": "m89",
+   "function": "node_set_vector",
+   "reachable_via": "node_set_vector",
+   "fault_class": "state_update",
+   "semantic_change": "The active node stack and the root node stack are stored in the wrong globals.",
+   "observable_effect": "Subsequent node push and pop operations update the wrong container, so the tree and working stack become inconsistent.",
+   "diff": "--- a/node.c\n+++ b/node.c\n@@ -7,8 +7,8 @@\n \n void node_set_vector(struct vector* vec, struct vector* root_vec)\n {\n-    node_vector = vec;\n-    node_vector_root = root_vec;\n+    node_vector = root_vec;\n+    node_vector_root = vec;\n }\n \n void node_push(struct node* node)\n"
+  },
+  {
+   "id": "m90",
+   "function": "vector_at",
+   "reachable_via": "vector_at",
+   "fault_class": "boundary",
+   "semantic_change": "Direct indexing now resolves to the following element rather than the requested one.",
+   "observable_effect": "Any caller retrieving element i receives element i+1 instead, and the last access runs off the logical end.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -101,7 +101,7 @@\n \n void *vector_at(struct vector *vector, int index)\n {\n-    return vector->data + (index * vector->esize);\n+    return vector->data + ((index + 1) * vector->esize);\n }\n \n void vector_set_peek_pointer(struct vector *vector, int index)\n"
+  },
+  {
+   "id": "m91",
+   "function": "vector_back",
+   "reachable_via": "vector_back",
+   "fault_class": "boundary",
+   "semantic_change": "The back accessor returns the previous element when the vector has more than one entry.",
+   "observable_effect": "On a two-element vector, back returns the first element instead of the last one.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -450,7 +450,12 @@\n {\n     vector_assert_bounds_for_pop(vector, vector->rindex - 1);\n \n-    return vector_at(vector, vector->rindex - 1);\n+    if (vector->rindex < 2)\n+    {\n+        return vector_at(vector, 0);\n+    }\n+\n+    return vector_at(vector, vector->rindex - 2);\n }\n \n int vector_count(struct vector *vector)\n"
+  },
+  {
+   "id": "m92",
+   "function": "vector_back_or_null",
+   "reachable_via": "vector_back_or_null",
+   "fault_class": "boundary",
+   "semantic_change": "A one-element vector is now treated as if it had no back element at all.",
+   "observable_effect": "Calling the accessor on a vector with exactly one element returns null instead of that element.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -427,12 +427,12 @@\n {\n     // We can't go back or we will access an invalid element\n     // out of bounds...\n-    if (!vector_in_bounds_for_at(vector, vector->rindex - 1))\n-    {\n-        return NULL;\n-    }\n-\n-    return vector_at(vector, vector->rindex - 1);\n+    if (!vector_in_bounds_for_at(vector, vector->rindex - 2))\n+    {\n+        return NULL;\n+    }\n+\n+    return vector_at(vector, vector->rindex - 2);\n }\n \n void *vector_back_ptr_or_null(struct vector *vector)\n"
+  },
+  {
+   "id": "m93",
+   "function": "vector_back_ptr",
+   "reachable_via": "vector_back_ptr",
+   "fault_class": "return_value",
+   "semantic_change": "The pointer accessor now returns the address of the slot inside the vector instead of the pointer stored in that slot.",
+   "observable_effect": "For vectors of pointers, callers receive an internal storage address rather than the pointed-to object.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -202,7 +202,7 @@\n         return NULL;\n     }\n \n-    return *ptr;\n+    return ptr;\n }\n \n void vector_save(struct vector *vector)\n"
+  },
+  {
+   "id": "m94",
+   "function": "vector_back_ptr_or_null",
+   "reachable_via": "vector_back_ptr_or_null",
+   "fault_class": "return_value",
+   "semantic_change": "The null-aware pointer accessor returns the slot address instead of the stored pointer value.",
+   "observable_effect": "Pointer vectors yield their internal element address rather than the object pointer they contain.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -440,7 +440,7 @@\n     void **ptr = vector_back_or_null(vector);\n     if (ptr)\n     {\n-        return *ptr;\n+        return ptr;\n     }\n \n     return NULL;\n"
+  },
+  {
+   "id": "m95",
+   "function": "vector_clear",
+   "reachable_via": "vector_clear",
+   "fault_class": "boundary",
+   "semantic_change": "Clearing stops when one element remains instead of removing everything.",
+   "observable_effect": "After a clear, the vector still reports one live element and back access still succeeds.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -417,7 +417,7 @@\n \n void vector_clear(struct vector *vector)\n {\n-    while (vector_count(vector))\n+    while (vector_count(vector) > 1)\n     {\n         vector_pop(vector);\n     }\n"
+  },
+  {
+   "id": "m96",
+   "function": "vector_data_ptr",
+   "reachable_via": "vector_data_ptr",
+   "fault_class": "boundary",
+   "semantic_change": "The raw-data accessor skips the first stored element and points at the second slot instead of the start of the backing array.",
+   "observable_effect": "A caller reading through the returned pointer sees data starting at element 1, not element 0.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -407,7 +407,7 @@\n \n void *vector_data_ptr(struct vector *vector)\n {\n-    return vector->data;\n+    return vector->data + vector->esize;\n }\n \n bool vector_empty(struct vector *vector)\n"
+  },
+  {
+   "id": "m97",
+   "function": "vector_fread",
+   "reachable_via": "vector_fread",
+   "fault_class": "control_flow",
+   "semantic_change": "The file-read loop now stops after the requested amount instead of always consuming until end-of-file.",
+   "observable_effect": "Reading a file with a smaller amount truncates the vector earlier than before.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -251,10 +251,11 @@\n int vector_fread(struct vector *vector, int amount, FILE *fp)\n {\n     size_t read_amount = fread(vector->data, 1, 1, fp);\n-    while (read_amount)\n+    while (read_amount && amount > 0)\n     {\n         vector_push(vector, &read_amount);\n         read_amount = fread(vector->data, 1, 1, fp);\n+        amount--;\n     }\n \n     return 0;\n"
+  },
+  {
+   "id": "m98",
+   "function": "vector_peek_ptr",
+   "reachable_via": "vector_peek_ptr",
+   "fault_class": "return_value",
+   "semantic_change": "The pointer-peek accessor returns the vector slot address instead of the stored pointer value.",
+   "observable_effect": "Peeking a vector of pointers yields an internal storage address rather than the payload pointer.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -175,7 +175,7 @@\n         return NULL;\n     }\n \n-    return *ptr;\n+    return ptr;\n }\n \n void *vector_peek_ptr_at(struct vector *vector, int index)\n"
+  },
+  {
+   "id": "m99",
+   "function": "vector_pop_at",
+   "reachable_via": "vector_pop_at",
+   "fault_class": "boundary",
+   "semantic_change": "Popping at index i now removes the following element instead of the requested one.",
+   "observable_effect": "After removing from the middle, the vector keeps the target element and loses the next slot instead.",
+   "diff": "--- a/helpers/vector.c\n+++ b/helpers/vector.c\n@@ -349,7 +349,7 @@\n \n void vector_pop_at(struct vector *vector, int index)\n {\n-    void *dst_pos = vector_at(vector, index);\n+    void *dst_pos = vector_at(vector, index + 1);\n     void *next_element_pos = dst_pos + vector->esize;\n     void *end_pos = vector_data_end(vector);\n     size_t total = (size_t)end_pos - (size_t)next_element_pos;\n"
+  }
+ ]
+}

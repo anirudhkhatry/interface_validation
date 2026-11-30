@@ -1,0 +1,97 @@
+{
+ "project": "dict",
+ "baseline": "dict",
+ "cbench": "dict",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "dict_reshape",
+   "reachable_via": "dict_reshape",
+   "fault_class": "stale_state",
+   "semantic_change": "When the hash table is grown, every existing entry is re-filed into a bucket chosen by the *old* bucket count instead of the new one. The table's recorded bucket count is still updated to the new (larger) value, so the placement of entries no longer agrees with the bucket index that lookups compute. All entries end up crowded into the first `old_count` buckets, and any entry whose hash maps to a different bucket under the new count becomes unreachable.",
+   "observable_effect": "After a resize, previously inserted keys are reported as absent by membership queries, and a get on such a key creates a second, freshly zero-initialised entry for the same key: the reported element count grows beyond the number of distinct keys and previously stored values appear lost. Enumerating keys shows duplicates and only the low buckets occupied.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -57,7 +57,7 @@\n         while ( curr != NULL )\n         {\n             next    = curr->next;\n-            index   = curr->code % new_size;\n+            index   = curr->code % old_size;\n             \n             if ( new_list[ index ].head == NULL )\n             {\n"
+  },
+  {
+   "id": "m02",
+   "function": "dict_get",
+   "reachable_via": "dict_get",
+   "fault_class": "alloc_size",
+   "semantic_change": "When a get on a missing key creates a new entry, the storage reserved for that entry accounts only for the bookkeeping fields and the key, not for the value payload. The code then still zero-fills a value-sized region immediately after the key and hands the caller a handle to that region, i.e. it reads and writes value bytes that lie outside the entry's own storage.",
+   "observable_effect": "Every first-time get of a key writes value_size bytes past the end of the entry's allocation and returns a handle pointing outside it; storing through that handle corrupts neighbouring entries or trips a bounds check. Values written into one entry can reappear in, or destroy, another entry; in a bounds-checked implementation the insert path aborts with an out-of-range write.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -411,7 +411,7 @@\n     }\n \n     // doesn't already appear in the list\n-    dict_elem_t* elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size + dict->val.size );\n+    dict_elem_t* elem = dict->alloc.malloc( sizeof (dict_elem_t) + dict->key.size );\n     ASSERT_MEM( elem );\n     *elem = (dict_elem_t)\n     {\n"
+  },
+  {
+   "id": "m03",
+   "function": "dict_key",
+   "reachable_via": "dict_key",
+   "fault_class": "memory_bound",
+   "semantic_change": "The routine that collects all keys into a caller-visible array fills the array using 1-based positions: the first key is written to position 1 rather than position 0. The array is still sized for exactly `count` keys and the reported count is unchanged, so position 0 is never written and the last key collected is written to position `count`, one slot beyond the end of the array.",
+   "observable_effect": "The returned key list is shifted by one: its first element is uninitialised/garbage rather than a real key, one real key is missing from the visible range, and the final key is written one slot past the end of the allocation (heap corruption, or an out-of-bounds panic in a bounds-checked implementation). Visible for any non-empty dictionary.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -621,7 +621,7 @@\n \n     char* arr = dict->alloc.malloc( dict->key.size * (*size) );\n \n-    size_t index = 0;\n+    size_t index = 1;\n     for ( size_t i = 0; i < dict->mod; i++ )\n     {\n         for ( dict_elem_t* curr = dict->list[i].head; curr != NULL; curr = curr->next )\n"
+  },
+  {
+   "id": "m04",
+   "function": "dict_len",
+   "reachable_via": "dict_len",
+   "fault_class": "boundary",
+   "semantic_change": "The element count is computed by summing the per-bucket counts, but the bucket count is treated as the index of the last bucket rather than the number of buckets, so the final bucket is never visited. Entries that hash into the last bucket are not counted. Because the same count feeds the key-enumeration and serialisation routines (which do walk every bucket), the reported size and the amount of data those routines actually produce disagree.",
+   "observable_effect": "The reported number of elements is too small whenever any key lands in the highest-numbered bucket (with the default table size, e.g. keys congruent to 7 modulo 8). Serialised output then declares fewer entries than it contains, and key enumeration allocates room for fewer keys than it copies, so a round-trip loses entries or overruns its buffer.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -602,7 +602,7 @@\n size_t dict_len( const dict_t* restrict dict )\n {\n     size_t size = 0;\n-    for ( size_t i = 0; i < dict->mod; i++ )\n+    for ( size_t i = 0; i < dict->mod - 1; i++ )\n     {\n         size += dict->list[i].size;\n     }\n"
+  },
+  {
+   "id": "m05",
+   "function": "dict_get_hash",
+   "reachable_via": "dict_get_hash",
+   "fault_class": "spec_misread",
+   "semantic_change": "The string hash folds only the characters up to but excluding the last one, as if the measured length already counted a trailing terminator that had to be dropped. The final character of every string key contributes nothing to the hash value (an empty string still hashes to zero).",
+   "observable_effect": "Two string keys that differ only in their last character produce identical hash values (e.g. \"abc\" and \"abd\", or \"a\" and \"b\" both hash as the empty prefix). Directly querying the hash of a string key returns the hash of its prefix; internally this only worsens bucket collisions, so dictionary contents stay correct but the exposed hash values are wrong.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -158,7 +158,7 @@\n             }\n             case DICT_STR:          \n                 length = strlen( *(char**) key );\n-                for ( size_t i = 0; i < length; i++ )\n+                for ( size_t i = 0; i + 1 < length; i++ )\n                 {\n                     code = ( code * HASH_BASE + ( *(char**) key )[i] ) % HASH_MOD;\n                 }\n"
+  },
+  {
+   "id": "m06",
+   "function": "dict_serialize",
+   "reachable_via": "dict_serialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "For dictionaries with string keys, the character blob is written with one extra byte per key (the string's terminator), while the per-key length recorded in the record table and the total buffer size reserved for the blob both count only the characters. Producer and consumer of the length field therefore disagree by one byte per entry.",
+   "observable_effect": "Serialisation writes `entry_count` bytes beyond the end of the buffer it reserved (heap corruption, or an out-of-bounds write panic in a bounds-checked implementation). Even if the write succeeds, the blob is longer than the recorded lengths imply, so deserialising the result yields keys that are progressively shifted: the second and later keys come back truncated or prefixed with stray bytes.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -710,8 +710,8 @@\n                 ptr += sizeof (uint32_t);\n                 memcpy( ptr, curr->key + dict->key.size, dict->val.size );\n                 ptr += dict->val.size;\n-                memcpy( str_ptr, *(char**) curr->key, strlen_table[index] );\n-                str_ptr += strlen_table[index];\n+                memcpy( str_ptr, *(char**) curr->key, strlen_table[index] + 1 );\n+                str_ptr += strlen_table[index] + 1;\n                 index++;\n             }\n         }\n"
+  },
+  {
+   "id": "m07",
+   "function": "dict_deserialize",
+   "reachable_via": "dict_deserialize",
+   "fault_class": "error_path",
+   "semantic_change": "The reader of the serialised header misremembers the order of its two size fields: it validates the expected key size against the stored *value* size and the expected value size against the stored *key* size. The writer still emits them key-first, so the validation is comparing the wrong pair.",
+   "observable_effect": "Deserialising a buffer produced by this same library fails with a 'type conflict / data corrupted' error and yields no dictionary whenever the key size and value size differ (e.g. a 4-byte integer key with an 8-byte-aligned value). Only the accidental case where both sizes are equal still round-trips successfully.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -770,13 +770,13 @@\n \n     size_t val_size = ( args.val.size + ( sizeof (uintptr_t) - 1 ) ) & ~( sizeof (uintptr_t) - 1 );\n \n-    if ( key_size != key_val_size[0] )\n+    if ( key_size != key_val_size[1] )\n     {\n         fprintf( stderr, \"[ERRO]: key type conflict, data corrupted.\\n\" );\n         return NULL;\n     }\n \n-    if ( val_size != key_val_size[1] )\n+    if ( val_size != key_val_size[0] )\n     {\n         fprintf( stderr, \"[ERRO]: val type conflict, data corrupted.\\n\" );\n         return NULL;\n"
+  },
+  {
+   "id": "m08",
+   "function": "dict_get_key",
+   "reachable_via": "dict_get_key",
+   "fault_class": "type_width",
+   "semantic_change": "When a caller supplies a 64-bit integer key (signed or unsigned), the argument is read as a 32-bit integer and then widened into the 64-bit key slot, so only the low 32 bits of the caller's key survive (sign-extended for the signed variant). Every operation that takes a key \u2014 insert/get, membership test, removal \u2014 sees the truncated value.",
+   "observable_effect": "Two 64-bit keys that agree in their low 32 bits become the same key: inserting 0x1_0000_0000 and then querying 0 reports the key present and returns the same value slot, and the element count does not grow for the second key. Enumerating keys returns the truncated (or sign-extended) values rather than the ones supplied.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -106,8 +106,8 @@\n             case DICT_I32:          *(int32_t*)     key = va_arg( ap, int32_t );        break;\n             case DICT_U32:          *(uint32_t*)    key = va_arg( ap, uint32_t );       break;\n             case DICT_F32:          *(float*)       key = va_arg( ap, double );         break;\n-            case DICT_I64:          *(int64_t*)     key = va_arg( ap, int64_t );        break;\n-            case DICT_U64:          *(uint64_t*)    key = va_arg( ap, uint64_t );       break;\n+            case DICT_I64:          *(int64_t*)     key = va_arg( ap, int32_t );        break;\n+            case DICT_U64:          *(uint64_t*)    key = va_arg( ap, uint32_t );       break;\n             case DICT_F64:          *(double*)      key = va_arg( ap, double );         break;\n             case DICT_PTR:          *(void**)       key = va_arg( ap, void* );          break;\n             case DICT_STR:\n"
+  },
+  {
+   "id": "m09",
+   "function": "dict_has",
+   "reachable_via": "dict_has",
+   "fault_class": "condition",
+   "semantic_change": "In the membership test, the key comparison verdict is inverted for all built-in (non-string, non-custom-comparator) key types: a candidate entry is accepted as a match when its key is *different* from the queried key and rejected when it is equal.",
+   "observable_effect": "Membership queries answer 'not present' for keys that are actually in the dictionary (since only entries with the same hash are examined, and for these key types an equal hash means an equal key), while inserts, lookups and removals continue to behave normally.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -568,7 +568,7 @@\n                 case DICT_PTR:\n                 case DICT_STRUCT:\n                 {\n-                    if ( memcmp( curr->key, key, dict->key.size ) == 0 )\n+                    if ( memcmp( curr->key, key, dict->key.size ) != 0 )\n                     {\n                         dict_free_key( dict, key );\n                         return true;\n"
+  },
+  {
+   "id": "m10",
+   "function": "dict_delete_node",
+   "reachable_via": "dict_remove",
+   "fault_class": "state_update",
+   "semantic_change": "Unlinking an entry from its bucket increases that bucket's stored element count instead of decreasing it. The links are updated correctly, but the cached per-bucket count now moves the wrong way on every removal.",
+   "observable_effect": "After a successful removal, the reported total element count grows by one instead of shrinking by one (removing the only element of a bucket leaves that bucket claiming two elements). Key enumeration and serialisation, which size their output from the reported count, then disagree with the entries actually present.",
+   "diff": "--- a/src/dict.c\n+++ b/src/dict.c\n@@ -230,7 +230,7 @@\n     {\n         curr->next->prev = curr->prev;\n     }\n-    list->size--;\n+    list->size++;\n }\n \n \n"
+  }
+ ]
+}

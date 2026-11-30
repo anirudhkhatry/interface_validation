@@ -1,0 +1,970 @@
+{
+ "project": "Simple-Config",
+ "baseline": "Simple_Config",
+ "cbench": "Simple-Config",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "get_val",
+   "reachable_via": "cfg_get_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lookup of a key among the parsed entries now scans the entry list from the first entry to the last and returns the first entry whose key and type match, instead of scanning from the last entry backwards and returning the most recently parsed match. The difference is visible only when the same key (with the same value type) appears more than once in the configuration source: the value from the earliest occurrence is returned instead of the value from the latest occurrence.",
+   "observable_effect": "For a source such as `x: 1` followed later by `x: 2`, a typed getter for `x` returns 1 instead of 2. With a single occurrence of each key, behaviour is unchanged.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -619,7 +619,7 @@\n static void *\n get_val(Cfg *cfg, const char *key, void *fallback, CfgValType type)\n {\n-    for (int i = cfg->count - 1; i >= 0; i--) {\n+    for (int i = 0; i < cfg->count; i++) {\n         if (cfg->entries[i].type == type && !strcmp(key, cfg->entries[i].key))\n             return &(cfg->entries[i].val);\n     }\n"
+  },
+  {
+   "id": "m02",
+   "function": "parse_string",
+   "reachable_via": "cfg_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The maximum string-value length is treated as a total buffer size that must also accommodate the string terminator, rather than as the maximum number of characters storable. A quoted string whose character count is exactly the documented maximum is now rejected with the 'value too long' error instead of being accepted and stored.",
+   "observable_effect": "Parsing an entry whose string value is exactly CFG_MAX_VAL characters long fails with an error at the value position ('value too long') instead of succeeding; the entry is missing and the getter falls back.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -197,7 +197,7 @@\n         return error(s, err, \"closing '\\\"' expected\");\n \n     int val_len = cur(s) - val_offset;\n-    if (val_len > CFG_MAX_VAL)\n+    if (val_len >= CFG_MAX_VAL)\n         return error(s, err, \"value too long\");\n \n     // Consume closing '\"'\n"
+  },
+  {
+   "id": "m03",
+   "function": "cfg_parse",
+   "reachable_via": "cfg_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The guard that stops parsing when the destination entry storage is full now treats the capacity as the last valid entry index instead of the number of slots available. As a result, when the source contains more entries than the container can hold, one extra entry is written into the slot just past the end of the storage and the reported entry count becomes capacity+1.",
+   "observable_effect": "Parsing a source with more entries than the configuration's capacity writes one entry beyond the end of the entry storage (memory corruption / out-of-bounds write, or an index panic in a bounds-checked port) and the reported count exceeds the capacity, instead of the parser silently stopping at exactly capacity entries.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -543,7 +543,7 @@\n     cfg->count = 0;\n     skip_whitespace_and_comments(&s);\n \n-    while (!is_at_end(&s) && cfg->count < cfg->capacity) {\n+    while (!is_at_end(&s) && cfg->count <= cfg->capacity) {\n         CfgEntry *entry = &cfg->entries[cfg->count];\n \n         if (parse_entry(&s, entry, err) != 0)\n"
+  },
+  {
+   "id": "m04",
+   "function": "read_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "The file reader reports the length of the loaded source as one byte less than the number of bytes actually read, because the allocated buffer (sized for an extra terminator byte) is treated as a NUL-terminated string whose reported length must exclude the terminator. Consequently the parser never sees the final byte of the file.",
+   "observable_effect": "When a configuration file's last line does not end with a newline, its final character is dropped: `key: 42` (no trailing newline) yields the integer 4, and `key: true` (no trailing newline) fails with 'invalid literal'. Files ending in a newline still parse correctly, so the fault only appears for sources without a final newline.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -584,7 +584,7 @@\n         return NULL;\n     }\n \n-    *count = file_size;\n+    *count = file_size - 1;\n     return src;\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "match_float",
+   "reachable_via": "cfg_parse",
+   "fault_class": "invariant",
+   "semantic_change": "The lookahead that decides whether an upcoming number is a float or an integer saves its rewind position after skipping the optional minus sign instead of before it. The lookahead therefore does not fully restore the scanner position: the minus sign stays consumed. The subsequent real number parse then sees only the digits, so every negative number in the source is read as its positive counterpart.",
+   "observable_effect": "`x: -5` yields the integer 5 and `y: -1.5` yields the float 1.5. In a colour literal, a negative component such as `rgba(-1, 0, 0, 1)` is accepted as 1 instead of being rejected as out of range.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -286,11 +286,12 @@\n static bool\n match_float(Scanner *s)\n {\n-    int restore = cur(s);\n     bool is_float = false;\n \n     if (!is_at_end(s) && peek(s) == '-' && isdigit(peek_next(s)))\n         advance(s);  // Consume '-'\n+\n+    int restore = cur(s);\n \n     while (!is_at_end(s) && isdigit(peek(s)))\n         advance(s);\n"
+  },
+  {
+   "id": "m06",
+   "function": "parse_rgba",
+   "reachable_via": "cfg_get_color",
+   "fault_class": "spec_misread",
+   "semantic_change": "When the alpha component of a colour literal is written as an integer, it is now interpreted as a raw 0-255 channel value rather than as the fractional values 0 or 1 scaled to the byte range. Integer alphas from 0 to 255 are all accepted, and the stored alpha equals the written integer. The float form of alpha is unchanged (still a 0..1 fraction scaled by 255).",
+   "observable_effect": "`rgba(255, 0, 0, 1)` produces alpha 1 (essentially transparent) instead of 255 (opaque), and `rgba(0, 0, 0, 200)` is accepted with alpha 200 instead of failing with 'alpha must be in range [0, 1]'.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -387,10 +387,10 @@\n         if (consume_int(s, &number, err) != 0)\n             return -1;\n \n-        if (number < 0 || number > 1)\n+        if (number < 0 || number > 255)\n             return error(s, err, \"alpha must be in range [0, 1]\");\n \n-        alpha = number * 255;\n+        alpha = (uint8_t) number;\n     }\n \n     // Skip blank space following the number\n"
+  },
+  {
+   "id": "m07",
+   "function": "skip_comment",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Skipping a comment now also consumes the newline that terminates it, instead of stopping just before the newline and leaving it in the stream. Since the entry parser relies on that newline still being present to mark the end of the entry line, an entry followed by a trailing comment is no longer terminated properly: after the comment is skipped the scanner is already on the first character of the following line.",
+   "observable_effect": "A source line such as `x: 1 # note` followed by another entry line now fails to parse with 'unexpected character' pointing at the first character of the next line, instead of parsing both entries. A trailing comment on the very last line (with nothing after it) still parses.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -89,6 +89,8 @@\n         do\n             advance(s);\n         while (!is_at_end(s) && peek(s) != '\\n');\n+        if (!is_at_end(s))\n+            advance(s);\n     }\n }\n \n"
+  },
+  {
+   "id": "m08",
+   "function": "error",
+   "reachable_via": "cfg_fprint_error",
+   "fault_class": "boundary",
+   "semantic_change": "The column number attached to a parse error is computed 0-based instead of 1-based: the first character of a line is now reported as column 0 and each subsequent column is one less than before. Row numbering is unchanged (still 1-based).",
+   "observable_effect": "Any reported parse error carries a column one smaller than before; formatting the error prints e.g. 'Error at 1:0 :: missing key' where it previously printed 'Error at 1:1 :: missing key'.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -156,12 +156,12 @@\n \n     err->off = cur(s);\n     err->row = 1;\n-    err->col = 1;\n+    err->col = 0;\n     for (int i = 0; i < cur(s); i++) {\n         err->col++;\n         if (s->src[i] == '\\n') {\n             err->row++;\n-            err->col = 1;\n+            err->col = 0;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m09",
+   "function": "cfg_get_int_range",
+   "reachable_via": "cfg_get_int_range",
+   "fault_class": "condition",
+   "semantic_change": "The range check on an integer lookup now requires the value to be simultaneously below the minimum and above the maximum, which never holds, so the range constraint is effectively disabled and out-of-range values are returned as-is instead of being replaced by the fallback.",
+   "observable_effect": "Requesting an integer with a range whose stored value lies outside [min, max] returns the stored value (e.g. 500 for a range of 0..255) instead of the supplied fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -666,7 +666,7 @@\n cfg_get_int_range(Cfg *cfg, const char *key, int fallback, int min, int max)\n {\n     int value = cfg_get_int(cfg, key, fallback);\n-    if (value < min || value > max)\n+    if (value < min && value > max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m10",
+   "function": "cfg_get_float_max",
+   "reachable_via": "cfg_get_float_max",
+   "fault_class": "boundary",
+   "semantic_change": "The upper bound on a float lookup becomes exclusive rather than inclusive: a stored value exactly equal to the maximum is now replaced by the fallback instead of being returned.",
+   "observable_effect": "For a stored float equal to the supplied maximum (e.g. value 1.0 with max 1.0), the fallback is returned instead of 1.0; all other values behave as before.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -690,7 +690,7 @@\n cfg_get_float_max(Cfg *cfg, const char *key, float fallback, float max)\n {\n     float value = cfg_get_float(cfg, key, fallback);\n-    if (value > max)\n+    if (value >= max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m100",
+   "function": "read_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "ordering",
+   "semantic_change": "The file is not rewound before the read, so loading starts from end-of-file instead of from the beginning.",
+   "observable_effect": "Parsing a non-empty file yields an empty configuration because the loader reads zero bytes from the current file position.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -567,7 +567,6 @@\n \n     fseek(file, 0, SEEK_END);\n     size_t file_size = (size_t) ftell(file);\n-    rewind(file);\n \n     char *src = malloc(file_size + 1);\n     if (src == NULL) {\n"
+  },
+  {
+   "id": "m101",
+   "function": "cfg_parse_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "Extension validation drops the leading dot and compares only the bare suffix text.",
+   "observable_effect": "A correctly named file ending in .cfg is rejected, while a filename ending in plain cfg is accepted.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -599,8 +599,8 @@\n         return -1;\n     }\n \n-    const char *ext = filename + (len - (sizeof(CFG_FILE_EXT) - 1));\n-    if (strcmp(ext, CFG_FILE_EXT) != 0) {\n+    const char *ext = filename + (len - (sizeof(CFG_FILE_EXT) - 2));\n+    if (strcmp(ext, CFG_FILE_EXT + 1) != 0) {\n         snprintf(err->msg, CFG_MAX_ERR, \"invalid file extension\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m102",
+   "function": "get_val",
+   "reachable_via": "cfg_get_int",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lookup now returns the most recent entry with the requested key regardless of what type was stored there.",
+   "observable_effect": "If the same key is reused for different value types, a typed getter can now pick up the wrong entry and return a mismatched value instead of falling back.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -620,7 +620,7 @@\n get_val(Cfg *cfg, const char *key, void *fallback, CfgValType type)\n {\n     for (int i = cfg->count - 1; i >= 0; i--) {\n-        if (cfg->entries[i].type == type && !strcmp(key, cfg->entries[i].key))\n+        if (!strcmp(key, cfg->entries[i].key))\n             return &(cfg->entries[i].val);\n     }\n     return fallback;\n"
+  },
+  {
+   "id": "m103",
+   "function": "cfg_get_string",
+   "reachable_via": "cfg_get_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Stored strings containing whitespace are treated as if the key were missing.",
+   "observable_effect": "A string like \"hello world\" is no longer returned intact; the fallback is used instead.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -629,7 +629,10 @@\n char *\n cfg_get_string(Cfg *cfg, const char *key, char *fallback)\n {\n-    return (char *) get_val(cfg, key, fallback, CFG_TYPE_STRING);\n+    char *value = (char *) get_val(cfg, key, fallback, CFG_TYPE_STRING);\n+    if (value != fallback && (strchr(value, ' ') != NULL || strchr(value, '\\t') != NULL))\n+        return fallback;\n+    return value;\n }\n \n bool\n"
+  },
+  {
+   "id": "m104",
+   "function": "cfg_get_bool",
+   "reachable_via": "cfg_get_bool",
+   "fault_class": "return_value",
+   "semantic_change": "A missing boolean key now produces true instead of returning the caller's fallback value.",
+   "observable_effect": "Lookups for absent booleans ignore the fallback supplied by the caller, so false defaults are turned into true.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -635,7 +635,10 @@\n bool\n cfg_get_bool(Cfg *cfg, const char *key, bool fallback)\n {\n-    return *(bool *) get_val(cfg, key, &fallback, CFG_TYPE_BOOL);\n+    bool *value = (bool *) get_val(cfg, key, &fallback, CFG_TYPE_BOOL);\n+    if (value == &fallback)\n+        return true;\n+    return *value;\n }\n \n int\n"
+  },
+  {
+   "id": "m105",
+   "function": "cfg_get_int",
+   "reachable_via": "cfg_get_int",
+   "fault_class": "return_value",
+   "semantic_change": "Negative integers are treated as invalid and replaced by the fallback value.",
+   "observable_effect": "A stored value like -7 is no longer returned directly and instead behaves like a missing or rejected key.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -641,7 +641,10 @@\n int\n cfg_get_int(Cfg *cfg, const char *key, int fallback)\n {\n-    return *(int *) get_val(cfg, key, &fallback, CFG_TYPE_INT);\n+    int value = *(int *) get_val(cfg, key, &fallback, CFG_TYPE_INT);\n+    if (value < 0)\n+        return fallback;\n+    return value;\n }\n \n int\n"
+  },
+  {
+   "id": "m106",
+   "function": "cfg_get_int_min",
+   "reachable_via": "cfg_get_int_min",
+   "fault_class": "boundary",
+   "semantic_change": "The helper now treats its lower bound like an upper bound and rejects values above the limit instead of values below it.",
+   "observable_effect": "Values that should have been accepted because they meet the minimum are replaced by the fallback, while smaller values pass through.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -648,7 +648,7 @@\n cfg_get_int_min(Cfg *cfg, const char *key, int fallback, int min)\n {\n     int value = cfg_get_int(cfg, key, fallback);\n-    if (value < min)\n+    if (value > min)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m107",
+   "function": "cfg_get_float",
+   "reachable_via": "cfg_get_float",
+   "fault_class": "arithmetic",
+   "semantic_change": "Negative floating-point values are converted to their magnitude before being returned.",
+   "observable_effect": "A stored value of -2.5 is read back as 2.5, so the sign of the configuration data is lost.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -674,7 +674,10 @@\n float\n cfg_get_float(Cfg *cfg, const char *key, float fallback)\n {\n-    return *(float *) get_val(cfg, key, &fallback, CFG_TYPE_FLOAT);\n+    float value = *(float *) get_val(cfg, key, &fallback, CFG_TYPE_FLOAT);\n+    if (value < 0)\n+        value = -value;\n+    return value;\n }\n \n float\n"
+  },
+  {
+   "id": "m108",
+   "function": "cfg_get_color",
+   "reachable_via": "cfg_get_color",
+   "fault_class": "spec_misread",
+   "semantic_change": "The returned colour's alpha channel is taken from the blue channel instead of from the stored alpha channel.",
+   "observable_effect": "Colours whose blue and alpha components differ come back with the wrong opacity even though the RGB channels are unchanged.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -711,7 +711,9 @@\n CfgColor\n cfg_get_color(Cfg *cfg, const char *key, CfgColor fallback)\n {\n-    return *(CfgColor *) get_val(cfg, key, &fallback, CFG_TYPE_COLOR);\n+    CfgColor c = *(CfgColor *) get_val(cfg, key, &fallback, CFG_TYPE_COLOR);\n+    c.a = c.b;\n+    return c;\n }\n \n void\n"
+  },
+  {
+   "id": "m11",
+   "function": "consume_float",
+   "reachable_via": "cfg_get_float",
+   "fault_class": "arithmetic",
+   "semantic_change": "When a floating-point value is assembled from its scanned integer part, fractional part and sign, the sign is now applied only to the integer part instead of to the whole magnitude. The fractional part is always added with a positive sign. For a negative number such as -1.5 the result becomes -1 + 0.5 = -0.5 instead of -1.5; for -0.25 the result becomes +0.25. Positive floats are unaffected, as are negative floats with a zero fractional part.",
+   "observable_effect": "Reading back a negative float entry (e.g. `x: -1.5`) yields a value that is wrong in magnitude and sometimes in sign (-0.5 instead of -1.5, +0.25 instead of -0.25); printing the parsed configuration shows the same wrong number.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -278,8 +278,8 @@\n         div *= 10;\n     }\n \n-    float floating = int_part + ((float) fract_part / div);\n-    *number = sign * floating;\n+    float floating = (float) fract_part / div;\n+    *number = sign * int_part + floating;\n     return 0;\n }\n \n"
+  },
+  {
+   "id": "m110",
+   "function": "cfg_get_float_range",
+   "reachable_via": "cfg_get_float_range",
+   "fault_class": "condition",
+   "semantic_change": "The helper now rejects values inside the requested interval and only accepts values outside it.",
+   "observable_effect": "A float that should have been returned because it lies between the bounds is replaced by the fallback instead.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -703,7 +703,7 @@\n                     float max)\n {\n     float value = cfg_get_float(cfg, key, fallback);\n-    if (value < min || value > max)\n+    if (value >= min && value <= max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "is_key",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The predicate deciding which characters may form a key now accepts decimal digits in addition to letters, '.' and '_'. Because the same predicate decides both where a key may start and where it ends, keys containing digits (`size2`) are now accepted whole instead of stopping before the digit and failing with \"':' expected\", and a line starting with a digit (`1: 2`) is now read as a key named \"1\" instead of failing with \"missing key\".",
+   "observable_effect": "Input such as `width2: 30` parses successfully and the value can be looked up under the key `width2`, where previously parsing failed with an error; input such as `7: 5` also parses instead of being rejected as having no key.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -130,7 +130,7 @@\n static bool\n is_key(char ch)\n {\n-    return isalpha(ch) || ch == '.' || ch == '_';\n+    return isalnum(ch) || ch == '.' || ch == '_';\n }\n \n static bool\n"
+  },
+  {
+   "id": "m13",
+   "function": "parse_entry",
+   "reachable_via": "cfg_parse",
+   "fault_class": "ordering",
+   "semantic_change": "After an entry's value has been read, the check for a trailing comment is now performed before the trailing spaces/tabs are skipped, instead of after. A comment marker is therefore only recognised when it follows the value immediately with no space in between. When the comment is separated from the value by blank space, the comment is not skipped; the blank space is skipped afterwards, the scanner stops on the comment marker, and the entry parser reports an unexpected character.",
+   "observable_effect": "A line like `port: 8080  # listening port` now fails to parse with an 'unexpected character' error, while `port: 8080# listening port` still parses. Previously both forms parsed and the comment was discarded.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -517,11 +517,11 @@\n     if (parse_value(s, entry, err) != 0)\n         return -1;\n \n+    if (!is_at_end(s) && peek(s) == '#')\n+        skip_comment(s);\n+\n     // Skip trailing blank space after the value\n     skip_blank(s);\n-\n-    if (!is_at_end(s) && peek(s) == '#')\n-        skip_comment(s);\n \n     if (!is_at_end(s) && peek(s) != '\\n')\n         return error(s, err, \"unexpected character '%c'\", peek(s));\n"
+  },
+  {
+   "id": "m14",
+   "function": "consume_colon",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "The gap between a key and its ':' separator is now skipped as general whitespace (spaces, tabs AND line breaks) rather than as blank space that stops at a line break. An entry's key and its separator may therefore be on different lines: a bare word on one line followed by a line starting with ':' is now accepted as one entry, instead of being rejected because the line ended before the ':' was found.",
+   "observable_effect": "Input such as `name\\n: \"abc\"\\n` now parses successfully and `name` can be looked up with value `abc`; previously it failed with a \"':' expected\" error. Correspondingly, a key written alone on its own line no longer reliably produces an error at that line.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -494,8 +494,8 @@\n static int\n consume_colon(Scanner *s, CfgError *err)\n {\n-    // Skip blank space between the key and ':'\n-    skip_blank(s);\n+    // Skip whitespace between the key and ':'\n+    skip_whitespace(s);\n \n     if (is_at_end(s) || peek(s) != ':')\n         return error(s, err, \"':' expected\");\n"
+  },
+  {
+   "id": "m15",
+   "function": "match_literal",
+   "reachable_via": "cfg_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The bounds test that decides whether a keyword still fits in the remaining input now requires at least one character to follow the keyword, instead of merely requiring the keyword to fit. A keyword whose last character is the last character of the input is treated as not matching.",
+   "observable_effect": "A source whose final entry is a keyword value and which has no trailing newline \u2014 e.g. `flag: true` with the input ending right after the final `e`, or `x: rgba(0,0,0,1)` truncated so `rgba` ends the input \u2014 fails with an 'invalid literal' error. The same text with a trailing newline parses normally.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -112,7 +112,7 @@\n static bool\n match_literal(Scanner *s, int offset, const char *literal, int len)\n {\n-    if (offset + len > s->len)\n+    if (offset + len >= s->len)\n         return false;\n     return !strncmp(s->src + offset, literal, len);\n }\n"
+  },
+  {
+   "id": "m16",
+   "function": "cfg_fprint",
+   "reachable_via": "cfg_fprint",
+   "fault_class": "spec_misread",
+   "semantic_change": "When a colour entry is written out, the alpha channel is now rendered as a fraction of full opacity (the stored 0-255 channel divided by 255, printed with two decimal places) rather than as the raw 0-255 channel value. Red, green and blue are unchanged.",
+   "observable_effect": "Printing a parsed configuration containing `c: rgba(255, 0, 0, 1)` produces `c: rgba(255, 0, 0, 1.00)` instead of `c: rgba(255, 0, 0, 255)`; an entry whose alpha byte is 0 prints `0.00` instead of `0`.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -736,7 +736,8 @@\n             break;\n         case CFG_TYPE_COLOR:;\n             CfgColor c = cfg->entries[i].val.color;\n-            fprintf(stream, \"rgba(%d, %d, %d, %d)\\n\", c.r, c.g, c.b, c.a);\n+            fprintf(stream, \"rgba(%d, %d, %d, %.2f)\\n\", c.r, c.g, c.b,\n+                    c.a / 255.0);\n             break;\n         }\n     }\n"
+  },
+  {
+   "id": "m17",
+   "function": "cfg_parse_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "condition",
+   "semantic_change": "The filename validation no longer requires the name to END with the configuration extension; it only requires the extension to appear somewhere inside the filename. Names such as `settings.cfg.bak`, `my.cfgfile`, or a directory component containing the extension are now accepted and the file is opened, instead of being rejected with the 'invalid file extension' error.",
+   "observable_effect": "Calling the file-parsing entry point with `data.cfg.txt` no longer returns the 'invalid file extension' error; it proceeds to open the file and returns either the parse result or a 'failed to open file' error instead.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -599,8 +599,7 @@\n         return -1;\n     }\n \n-    const char *ext = filename + (len - (sizeof(CFG_FILE_EXT) - 1));\n-    if (strcmp(ext, CFG_FILE_EXT) != 0) {\n+    if (strstr(filename, CFG_FILE_EXT) == NULL) {\n         snprintf(err->msg, CFG_MAX_ERR, \"invalid file extension\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m18",
+   "function": "skip_whitespace_and_comments",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "The routine that skips over the filler between entries no longer loops until no more filler remains; it performs a single fixed pass: skip whitespace, skip one comment, skip whitespace. Interleavings that need more than one alternation \u2014 most importantly two or more comment lines in a row \u2014 are only partially consumed, leaving the scanner positioned on a comment marker where an entry is expected.",
+   "observable_effect": "A source containing two consecutive comment lines (e.g. `# one\\n# two\\nkey: 1\\n`) now fails to parse with a 'missing key' error pointing at the second comment, instead of parsing to a single entry `key = 1`. A single comment line between entries still works.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -95,10 +95,9 @@\n void\n skip_whitespace_and_comments(Scanner *s)\n {\n-    while (!is_at_end(s) && (isspace(peek(s)) || peek(s) == '#')) {\n-        skip_whitespace(s);\n-        skip_comment(s);\n-    }\n+    skip_whitespace(s);\n+    skip_comment(s);\n+    skip_whitespace(s);\n }\n \n static void\n"
+  },
+  {
+   "id": "m19",
+   "function": "parse_number",
+   "reachable_via": "cfg_get_float",
+   "fault_class": "type_width",
+   "semantic_change": "A value written with a decimal point whose fractional part turns out to be zero is now stored as an integer entry rather than a float entry: the parser 'normalises' 3.0 to the integer 3. The written syntax no longer determines the stored type; the numeric value does. Values with a non-zero fractional part are still stored as floats.",
+   "observable_effect": "For input `ratio: 3.0`, a float lookup of `ratio` no longer finds a float entry and returns the caller's fallback, while an integer lookup now succeeds and returns 3; printing the configuration shows `ratio: 3` instead of `ratio: 3.000000`. Input `ratio: 3.5` behaves as before.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -310,8 +310,13 @@\n         if (consume_float(s, &number, err) != 0)\n             return -1;\n \n-        entry->val.floating = number;\n-        entry->type = CFG_TYPE_FLOAT;\n+        if (number == (float) (int) number) {\n+            entry->val.integer = (int) number;\n+            entry->type = CFG_TYPE_INT;\n+        } else {\n+            entry->val.floating = number;\n+            entry->type = CFG_TYPE_FLOAT;\n+        }\n     } else {\n         int number;\n         if (consume_int(s, &number, err) != 0)\n"
+  },
+  {
+   "id": "m20",
+   "function": "parse_string",
+   "reachable_via": "cfg_get_string",
+   "fault_class": "memory_bound",
+   "semantic_change": "The length of a quoted string value is now measured after the closing quote has been consumed instead of before, so the span copied into the entry runs from the first character after the opening quote up to and including the closing quote. Every string value gains a trailing '\"' character and is one character longer than written; the 'value too long' limit is likewise applied to the inflated length, so a string exactly at the maximum permitted length is rejected.",
+   "observable_effect": "Parsing `name: \"abc\"` and looking the key up as a string returns `abc\"` rather than `abc`; printing the configuration shows `name: \"abc\"\"`. An empty string value comes back as a single quote character. A string of exactly the maximum allowed length now fails with 'value too long'.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -196,12 +196,12 @@\n     if (is_at_end(s) || peek(s) != '\"')\n         return error(s, err, \"closing '\\\"' expected\");\n \n+    // Consume closing '\"'\n+    advance(s);\n+\n     int val_len = cur(s) - val_offset;\n     if (val_len > CFG_MAX_VAL)\n         return error(s, err, \"value too long\");\n-\n-    // Consume closing '\"'\n-    advance(s);\n \n     copy_slice_into(s, val_offset, val_len, entry->val.string,\n                     sizeof(entry->val.string));\n"
+  },
+  {
+   "id": "m21",
+   "function": "init_scanner",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The scanner now starts one character into the source instead of at the first character, so the leading byte of every input is silently skipped before parsing begins.",
+   "observable_effect": "Any configuration whose first character matters, such as a key starting at column 1, is parsed incorrectly because that character is never seen.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -19,7 +19,7 @@\n {\n     s->src = src;\n     s->len = src_len;\n-    s->cur = 0;\n+    s->cur = 1;\n }\n \n static bool\n"
+  },
+  {
+   "id": "m22",
+   "function": "peek_next",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "Lookahead now reports the current character rather than the following one, so code that decides based on the next byte sees the wrong token boundary.",
+   "observable_effect": "Negative numbers and float detection stop working correctly because the parser no longer sees the digit after a leading minus sign.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -51,7 +51,7 @@\n {\n     if (s->cur >= s->len - 1)\n         return '\\0';\n-    return s->src[s->cur + 1];\n+    return s->src[s->cur];\n }\n \n static char\n"
+  },
+  {
+   "id": "m23",
+   "function": "advance2",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Multi-character consumption stops one byte early, so keywords are left with their final character still unread in the input stream.",
+   "observable_effect": "Boolean and rgba literals no longer consume their full spelling, which makes the parser reject otherwise valid entries or complain about unexpected trailing characters.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -63,7 +63,7 @@\n static char\n advance2(Scanner *s, int n)\n {\n-    for (int i = 0; i < n - 1; i++)\n+    for (int i = 0; i < n - 2; i++)\n         s->cur++;\n     return s->src[s->cur++];\n }\n"
+  },
+  {
+   "id": "m24",
+   "function": "skip_blank",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Line breaks are now treated as blank space too, so gaps that were meant to end an entry can be swallowed and the next line is parsed as if it were part of the same one.",
+   "observable_effect": "Inputs that place the separator or value on the next line start behaving differently, either being accepted when they should not be or producing an error at the following line.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -78,7 +78,7 @@\n static void\n skip_blank(Scanner *s)\n {\n-    while (!is_at_end(s) && isspace(peek(s)) && peek(s) != '\\n')\n+    while (!is_at_end(s) && isspace(peek(s)))\n         advance(s);\n }\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "copy_slice_into",
+   "reachable_via": "cfg_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "Copied text is truncated by one character before being stored, so every copied key or string loses its final byte.",
+   "observable_effect": "Lookups and printed output based on parsed keys or quoted strings use a shortened version of the text, making names like `host` or `name` read back incorrectly when they are copied from input.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -105,8 +105,12 @@\n copy_slice_into(Scanner *s, int src_off, int src_len, char *dst, int max)\n {\n     assert(src_len < max);\n-    memcpy(dst, s->src + src_off, src_len);\n-    dst[src_len] = '\\0';\n+    if (src_len == 0) {\n+        dst[0] = '\\0';\n+        return;\n+    }\n+    memcpy(dst, s->src + src_off, src_len - 1);\n+    dst[src_len - 1] = '\\0';\n }\n \n static bool\n"
+  },
+  {
+   "id": "m26",
+   "function": "consume_literal",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "A matched keyword now advances only to the penultimate character, leaving one byte of the keyword still pending in the input.",
+   "observable_effect": "Entries written with boolean or rgba literals stop parsing cleanly because the final character remains and is later seen as unexpected input.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -121,7 +121,7 @@\n consume_literal(Scanner *s, int offset, const char *literal, int len)\n {\n     if (match_literal(s, offset, literal, len)) {\n-        advance2(s, len);\n+        advance2(s, len - 1);\n         return true;\n     }\n     return false;\n"
+  },
+  {
+   "id": "m27",
+   "function": "is_string",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Quoted strings no longer accept `#` as ordinary content, so a hash inside quotes is treated as if it could end the value.",
+   "observable_effect": "A string such as `\"a#b\"` is rejected even though it is still inside quotes.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -136,7 +136,7 @@\n static bool\n is_string(char ch)\n {\n-    return isalnum(ch) || isblank(ch) || (ispunct(ch) && ch != '\"');\n+    return isalnum(ch) || isblank(ch) || (ispunct(ch) && ch != '\"' && ch != '#');\n }\n \n static void\n"
+  },
+  {
+   "id": "m28",
+   "function": "init_error",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "stale_state",
+   "semantic_change": "The neutral error state uses zeroes instead of the library's unset sentinel values, so later formatting logic treats a fresh error as if it already has a position.",
+   "observable_effect": "Pre-parse failures such as an invalid filename print as a positioned error at `0:0` rather than using the generic error form.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -142,9 +142,9 @@\n static void\n init_error(CfgError *err)\n {\n-    err->off = -1;\n-    err->col = -1;\n-    err->row = -1;\n+    err->off = 0;\n+    err->col = 0;\n+    err->row = 0;\n     err->msg[0] = '\\0';\n }\n \n"
+  },
+  {
+   "id": "m29",
+   "function": "parse_true",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The true keyword is accepted in its shortened three-letter form, so the parser no longer requires the final `e`.",
+   "observable_effect": "An input spelling of `tru` is treated as true, while the documented spelling `true` leaves extra input behind and fails to parse cleanly.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -415,7 +415,7 @@\n static int\n parse_true(Scanner *s, CfgEntry *entry, CfgError *err)\n {\n-    if (!consume_literal(s, cur(s), \"true\", 4))\n+    if (!consume_literal(s, cur(s), \"tru\", 3))\n         return error(s, err, \"invalid literal\");\n \n     entry->val.boolean = true;\n"
+  },
+  {
+   "id": "m30",
+   "function": "parse_false",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The false keyword is accepted in its shortened four-letter form, so the parser no longer requires the final `e`.",
+   "observable_effect": "An input spelling of `fals` is treated as false, while `false` leaves trailing input and is no longer accepted as the exact keyword.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -426,7 +426,7 @@\n static int\n parse_false(Scanner *s, CfgEntry *entry, CfgError *err)\n {\n-    if (!consume_literal(s, cur(s), \"false\", 5))\n+    if (!consume_literal(s, cur(s), \"fals\", 4))\n         return error(s, err, \"invalid literal\");\n \n     entry->val.boolean = false;\n"
+  },
+  {
+   "id": "m31",
+   "function": "parse_literal",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "The dispatcher sends `t`-prefixed literals to the false parser and `f`-prefixed literals to the true parser, so the two boolean words no longer match their expected meaning.",
+   "observable_effect": "Boolean inputs are misclassified: `true` follows the false branch and `false` follows the true branch, which makes them fail or behave inverted.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -439,9 +439,9 @@\n {\n     switch (peek(s)) {\n     case 't':\n+        return parse_false(s, entry, err);\n+    case 'f':\n         return parse_true(s, entry, err);\n-    case 'f':\n-        return parse_false(s, entry, err);\n     case 'r':\n         return parse_rgba(s, entry, err);\n     default:\n"
+  },
+  {
+   "id": "m32",
+   "function": "parse_value",
+   "reachable_via": "cfg_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "Alphabetic values are routed into numeric parsing instead of literal parsing, so word-like values are no longer recognized as keywords.",
+   "observable_effect": "A value written as `true`, `false`, or `rgba(...)` now fails with a numeric parse error instead of being interpreted as a literal.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -464,7 +464,7 @@\n     if (c == '\"')\n         return parse_string(s, entry, err);\n     else if (isalpha(c))\n-        return parse_literal(s, entry, err);\n+        return parse_number(s, entry, err);\n     else if (isdigit(c) || (c == '-' && isdigit(peek_next(s))))\n         return parse_number(s, entry, err);\n     else\n"
+  },
+  {
+   "id": "m33",
+   "function": "parse_key",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Keys must now begin with a letter, so names that start with `.` or `_` are rejected even though later characters still allow them.",
+   "observable_effect": "A configuration key like `_cache` or `.path` now produces a missing-key error at parse time.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -474,7 +474,7 @@\n static int\n parse_key(Scanner *s, CfgEntry *entry, CfgError *err)\n {\n-    if (is_at_end(s) || !is_key(peek(s)))\n+    if (is_at_end(s) || !isalpha(peek(s)))\n         return error(s, err, \"missing key\");\n \n     // Consume key\n"
+  },
+  {
+   "id": "m35",
+   "function": "cfg_parse",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Leading filler is no longer skipped before the first entry is parsed, so blank lines or initial comments are treated as if the file began with a key.",
+   "observable_effect": "A file that starts with whitespace or a comment now fails immediately instead of parsing the first real entry.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -541,7 +541,6 @@\n     init_error(err);\n \n     cfg->count = 0;\n-    skip_whitespace_and_comments(&s);\n \n     while (!is_at_end(&s) && cfg->count < cfg->capacity) {\n         CfgEntry *entry = &cfg->entries[cfg->count];\n"
+  },
+  {
+   "id": "m36",
+   "function": "read_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loader now intentionally reads and counts one byte less than the actual file size, treating the last byte as outside the source text.",
+   "observable_effect": "A configuration whose final character matters is parsed without that character, so the last token may change or disappear.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -575,10 +575,11 @@\n         return NULL;\n     }\n \n-    size_t bytes_read = fread(src, sizeof(char), file_size, file);\n+    size_t bytes_to_read = file_size == 0 ? 0 : file_size - 1;\n+    size_t bytes_read = fread(src, sizeof(char), bytes_to_read, file);\n     fclose(file);\n \n-    if (bytes_read != file_size) {\n+    if (bytes_read != bytes_to_read) {\n         free(src);\n         snprintf(err, CFG_MAX_ERR, \"failed to read file\");\n         return NULL;\n"
+  },
+  {
+   "id": "m37",
+   "function": "cfg_parse_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "boundary",
+   "semantic_change": "The minimum accepted filename length is now one character larger, so names that are exactly five characters long are rejected.",
+   "observable_effect": "A file like `a.cfg` is no longer accepted even though it has the required extension and a non-empty base name.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -594,7 +594,7 @@\n     init_error(err);\n \n     size_t len = strlen(filename);\n-    if (len < 5) {\n+    if (len <= 5) {\n         snprintf(err->msg, CFG_MAX_ERR, \"invalid filename\");\n         return -1;\n     }\n"
+  },
+  {
+   "id": "m38",
+   "function": "get_val",
+   "reachable_via": "cfg_get_string",
+   "fault_class": "spec_misread",
+   "semantic_change": "Lookup now returns the first stored key that is a prefix of the requested name, instead of requiring the names to be exactly equal.",
+   "observable_effect": "A request for a longer key like `host.port` can incorrectly return the value stored under the shorter prefix `host`.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -620,7 +620,7 @@\n get_val(Cfg *cfg, const char *key, void *fallback, CfgValType type)\n {\n     for (int i = cfg->count - 1; i >= 0; i--) {\n-        if (cfg->entries[i].type == type && !strcmp(key, cfg->entries[i].key))\n+        if (cfg->entries[i].type == type && !strncmp(key, cfg->entries[i].key, strlen(cfg->entries[i].key)))\n             return &(cfg->entries[i].val);\n     }\n     return fallback;\n"
+  },
+  {
+   "id": "m39",
+   "function": "cfg_get_string",
+   "reachable_via": "cfg_get_string",
+   "fault_class": "return_value",
+   "semantic_change": "An empty stored string is treated the same as a missing key, so the fallback is returned instead of the empty value.",
+   "observable_effect": "A configuration entry deliberately set to the empty string can no longer be distinguished from an absent key.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -629,7 +629,10 @@\n char *\n cfg_get_string(Cfg *cfg, const char *key, char *fallback)\n {\n-    return (char *) get_val(cfg, key, fallback, CFG_TYPE_STRING);\n+    char *value = (char *) get_val(cfg, key, fallback, CFG_TYPE_STRING);\n+    if (value[0] == '\\0')\n+        return fallback;\n+    return value;\n }\n \n bool\n"
+  },
+  {
+   "id": "m40",
+   "function": "cfg_get_bool",
+   "reachable_via": "cfg_get_bool",
+   "fault_class": "return_value",
+   "semantic_change": "Boolean lookup now reports whether a matching entry exists instead of returning the stored true/false bit.",
+   "observable_effect": "A stored false value comes back as true, while a missing key comes back as false even if the caller supplied a true fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -635,7 +635,7 @@\n bool\n cfg_get_bool(Cfg *cfg, const char *key, bool fallback)\n {\n-    return *(bool *) get_val(cfg, key, &fallback, CFG_TYPE_BOOL);\n+    return get_val(cfg, key, &fallback, CFG_TYPE_BOOL) != &fallback;\n }\n \n int\n"
+  },
+  {
+   "id": "m41",
+   "function": "cfg_get_int",
+   "reachable_via": "cfg_get_int",
+   "fault_class": "arithmetic",
+   "semantic_change": "Negative integers are normalized to positive magnitudes before being returned.",
+   "observable_effect": "A stored value like `-7` is reported as `7`, and a negative fallback is also flipped if the key is missing.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -641,7 +641,10 @@\n int\n cfg_get_int(Cfg *cfg, const char *key, int fallback)\n {\n-    return *(int *) get_val(cfg, key, &fallback, CFG_TYPE_INT);\n+    int value = *(int *) get_val(cfg, key, &fallback, CFG_TYPE_INT);\n+    if (value < 0)\n+        value = -value;\n+    return value;\n }\n \n int\n"
+  },
+  {
+   "id": "m42",
+   "function": "cfg_get_int_min",
+   "reachable_via": "cfg_get_int_min",
+   "fault_class": "boundary",
+   "semantic_change": "Values below the minimum are clamped to the minimum instead of being replaced by the caller's fallback.",
+   "observable_effect": "A stored integer below the allowed floor returns the floor value rather than the designated fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -649,7 +649,7 @@\n {\n     int value = cfg_get_int(cfg, key, fallback);\n     if (value < min)\n-        value = fallback;\n+        value = min;\n     return value;\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "cfg_get_int_max",
+   "reachable_via": "cfg_get_int_max",
+   "fault_class": "boundary",
+   "semantic_change": "Values above the maximum are clamped to the maximum instead of being replaced by the caller's fallback.",
+   "observable_effect": "A stored integer above the allowed ceiling returns the ceiling value rather than the fallback the caller asked for.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -658,7 +658,7 @@\n {\n     int value = cfg_get_int(cfg, key, fallback);\n     if (value > max)\n-        value = fallback;\n+        value = max;\n     return value;\n }\n \n"
+  },
+  {
+   "id": "m44",
+   "function": "cfg_get_float",
+   "reachable_via": "cfg_get_float",
+   "fault_class": "type_width",
+   "semantic_change": "Floating-point values are truncated to their integral part before being returned, so fractional precision is lost on lookup.",
+   "observable_effect": "A stored value such as `1.75` comes back as `1.0` instead of the exact float that was parsed.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -674,7 +674,8 @@\n float\n cfg_get_float(Cfg *cfg, const char *key, float fallback)\n {\n-    return *(float *) get_val(cfg, key, &fallback, CFG_TYPE_FLOAT);\n+    float value = *(float *) get_val(cfg, key, &fallback, CFG_TYPE_FLOAT);\n+    return (float) (int) value;\n }\n \n float\n"
+  },
+  {
+   "id": "m45",
+   "function": "cfg_get_float_min",
+   "reachable_via": "cfg_get_float_min",
+   "fault_class": "boundary",
+   "semantic_change": "Values below the minimum are clamped to the minimum rather than replaced by the fallback.",
+   "observable_effect": "A stored float below the allowed floor returns the floor value instead of the caller's fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -682,7 +682,7 @@\n {\n     float value = cfg_get_float(cfg, key, fallback);\n     if (value < min)\n-        value = fallback;\n+        value = min;\n     return value;\n }\n \n"
+  },
+  {
+   "id": "m46",
+   "function": "cfg_get_float_max",
+   "reachable_via": "cfg_get_float_max",
+   "fault_class": "boundary",
+   "semantic_change": "Values above the maximum are clamped to the maximum instead of being replaced by the fallback.",
+   "observable_effect": "A stored float above the allowed ceiling returns the ceiling value rather than the fallback the caller provided.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -691,7 +691,7 @@\n {\n     float value = cfg_get_float(cfg, key, fallback);\n     if (value > max)\n-        value = fallback;\n+        value = max;\n     return value;\n }\n \n"
+  },
+  {
+   "id": "m47",
+   "function": "cfg_get_float_range",
+   "reachable_via": "cfg_get_float_range",
+   "fault_class": "condition",
+   "semantic_change": "Out-of-range floats are now clamped back into the interval instead of being replaced by the fallback value.",
+   "observable_effect": "A value outside the permitted range no longer triggers the fallback path; it is forced to the nearest bound instead.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -703,8 +703,10 @@\n                     float max)\n {\n     float value = cfg_get_float(cfg, key, fallback);\n-    if (value < min || value > max)\n-        value = fallback;\n+    if (value < min)\n+        value = min;\n+    else if (value > max)\n+        value = max;\n     return value;\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "cfg_get_color",
+   "reachable_via": "cfg_get_color",
+   "fault_class": "ordering",
+   "semantic_change": "The red and blue channels are swapped when a colour is read back.",
+   "observable_effect": "A stored colour such as red comes back blue instead, while green and alpha remain unchanged.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -711,7 +711,13 @@\n CfgColor\n cfg_get_color(Cfg *cfg, const char *key, CfgColor fallback)\n {\n-    return *(CfgColor *) get_val(cfg, key, &fallback, CFG_TYPE_COLOR);\n+    CfgColor value = *(CfgColor *) get_val(cfg, key, &fallback, CFG_TYPE_COLOR);\n+    return (CfgColor){\n+        .r = value.b,\n+        .g = value.g,\n+        .b = value.r,\n+        .a = value.a,\n+    };\n }\n \n void\n"
+  },
+  {
+   "id": "m49",
+   "function": "cfg_fprint",
+   "reachable_via": "cfg_fprint",
+   "fault_class": "spec_misread",
+   "semantic_change": "Floating-point entries are printed with compact general formatting instead of fixed-point formatting, so trailing zeros and some decimal digits disappear.",
+   "observable_effect": "A value that used to print as `1.500000` now prints in a shorter form such as `1.5`.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -732,7 +732,7 @@\n             fprintf(stream, \"%d\\n\", cfg->entries[i].val.integer);\n             break;\n         case CFG_TYPE_FLOAT:\n-            fprintf(stream, \"%f\\n\", cfg->entries[i].val.floating);\n+            fprintf(stream, \"%g\\n\", cfg->entries[i].val.floating);\n             break;\n         case CFG_TYPE_COLOR:;\n             CfgColor c = cfg->entries[i].val.color;\n"
+  },
+  {
+   "id": "m50",
+   "function": "consume_float",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "A decimal point must now be followed by at least one digit, so a spelling like `1.` is no longer accepted as a floating-point value.",
+   "observable_effect": "Inputs that rely on a trailing decimal point without fractional digits are rejected instead of being parsed as a float with a zero fraction.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -259,7 +259,7 @@\n         int_part = int_part * 10 + digit;\n     }\n \n-    if (!is_at_end(s) && peek(s) != '.')\n+    if (is_at_end(s) || peek(s) != '.' || !isdigit(peek_next(s)))\n         return error(s, err, \"float expected\");\n \n     // Consume '.'\n"
+  },
+  {
+   "id": "m51",
+   "function": "skip_whitespace",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Only spaces and tabs are skipped as filler; line breaks are left in the stream.",
+   "observable_effect": "Blank lines at the start of a config or between entries are no longer ignored and can make parsing fail.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -71,7 +71,7 @@\n static void\n skip_whitespace(Scanner *s)\n {\n-    while (!is_at_end(s) && isspace(peek(s)))\n+    while (!is_at_end(s) && isblank(peek(s)))\n         advance(s);\n }\n \n"
+  },
+  {
+   "id": "m52",
+   "function": "skip_comment",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "A comment now ends at the first blank character after '#', instead of running to the end of the line.",
+   "observable_effect": "Trailing comments that contain spaces, such as '# note here', leave the rest of the line in the input and break parsing.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -88,7 +88,7 @@\n     while (!is_at_end(s) && peek(s) == '#') {\n         do\n             advance(s);\n-        while (!is_at_end(s) && peek(s) != '\\n');\n+        while (!is_at_end(s) && !isblank(peek(s)) && peek(s) != '\\n');\n     }\n }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "copy_slice_into",
+   "reachable_via": "cfg_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "Copied text starts one byte late, so stored slices lose their first character and may pick up the following delimiter.",
+   "observable_effect": "Parsed keys and string values come back mangled, so lookups and formatted output no longer match the source text.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -105,7 +105,7 @@\n copy_slice_into(Scanner *s, int src_off, int src_len, char *dst, int max)\n {\n     assert(src_len < max);\n-    memcpy(dst, s->src + src_off, src_len);\n+    memcpy(dst, s->src + src_off + 1, src_len);\n     dst[src_len] = '\\0';\n }\n \n"
+  },
+  {
+   "id": "m55",
+   "function": "is_key",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Hyphens are now accepted as part of keys.",
+   "observable_effect": "A key like 'theme-color' is parsed as one name instead of being rejected at the hyphen.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -130,7 +130,7 @@\n static bool\n is_key(char ch)\n {\n-    return isalpha(ch) || ch == '.' || ch == '_';\n+    return isalpha(ch) || ch == '.' || ch == '_' || ch == '-';\n }\n \n static bool\n"
+  },
+  {
+   "id": "m56",
+   "function": "is_string",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Quoted strings no longer accept embedded spaces or tabs.",
+   "observable_effect": "A value such as '\"hello world\"' is rejected even though it used to parse as a single string.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -136,7 +136,7 @@\n static bool\n is_string(char ch)\n {\n-    return isalnum(ch) || isblank(ch) || (ispunct(ch) && ch != '\"');\n+    return isgraph(ch) && ch != '\"';\n }\n \n static void\n"
+  },
+  {
+   "id": "m57",
+   "function": "cfg_fprint_error",
+   "reachable_via": "cfg_fprint_error",
+   "fault_class": "boundary",
+   "semantic_change": "Reported error coordinates are transposed: the column is printed where the row should be, and vice versa.",
+   "observable_effect": "Any parse error with a position is formatted with swapped line and column numbers.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -179,7 +179,7 @@\n     if (err->row == -1 && err->col == -1)\n         fprintf(stream, \"Error: %s\\n\", err->msg);\n     else\n-        fprintf(stream, \"Error at %d:%d :: %s\\n\", err->row, err->col, err->msg);\n+        fprintf(stream, \"Error at %d:%d :: %s\\n\", err->col, err->row, err->msg);\n }\n \n static int\n"
+  },
+  {
+   "id": "m58",
+   "function": "consume_int",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "A leading plus sign is now treated as part of a number.",
+   "observable_effect": "Values like '+17' parse successfully instead of being rejected as invalid syntax.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -215,7 +215,10 @@\n     int sign = 1;\n     int num = 0;\n \n-    if (!is_at_end(s) && peek(s) == '-' && isdigit(peek_next(s))) {\n+    if (!is_at_end(s) && peek(s) == '+' && isdigit(peek_next(s))) {\n+        // Consume '+'\n+        advance(s);\n+    } else if (!is_at_end(s) && peek(s) == '-' && isdigit(peek_next(s))) {\n         // Consume '-'\n         advance(s);\n         sign = -1;\n"
+  },
+  {
+   "id": "m59",
+   "function": "consume_float",
+   "reachable_via": "cfg_parse",
+   "fault_class": "arithmetic",
+   "semantic_change": "Only the first digit after the decimal point contributes to the numeric value; later fractional digits are consumed but ignored.",
+   "observable_effect": "A value like '1.23' is parsed as 1.2 instead of 1.23.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -266,8 +266,11 @@\n     advance(s);\n \n     int div = 1;\n+    bool seen_digit = false;\n     while (!is_at_end(s) && isdigit(peek(s))) {\n         int digit = advance(s) - '0';\n+        if (seen_digit)\n+            continue;\n         if (fract_part > (INT_MAX - digit) / 10)\n             return error(s, err, \"number too large\");\n \n@@ -276,6 +279,7 @@\n             return error(s, err, \"number too large\");\n \n         div *= 10;\n+        seen_digit = true;\n     }\n \n     float floating = int_part + ((float) fract_part / div);\n"
+  },
+  {
+   "id": "m60",
+   "function": "parse_number",
+   "reachable_via": "cfg_parse",
+   "fault_class": "type_width",
+   "semantic_change": "Plain integer syntax is stored as a floating-point entry instead of an integer entry.",
+   "observable_effect": "A value written as '42' can no longer be retrieved through integer lookup and prints as a float.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -317,8 +317,8 @@\n         if (consume_int(s, &number, err) != 0)\n             return -1;\n \n-        entry->val.integer = number;\n-        entry->type = CFG_TYPE_INT;\n+        entry->val.floating = (float) number;\n+        entry->type = CFG_TYPE_FLOAT;\n     }\n     return 0;\n }\n"
+  },
+  {
+   "id": "m61",
+   "function": "parse_rgba",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The green and blue channels are stored in the wrong slots when a colour literal is parsed.",
+   "observable_effect": "A colour like rgba(10, 20, 30, 1) is later returned or printed with green and blue swapped.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -404,8 +404,8 @@\n \n     entry->val.color = (CfgColor){\n         .r = rgb[0],\n-        .g = rgb[1],\n-        .b = rgb[2],\n+        .g = rgb[2],\n+        .b = rgb[1],\n         .a = alpha,\n     };\n     entry->type = CFG_TYPE_COLOR;\n"
+  },
+  {
+   "id": "m62",
+   "function": "parse_value",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "A leading plus sign is now accepted as part of a numeric value.",
+   "observable_effect": "Inputs such as '+7' are parsed as numbers instead of being rejected as invalid values.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -465,7 +465,9 @@\n         return parse_string(s, entry, err);\n     else if (isalpha(c))\n         return parse_literal(s, entry, err);\n-    else if (isdigit(c) || (c == '-' && isdigit(peek_next(s))))\n+    else if (isdigit(c) ||\n+             (c == '-' && isdigit(peek_next(s))) ||\n+             (c == '+' && isdigit(peek_next(s))))\n         return parse_number(s, entry, err);\n     else\n         return error(s, err, \"invalid value\");\n"
+  },
+  {
+   "id": "m63",
+   "function": "parse_key",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Digits are now accepted as key characters, including at the start of a key name.",
+   "observable_effect": "Names like '1' or 'room2' are parsed as keys instead of being rejected or truncated.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -474,14 +474,15 @@\n static int\n parse_key(Scanner *s, CfgEntry *entry, CfgError *err)\n {\n-    if (is_at_end(s) || !is_key(peek(s)))\n+    if (is_at_end(s) || (!is_key(peek(s)) && !isdigit((unsigned char) peek(s))))\n         return error(s, err, \"missing key\");\n \n     // Consume key\n     int key_offset = cur(s);\n     do\n         advance(s);\n-    while (!is_at_end(s) && is_key(peek(s)));\n+    while (!is_at_end(s) &&\n+           (is_key(peek(s)) || isdigit((unsigned char) peek(s))));\n     int key_len = cur(s) - key_offset;\n \n     if (key_len > CFG_MAX_KEY)\n"
+  },
+  {
+   "id": "m64",
+   "function": "cfg_parse",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "The top-level parser skips ordinary whitespace but no longer skips comment lines as filler before or between entries.",
+   "observable_effect": "A file that begins with a comment or has comment-only separators between entries now fails to parse.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -541,7 +541,7 @@\n     init_error(err);\n \n     cfg->count = 0;\n-    skip_whitespace_and_comments(&s);\n+    skip_whitespace(&s);\n \n     while (!is_at_end(&s) && cfg->count < cfg->capacity) {\n         CfgEntry *entry = &cfg->entries[cfg->count];\n@@ -550,7 +550,7 @@\n             return -1;\n \n         cfg->count++;\n-        skip_whitespace_and_comments(&s);\n+        skip_whitespace(&s);\n     }\n \n     return 0;\n"
+  },
+  {
+   "id": "m65",
+   "function": "read_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loaded source length now includes a synthetic terminator byte that was appended after the file contents.",
+   "observable_effect": "File parsing sees one extra byte at the end and can reject an otherwise valid configuration.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -584,7 +584,8 @@\n         return NULL;\n     }\n \n-    *count = file_size;\n+    src[bytes_read] = '\\0';\n+    *count = file_size + 1;\n     return src;\n }\n \n"
+  },
+  {
+   "id": "m66",
+   "function": "cfg_parse_file",
+   "reachable_via": "cfg_parse_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "Extension checking is now done against the whole filename, not just the suffix.",
+   "observable_effect": "Only a bare '.cfg' filename is accepted; normal names like 'settings.cfg' are rejected.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -599,7 +599,7 @@\n         return -1;\n     }\n \n-    const char *ext = filename + (len - (sizeof(CFG_FILE_EXT) - 1));\n+    const char *ext = filename;\n     if (strcmp(ext, CFG_FILE_EXT) != 0) {\n         snprintf(err->msg, CFG_MAX_ERR, \"invalid file extension\");\n         return -1;\n"
+  },
+  {
+   "id": "m67",
+   "function": "cfg_get_string",
+   "reachable_via": "cfg_get_string",
+   "fault_class": "return_value",
+   "semantic_change": "Missing string lookups return an empty string instead of the caller's fallback.",
+   "observable_effect": "A missing key no longer yields the fallback pointer supplied by the caller.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -629,7 +629,10 @@\n char *\n cfg_get_string(Cfg *cfg, const char *key, char *fallback)\n {\n-    return (char *) get_val(cfg, key, fallback, CFG_TYPE_STRING);\n+    char *value = (char *) get_val(cfg, key, fallback, CFG_TYPE_STRING);\n+    if (value == fallback)\n+        return \"\";\n+    return value;\n }\n \n bool\n"
+  },
+  {
+   "id": "m68",
+   "function": "cfg_get_bool",
+   "reachable_via": "cfg_get_bool",
+   "fault_class": "return_value",
+   "semantic_change": "Boolean lookup returns the opposite of the stored bit.",
+   "observable_effect": "Keys written as 'true' read back as false, and vice versa.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -635,7 +635,7 @@\n bool\n cfg_get_bool(Cfg *cfg, const char *key, bool fallback)\n {\n-    return *(bool *) get_val(cfg, key, &fallback, CFG_TYPE_BOOL);\n+    return !*(bool *) get_val(cfg, key, &fallback, CFG_TYPE_BOOL);\n }\n \n int\n"
+  },
+  {
+   "id": "m69",
+   "function": "cfg_get_int_min",
+   "reachable_via": "cfg_get_int_min",
+   "fault_class": "boundary",
+   "semantic_change": "The lower bound becomes exclusive instead of inclusive.",
+   "observable_effect": "A stored integer exactly equal to the minimum is now replaced by the fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -648,7 +648,7 @@\n cfg_get_int_min(Cfg *cfg, const char *key, int fallback, int min)\n {\n     int value = cfg_get_int(cfg, key, fallback);\n-    if (value < min)\n+    if (value <= min)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m70",
+   "function": "cfg_get_int_max",
+   "reachable_via": "cfg_get_int_max",
+   "fault_class": "boundary",
+   "semantic_change": "The upper bound becomes exclusive instead of inclusive.",
+   "observable_effect": "A stored integer exactly equal to the maximum is now discarded in favour of the fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -657,7 +657,7 @@\n cfg_get_int_max(Cfg *cfg, const char *key, int fallback, int max)\n {\n     int value = cfg_get_int(cfg, key, fallback);\n-    if (value > max)\n+    if (value >= max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m71",
+   "function": "cfg_get_int_range",
+   "reachable_via": "cfg_get_int_range",
+   "fault_class": "condition",
+   "semantic_change": "The allowed integer interval becomes open at both ends instead of closed.",
+   "observable_effect": "Values exactly equal to either endpoint are now replaced by the fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -666,7 +666,7 @@\n cfg_get_int_range(Cfg *cfg, const char *key, int fallback, int min, int max)\n {\n     int value = cfg_get_int(cfg, key, fallback);\n-    if (value < min || value > max)\n+    if (value <= min || value >= max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m72",
+   "function": "cfg_get_float",
+   "reachable_via": "cfg_get_float",
+   "fault_class": "return_value",
+   "semantic_change": "Negative floating-point values are treated as if the key were missing and replaced with the fallback.",
+   "observable_effect": "A stored value like -2.5 no longer round-trips through float lookup.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -674,7 +674,10 @@\n float\n cfg_get_float(Cfg *cfg, const char *key, float fallback)\n {\n-    return *(float *) get_val(cfg, key, &fallback, CFG_TYPE_FLOAT);\n+    float value = *(float *) get_val(cfg, key, &fallback, CFG_TYPE_FLOAT);\n+    if (value < 0)\n+        return fallback;\n+    return value;\n }\n \n float\n"
+  },
+  {
+   "id": "m73",
+   "function": "cfg_get_float_min",
+   "reachable_via": "cfg_get_float_min",
+   "fault_class": "boundary",
+   "semantic_change": "The lower float bound becomes exclusive instead of inclusive.",
+   "observable_effect": "A stored value exactly equal to the minimum is replaced by the fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -681,7 +681,7 @@\n cfg_get_float_min(Cfg *cfg, const char *key, float fallback, float min)\n {\n     float value = cfg_get_float(cfg, key, fallback);\n-    if (value < min)\n+    if (value <= min)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m74",
+   "function": "cfg_get_float_max",
+   "reachable_via": "cfg_get_float_max",
+   "fault_class": "boundary",
+   "semantic_change": "The upper float bound becomes exclusive instead of inclusive.",
+   "observable_effect": "A stored value exactly equal to the maximum is now rejected in favour of the fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -690,7 +690,7 @@\n cfg_get_float_max(Cfg *cfg, const char *key, float fallback, float max)\n {\n     float value = cfg_get_float(cfg, key, fallback);\n-    if (value > max)\n+    if (value >= max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m75",
+   "function": "cfg_get_float_range",
+   "reachable_via": "cfg_get_float_range",
+   "fault_class": "condition",
+   "semantic_change": "The accepted float interval becomes open at both ends.",
+   "observable_effect": "Values written exactly at either endpoint are now replaced by the fallback.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -703,7 +703,7 @@\n                     float max)\n {\n     float value = cfg_get_float(cfg, key, fallback);\n-    if (value < min || value > max)\n+    if (value <= min || value >= max)\n         value = fallback;\n     return value;\n }\n"
+  },
+  {
+   "id": "m76",
+   "function": "cfg_get_color",
+   "reachable_via": "cfg_get_color",
+   "fault_class": "spec_misread",
+   "semantic_change": "The alpha channel is inverted on lookup instead of being returned as stored.",
+   "observable_effect": "A colour with fully opaque alpha reads back as fully transparent, and vice versa.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -711,7 +711,9 @@\n CfgColor\n cfg_get_color(Cfg *cfg, const char *key, CfgColor fallback)\n {\n-    return *(CfgColor *) get_val(cfg, key, &fallback, CFG_TYPE_COLOR);\n+    CfgColor color = *(CfgColor *) get_val(cfg, key, &fallback, CFG_TYPE_COLOR);\n+    color.a = 255 - color.a;\n+    return color;\n }\n \n void\n"
+  },
+  {
+   "id": "m77",
+   "function": "cfg_fprint",
+   "reachable_via": "cfg_fprint",
+   "fault_class": "spec_misread",
+   "semantic_change": "Boolean entries are printed as numeric 0/1 instead of the textual words true/false.",
+   "observable_effect": "Serialised output changes format for every boolean entry.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -725,8 +725,7 @@\n             fprintf(stream, \"\\\"%s\\\"\\n\", cfg->entries[i].val.string);\n             break;\n         case CFG_TYPE_BOOL:\n-            fprintf(stream, \"%s\\n\",\n-                    cfg->entries[i].val.boolean ? \"true\" : \"false\");\n+            fprintf(stream, \"%d\\n\", cfg->entries[i].val.boolean);\n             break;\n         case CFG_TYPE_INT:\n             fprintf(stream, \"%d\\n\", cfg->entries[i].val.integer);\n"
+  },
+  {
+   "id": "m78",
+   "function": "parse_string",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty quoted string is rejected instead of being accepted as a valid string value.",
+   "observable_effect": "The text '\"\"' now produces an error where it previously stored an empty string.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -197,6 +197,8 @@\n         return error(s, err, \"closing '\\\"' expected\");\n \n     int val_len = cur(s) - val_offset;\n+    if (val_len == 0)\n+        return error(s, err, \"empty string not allowed\");\n     if (val_len > CFG_MAX_VAL)\n         return error(s, err, \"value too long\");\n \n"
+  },
+  {
+   "id": "m79",
+   "function": "parse_true",
+   "reachable_via": "cfg_parse",
+   "fault_class": "return_value",
+   "semantic_change": "The keyword for true stores the false boolean value instead.",
+   "observable_effect": "A parsed 'true' value later reads back and prints as false.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -418,7 +418,7 @@\n     if (!consume_literal(s, cur(s), \"true\", 4))\n         return error(s, err, \"invalid literal\");\n \n-    entry->val.boolean = true;\n+    entry->val.boolean = false;\n     entry->type = CFG_TYPE_BOOL;\n     return 0;\n }\n"
+  },
+  {
+   "id": "m80",
+   "function": "parse_false",
+   "reachable_via": "cfg_parse",
+   "fault_class": "return_value",
+   "semantic_change": "The keyword for false stores the true boolean value instead.",
+   "observable_effect": "A parsed 'false' value later reads back and prints as true.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -429,7 +429,7 @@\n     if (!consume_literal(s, cur(s), \"false\", 5))\n         return error(s, err, \"invalid literal\");\n \n-    entry->val.boolean = false;\n+    entry->val.boolean = true;\n     entry->type = CFG_TYPE_BOOL;\n     return 0;\n }\n"
+  },
+  {
+   "id": "m81",
+   "function": "init_scanner",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "The scanner records one byte less of source text than was actually provided, so the final character of every input is ignored during parsing.",
+   "observable_effect": "A trailing newline, delimiter, or token character can disappear from the parse, changing whether the input is accepted and what value is read.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -18,7 +18,7 @@\n init_scanner(Scanner *s, const char *src, int src_len)\n {\n     s->src = src;\n-    s->len = src_len;\n+    s->len = src_len - 1;\n     s->cur = 0;\n }\n \n"
+  },
+  {
+   "id": "m82",
+   "function": "skip_whitespace",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Whitespace skipping now treats only spaces and tabs as removable filler, so other whitespace characters are left in the input stream.",
+   "observable_effect": "Inputs that use uncommon whitespace between top-level tokens or comments can fail to parse where they previously succeeded.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -71,7 +71,7 @@\n static void\n skip_whitespace(Scanner *s)\n {\n-    while (!is_at_end(s) && isspace(peek(s)))\n+    while (!is_at_end(s) && (peek(s) == ' ' || peek(s) == '\\t'))\n         advance(s);\n }\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "skip_blank",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Blank-space skipping now removes only ordinary spaces, not other horizontal whitespace, before separators and values.",
+   "observable_effect": "A tab between a key and its colon or between a colon and a value is no longer treated as harmless spacing and can make the entry fail.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -78,7 +78,7 @@\n static void\n skip_blank(Scanner *s)\n {\n-    while (!is_at_end(s) && isspace(peek(s)) && peek(s) != '\\n')\n+    while (!is_at_end(s) && peek(s) == ' ')\n         advance(s);\n }\n \n"
+  },
+  {
+   "id": "m84",
+   "function": "skip_comment",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "Comment skipping now removes only the leading hash marks and leaves the comment body in the stream.",
+   "observable_effect": "Lines that are meant to be comments are no longer ignored; the leftover comment text is parsed as configuration syntax and causes failures.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -85,11 +85,8 @@\n static void\n skip_comment(Scanner *s)\n {\n-    while (!is_at_end(s) && peek(s) == '#') {\n-        do\n-            advance(s);\n-        while (!is_at_end(s) && peek(s) != '\\n');\n-    }\n+    while (!is_at_end(s) && peek(s) == '#')\n+        advance(s);\n }\n \n void\n"
+  },
+  {
+   "id": "m85",
+   "function": "copy_slice_into",
+   "reachable_via": "cfg_parse",
+   "fault_class": "memory_bound",
+   "semantic_change": "The copied slice now includes one byte beyond the intended span, so the delimiter immediately after a key or string becomes part of the stored text.",
+   "observable_effect": "Parsed keys and quoted strings gain an extra trailing character such as ':' or '\"', which then changes lookups and printed output.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -104,9 +104,9 @@\n static void\n copy_slice_into(Scanner *s, int src_off, int src_len, char *dst, int max)\n {\n-    assert(src_len < max);\n-    memcpy(dst, s->src + src_off, src_len);\n-    dst[src_len] = '\\0';\n+    assert(src_len + 1 < max);\n+    memcpy(dst, s->src + src_off, src_len + 1);\n+    dst[src_len + 1] = '\\0';\n }\n \n static bool\n"
+  },
+  {
+   "id": "m86",
+   "function": "consume_literal",
+   "reachable_via": "cfg_parse",
+   "fault_class": "ordering",
+   "semantic_change": "After matching a keyword or literal, one additional byte is consumed whenever any input remains.",
+   "observable_effect": "A valid literal now swallows the separator that follows it, so booleans and colour literals are rejected or misparsed when the next character matters.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -122,6 +122,8 @@\n {\n     if (match_literal(s, offset, literal, len)) {\n         advance2(s, len);\n+        if (!is_at_end(s))\n+            advance(s);\n         return true;\n     }\n     return false;\n"
+  },
+  {
+   "id": "m87",
+   "function": "is_key",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Key characters are now restricted to uppercase letters, dots, and underscores instead of accepting all alphabetic letters.",
+   "observable_effect": "Ordinary lowercase keys are rejected as invalid, even though they were previously valid identifiers.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -130,7 +130,7 @@\n static bool\n is_key(char ch)\n {\n-    return isalpha(ch) || ch == '.' || ch == '_';\n+    return isupper(ch) || ch == '.' || ch == '_';\n }\n \n static bool\n"
+  },
+  {
+   "id": "m88",
+   "function": "is_string",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Quoted strings now accept only alphanumerics, blanks, and underscores, not general punctuation.",
+   "observable_effect": "String values containing commas, hyphens, slashes, or other punctuation are rejected even though they used to parse.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -136,7 +136,7 @@\n static bool\n is_string(char ch)\n {\n-    return isalnum(ch) || isblank(ch) || (ispunct(ch) && ch != '\"');\n+    return isalnum(ch) || isblank(ch) || ch == '_';\n }\n \n static void\n"
+  },
+  {
+   "id": "m89",
+   "function": "error",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Parse errors are reported one character after the actual failure position instead of at the offending byte itself.",
+   "observable_effect": "Error offsets and line/column numbers point to the next character, which makes diagnostics consistently look shifted forward by one position.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -154,12 +154,12 @@\n     const char prefix[] = \"\";\n     const int prefix_len = sizeof(prefix) - 1;\n \n-    err->off = cur(s);\n+    err->off = cur(s) + 1;\n     err->row = 1;\n     err->col = 1;\n-    for (int i = 0; i < cur(s); i++) {\n+    for (int i = 0; i <= cur(s); i++) {\n         err->col++;\n-        if (s->src[i] == '\\n') {\n+        if (i < s->len && s->src[i] == '\\n') {\n             err->row++;\n             err->col = 1;\n         }\n"
+  },
+  {
+   "id": "m90",
+   "function": "cfg_fprint_error",
+   "reachable_via": "cfg_fprint_error",
+   "fault_class": "spec_misread",
+   "semantic_change": "Formatted errors now report a byte offset instead of the row-and-column pair used before.",
+   "observable_effect": "The same parsing failure produces a different error string, so callers that display or compare diagnostics will see changed output.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -176,10 +176,10 @@\n void\n cfg_fprint_error(FILE *stream, CfgError *err)\n {\n-    if (err->row == -1 && err->col == -1)\n+    if (err->off == -1)\n         fprintf(stream, \"Error: %s\\n\", err->msg);\n     else\n-        fprintf(stream, \"Error at %d:%d :: %s\\n\", err->row, err->col, err->msg);\n+        fprintf(stream, \"Error at byte %d :: %s\\n\", err->off, err->msg);\n }\n \n static int\n"
+  },
+  {
+   "id": "m91",
+   "function": "parse_string",
+   "reachable_via": "cfg_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "String scanning stops at the first whitespace character instead of allowing spaces inside quoted text.",
+   "observable_effect": "Quoted values containing spaces or tabs are now rejected with a closing-quote error even though they were previously valid.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -190,7 +190,7 @@\n \n     // Consume string\n     int val_offset = cur(s);\n-    while (!is_at_end(s) && is_string(peek(s)))\n+    while (!is_at_end(s) && !isspace(peek(s)) && peek(s) != '\"')\n         advance(s);\n \n     if (is_at_end(s) || peek(s) != '\"')\n"
+  },
+  {
+   "id": "m92",
+   "function": "consume_int",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Integers that start with a zero are interpreted as octal instead of decimal.",
+   "observable_effect": "A value like 010 is read back as 8, and any digit 8 or 9 after a leading zero becomes invalid.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -214,6 +214,7 @@\n {\n     int sign = 1;\n     int num = 0;\n+    int base = 10;\n \n     if (!is_at_end(s) && peek(s) == '-' && isdigit(peek_next(s))) {\n         // Consume '-'\n@@ -221,15 +222,18 @@\n         sign = -1;\n     }\n \n+    if (!is_at_end(s) && peek(s) == '0' && isdigit(peek_next(s)))\n+        base = 8;\n+\n     if (!is_at_end(s) && !isdigit(peek(s)))\n         return error(s, err, \"number expected\");\n \n     while (!is_at_end(s) && isdigit(peek(s))) {\n         int digit = advance(s) - '0';\n-        if (num > (INT_MAX - digit) / 10)\n+        if (digit >= base || num > (INT_MAX - digit) / base)\n             return error(s, err, \"number too large\");\n \n-        num = num * 10 + digit;\n+        num = num * base + digit;\n     }\n \n     *number = sign * num;\n"
+  },
+  {
+   "id": "m93",
+   "function": "consume_float",
+   "reachable_via": "cfg_parse",
+   "fault_class": "arithmetic",
+   "semantic_change": "The fractional digits are always treated as if there were exactly two decimal places, regardless of how many digits were written.",
+   "observable_effect": "Values such as 1.2 and 1.234 are scaled incorrectly, so the stored float differs from the written decimal spelling.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -265,17 +265,13 @@\n     // Consume '.'\n     advance(s);\n \n-    int div = 1;\n+    int div = 100;\n     while (!is_at_end(s) && isdigit(peek(s))) {\n         int digit = advance(s) - '0';\n         if (fract_part > (INT_MAX - digit) / 10)\n             return error(s, err, \"number too large\");\n \n         fract_part = fract_part * 10 + digit;\n-        if (div > INT_MAX / 10)\n-            return error(s, err, \"number too large\");\n-\n-        div *= 10;\n     }\n \n     float floating = int_part + ((float) fract_part / div);\n"
+  },
+  {
+   "id": "m94",
+   "function": "match_float",
+   "reachable_via": "cfg_parse",
+   "fault_class": "condition",
+   "semantic_change": "A numeric spelling is classified as a float only if the digits after the decimal point contain a non-zero digit.",
+   "observable_effect": "Inputs like 3.0 are no longer recognised as floating-point values and are parsed as if they were malformed integers instead.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -295,8 +295,14 @@\n     while (!is_at_end(s) && isdigit(peek(s)))\n         advance(s);\n \n-    if (!is_at_end(s) && peek(s) == '.')\n-        is_float = true;\n+    if (!is_at_end(s) && peek(s) == '.') {\n+        advance(s);\n+        while (!is_at_end(s) && isdigit(peek(s))) {\n+            if (peek(s) != '0')\n+                is_float = true;\n+            advance(s);\n+        }\n+    }\n \n     set_cur(s, restore);\n     return is_float;\n"
+  },
+  {
+   "id": "m95",
+   "function": "parse_rgba",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The alpha channel is interpreted as a percentage out of 100 instead of as a fraction scaled to an 8-bit channel.",
+   "observable_effect": "A colour written with alpha 0.5 or 1 no longer round-trips to the expected byte value and is visibly more transparent than intended.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -381,7 +381,7 @@\n         if (number < 0 || number > 1)\n             return error(s, err, \"alpha must be in range [0, 1]\");\n \n-        alpha = number * 255;\n+        alpha = number * 100;\n     } else {\n         int number;\n         if (consume_int(s, &number, err) != 0)\n@@ -390,7 +390,7 @@\n         if (number < 0 || number > 1)\n             return error(s, err, \"alpha must be in range [0, 1]\");\n \n-        alpha = number * 255;\n+        alpha = number * 100;\n     }\n \n     // Skip blank space following the number\n"
+  },
+  {
+   "id": "m96",
+   "function": "parse_literal",
+   "reachable_via": "cfg_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "The branch for colour literals is sent to the boolean parser instead of the colour parser.",
+   "observable_effect": "An rgba literal no longer produces a colour value and instead fails after being misrouted as a boolean keyword.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -443,7 +443,7 @@\n     case 'f':\n         return parse_false(s, entry, err);\n     case 'r':\n-        return parse_rgba(s, entry, err);\n+        return parse_true(s, entry, err);\n     default:\n         return error(s, err, \"invalid literal\");\n     }\n"
+  },
+  {
+   "id": "m97",
+   "function": "parse_key",
+   "reachable_via": "cfg_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "Dots are treated as key terminators instead of as ordinary key characters.",
+   "observable_effect": "Dotted names such as section.subkey are truncated at the first dot, so later lookup by the full dotted name no longer works.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -481,7 +481,7 @@\n     int key_offset = cur(s);\n     do\n         advance(s);\n-    while (!is_at_end(s) && is_key(peek(s)));\n+    while (!is_at_end(s) && is_key(peek(s)) && peek(s) != '.');\n     int key_len = cur(s) - key_offset;\n \n     if (key_len > CFG_MAX_KEY)\n"
+  },
+  {
+   "id": "m98",
+   "function": "parse_entry",
+   "reachable_via": "cfg_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Each entry is now required to end with a newline, so an entry that ends exactly at end-of-file is rejected.",
+   "observable_effect": "Configuration files without a trailing line break stop parsing with a newline-expected error even though they were previously accepted.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -523,7 +523,10 @@\n     if (!is_at_end(s) && peek(s) == '#')\n         skip_comment(s);\n \n-    if (!is_at_end(s) && peek(s) != '\\n')\n+    if (is_at_end(s))\n+        return error(s, err, \"'\\n' expected\");\n+\n+    if (peek(s) != '\\n')\n         return error(s, err, \"unexpected character '%c'\", peek(s));\n \n     // Consume '\\n'\n"
+  },
+  {
+   "id": "m99",
+   "function": "cfg_parse",
+   "reachable_via": "cfg_parse",
+   "fault_class": "control_flow",
+   "semantic_change": "After each parsed entry, the top-level loop skips only plain whitespace and no longer skips comment runs before looking for the next entry.",
+   "observable_effect": "A comment or comment-like line between two entries stops parsing instead of being ignored as filler.",
+   "diff": "--- a/config.c\n+++ b/config.c\n@@ -550,7 +550,7 @@\n             return -1;\n \n         cfg->count++;\n-        skip_whitespace_and_comments(&s);\n+        skip_whitespace(&s);\n     }\n \n     return 0;\n"
+  }
+ ]
+}

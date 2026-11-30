@@ -1,0 +1,187 @@
+{
+ "project": "worsp",
+ "baseline": "worsp",
+ "cbench": "worsp",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "next",
+   "reachable_via": "next",
+   "fault_class": "boundary",
+   "semantic_change": "When scanning a double-quoted string literal, the closing quote is consumed before the span of the literal's content is measured, so the measured span is the half-open range from the first content character up to and including the terminating quote. The token's text therefore carries one extra character \u2014 the closing quote \u2014 at its end. The difference is visible for every terminated string literal; an unterminated literal that runs to end-of-input is unaffected.",
+   "observable_effect": "Tokenizing `\"abc\"` yields a string token whose text is `abc\"` instead of `abc`, and any program that prints or concatenates a string literal shows a trailing quote character; the length of a string literal is reported one larger than it should be.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -88,14 +88,14 @@\n     while (source[state->pos] != '\"' && source[state->pos] != '\\0') {\n       state->pos++;\n     }\n+    if (source[state->pos] == '\"') {\n+      state->pos++; // Skip quote\n+    }\n     int length = state->pos - start;\n     new->kind = TK_STRING;\n     new->str = malloc(length + 1);\n     strncpy(new->str, &source[start], length);\n     new->str[length] = '\\0';\n-    if (source[state->pos] == '\"') {\n-      state->pos++; // Skip quote\n-    }\n   } else if (source[state->pos] == ';') {\n     // tokenize comment\n     while (source[state->pos] != '\\n' && source[state->pos] != '\\0') {\n"
+  },
+  {
+   "id": "m02",
+   "function": "stringifyObject",
+   "reachable_via": "stringify_object",
+   "fault_class": "edge_case",
+   "semantic_change": "When rendering a list, the separator is treated as a suffix of every element rather than as something placed only between elements: the space is appended first and only afterwards is the last-element test made. The rendered list therefore reserves and emits one separator too many, and the closing parenthesis lands after that trailing separator instead of replacing it.",
+   "observable_effect": "A list prints as `(1 2 3 )` instead of `(1 2 3)`; a single-element list prints as `(1 )`. The returned string is one character longer than expected for every non-empty list, including nested lists.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -508,12 +508,11 @@\n       length += strlen(serialized);\n       str = realloc(str, length + 1);\n       strncat(str, serialized, strlen(serialized));\n+      length += 1; // \" \"\n+      str = realloc(str, length + 1);\n+      strncat(str, \" \", 1);\n       if (isLastConsCell(current)) {\n         break;\n-      } else {\n-        length += 1; // \" \"\n-        str = realloc(str, length + 1);\n-        strncat(str, \" \", 1);\n       }\n       current = current->cdr->list_value;\n     }\n"
+  },
+  {
+   "id": "m03",
+   "function": "definedFunctionListRef",
+   "reachable_via": "evaluate",
+   "fault_class": "error_path",
+   "semantic_change": "Indexing into a list no longer reports an out-of-range index: walking the chain stops at the final cell instead of raising the error, so any index greater than or equal to the list length silently yields the last element of the list. Indices within range behave as before.",
+   "observable_effect": "`(list-ref '(1 2 3) 7)` returns 3 instead of aborting with an out-of-range error; programs relying on the error to terminate now continue with a wrong value.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -801,8 +801,7 @@\n   struct ConsCell *current = op1->list_value;\n   for (int i = 0; i < index; i++) {\n     if (current->cdr->type == OBJ_NIL) {\n-      printf(\"Index out of range.\\n\");\n-      exit(1);\n+      break;\n     }\n     current = current->cdr->list_value;\n   }\n"
+  },
+  {
+   "id": "m04",
+   "function": "allocate",
+   "reachable_via": "allocate",
+   "fault_class": "memory_bound",
+   "semantic_change": "Both scans of the object pool's free map treat the pool capacity as the index of the last usable slot rather than as the number of slots, so they examine and can claim one slot past the end of the pool. When the pool is completely occupied, the allocator marks and hands out that phantom slot instead of running a collection (first scan) or reporting exhaustion (second scan).",
+   "observable_effect": "Once as many objects have been allocated as the pool can hold, allocation returns a slot outside the pool and the mark bookkeeping is written outside the bitmap: garbage collection is never triggered at the point it should be, and the out-of-memory path is never reached. In a bounds-checked implementation this surfaces as an out-of-range access on the very first allocation past capacity.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -421,7 +421,7 @@\n     return malloc(object_size);\n   }\n \n-  for (unsigned long i = 0; i < FREE_BITMAP_SIZE; ++i) {\n+  for (unsigned long i = 0; i <= FREE_BITMAP_SIZE; ++i) {\n     if (context->free_bitmap[i] == 0) {\n       context->free_bitmap[i] = 1; // Mark the block as used\n       return &context->memory_pool[i];\n@@ -430,7 +430,7 @@\n \n   gc(context, env);\n \n-  for (unsigned long i = 0; i < FREE_BITMAP_SIZE; ++i) {\n+  for (unsigned long i = 0; i <= FREE_BITMAP_SIZE; ++i) {\n     if (context->free_bitmap[i] == 0) {\n       context->free_bitmap[i] = 1; // Mark the block as used\n       return &context->memory_pool[i];\n"
+  },
+  {
+   "id": "m05",
+   "function": "boolVal",
+   "reachable_via": "evaluate",
+   "fault_class": "condition",
+   "semantic_change": "The truthiness rule used by conditionals and by the short-circuiting logical operators is changed: previously only the boolean false and the nil object were falsy and every other value (including the integer zero) was truthy; now the integer zero is also falsy. The difference is visible whenever an integer-valued expression is used as a condition or as an operand of the logical connectives.",
+   "observable_effect": "`(if 0 \"yes\" \"no\")` yields `\"no\"` instead of `\"yes\"`; `(|| 0 false)` yields false instead of true; a `while` whose condition evaluates to 0 stops immediately rather than looping.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -450,6 +450,8 @@\n     return obj->bool_value;\n   } else if (obj->type == OBJ_NIL) {\n     return false;\n+  } else if (obj->type == OBJ_INTEGER) {\n+    return obj->int_value != 0;\n   } else {\n     return true;\n   }\n"
+  },
+  {
+   "id": "m06",
+   "function": "setObjectToEnv",
+   "reachable_via": "evaluate",
+   "fault_class": "state_update",
+   "semantic_change": "Binding a name in an environment no longer looks for an existing binding of that name: it always appends a fresh binding at the end of the environment's binding list. Since name lookup scans from the front and returns the first match, the original binding keeps shadowing every later one, so re-assigning a variable has no effect on subsequent reads of it.",
+   "observable_effect": "After `(= x 1)` then `(= x 2)`, reading `x` still yields 1; loop counters never advance, so `while` loops driven by an assigned variable never terminate or terminate immediately depending on the initial value. The environment also accumulates one binding per assignment.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -1047,13 +1047,6 @@\n void setObjectToEnv(struct Env *env, char *symbolName, struct Object *obj) {\n   // search binding that has the symbol name\n   int i = 0;\n-  while (env->bindings[i].symbol_name != NULL) {\n-    if (strcmp(env->bindings[i].symbol_name, symbolName) == 0) {\n-      env->bindings[i].value = obj;\n-      return;\n-    }\n-    i++;\n-  }\n \n   // if not found, set to parent env\n   struct Binding *binding = malloc(sizeof(struct Binding));\n"
+  },
+  {
+   "id": "m07",
+   "function": "definedFunctionStringRef",
+   "reachable_via": "evaluate",
+   "fault_class": "memory_bound",
+   "semantic_change": "The valid index range for character extraction from a string is treated as closed at the string's length instead of half-open, so an index exactly equal to the number of characters is accepted. The character read at that position is the one-past-the-end position of the text rather than a real character.",
+   "observable_effect": "`(string-ref \"abc\" 3)` returns an empty string instead of aborting with an index-out-of-range error; in a bounds-checked implementation it faults on a read one past the end of the string. Indices strictly inside the string are unaffected.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -982,7 +982,7 @@\n   }\n   int index = op2->int_value;\n \n-  if (index < 0 || index >= (int)strlen(op1->string_value)) {\n+  if (index < 0 || index > (int)strlen(op1->string_value)) {\n     printf(\"Index out of range.\\n\");\n     exit(1);\n   }\n"
+  },
+  {
+   "id": "m08",
+   "function": "evaluateSymbolicExpression",
+   "reachable_via": "evaluate",
+   "fault_class": "spec_misread",
+   "semantic_change": "The sequencing form that evaluates its argument forms in order now yields the value of the *first* form instead of the value of the *last* one. All forms are still evaluated in order and their side effects are unchanged; only the value handed back to the caller differs. With zero forms it still yields nil, and with exactly one form the result is unchanged.",
+   "observable_effect": "`(print (progn 1 2 3))` prints 1 instead of 3; a function whose body is a sequence returns the value of its first statement rather than its final result.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -1369,11 +1369,16 @@\n           // progn\n           struct ExpressionList *exprs = expressions->next;\n           struct Object *operand = NULL;\n+          struct Object *first_operand = NULL;\n           while (exprs != NULL) {\n             operand = allocate(context, env);\n             evaluateExpression(exprs->expression, operand, env, context);\n+            if (first_operand == NULL) {\n+              first_operand = operand;\n+            }\n             exprs = exprs->next;\n           }\n+          operand = first_operand;\n           if (operand != NULL) {\n             *evaluated = *operand;\n           } else {\n"
+  },
+  {
+   "id": "m09",
+   "function": "definedFunctionGt",
+   "reachable_via": "evaluate",
+   "fault_class": "boundary",
+   "semantic_change": "The greater-than comparison between two integers now also reports true when the two operands are equal, i.e. it behaves as greater-than-or-equal. Only the equal-operand case differs.",
+   "observable_effect": "`(> 3 3)` yields true instead of false; loops guarded by a strict greater-than test run one extra iteration at the boundary.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -638,7 +638,7 @@\n void definedFunctionGt(struct Object *op1, struct Object *op2,\n                        struct Object *evaluated) {\n   if (op1->type == OBJ_INTEGER && op2->type == OBJ_INTEGER) {\n-    if (op1->int_value > op2->int_value) {\n+    if (op1->int_value >= op2->int_value) {\n       evaluated->type = OBJ_BOOL;\n       evaluated->bool_value = 1;\n     } else {\n"
+  },
+  {
+   "id": "m10",
+   "function": "definedFunctionSub",
+   "reachable_via": "evaluate",
+   "fault_class": "arithmetic",
+   "semantic_change": "The integer subtraction primitive computes the sum of its two operands instead of their difference. Type checking and error reporting are unchanged.",
+   "observable_effect": "`(- 5 2)` yields 7 instead of 3; any computation using subtraction produces the sum.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -557,7 +557,7 @@\n                         struct Object *evaluated) {\n   if (op1->type == OBJ_INTEGER && op2->type == OBJ_INTEGER) {\n     evaluated->type = OBJ_INTEGER;\n-    evaluated->int_value = op1->int_value - op2->int_value;\n+    evaluated->int_value = op1->int_value + op2->int_value;\n   } else {\n     printf(\"Type error: operands for - must be integers.\\n\");\n     exit(1);\n"
+  },
+  {
+   "id": "m11",
+   "function": "next",
+   "reachable_via": "next",
+   "fault_class": "spec_misread",
+   "semantic_change": "Numeric tokens are interpreted using C-style base autodetection instead of always being decimal. Literals with a leading zero are treated as octal, and parsing stops at invalid octal digits, while ordinary decimal literals without a leading zero are unchanged.",
+   "observable_effect": "Parsing or evaluating the literal `010` yields the integer value 8 instead of 10; a literal such as `09` no longer has the same value that decimal parsing would give it.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -76,7 +76,7 @@\n     char *str = malloc(length + 1);\n     strncpy(str, &source[start], length);\n     str[length] = '\\0';\n-    int val = atoi(str);\n+    int val = (int)strtol(str, NULL, 0);\n     free(str);\n \n     new->kind = TK_DIGIT;\n"
+  },
+  {
+   "id": "m12",
+   "function": "initAllocator",
+   "reachable_via": "init_allocator",
+   "fault_class": "alloc_size",
+   "semantic_change": "The allocator reserves space for an array of object pointers rather than for an array of full objects. The free bitmap still advertises the original number of object slots, so allocations past the smaller backing store write outside the allocated pool.",
+   "observable_effect": "Programs that allocate enough objects through evaluation or direct allocation can corrupt adjacent memory or crash, even though the allocator still reports available slots.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -334,7 +334,8 @@\n struct AllocatorContext *initAllocator() {\n   struct AllocatorContext *context = malloc(sizeof(struct AllocatorContext));\n \n-  context->memory_pool = (struct Object *)malloc(MEMORY_SIZE);\n+  context->memory_pool =\n+      (struct Object *)malloc(sizeof(struct Object *) * FREE_BITMAP_SIZE);\n   for (unsigned long i = 0; i < FREE_BITMAP_SIZE; ++i) {\n     context->free_bitmap[i] = 0;\n   }\n"
+  },
+  {
+   "id": "m13",
+   "function": "boolVal",
+   "reachable_via": "evaluate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Truthiness treats integer zero as false instead of treating every non-boolean, non-nil value as true. Other integers remain true, and nil and booleans keep their previous truth values.",
+   "observable_effect": "An expression such as `(if 0 1 2)` evaluates to 2 instead of 1, and logical forms using `0` as an operand take the false branch.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -448,6 +448,8 @@\n bool boolVal(struct Object *obj) {\n   if (obj->type == OBJ_BOOL) {\n     return obj->bool_value;\n+  } else if (obj->type == OBJ_INTEGER) {\n+    return obj->int_value != 0;\n   } else if (obj->type == OBJ_NIL) {\n     return false;\n   } else {\n"
+  },
+  {
+   "id": "m14",
+   "function": "eq",
+   "reachable_via": "evaluate",
+   "fault_class": "return_value",
+   "semantic_change": "String equality compares whether the two string objects share the same backing storage instead of comparing their character contents. Equal strings constructed separately are no longer considered equal.",
+   "observable_effect": "Evaluating `(eq \"a\" \"a\")` returns false when the two literals are stored separately, even though their text is identical.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -462,7 +462,7 @@\n     if (op1->type == OBJ_INTEGER) {\n       return op1->int_value == op2->int_value;\n     } else if (op1->type == OBJ_STRING) {\n-      return strcmp(op1->string_value, op2->string_value) == 0;\n+      return op1->string_value == op2->string_value;\n     } else if (op1->type == OBJ_BOOL) {\n       return op1->bool_value == op2->bool_value;\n     } else if (op1->type == OBJ_LIST) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "stringifyObject",
+   "reachable_via": "stringify_object",
+   "fault_class": "spec_misread",
+   "semantic_change": "Boolean stringification emits the source-language spellings `true` and `false` instead of the library's external object spellings `T` and `F`.",
+   "observable_effect": "Printing or directly stringifying a true boolean produces `true` instead of `T`, and a false boolean produces `false` instead of `F`.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -490,13 +490,15 @@\n     strncpy(str, obj->string_value, strlen(obj->string_value) + 1);\n     return str;\n   } else if (obj->type == OBJ_BOOL) {\n-    char *str = (char *)malloc(1 * sizeof(char));\n     if (obj->bool_value) {\n-      strncpy(str, \"T\", 2);\n+      char *str = (char *)malloc(5 * sizeof(char));\n+      strncpy(str, \"true\", 5);\n+      return str;\n     } else {\n-      strncpy(str, \"F\", 2);\n-    }\n-    return str;\n+      char *str = (char *)malloc(6 * sizeof(char));\n+      strncpy(str, \"false\", 6);\n+      return str;\n+    }\n   } else if (obj->type == OBJ_LIST) {\n     int length = 2; // '(' and ')'\n     char *str = (char *)malloc(length + 1 * sizeof(char));\n"
+  },
+  {
+   "id": "m16",
+   "function": "definedFunctionStringRef",
+   "reachable_via": "evaluate",
+   "fault_class": "boundary",
+   "semantic_change": "String indexing is interpreted as one-based instead of zero-based. Index 1 now returns the first character, index equal to the string length returns the last character, and index 0 is rejected.",
+   "observable_effect": "`(string-ref \"abc\" 1)` returns `a` instead of `b`, while `(string-ref \"abc\" 0)` reports an out-of-range index instead of returning `a`.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -982,13 +982,13 @@\n   }\n   int index = op2->int_value;\n \n-  if (index < 0 || index >= (int)strlen(op1->string_value)) {\n+  if (index <= 0 || index > (int)strlen(op1->string_value)) {\n     printf(\"Index out of range.\\n\");\n     exit(1);\n   }\n   evaluated->type = OBJ_STRING;\n   evaluated->string_value = malloc(sizeof(char) * 2);\n-  evaluated->string_value[0] = op1->string_value[index];\n+  evaluated->string_value[0] = op1->string_value[index - 1];\n   evaluated->string_value[1] = '\\0';\n }\n \n"
+  },
+  {
+   "id": "m17",
+   "function": "definedFunctionRemoveWhitespaces",
+   "reachable_via": "evaluate",
+   "fault_class": "spec_misread",
+   "semantic_change": "Whitespace removal only removes the literal space character instead of removing all characters classified as whitespace. Tabs, newlines, and other whitespace characters are preserved.",
+   "observable_effect": "`(remove-whitespaces \"a\\tb c\")` returns a string containing the tab, rather than returning `abc`.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -820,7 +820,7 @@\n   int i = 0;\n   int j = 0;\n   while (str[i]) {\n-    if (!isspace(str[i])) {\n+    if (str[i] != ' ') {\n       new_str[j++] = str[i];\n     }\n     i++;\n"
+  },
+  {
+   "id": "m18",
+   "function": "definedFunctionIsIntString / definedFunctionParseInt",
+   "reachable_via": "evaluate",
+   "fault_class": "edge_case",
+   "semantic_change": "The empty string is no longer considered a valid string of digits. The integer-string predicate returns false for it, and integer parsing rejects it instead of converting it to zero.",
+   "observable_effect": "`(is-int-string \"\")` evaluates to false instead of true, and `(parse-int \"\")` raises a type error instead of returning 0.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -936,6 +936,11 @@\n void definedFunctionIsIntString(struct Object *op, struct Object *evaluated) {\n   if (op->type == OBJ_STRING) {\n     char *str = op->string_value;\n+    if (str[0] == '\\0') {\n+      evaluated->type = OBJ_BOOL;\n+      evaluated->bool_value = false;\n+      return;\n+    }\n     int i = 0;\n     while (str[i]) {\n       if (!isdigit(str[i])) {\n@@ -959,6 +964,10 @@\n     exit(1);\n   }\n   char *str = op->string_value;\n+  if (str[0] == '\\0') {\n+    printf(\"Type error: parse-int operand must be string of digits.\\n\");\n+    exit(1);\n+  }\n   int i = 0;\n   while (str[i]) {\n     if (!isdigit(str[i])) {\n"
+  },
+  {
+   "id": "m19",
+   "function": "definedFunctionSub",
+   "reachable_via": "evaluate",
+   "fault_class": "arithmetic",
+   "semantic_change": "Integer subtraction computes the sum of its operands instead of their difference.",
+   "observable_effect": "`(- 7 3)` evaluates to 10 instead of 4.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -557,7 +557,7 @@\n                         struct Object *evaluated) {\n   if (op1->type == OBJ_INTEGER && op2->type == OBJ_INTEGER) {\n     evaluated->type = OBJ_INTEGER;\n-    evaluated->int_value = op1->int_value - op2->int_value;\n+    evaluated->int_value = op1->int_value + op2->int_value;\n   } else {\n     printf(\"Type error: operands for - must be integers.\\n\");\n     exit(1);\n"
+  },
+  {
+   "id": "m20",
+   "function": "definedFunctionLt",
+   "reachable_via": "evaluate",
+   "fault_class": "condition",
+   "semantic_change": "The less-than comparison accepts equal integer operands as true instead of requiring the left operand to be strictly smaller.",
+   "observable_effect": "`(< 2 2)` evaluates to true instead of false.",
+   "diff": "--- a/src/worsp.c\n+++ b/src/worsp.c\n@@ -622,7 +622,7 @@\n void definedFunctionLt(struct Object *op1, struct Object *op2,\n                        struct Object *evaluated) {\n   if (op1->type == OBJ_INTEGER && op2->type == OBJ_INTEGER) {\n-    if (op1->int_value < op2->int_value) {\n+    if (op1->int_value <= op2->int_value) {\n       evaluated->type = OBJ_BOOL;\n       evaluated->bool_value = 1;\n     } else {\n"
+  }
+ ]
+}

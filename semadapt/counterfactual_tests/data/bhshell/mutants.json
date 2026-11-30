@@ -1,0 +1,385 @@
+{
+ "project": "bhshell",
+ "baseline": "bhshell",
+ "cbench": "bhshell",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "get_string",
+   "reachable_via": "get_string, bhshell_read_line, bhshell_parse",
+   "fault_class": "invariant",
+   "semantic_change": "When the character accumulator hands its contents over to the caller as a finished string, it releases the backing storage and clears the capacity but no longer resets the element count to zero. The accumulator is therefore left claiming it still holds the characters it just gave away. The next characters appended to the same accumulator are placed after that stale count, so the next string taken from it begins with as many uninitialised/garbage slots as the previous string had characters, and the accumulator is also considered non-empty even when nothing has been appended since the last take.",
+   "observable_effect": "Only the first string taken from a given accumulator is correct. In line parsing, where one accumulator is reused for every whitespace-separated token, the second and later tokens come back prefixed with garbage bytes of the length of the earlier token, and runs of consecutive separators produce spurious extra tokens because the accumulator still reports a non-zero length while empty.",
+   "diff": "--- a/src/dynamicarr.c\n+++ b/src/dynamicarr.c\n@@ -8,7 +8,7 @@\n \tchar* string = xmalloc(sizeof(char) * (s->position));\n \tmemcpy(string, s->items, sizeof(char) * s->position);\n \tfree(s->items);\n-\ts->position = 0; s->items = NULL; s->bufsize = 0;\n+\ts->items = NULL; s->bufsize = 0;\n \treturn string;\n }\n \n"
+  },
+  {
+   "id": "m02",
+   "function": "get_args",
+   "reachable_via": "get_args",
+   "fault_class": "boundary",
+   "semantic_change": "Building the owned argument vector, the code treats the stored element count as if it were the index of the last valid element after the end-marker has been appended. As a result the copy loop stops one element too early and the end-of-list marker is written one slot too low, so the final real argument is dropped from the returned vector instead of being copied.",
+   "observable_effect": "The vector returned for a list of N arguments contains only the first N-1 of them; for a single-argument list it comes back empty. E.g. building the argument vector for [\"ls\", \"-l\"] yields just [\"ls\"], so a command loses its last argument.",
+   "diff": "--- a/src/dynamicarr.c\n+++ b/src/dynamicarr.c\n@@ -28,11 +28,11 @@\n \t}\n \tda_append(l, NULL);\n \tchar** args = xmalloc(sizeof(char*) * (l->position));\n-\tfor (size_t i = 0; i < l->position - 1; i++) {\n+\tfor (size_t i = 0; i < l->position - 2; i++) {\n \t\tsize_t length = strlen(l->items[i]);\n \t\targs[i] = xmalloc(sizeof(char) * (length + 1));\n \t\tmemcpy(args[i], l->items[i], length + 1);\n \t}\n-\targs[l->position - 1] = NULL;\n+\targs[l->position - 2] = NULL;\n \treturn args;\n }\n"
+  },
+  {
+   "id": "m03",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse, bhshell_execute, bhshell_loop",
+   "fault_class": "edge_case",
+   "semantic_change": "The final validity check on a parsed command no longer requires the *left-hand* command to be non-empty; it only rejects the input when no tokens at all were produced. A line that begins with the pipe symbol, such as \"| wc\", therefore parses as a valid command whose primary argument list is empty/absent while its piped argument list is populated, instead of being reported as an invalid command.",
+   "observable_effect": "Parsing \"| wc\" (or any line whose only words come after a pipe) returns a command object rather than the invalid-command result; the returned command has no program to run in its first argument list, and executing it reads a program name that is not there instead of the shell printing 'Invalid Command'.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -96,7 +96,7 @@\n \t\t\tredirect = string;\n \t\t}\n \t} \n-\tif (args.position == 0) {\n+\tif (args.position == 0 && pipe_args.position == 0) {\n \t\tFREE_ON_INVALID(args, pipe_args, redirect);\n \t\treturn NULL;\n \t}\n"
+  },
+  {
+   "id": "m04",
+   "function": "bhshell_execute",
+   "reachable_via": "bhshell_execute, bhshell_loop",
+   "fault_class": "spec_misread",
+   "semantic_change": "The dispatch of a command name against the table of built-in names is done by prefix comparison instead of full-equality comparison: a command name matches a built-in as soon as it *starts with* that built-in's name. Any external program whose name begins with 'cd', 'help' or 'exit' is intercepted and run as the built-in, with the rest of the name ignored.",
+   "observable_effect": "Executing a command such as \"helpme\", \"cdrom\" or \"exittool\" runs the corresponding built-in (prints the help text, changes directory, or terminates the shell loop) instead of launching the external program of that name.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -59,7 +59,7 @@\n \t}\n \n \tfor (int i = 0; i < bhshell_num_builtins(); i++) {\n-\t\tif (strcmp(cmd->args[0], bhshell_builtin_str[i]) == 0) {\n+\t\tif (strncmp(cmd->args[0], bhshell_builtin_str[i], strlen(bhshell_builtin_str[i])) == 0) {\n \t\t\treturn (*bhshell_builtin_func[i])(cmd->args);\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m05",
+   "function": "bhshell_launch",
+   "reachable_via": "bhshell_launch, bhshell_execute, bhshell_loop",
+   "fault_class": "return_value",
+   "semantic_change": "Launching an external command now propagates the exit code of the child process as its own return value instead of the fixed 'keep the shell running' value of 1. Both the plain path and the pipeline path do this (the pipeline reports the exit code of the last stage). Since the shell's main loop treats the returned value as a keep-going flag and stops when it is zero, the meaning of the two conventions is inverted for the most common case.",
+   "observable_effect": "Running any external command that succeeds (exit code 0) makes launch/execute report 0, which terminates the interactive loop after the first successful command; a command that fails with a non-zero code keeps the loop alive. Callers that inspect launch's return value see the child's status rather than the constant 1.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -159,14 +159,14 @@\n \t\t\twaitpid(pid, &status, WUNTRACED);\n \t\t} while(!WIFEXITED(status) && !WIFSIGNALED(status) && !WIFEXITED(pipe_status) && !WIFSIGNALED(pipe_status));\n \t\n-\t\treturn 1;\n+\t\treturn WEXITSTATUS(pipe_status);\n \t} else if (cmd->redirect_file_name != NULL) {\n \t\twrite_to_redirect(redirect_fd, cmd);\n \t}\n \tdo {\n \t\twaitpid(pid, &status, WUNTRACED);\n \t} while(!WIFEXITED(status) && !WIFSIGNALED(status));\n-\treturn 1;\n+\treturn WEXITSTATUS(status);\n }\n \n int bhshell_cd(char** args) {\n"
+  },
+  {
+   "id": "m06",
+   "function": "write_to_redirect",
+   "reachable_via": "write_to_redirect, bhshell_launch, bhshell_execute, bhshell_loop",
+   "fault_class": "memory_bound",
+   "semantic_change": "When the captured output of a command is written to the redirection target file, the byte count used is the string's length plus one, i.e. the terminating byte of the collected buffer is treated as part of the payload. One extra zero byte is appended to the file beyond the actual command output. Additionally, when the command produced no output at all, one byte is still written, so the 'nothing could be written' failure path is no longer taken.",
+   "observable_effect": "The redirection target file is always one byte longer than the command output and ends with a stray NUL byte, so a byte-for-byte comparison of the file against the expected output fails. For a command producing empty output the file contains a single NUL byte instead of the routine reporting a write failure and aborting.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -227,7 +227,7 @@\n \t\tfree(s.items);\n \t\texit(EXIT_FAILURE);\n \t}\n-\tsize_t written = fwrite(string, strlen(string), 1, f);\n+\tsize_t written = fwrite(string, strlen(string) + 1, 1, f);\n \tif (written == 0) {\n \t\tfprintf(stderr, \"Could not write to file\\n\");\n \t\tfree(string);\n"
+  },
+  {
+   "id": "m07",
+   "function": "bhshell_read_line",
+   "reachable_via": "bhshell_read_line, bhshell_loop",
+   "fault_class": "spec_misread",
+   "semantic_change": "Reading a line of input now keeps the line-terminating newline character as part of the returned line: the newline is appended to the accumulated text before the line is returned. End-of-input still returns whatever was accumulated, without a newline. Previously the newline was consumed as a delimiter and never appeared in the result.",
+   "observable_effect": "Reading the input \"ls\\n\" returns \"ls\\n\" instead of \"ls\". Downstream, the parser treats the trailing newline as a token separator and then finds its pending token buffer empty at the end of the line, so every newline-terminated line is reported as an invalid command by the shell loop.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -17,11 +17,14 @@\n \tstr s = { DA_NULL };\n \twhile(1) {\n \t\tint c = getchar();\n-\t\tif (c == '\\n' || c == EOF) {\n+\t\tif (c == EOF) {\n \t\t\tchar* string = get_string(&s);\n \t\t\treturn string;\n \t\t} else {\n \t\t\tda_append(&s, c);\n+\t\t\tif (c == '\\n') {\n+\t\t\t\treturn get_string(&s);\n+\t\t\t}\n \t\t}\n \t}\n }\n"
+  },
+  {
+   "id": "m08",
+   "function": "xrealloc",
+   "reachable_via": "xrealloc, bhshell_read_line, bhshell_parse, get_string, get_args",
+   "fault_class": "stale_state",
+   "semantic_change": "The checked reallocation helper still performs the reallocation and still aborts when it fails, but it hands back the pointer it was given rather than the pointer produced by the reallocation. Callers therefore keep using the pre-resize location of the block. Whenever a resize relocates the block, every later read or write through the returned handle touches the old, released region instead of the live one.",
+   "observable_effect": "Growing a dynamic buffer (reading a long input line, accumulating many tokens) silently corrupts it: characters written after a growth land in released memory, and the string or argument list finally produced contains garbage or truncated data, or the program faults. Small buffers that never need to grow, or grows that happen to be satisfied in place, behave normally.",
+   "diff": "--- a/src/xalloc.c\n+++ b/src/xalloc.c\n@@ -13,8 +13,8 @@\n }\n \n void* xrealloc(void* ptr, size_t size) {\n-\tptr = realloc(ptr, size);\n-\tif (!ptr) {\n+\tvoid* new_ptr = realloc(ptr, size);\n+\tif (!new_ptr) {\n \t\tfprintf(stderr, \"bhshell: allocation error\\n\");\n \t\texit(EXIT_FAILURE);\n \t}\n"
+  },
+  {
+   "id": "m09",
+   "function": "bhshell_cd",
+   "reachable_via": "bhshell_cd, bhshell_execute, bhshell_loop",
+   "fault_class": "error_path",
+   "semantic_change": "The success/failure test on the directory change is inverted: the error message is emitted when the directory change succeeded and suppressed when it failed. The directory change itself is still attempted and still takes effect when it can.",
+   "observable_effect": "Changing into an existing directory prints a spurious 'bhshell: ...' error to standard error; changing into a non-existent directory prints nothing and looks like it worked.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -173,7 +173,7 @@\n \tif (args[1] == NULL) {\n \t\tfprintf(stderr, \"bhshell: expected argument to \\\"cd\\\" into\\n\");\n \t} else {\n-\t\tif (chdir(args[1]) != 0) {\n+\t\tif (chdir(args[1]) == 0) {\n \t\t\tperror(\"bhshell\");\n \t\t}\n \t}\n"
+  },
+  {
+   "id": "m10",
+   "function": "bhshell_help",
+   "reachable_via": "bhshell_help, bhshell_execute, bhshell_loop",
+   "fault_class": "boundary",
+   "semantic_change": "The numbered listing of built-in commands printed by the help text is numbered from zero instead of from one; the names and their order are unchanged.",
+   "observable_effect": "The help output reads '0. cd', '1. help', '2. exit' instead of '1. cd', '2. help', '3. exit'.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -186,7 +186,7 @@\n \n \tint count = bhshell_num_builtins();\n \tfor (int i = 0; i < count; i++) {\n-\t\tprintf(\"\\t %d. %s\\n\", i + 1, bhshell_builtin_str[i]);\n+\t\tprintf(\"\\t %d. %s\\n\", i, bhshell_builtin_str[i]);\n \t}\n \treturn 1;\n }\n"
+  },
+  {
+   "id": "m11",
+   "function": "bhshell_loop",
+   "reachable_via": "bhshell_loop",
+   "fault_class": "stale_state",
+   "semantic_change": "The shell's prompt string is built from the current working directory queried once, before the read-execute loop starts, instead of being re-queried at the top of every iteration. The prompt therefore reports the directory the shell was started in for the rest of the session. The difference becomes visible as soon as any command changes the process's working directory (the built-in directory change): the command still takes effect and subsequent relative paths resolve against the new directory, but every prompt printed afterwards still names the original directory.",
+   "observable_effect": "After running `cd /tmp`, the next prompt still reads `[<startup directory>] $ ` instead of `[/tmp] $ `, even though further commands do run inside /tmp.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -32,10 +32,10 @@\n \tchar** args; \n \tint status = 1;\n \n+\tchar* dir = getcwd(NULL, 0);\n+\tif (!dir) exit(EXIT_FAILURE);\n+\n \tdo {\n-\t\tchar* dir = getcwd(NULL, 0);\n-\t\tif (!dir) exit(EXIT_FAILURE);\n-\n \t\tprintf(\"[%s] $ \", dir);\n \n \t\tchar* line = bhshell_read_line();\n@@ -47,7 +47,6 @@\n \n \t\tstatus = bhshell_execute(cmd); \n \t\t\n-\t\tfree(dir);\n \t\tfree(line);\n \t\tdestroy_command(cmd);\n \t} while(status); \n"
+  },
+  {
+   "id": "m12",
+   "function": "bhshell_num_builtins",
+   "reachable_via": "bhshell_num_builtins",
+   "fault_class": "boundary",
+   "semantic_change": "The reported number of built-in commands is the index of the last entry in the built-in table rather than the table's element count, i.e. it is one less than the true number of built-ins. Every consumer of that count is affected uniformly: the help listing enumerates only the first n-1 built-in names, and the dispatcher that matches a typed command name against the built-in table scans only the first n-1 names, so the final built-in in the table (the shell's `exit` command) is no longer recognised as a built-in and is instead treated as an external program to launch.",
+   "observable_effect": "The built-in count query returns 2 instead of 3; the help text lists only `cd` and `help`; typing `exit` no longer terminates the shell but is looked up as an external program (failing to execute) while the shell keeps prompting.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -196,7 +196,7 @@\n }\n \n int bhshell_num_builtins() {\n-\treturn sizeof(bhshell_builtin_str) / sizeof(char*);\n+\treturn sizeof(bhshell_builtin_str) / sizeof(char*) - 1;\n }\n \n void write_to_redirect(int redirect_fd[2], command* cmd) {\n"
+  },
+  {
+   "id": "m13",
+   "function": "bhshell_loop",
+   "reachable_via": "bhshell_loop",
+   "fault_class": "control_flow",
+   "semantic_change": "An invalid command line no longer gets skipped and retried; it now ends the shell loop immediately.",
+   "observable_effect": "Feeding a line that fails to parse causes the shell to terminate instead of printing the error and continuing.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -42,7 +42,7 @@\n \t\tcommand* cmd = bhshell_parse(line);\n \t\tif (cmd == NULL) {\n \t\t\tprintf(\"Invalid Command\\n\");\n-\t\t\tcontinue;\n+\t\t\tbreak;\n \t\t}\n \n \t\tstatus = bhshell_execute(cmd); \n"
+  },
+  {
+   "id": "m14",
+   "function": "bhshell_execute",
+   "reachable_via": "bhshell_execute",
+   "fault_class": "return_value",
+   "semantic_change": "An empty command now reports 'stop' instead of 'keep running'.",
+   "observable_effect": "Executing a command object with no primary argument makes the caller believe the shell should exit.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -55,7 +55,7 @@\n \n int bhshell_execute(command* cmd) {\n \tif (cmd->args[0] == NULL) {\n-\t\treturn 1;\n+\t\treturn 0;\n \t}\n \n \tfor (int i = 0; i < bhshell_num_builtins(); i++) {\n"
+  },
+  {
+   "id": "m15",
+   "function": "bhshell_execute",
+   "reachable_via": "bhshell_execute",
+   "fault_class": "boundary",
+   "semantic_change": "The built-in dispatch table is searched starting at the second entry instead of the first.",
+   "observable_effect": "The first built-in command is never recognized and is launched as an external program instead.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -58,7 +58,7 @@\n \t\treturn 1;\n \t}\n \n-\tfor (int i = 0; i < bhshell_num_builtins(); i++) {\n+\tfor (int i = 1; i < bhshell_num_builtins(); i++) {\n \t\tif (strcmp(cmd->args[0], bhshell_builtin_str[i]) == 0) {\n \t\t\treturn (*bhshell_builtin_func[i])(cmd->args);\n \t\t}\n"
+  },
+  {
+   "id": "m16",
+   "function": "bhshell_cd",
+   "reachable_via": "bhshell_cd",
+   "fault_class": "spec_misread",
+   "semantic_change": "Calling the directory-change builtin with no argument now uses the HOME directory instead of reporting a missing operand.",
+   "observable_effect": "A bare directory-change command moves to the user's home directory rather than printing an error and leaving the working directory unchanged.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -171,7 +171,7 @@\n \n int bhshell_cd(char** args) {\n \tif (args[1] == NULL) {\n-\t\tfprintf(stderr, \"bhshell: expected argument to \\\"cd\\\" into\\n\");\n+\t\tchdir(getenv(\"HOME\"));\n \t} else {\n \t\tif (chdir(args[1]) != 0) {\n \t\t\tperror(\"bhshell\");\n"
+  },
+  {
+   "id": "m17",
+   "function": "bhshell_cd",
+   "reachable_via": "bhshell_cd",
+   "fault_class": "error_path",
+   "semantic_change": "A failed directory change now tells the shell to exit instead of keeping it alive.",
+   "observable_effect": "Trying to change into a non-existent directory causes the shell session to end after the error message.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -175,6 +175,7 @@\n \t} else {\n \t\tif (chdir(args[1]) != 0) {\n \t\t\tperror(\"bhshell\");\n+\t\t\treturn 0;\n \t\t}\n \t}\n \treturn 1;\n"
+  },
+  {
+   "id": "m18",
+   "function": "bhshell_help",
+   "reachable_via": "bhshell_help",
+   "fault_class": "ordering",
+   "semantic_change": "The help listing is printed in reverse declaration order instead of the stored order.",
+   "observable_effect": "The built-in names appear in a different sequence, even though the same commands are still listed.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -185,8 +185,8 @@\n \tprintf(\"The following functions are builtin:\\n\");\n \n \tint count = bhshell_num_builtins();\n-\tfor (int i = 0; i < count; i++) {\n-\t\tprintf(\"\\t %d. %s\\n\", i + 1, bhshell_builtin_str[i]);\n+\tfor (int i = count - 1; i >= 0; i--) {\n+\t\tprintf(\"\\t %d. %s\\n\", count - i, bhshell_builtin_str[i]);\n \t}\n \treturn 1;\n }\n"
+  },
+  {
+   "id": "m19",
+   "function": "bhshell_help",
+   "reachable_via": "bhshell_help",
+   "fault_class": "boundary",
+   "semantic_change": "The help command now iterates one entry fewer than the built-in table actually contains.",
+   "observable_effect": "The last built-in name is missing from the printed help text.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -184,7 +184,7 @@\n \tprintf(\"A simple shell built to understand how processes work.\\n\");\n \tprintf(\"The following functions are builtin:\\n\");\n \n-\tint count = bhshell_num_builtins();\n+\tint count = bhshell_num_builtins() - 1;\n \tfor (int i = 0; i < count; i++) {\n \t\tprintf(\"\\t %d. %s\\n\", i + 1, bhshell_builtin_str[i]);\n \t}\n"
+  },
+  {
+   "id": "m20",
+   "function": "bhshell_exit",
+   "reachable_via": "bhshell_exit",
+   "fault_class": "return_value",
+   "semantic_change": "The exit builtin now reports 'keep running' instead of 'stop'.",
+   "observable_effect": "Issuing the exit command no longer terminates the shell loop.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -192,7 +192,7 @@\n }\n \n int bhshell_exit(char** args) {\n-\treturn 0;\n+\treturn 1;\n }\n \n int bhshell_num_builtins() {\n"
+  },
+  {
+   "id": "m21",
+   "function": "bhshell_num_builtins",
+   "reachable_via": "bhshell_num_builtins",
+   "fault_class": "type_width",
+   "semantic_change": "The built-in count is reported in bytes instead of in elements.",
+   "observable_effect": "Callers see a much larger number than the actual number of built-ins and will iterate far past the table.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -196,7 +196,7 @@\n }\n \n int bhshell_num_builtins() {\n-\treturn sizeof(bhshell_builtin_str) / sizeof(char*);\n+\treturn sizeof(bhshell_builtin_str);\n }\n \n void write_to_redirect(int redirect_fd[2], command* cmd) {\n"
+  },
+  {
+   "id": "m22",
+   "function": "bhshell_read_line",
+   "reachable_via": "bhshell_read_line",
+   "fault_class": "edge_case",
+   "semantic_change": "End-of-file no longer returns the accumulated partial line; it now drops that line and reports no input.",
+   "observable_effect": "If input ends without a trailing newline, the caller loses the final partial line instead of receiving it.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -17,9 +17,12 @@\n \tstr s = { DA_NULL };\n \twhile(1) {\n \t\tint c = getchar();\n-\t\tif (c == '\\n' || c == EOF) {\n+\t\tif (c == '\\n') {\n \t\t\tchar* string = get_string(&s);\n \t\t\treturn string;\n+\t\t} else if (c == EOF) {\n+\t\t\tfree(s.items);\n+\t\t\treturn NULL;\n \t\t} else {\n \t\t\tda_append(&s, c);\n \t\t}\n"
+  },
+  {
+   "id": "m23",
+   "function": "bhshell_read_line",
+   "reachable_via": "bhshell_read_line",
+   "fault_class": "boundary",
+   "semantic_change": "Tab characters are now treated as line terminators instead of ordinary input characters.",
+   "observable_effect": "Typing a tab ends the line early and the text after the tab is read as a separate later line.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -17,7 +17,7 @@\n \tstr s = { DA_NULL };\n \twhile(1) {\n \t\tint c = getchar();\n-\t\tif (c == '\\n' || c == EOF) {\n+\t\tif (c == '\\n' || c == '\\t' || c == EOF) {\n \t\t\tchar* string = get_string(&s);\n \t\t\treturn string;\n \t\t} else {\n"
+  },
+  {
+   "id": "m24",
+   "function": "write_to_redirect",
+   "reachable_via": "write_to_redirect",
+   "fault_class": "state_update",
+   "semantic_change": "Redirected output is appended to the target file instead of replacing its previous contents.",
+   "observable_effect": "Running the same redirected command twice leaves both outputs in the file rather than only the most recent one.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -221,7 +221,7 @@\n \t\n \tclose(redirect_fd[0]);\n \n-\tFILE* f = fopen(cmd->redirect_file_name, \"w\");\n+\tFILE* f = fopen(cmd->redirect_file_name, \"a\");\n \tif (!f) {\n \t\tfprintf(stderr, \"Could not open file\\n\");\n \t\tfree(s.items);\n"
+  },
+  {
+   "id": "m25",
+   "function": "write_to_redirect",
+   "reachable_via": "write_to_redirect",
+   "fault_class": "memory_bound",
+   "semantic_change": "Only the first byte of the collected output is written to the redirection file.",
+   "observable_effect": "A redirected command produces a one-character file instead of the full captured output.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -227,7 +227,7 @@\n \t\tfree(s.items);\n \t\texit(EXIT_FAILURE);\n \t}\n-\tsize_t written = fwrite(string, strlen(string), 1, f);\n+\tsize_t written = fwrite(string, 1, 1, f);\n \tif (written == 0) {\n \t\tfprintf(stderr, \"Could not write to file\\n\");\n \t\tfree(string);\n"
+  },
+  {
+   "id": "m26",
+   "function": "get_string",
+   "reachable_via": "get_string",
+   "fault_class": "memory_bound",
+   "semantic_change": "The accumulated text is returned with its final character removed.",
+   "observable_effect": "Any caller that converts a character accumulator into a string loses the last character of the input.",
+   "diff": "--- a/src/dynamicarr.c\n+++ b/src/dynamicarr.c\n@@ -6,7 +6,8 @@\n char* get_string(str* s) {\n \tda_append(s, '\\0');\n \tchar* string = xmalloc(sizeof(char) * (s->position));\n-\tmemcpy(string, s->items, sizeof(char) * s->position);\n+\tmemcpy(string, s->items, sizeof(char) * (s->position - 1));\n+\tstring[s->position - 1] = '\\0';\n \tfree(s->items);\n \ts->position = 0; s->items = NULL; s->bufsize = 0;\n \treturn string;\n"
+  },
+  {
+   "id": "m27",
+   "function": "get_args",
+   "reachable_via": "get_args",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty argument list is represented as an allocated empty vector instead of a null pointer.",
+   "observable_effect": "Callers that distinguish 'no arguments' from 'an empty argument vector' now see a non-null result for empty input.",
+   "diff": "--- a/src/dynamicarr.c\n+++ b/src/dynamicarr.c\n@@ -24,7 +24,9 @@\n \n char** get_args(arg_list* l) {\n \tif (l->position == 0) {\n-\t\treturn NULL;\n+\t\tchar** args = xmalloc(sizeof(char*));\n+\t\targs[0] = NULL;\n+\t\treturn args;\n \t}\n \tda_append(l, NULL);\n \tchar** args = xmalloc(sizeof(char*) * (l->position));\n"
+  },
+  {
+   "id": "m28",
+   "function": "get_args",
+   "reachable_via": "get_args",
+   "fault_class": "ordering",
+   "semantic_change": "The argument list is copied in reverse order.",
+   "observable_effect": "A caller that inspects the returned argv-style array sees the arguments backwards.",
+   "diff": "--- a/src/dynamicarr.c\n+++ b/src/dynamicarr.c\n@@ -29,9 +29,9 @@\n \tda_append(l, NULL);\n \tchar** args = xmalloc(sizeof(char*) * (l->position));\n \tfor (size_t i = 0; i < l->position - 1; i++) {\n-\t\tsize_t length = strlen(l->items[i]);\n+\t\tsize_t length = strlen(l->items[l->position - 2 - i]);\n \t\targs[i] = xmalloc(sizeof(char) * (length + 1));\n-\t\tmemcpy(args[i], l->items[i], length + 1);\n+\t\tmemcpy(args[i], l->items[l->position - 2 - i], length + 1);\n \t}\n \targs[l->position - 1] = NULL;\n \treturn args;\n"
+  },
+  {
+   "id": "m29",
+   "function": "new_command",
+   "reachable_via": "new_command",
+   "fault_class": "invariant",
+   "semantic_change": "A fresh command now carries a non-null, empty pipeline vector instead of representing 'no pipeline'.",
+   "observable_effect": "Callers that use nullness to decide whether a pipeline exists will treat a newly created command as piped even when it is empty.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -114,7 +114,8 @@\n \tcommand* cmd = xmalloc(sizeof(command));\n \t\n \tcmd->args = NULL;\n-\tcmd->pipe_args = NULL;\n+\tcmd->pipe_args = xmalloc(sizeof(char*));\n+\tcmd->pipe_args[0] = NULL;\n \tcmd->redirect_file_name = NULL;\n \treturn cmd;\n }\n"
+  },
+  {
+   "id": "m30",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The pipe separator now switches the parser into redirection mode instead of pipeline mode.",
+   "observable_effect": "Inputs containing a pipe are interpreted as if they were introducing a redirect target, not a second command.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -63,7 +63,7 @@\n \t\t\t\tFREE_ON_INVALID(args, pipe_args, redirect);\n \t\t\t\treturn NULL;\n \t\t\t}\n-\t\t\tcurrent = PIPE_ARG;\n+\t\t\tcurrent = REDIRECT;\n \t\t} else if (line[i] == '>') {\n \t\t\tif (s.position > 0) {\n \t\t\t\tchar* string = get_string(&s);\n"
+  },
+  {
+   "id": "m31",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The redirection operator now switches the parser into pipeline mode instead of redirect mode.",
+   "observable_effect": "A command like 'cmd > file' is parsed as if '>' introduced a second command rather than an output file.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -75,7 +75,7 @@\n \t\t\t\t\tda_append(&pipe_args, NULL);\n \t\t\t\t}\n \t\t\t}\n-\t\t\tcurrent = REDIRECT;\n+\t\t\tcurrent = PIPE_ARG;\n \t\t} else {\n \t\t\tda_append(&s, line[i]);\n \t\t}\n"
+  },
+  {
+   "id": "m32",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "state_update",
+   "semantic_change": "The token after a redirection operator is stored in the pipeline argument list instead of as the redirection target.",
+   "observable_effect": "A redirected command no longer records a file name; the text after '>' becomes part of a secondary command vector instead.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -44,7 +44,8 @@\n \t\t\t\t} else if (current == PIPE_ARG) {\n \t\t\t\t\tda_append(&pipe_args, string);\n \t\t\t\t} else {\n-\t\t\t\t\tredirect = string;\t\n+\t\t\t\t\tda_append(&pipe_args, string);\n+\t\t\t\t\tda_append(&pipe_args, NULL);\n \t\t\t\t}\n \t\t\t} \n \t\t\tcontinue;\n"
+  },
+  {
+   "id": "m33",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "boundary",
+   "semantic_change": "Commands with only one actual word are now rejected as invalid, even though they contain a primary command.",
+   "observable_effect": "A simple command like 'help' or 'exit' parses to NULL instead of producing a command object.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -96,7 +96,7 @@\n \t\t\tredirect = string;\n \t\t}\n \t} \n-\tif (args.position == 0) {\n+\tif (args.position <= 2) {\n \t\tFREE_ON_INVALID(args, pipe_args, redirect);\n \t\treturn NULL;\n \t}\n"
+  },
+  {
+   "id": "m34",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "ordering",
+   "semantic_change": "When a pipeline is present, the left and right command vectors are attached to the command in the wrong slots.",
+   "observable_effect": "A parsed pipeline runs its two stages in swapped positions, so the command that should consume input becomes the producer and vice versa.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -100,9 +100,11 @@\n \t\tFREE_ON_INVALID(args, pipe_args, redirect);\n \t\treturn NULL;\n \t}\n-\tcmd->args = args.items;\n \tif (pipe_args.position > 0) {\n-\t\tcmd->pipe_args = pipe_args.items;\n+\t\tcmd->args = pipe_args.items;\n+\t\tcmd->pipe_args = args.items;\n+\t} else {\n+\t\tcmd->args = args.items;\n \t}\n \tif (redirect != NULL) {\n \t\tcmd->redirect_file_name = redirect;\n"
+  },
+  {
+   "id": "m35",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty line is now accepted as a valid empty command instead of being rejected.",
+   "observable_effect": "Parsing an empty input string returns a command object rather than NULL.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -82,7 +82,9 @@\n \t}\n \tif (s.position == 0) {\n \t\tFREE_ON_INVALID(args, pipe_args, redirect);\n-\t\treturn NULL;\n+\t\tcmd->args = xmalloc(sizeof(char*));\n+\t\tcmd->args[0] = NULL;\n+\t\treturn cmd;\n \t}\n \tif (s.position > 0) {\n \t\tchar* string = get_string(&s);\n"
+  },
+  {
+   "id": "m36",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "error_path",
+   "semantic_change": "A second token after a redirection target now invalidates the whole command instead of silently replacing the target.",
+   "observable_effect": "Inputs such as 'cmd > a b' become parse errors instead of redirecting to the last word.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -44,6 +44,11 @@\n \t\t\t\t} else if (current == PIPE_ARG) {\n \t\t\t\t\tda_append(&pipe_args, string);\n \t\t\t\t} else {\n+\t\t\t\t\tif (redirect != NULL) {\n+\t\t\t\t\t\tfree(string);\n+\t\t\t\t\t\tFREE_ON_INVALID(args, pipe_args, redirect);\n+\t\t\t\t\t\treturn NULL;\n+\t\t\t\t\t}\n \t\t\t\t\tredirect = string;\t\n \t\t\t\t}\n \t\t\t} \n"
+  },
+  {
+   "id": "m37",
+   "function": "bhshell_parse",
+   "reachable_via": "bhshell_parse",
+   "fault_class": "spec_misread",
+   "semantic_change": "The token immediately before a pipe is stored in the pipeline's right-hand accumulator instead of the left-hand command accumulator.",
+   "observable_effect": "A pipeline like 'left | right' loses the left command from the main argument list and misclassifies it as part of the secondary command.",
+   "diff": "--- a/src/input.c\n+++ b/src/input.c\n@@ -52,8 +52,8 @@\n \t\t\tif (s.position > 0) {\n \t\t\t\tchar* string = get_string(&s);\n \t\t\t\tif (current == ARG) {\n-\t\t\t\t\tda_append(&args, string);\n-\t\t\t\t\tda_append(&args, NULL);\n+\t\t\t\t\tda_append(&pipe_args, string);\n+\t\t\t\t\tda_append(&pipe_args, NULL);\n \t\t\t\t} else {\n \t\t\t\t\tFREE_ON_INVALID(args, pipe_args, redirect);\n \t\t\t\t\treturn NULL;\n"
+  },
+  {
+   "id": "m38",
+   "function": "bhshell_launch",
+   "reachable_via": "bhshell_launch",
+   "fault_class": "spec_misread",
+   "semantic_change": "A plain output redirection now rewires the child's standard input instead of its standard output.",
+   "observable_effect": "Commands launched with '> file' no longer write their output into the file as expected.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -100,7 +100,7 @@\n \t\t}\n \t\tif (cmd->pipe_args == NULL && cmd->redirect_file_name != NULL) {\n \t\t\tclose(redirect_fd[0]);\n-\t\t\tif (dup2(redirect_fd[1], STDOUT_FILENO) == -1) {\n+\t\t\tif (dup2(redirect_fd[1], STDIN_FILENO) == -1) {\n \t\t\t\tfprintf(stderr, \"bhshell: Could not redirect stdout to file\\n\");\n \t\t\t\texit(EXIT_FAILURE);\n \t\t\t}\n"
+  },
+  {
+   "id": "m39",
+   "function": "bhshell_launch",
+   "reachable_via": "bhshell_launch",
+   "fault_class": "spec_misread",
+   "semantic_change": "The first stage of a pipeline now redirects its pipe endpoint to standard input instead of standard output.",
+   "observable_effect": "The producer in a pipeline no longer feeds data to the consumer, so the pipeline behaves as if its output were disconnected.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -88,7 +88,7 @@\n \tif (pid == 0) {\n \t\tif (cmd->pipe_args != NULL) {\n \t\t\tclose(pipe_fd[0]);\n-\t\t\tif (dup2(pipe_fd[1], STDOUT_FILENO) == -1) {\n+\t\t\tif (dup2(pipe_fd[1], STDIN_FILENO) == -1) {\n \t\t\t\tfprintf(stderr, \"bhshell: Could not redirect stdout\\n\");\n \t\t\t\texit(EXIT_FAILURE);\n \t\t\t}\n"
+  },
+  {
+   "id": "m40",
+   "function": "bhshell_launch",
+   "reachable_via": "bhshell_launch",
+   "fault_class": "spec_misread",
+   "semantic_change": "The second stage of a pipeline now connects the read end of the pipe to standard output instead of standard input.",
+   "observable_effect": "The consumer command no longer reads the upstream output; it writes to the terminal instead of consuming the pipe stream.",
+   "diff": "--- a/src/bhshell.c\n+++ b/src/bhshell.c\n@@ -134,7 +134,7 @@\n \t\t\t}\n \n \t\t\tclose(pipe_fd[1]);\n-\t\t\tif (dup2(pipe_fd[0], STDIN_FILENO) == -1) {\n+\t\t\tif (dup2(pipe_fd[0], STDOUT_FILENO) == -1) {\n \t\t\t\tfprintf(stderr, \"bhshell: Could not redirect stdin\\n\");\n \t\t\t\texit(EXIT_FAILURE);\n \t\t\t}\n"
+  },
+  {
+   "id": "m41",
+   "function": "xmalloc",
+   "reachable_via": "xmalloc",
+   "fault_class": "alloc_size",
+   "semantic_change": "Fresh allocations are zero-initialized instead of left uninitialized.",
+   "observable_effect": "Callers that read newly allocated memory before overwriting it see zeros instead of indeterminate contents.",
+   "diff": "--- a/src/xalloc.c\n+++ b/src/xalloc.c\n@@ -4,7 +4,7 @@\n #include \"include/xalloc.h\"\n \n void* xmalloc(size_t size) {\n-\tvoid* ptr = malloc(size);\n+\tvoid* ptr = calloc(1, size);\n \tif (!ptr) {\n \t\tfprintf(stderr, \"bhshell: allocation error\\n\");\n \t\texit(EXIT_FAILURE);\n"
+  },
+  {
+   "id": "m42",
+   "function": "xrealloc",
+   "reachable_via": "xrealloc",
+   "fault_class": "invariant",
+   "semantic_change": "A successful resize now clears the entire resized block instead of preserving its previous contents.",
+   "observable_effect": "After growing or shrinking a buffer, the caller receives an all-zero block rather than a block containing the original data.",
+   "diff": "--- a/src/xalloc.c\n+++ b/src/xalloc.c\n@@ -13,10 +13,14 @@\n }\n \n void* xrealloc(void* ptr, size_t size) {\n-\tptr = realloc(ptr, size);\n-\tif (!ptr) {\n+\tvoid* newptr = realloc(ptr, size);\n+\tif (!newptr) {\n \t\tfprintf(stderr, \"bhshell: allocation error\\n\");\n \t\texit(EXIT_FAILURE);\n \t}\n-\treturn ptr;\n+\tunsigned char* bytes = newptr;\n+\tfor (size_t i = 0; i < size; i++) {\n+\t\tbytes[i] = 0;\n+\t}\n+\treturn newptr;\n }\n"
+  }
+ ]
+}

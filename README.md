@@ -37,10 +37,27 @@ finished run's proposals and writes each round's `check.json`.
 `eval/mtypes_types_null_rules_full/`: 100 CRUST-bench projects, 99 accepted after 10 repair rounds
 (`REPORT.md`, `rounds_bar.png`, every round's prompt, reply, proposal and report).
 
-## Stage 2 (`semadapt/cftests`)
+## Stage 2: counterfactual tests (`semadapt/counterfactual_tests/`)
 
 Counterfactual tests from the accepted interfaces: C mutants, LLM-written C drivers that kill them,
 boundary recording through the migration types, and transport of each recorded call into a Rust test.
+Everything stage 2 needs is in the folder: the library (`mutants.py`, `record.py`, `transport.py`,
+`crate.py`, `driver_llm.py`, `prompts/`), the C build and run (`cbuild.py`, from the mutation baseline's
+`rmt/cbench.py`), the driver (`run.py`), the funnel report (`report.py`) and `data/<project>/` for the 90
+projects the baseline has mutants for: `mutants.json` (every valid mutant: metadata and diff) and
+`tree.json` (the C tree the patches apply to and the build reads, at its CBench paths; the files come
+from `datasets/<project>/c` where identical and from `data/<project>/vendor/` otherwise). `make_data.py`
+rebuilt `data/` once from the baseline and CBench; nothing outside the repository is read afterwards.
+
+    PYTHONPATH=. python3 -m semadapt.counterfactual_tests.run --all --mutants 10 --attempts 3 \
+        [--interfaces <run dir>] [--out <dir>] [--cache-dir <dir>] [--cache-only [--replay-normalized]]
+    PYTHONPATH=. python3 -m semadapt.counterfactual_tests.report <out dir>
+
+`--interfaces`: a run directory of `eval/mtypes_llm/run.py` (default `eval/mtypes_types_null_rules_full`;
+`eval/mtypes_llm_v4` is the older v4 run the first stage-2 run used). `--out` defaults to
+`eval/counterfactual_tests_runs/default` (run outputs are not committed). `--cache-only` never calls the
+LLM (a cache miss stops its mutant and the run exits 1). Needs gcc, patch, cargo/rustc, and the OpenAI key
+in `/nas/secrets.env` (`openai-key`) or `OPENAI_API_KEY`.
 
 ## Data and tests
 

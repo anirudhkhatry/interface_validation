@@ -1,0 +1,988 @@
+{
+ "project": "csyncmers",
+ "baseline": "csyncmers",
+ "cbench": "csyncmers",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits, compute_closed_syncmers, compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "The two-bit nucleotide encoding is changed from the alphabetical order A=0, C=1, G=2, T=3 to A=0, C=1, T=2, G=3. Every place that turns a base character into a numeric code now yields 3 for G and 2 for T. Because the complement operation elsewhere is defined as 'three minus the code' (which only pairs A with T and C with G under the alphabetical order), the complement of a base is now wrong as well: A maps to G and C maps to T. All forward hashes, all reverse-complement hashes, and therefore the canonical (minimum of the two) hash of every s-mer change, which changes both the numeric hashes reported and which s-mer is minimal inside a window.",
+   "observable_effect": "Encoding a base directly returns 3 for 'G'/'g' and 2 for 'T'/'t'. Syncmer computation returns different minimizer hash values and, for many sequences, a different set of syncmer positions than the correct implementation.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -30,8 +30,8 @@\n     switch(base) {\n         case 'A': case 'a': return 0;\n         case 'C': case 'c': return 1;\n-        case 'G': case 'g': return 2;\n-        case 'T': case 't': return 3;\n+        case 'G': case 'g': return 3;\n+        case 'T': case 't': return 2;\n         default: return 0; // Treat unknown as 'A'\n     }\n }\n"
+  },
+  {
+   "id": "m02",
+   "function": "complement_base",
+   "reachable_via": "complement_base, compute_closed_syncmers, compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "The complement of an encoded base is computed by flipping the low bit instead of by subtracting the code from 3. Under the A=0, C=1, G=2, T=3 encoding this pairs A with C and G with T instead of the biologically correct A with T and C with G. Every reverse-complement hash is therefore built from the wrong partner bases, so the canonical hash (minimum of forward and reverse-complement hash) of each s-mer changes whenever the reverse-complement side is the smaller of the two.",
+   "observable_effect": "Complementing a base code returns 1 for A, 0 for C, 3 for G and 2 for T. Syncmer computation reports different minimizer hashes and, on many sequences, selects different minimal s-mers and hence a different set of syncmer positions.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return base ^ 1; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m03",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer, compute_closed_syncmers",
+   "fault_class": "memory_bound",
+   "semantic_change": "The result count is incremented before the record is stored rather than after, so the record is written into the slot *after* the one it is counted as occupying. The first output slot is never written at all and keeps whatever was in the buffer beforehand, every reported record is shifted one slot later than the count implies, and the final append writes one slot past the end of the region covered by the reported count (past the end of a buffer sized exactly to the number of results).",
+   "observable_effect": "The list of syncmers returned by the optimized computation has its first entry uninitialised/stale while each genuine entry appears one position later than it should; with a result buffer sized to the exact number of syncmers, the last append writes out of bounds.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -43,10 +43,10 @@\n \n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n+    (*size)++;\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n-    (*size)++;\n }\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n"
+  },
+  {
+   "id": "m04",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer, compute_closed_syncmers",
+   "fault_class": "invariant",
+   "semantic_change": "The minimal-s-mer position stored in each result is written as an offset relative to the start of the enclosing k-mer instead of as an absolute index into the sequence. The producer subtracts the k-mer start from the s-mer position, while every consumer (and the naive reference implementation) still interprets the field as an absolute sequence coordinate.",
+   "observable_effect": "For syncmers whose minimal s-mer sits at the end of the k-mer, the reported s-mer position is 0 or K-S instead of the true sequence index; only syncmers whose k-mer starts at position 0 still look correct. The optimized and naive implementations disagree on this field.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -45,7 +45,7 @@\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n-    results[*size].smer_position = smer_position;\n+    results[*size].smer_position = smer_position - kmer_position;\n     (*size)++;\n }\n \n"
+  },
+  {
+   "id": "m05",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "alloc_size",
+   "semantic_change": "The backing storage of the monotonic queue used to track window minima is sized to the window length (K-S+1 entries) instead of to the total number of s-mers. This would be right for a queue that recycles slots, but this queue's head and tail indices only ever move forward and are never wrapped, so the tail index keeps growing with the input. Once more s-mers have been pushed than the window length, pushes address storage beyond the allocated region.",
+   "observable_effect": "For any sequence with more s-mers than K-S+1 (i.e. essentially every sequence longer than a single k-mer), the queue write goes past the end of its buffer: memory corruption / out-of-bounds index once the number of processed s-mers exceeds the window length; short inputs still work.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -78,7 +78,7 @@\n \n     // Initialize deque\n     size_t window_size = K - S + 1;\n-    size_t *deque = (size_t *)malloc(num_s_mers * sizeof(size_t));\n+    size_t *deque = (size_t *)malloc(window_size * sizeof(size_t));\n     size_t front = 0, back = 0;\n \n     // Use deque to find minimal s-mers in O(N)\n"
+  },
+  {
+   "id": "m06",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The rule for expiring the head of the sliding-window minimum queue treats the window as covering window_size+1 s-mer positions instead of window_size: the head is dropped only when it lies strictly more than window_size positions behind the current s-mer, rather than when it lies at or before position (current - window_size). As a result the s-mer immediately preceding the current window is left in the queue and can still be reported as the window minimum.",
+   "observable_effect": "Whenever the smallest s-mer of the previous window sits exactly one position before the current k-mer, the reported minimum belongs to a position outside the k-mer; since that position matches neither the k-mer's first nor its last s-mer, the k-mer is silently not reported as a closed syncmer. The optimized routine then returns fewer syncmers than the naive reference for such sequences.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -87,7 +87,7 @@\n             back--;\n         }\n         deque[back++] = i;\n-\t if(i >= window_size && deque[front] <= i - window_size) {\n+\t if(i > window_size && deque[front] < i - window_size) {\n             front++;\n \t}\n \n"
+  },
+  {
+   "id": "m07",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "condition",
+   "semantic_change": "When maintaining the monotonic queue, candidates whose hash is equal to the incoming s-mer's hash are now also discarded, not just strictly greater ones. Ties are therefore resolved in favour of the rightmost (latest) occurrence of the minimal hash instead of the leftmost (earliest).",
+   "observable_effect": "On sequences where the same canonical s-mer hash occurs more than once inside a window (homopolymers, repeats), the reported minimal-s-mer position is the last such occurrence instead of the first, which both changes the reported s-mer position and can change whether a k-mer counts as a closed syncmer; results disagree with the naive reference.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -83,7 +83,7 @@\n \n     // Use deque to find minimal s-mers in O(N)\n     for(size_t i = 0; i < num_s_mers; i++) {\n-        while(back > front  && s_mer_hashes[deque[back-1]] > s_mer_hashes[i]) {\n+        while(back > front  && s_mer_hashes[deque[back-1]] >= s_mer_hashes[i]) {\n             back--;\n         }\n         deque[back++] = i;\n"
+  },
+  {
+   "id": "m08",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "The 'reverse complement' hash of each s-mer is built by walking the s-mer left to right and complementing each base, instead of walking it right to left. The result is the complement of the s-mer in its original order, not its reverse complement, so the canonical hash is the minimum of the forward hash and this wrong companion value.",
+   "observable_effect": "The naive routine reports different minimizer hashes and, on any sequence where the canonical choice or the ordering among s-mers is affected, a different set of syncmer positions than the optimized routine.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -32,7 +32,7 @@\n \n \t    // Compute reverse complement hash\n \t    for (size_t k = 0; k < S; k++) {\n-\t\t    size_t pos = s_mer_pos + S - 1 - k;\n+\t\t    size_t pos = s_mer_pos + k;\n \t\t    uint8_t base = base_to_bits(sequence[pos]);\n \t\t    uint8_t comp_base = complement_base(base);\n \t\t    hash_rev = (hash_rev << 2) | comp_base;\n"
+  },
+  {
+   "id": "m09",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The enumeration of k-mer start positions treats the range of valid starts as half-open ending at (sequence length - K) instead of inclusive of it, i.e. it assumes a sequence of length L contains L-K k-mers rather than L-K+1. The final k-mer of the sequence is never examined.",
+   "observable_effect": "The naive routine never reports the last k-mer of the sequence, so if that k-mer is a closed syncmer it is missing from the output; when the sequence length equals K exactly, the routine returns no results at all instead of examining the single k-mer.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -13,7 +13,7 @@\n     __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n \n     // For each k-mer in the sequence\n-    for (size_t i = 0; i <= seq_len - K; i++) {\n+    for (size_t i = 0; i < seq_len - K; i++) {\n         __uint128_t min_hash = ~((__uint128_t)0);\n         size_t min_pos_in_kmer = 0;\n \n"
+  },
+  {
+   "id": "m10",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "condition",
+   "semantic_change": "The scan for the minimal s-mer inside a k-mer now also updates the running minimum when the new candidate's hash equals the current minimum, so ties select the last (rightmost) minimal s-mer rather than the first (leftmost).",
+   "observable_effect": "On k-mers containing repeated canonical s-mer hashes, the reported minimal s-mer offset is the last occurrence; a k-mer whose minimum occurs both at offset 0 and somewhere in the middle is no longer classified as a closed syncmer, and reported s-mer positions differ from the optimized implementation.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -41,7 +41,7 @@\n \n             // Compute canonical hash of that s-mer\n             __uint128_t canonical_hash = (hash_fwd < hash_rev) ? hash_fwd : hash_rev;\n-            if (canonical_hash < min_hash) {\n+            if (canonical_hash <= min_hash) {\n                 min_hash = canonical_hash;\n                 min_pos_in_kmer = j;\n             }\n"
+  },
+  {
+   "id": "m100",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "type_width",
+   "semantic_change": "The hash mask keeps one extra bit beyond the intended 2-bit-per-symbol width.",
+   "observable_effect": "The canonical hash preserves stale high-order information, so s-mers that should normalize to the same value can diverge and produce different syncmers.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -10,7 +10,7 @@\n // Naive computation of closed syncmers\n void compute_closed_syncmers_naive(const char *sequence, size_t seq_len, int K, int S, MinimizerResult *results, int *num_results) {\n     *num_results = 0;\n-    __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n+    __uint128_t mask = (((__uint128_t)1) << (2*S + 1)) - 1;\n \n     // For each k-mer in the sequence\n     for (size_t i = 0; i <= seq_len - K; i++) {\n"
+  },
+  {
+   "id": "m101",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "Uracil is treated as adenine instead of falling back to the unknown-base default, so RNA-like inputs containing U/u are normalized to the A code rather than being handled as ordinary unknown characters.",
+   "observable_effect": "A direct call with U or u now returns 0 instead of taking the default path, and any sequence containing U/u hashes exactly as if those symbols were A.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -32,6 +32,7 @@\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n+        case 'U': case 'u': return 0;\n         default: return 0; // Treat unknown as 'A'\n     }\n }\n"
+  },
+  {
+   "id": "m102",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The ambiguity code R is resolved to the G code rather than being left to the default unknown-base mapping, so purine-ambiguous input is interpreted as guanine.",
+   "observable_effect": "Calling the base decoder on R or r now yields 2, and any hash built from a sequence containing R/r changes as though those symbols were G.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -30,6 +30,7 @@\n     switch(base) {\n         case 'A': case 'a': return 0;\n         case 'C': case 'c': return 1;\n+        case 'R': case 'r': return 2;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n"
+  },
+  {
+   "id": "m103",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "spec_misread",
+   "semantic_change": "The complement arithmetic is done as if the nucleotide codes were 1-based instead of 0-based, so each encoded base maps to the wrong partner and A produces an out-of-range code.",
+   "observable_effect": "A direct call now returns 4 for code 0 and shifts every other code by one, and any reverse-complement hash built through this helper is systematically wrong.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return 4 - base; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m104",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "return_value",
+   "semantic_change": "The helper writes the k-mer start into the hash field instead of the actual minimizer hash, so the stored identifier becomes a location value rather than the canonical s-mer hash.",
+   "observable_effect": "Every emitted result now reports a tiny position-like hash instead of the true 128-bit minimizer value, even though the k-mer and s-mer positions still look plausible.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -43,7 +43,7 @@\n \n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n-    results[*size].minimizer_hash = minimizer_hash;\n+    results[*size].minimizer_hash = kmer_position;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n     (*size)++;\n"
+  },
+  {
+   "id": "m105",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "spec_misread",
+   "semantic_change": "The reverse-strand rolling hash is built from the reversed sequence without complementing the bases, so the canonical hash compares a sequence against its reverse order rather than its reverse complement.",
+   "observable_effect": "Any non-palindromic input can produce different syncmer hashes and positions, because the reverse strand no longer represents the biological complement strand.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -67,8 +67,7 @@\n     for(size_t i = 0; i < len; i++) {\n         uint8_t base = base_to_bits(sequence_input[i]);\n         hash_fwd = ((hash_fwd << 2) | base) & mask;\n-        uint8_t comp_base = complement_base(base);\n-        hash_rev = ((hash_rev >> 2) | ((__uint128_t)comp_base << rc_shift)) & mask;\n+        hash_rev = ((hash_rev >> 2) | ((__uint128_t)base << rc_shift)) & mask;\n         if(i >= S - 1) {\n             size_t s_mer_pos = i - S + 1;\n             __uint128_t canonical_hash = (hash_fwd < hash_rev) ? hash_fwd : hash_rev;\n"
+  },
+  {
+   "id": "m106",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "type_width",
+   "semantic_change": "The rolling-hash mask keeps one two-bit symbol too few, so the oldest nucleotide in each s-mer is discarded and every hash depends only on the trailing S-1 bases.",
+   "observable_effect": "Different s-mers that share the same last S-1 symbols collapse to the same hash, which changes which windows are selected as closed syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -60,7 +60,7 @@\n     __uint128_t *s_mer_hashes = (__uint128_t *)malloc(num_s_mers * sizeof(__uint128_t));\n \n     // Precompute all s-mer hashes\n-    __uint128_t mask = (((__uint128_t)1) << (2 * S)) - 1;\n+    __uint128_t mask = (((__uint128_t)1) << (2 * (S - 1))) - 1;\n     __uint128_t hash_fwd = 0, hash_rev = 0;\n     __uint128_t rc_shift = 2 * (S - 1);\n \n"
+  },
+  {
+   "id": "m108",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The right-edge boundary is treated as one position earlier than it should be, so the last s-mer of a k-mer is no longer the qualifying end point.",
+   "observable_effect": "Windows whose minimum is exactly at the final s-mer stop being reported, while some windows whose minimum sits one s-mer earlier are accepted instead.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -95,7 +95,7 @@\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n             size_t kmer_pos = i - window_size + 1;\n-            if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n+            if(min_pos == kmer_pos || min_pos == kmer_pos + K - S - 1) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n             }\n"
+  },
+  {
+   "id": "m11",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "The decoder now treats adenine as if it were code 1 instead of code 0, so every hash built from an A changes as though the base were C.",
+   "observable_effect": "Any sequence containing A or a produces different s-mer hashes and therefore different syncmer results.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -28,7 +28,7 @@\n // Convert nucleotide base to 2-bit representation\n static inline uint8_t base_to_bits(char base) {\n     switch(base) {\n-        case 'A': case 'a': return 0;\n+        case 'A': case 'a': return 1;\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n"
+  },
+  {
+   "id": "m110",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "The naive reverse-strand hash is built from the reversed bases without complementing them, so canonicalization is performed against reverse order rather than reverse complement order.",
+   "observable_effect": "Any input whose reverse order differs from its reverse complement will produce different canonical hashes and therefore different closed-syncmer results.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -34,8 +34,7 @@\n \t    for (size_t k = 0; k < S; k++) {\n \t\t    size_t pos = s_mer_pos + S - 1 - k;\n \t\t    uint8_t base = base_to_bits(sequence[pos]);\n-\t\t    uint8_t comp_base = complement_base(base);\n-\t\t    hash_rev = (hash_rev << 2) | comp_base;\n+\t\t    hash_rev = (hash_rev << 2) | base;\n \t    }\n \t    hash_rev &= mask;\n \n"
+  },
+  {
+   "id": "m111",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "stale_state",
+   "semantic_change": "The running minimum is no longer reset for each k-mer, so the best hash found in one window can leak into the next window and suppress later matches.",
+   "observable_effect": "After an early k-mer contains a very small s-mer hash, later k-mers may fail to update their own minimum and the function can miss valid closed syncmers.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -13,8 +13,8 @@\n     __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n \n     // For each k-mer in the sequence\n+    __uint128_t min_hash = ~((__uint128_t)0);\n     for (size_t i = 0; i <= seq_len - K; i++) {\n-        __uint128_t min_hash = ~((__uint128_t)0);\n         size_t min_pos_in_kmer = 0;\n \n         // For each s-mer within the k-mer, compute its hash\n"
+  },
+  {
+   "id": "m112",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "control_flow",
+   "semantic_change": "The naive scan stops after emitting the first qualifying k-mer, so later closed syncmers in the same sequence are never examined.",
+   "observable_effect": "On sequences that contain more than one closed syncmer, only the earliest one is returned and the rest are silently omitted.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -54,6 +54,7 @@\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n             results[*num_results].minimizer_hash = min_hash;\n             (*num_results)++;\n+            return;\n         }\n     }\n }\n"
+  },
+  {
+   "id": "m12",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The decoder now maps cytosine to the code used by guanine, so every C in the input contributes the wrong two-bit value to downstream hashes.",
+   "observable_effect": "Sequences containing C or c yield different canonical hashes and can gain or lose reported syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -29,7 +29,7 @@\n static inline uint8_t base_to_bits(char base) {\n     switch(base) {\n         case 'A': case 'a': return 0;\n-        case 'C': case 'c': return 1;\n+        case 'C': case 'c': return 2;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n"
+  },
+  {
+   "id": "m13",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "arithmetic",
+   "semantic_change": "The decoder now assigns guanine the code for thymine, so G bases are folded into the wrong position in every encoded k-mer.",
+   "observable_effect": "Any input containing G or g produces different syncmer hashes from the original implementation.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -30,7 +30,7 @@\n     switch(base) {\n         case 'A': case 'a': return 0;\n         case 'C': case 'c': return 1;\n-        case 'G': case 'g': return 2;\n+        case 'G': case 'g': return 3;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n     }\n"
+  },
+  {
+   "id": "m14",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "Unknown characters are now treated like thymine instead of adenine, so non-ACGT input contributes the wrong code to every hash.",
+   "observable_effect": "Sequences containing ambiguous or invalid bases change their reported syncmers instead of being handled like A.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -32,7 +32,7 @@\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n-        default: return 0; // Treat unknown as 'A'\n+        default: return 3; // Treat unknown as 'A'\n     }\n }\n \n"
+  },
+  {
+   "id": "m15",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "return_value",
+   "semantic_change": "The reverse-complement step no longer complements at all; it leaves each encoded base unchanged, so the reverse strand is hashed as if it were the forward strand.",
+   "observable_effect": "Every canonical hash that depends on the reverse complement changes, and palindromic or reverse-oriented s-mers are no longer treated correctly.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return base; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m16",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "spec_misread",
+   "semantic_change": "The helper now pairs A with G and C with T instead of using Watson-Crick complements, so the reverse strand is interpreted as a transition swap rather than a complement.",
+   "observable_effect": "All reverse-complement hashes differ from the original implementation, changing which k-mers qualify as closed syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return base ^ 2; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m17",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "arithmetic",
+   "semantic_change": "The complement is taken as the next code in cyclic order rather than the opposite base, so each nucleotide is remapped to the wrong partner.",
+   "observable_effect": "Any sequence whose syncmer decision depends on reverse-complement hashing will produce different results.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return (base + 1) & 3; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m18",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "memory_bound",
+   "semantic_change": "The helper now writes each result one slot after the count says it should, so the first slot stays untouched and a full buffer is overrun on the last insert.",
+   "observable_effect": "Callers see a missing first result, shifted output records, and potentially a write past the end of the results array when it fills up.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -43,7 +43,7 @@\n \n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n-    results[*size].minimizer_hash = minimizer_hash;\n+    results[*size + 1].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n     (*size)++;\n"
+  },
+  {
+   "id": "m19",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "invariant",
+   "semantic_change": "The stored k-mer position is taken from the s-mer position instead of the enclosing k-mer start, so the two position fields no longer describe the same interval.",
+   "observable_effect": "The reported k-mer start is wrong for every output record, and consumers that compare the positions against the sequence will see inconsistent coordinates.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -44,7 +44,7 @@\n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n     results[*size].minimizer_hash = minimizer_hash;\n-    results[*size].kmer_position = kmer_position;\n+    results[*size].kmer_position = smer_position;\n     results[*size].smer_position = smer_position;\n     (*size)++;\n }\n"
+  },
+  {
+   "id": "m20",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "return_value",
+   "semantic_change": "The stored s-mer position is taken from the k-mer start instead of the actual minimal s-mer location, so the output reports the wrong point inside the window.",
+   "observable_effect": "Every record points to the wrong s-mer coordinate, even though the chosen hash may still be correct.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -45,7 +45,7 @@\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n-    results[*size].smer_position = smer_position;\n+    results[*size].smer_position = kmer_position;\n     (*size)++;\n }\n \n"
+  },
+  {
+   "id": "m21",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "state_update",
+   "semantic_change": "The result count now advances by two after each stored record, so every other slot is skipped and the buffer appears to fill twice as fast as it should.",
+   "observable_effect": "The reported number of results is too large, intermediate slots are left untouched, and a caller with a fixed-capacity buffer can be driven into an overflow sooner.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -46,7 +46,7 @@\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n-    (*size)++;\n+    (*size) += 2;\n }\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n"
+  },
+  {
+   "id": "m22",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "edge_case",
+   "semantic_change": "A minimizer hash of zero is now treated as if no result exists, so legitimate zero-valued hashes are silently dropped instead of being recorded.",
+   "observable_effect": "On sequences whose canonical hash is zero, the caller sees missing syncmers even though the original code would have reported them.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -43,6 +43,8 @@\n \n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n+    if (minimizer_hash == 0)\n+        return;\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n"
+  },
+  {
+   "id": "m23",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "A sequence whose length is exactly K is now rejected as too short, even though it still contains one valid k-mer.",
+   "observable_effect": "Inputs of length exactly K produce an error and no results instead of returning the single closed-syncmer decision for that k-mer.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -51,7 +51,7 @@\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n     *num_results = 0;\n-    if(len < K) {\n+    if(len <= K) {\n         fprintf(stderr, \"Sequence length is less than K\\n\");\n         return;\n     }\n"
+  },
+  {
+   "id": "m24",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "alloc_size",
+   "semantic_change": "The code now counts one fewer s-mer than actually exists, so the final window is omitted and the precomputation can write past the end of the s-mer hash buffer.",
+   "observable_effect": "Sequences long enough to contain at least one s-mer after the first can lose the last candidate, and longer inputs can corrupt the internal hash array.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -56,7 +56,7 @@\n         return;\n     }\n \n-    size_t num_s_mers = len - S + 1;\n+    size_t num_s_mers = len - S;\n     __uint128_t *s_mer_hashes = (__uint128_t *)malloc(num_s_mers * sizeof(__uint128_t));\n \n     // Precompute all s-mer hashes\n"
+  },
+  {
+   "id": "m25",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reverse-complement accumulator is shifted by one base too far, so the reverse hash is assembled with the wrong alignment for every s-mer.",
+   "observable_effect": "Reverse-complement hashes change for almost every input, which changes canonical hashes and the reported syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -62,7 +62,7 @@\n     // Precompute all s-mer hashes\n     __uint128_t mask = (((__uint128_t)1) << (2 * S)) - 1;\n     __uint128_t hash_fwd = 0, hash_rev = 0;\n-    __uint128_t rc_shift = 2 * (S - 1);\n+    __uint128_t rc_shift = 2 * S;\n \n     for(size_t i = 0; i < len; i++) {\n         uint8_t base = base_to_bits(sequence_input[i]);\n"
+  },
+  {
+   "id": "m26",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "spec_misread",
+   "semantic_change": "The canonical form now picks the larger of the forward and reverse-complement hashes instead of the smaller one, so the same s-mer maps to a different representative whenever the two orientations differ.",
+   "observable_effect": "All non-palindromic s-mers produce different hashes, which changes which k-mers are considered closed syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -71,7 +71,7 @@\n         hash_rev = ((hash_rev >> 2) | ((__uint128_t)comp_base << rc_shift)) & mask;\n         if(i >= S - 1) {\n             size_t s_mer_pos = i - S + 1;\n-            __uint128_t canonical_hash = (hash_fwd < hash_rev) ? hash_fwd : hash_rev;\n+            __uint128_t canonical_hash = (hash_fwd > hash_rev) ? hash_fwd : hash_rev;\n             s_mer_hashes[s_mer_pos] = canonical_hash;\n         }\n     }\n"
+  },
+  {
+   "id": "m27",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The window over s-mers is now one position too small, so the algorithm checks only K-S s-mers instead of the required K-S+1.",
+   "observable_effect": "Closed syncmers that depend on either end of the true window are misclassified, especially near the first and last s-mer positions of each k-mer.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -77,7 +77,7 @@\n     }\n \n     // Initialize deque\n-    size_t window_size = K - S + 1;\n+    size_t window_size = K - S;\n     size_t *deque = (size_t *)malloc(num_s_mers * sizeof(size_t));\n     size_t front = 0, back = 0;\n \n"
+  },
+  {
+   "id": "m28",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "memory_bound",
+   "semantic_change": "The deque index is advanced before the new s-mer position is written, so the first slot is skipped and the queue walks one element too far through its buffer.",
+   "observable_effect": "The monotonic queue can lose its first candidate and eventually write past the allocated deque storage on longer sequences.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -86,7 +86,7 @@\n         while(back > front  && s_mer_hashes[deque[back-1]] > s_mer_hashes[i]) {\n             back--;\n         }\n-        deque[back++] = i;\n+        deque[++back] = i;\n \t if(i >= window_size && deque[front] <= i - window_size) {\n             front++;\n \t}\n"
+  },
+  {
+   "id": "m29",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The first complete k-mer window is now skipped, so the algorithm starts reporting only after the window has moved one s-mer too far.",
+   "observable_effect": "The earliest possible closed syncmer in each sequence is missed, changing the output count and the first reported position.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -92,7 +92,7 @@\n \t}\n \n         // Check for closed syncmer condition\n-        if(i >= window_size - 1) {\n+        if(i > window_size - 1) {\n             size_t min_pos = deque[front];\n             size_t kmer_pos = i - window_size + 1;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n"
+  },
+  {
+   "id": "m30",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "condition",
+   "semantic_change": "Only minima at the first s-mer of the k-mer are now accepted, so minima at the last s-mer are no longer reported as closed syncmers.",
+   "observable_effect": "Any k-mer whose minimal s-mer lies at the right end of the window disappears from the output.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -95,7 +95,7 @@\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n             size_t kmer_pos = i - window_size + 1;\n-            if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n+            if(min_pos == kmer_pos) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n             }\n"
+  },
+  {
+   "id": "m31",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The recorded positions are shifted to one-based coordinates, so both the k-mer start and the s-mer location are reported one step later than before.",
+   "observable_effect": "Every reported result has positions that are off by one from the actual sequence coordinates.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -97,7 +97,7 @@\n             size_t kmer_pos = i - window_size + 1;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n-                add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n+                add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos + 1, min_pos + 1);\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m32",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "stale_state",
+   "semantic_change": "The result counter starts at one instead of zero, so the function behaves as though a result already exists before any scanning begins.",
+   "observable_effect": "The reported result count is inflated by one, and callers that reuse the buffer see the first real output shifted out of place.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -50,7 +50,7 @@\n }\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n-    *num_results = 0;\n+    *num_results = 1;\n     if(len < K) {\n         fprintf(stderr, \"Sequence length is less than K\\n\");\n         return;\n"
+  },
+  {
+   "id": "m33",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The starting position of each k-mer is computed one step too early, so every reported k-mer coordinate is shifted left by one.",
+   "observable_effect": "All output positions are off by one, and the first completed window can underflow to a very large size_t value.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -94,7 +94,7 @@\n         // Check for closed syncmer condition\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n-            size_t kmer_pos = i - window_size + 1;\n+            size_t kmer_pos = i - window_size;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n"
+  },
+  {
+   "id": "m34",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each k-mer now examines one s-mer too many, so the scan reads past the end of the current window when the last candidate is evaluated.",
+   "observable_effect": "On many inputs the naive function will use bytes beyond the k-mer boundary, producing wrong hashes or crashing on short suffixes.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -18,7 +18,7 @@\n         size_t min_pos_in_kmer = 0;\n \n         // For each s-mer within the k-mer, compute its hash\n-        for (size_t j = 0; j <= K - S; j++) {\n+        for (size_t j = 0; j <= K - S + 1; j++) {\n             size_t s_mer_pos = i + j;\n             __uint128_t hash_fwd = 0;\n \t    __uint128_t hash_rev = 0;\n"
+  },
+  {
+   "id": "m35",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "The canonical representative of an s-mer is now the larger strand hash instead of the smaller one, so every non-palindromic s-mer is normalised the wrong way.",
+   "observable_effect": "The naive implementation returns different hashes and syncmer positions from the original on almost any non-palindromic input.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -40,7 +40,7 @@\n \t    hash_rev &= mask;\n \n             // Compute canonical hash of that s-mer\n-            __uint128_t canonical_hash = (hash_fwd < hash_rev) ? hash_fwd : hash_rev;\n+            __uint128_t canonical_hash = (hash_fwd > hash_rev) ? hash_fwd : hash_rev;\n             if (canonical_hash < min_hash) {\n                 min_hash = canonical_hash;\n                 min_pos_in_kmer = j;\n"
+  },
+  {
+   "id": "m36",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The reported k-mer start is converted to one-based indexing, so every record is shifted one base later than the actual window start.",
+   "observable_effect": "Callers reading back the result positions see coordinates that do not line up with the original sequence.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -50,7 +50,7 @@\n         // Check if the minimal s-mer is at the first or last position within the k-mer\n         if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n             // Record the position and minimizer hash\n-            results[*num_results].kmer_position = i;\n+            results[*num_results].kmer_position = i + 1;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n             results[*num_results].minimizer_hash = min_hash;\n             (*num_results)++;\n"
+  },
+  {
+   "id": "m37",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The recorded s-mer coordinate is shifted one position to the right, so the result points to the next base instead of the minimal s-mer itself.",
+   "observable_effect": "Every reported s-mer position is off by one and no longer matches the hash that was selected.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -51,7 +51,7 @@\n         if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n-            results[*num_results].smer_position = i + min_pos_in_kmer;\n+            results[*num_results].smer_position = i + min_pos_in_kmer + 1;\n             results[*num_results].minimizer_hash = min_hash;\n             (*num_results)++;\n         }\n"
+  },
+  {
+   "id": "m38",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "return_value",
+   "semantic_change": "The hash field now receives the position of the minimal s-mer instead of the hash itself, so the reported value is a small index rather than the canonical hash.",
+   "observable_effect": "Callers comparing the reported hash against other implementations will see position numbers where hashes should be.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -52,7 +52,7 @@\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n-            results[*num_results].minimizer_hash = min_hash;\n+            results[*num_results].minimizer_hash = min_pos_in_kmer;\n             (*num_results)++;\n         }\n     }\n"
+  },
+  {
+   "id": "m39",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "stale_state",
+   "semantic_change": "The running minimum starts at zero instead of the largest possible value, so the scan behaves as though zero were already the best hash seen.",
+   "observable_effect": "Most k-mers report a zero hash and the chosen minimal s-mer no longer reflects the true minimum.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -14,7 +14,7 @@\n \n     // For each k-mer in the sequence\n     for (size_t i = 0; i <= seq_len - K; i++) {\n-        __uint128_t min_hash = ~((__uint128_t)0);\n+        __uint128_t min_hash = 0;\n         size_t min_pos_in_kmer = 0;\n \n         // For each s-mer within the k-mer, compute its hash\n"
+  },
+  {
+   "id": "m40",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "condition",
+   "semantic_change": "A k-mer is now reported only when its minimal s-mer is simultaneously at both ends of the window, which is impossible for ordinary inputs.",
+   "observable_effect": "Almost all valid closed syncmers disappear from the naive output, leaving only degenerate cases.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -48,7 +48,7 @@\n         }\n \n         // Check if the minimal s-mer is at the first or last position within the k-mer\n-        if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n+        if (min_pos_in_kmer == 0 && min_pos_in_kmer == K - S) {\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n"
+  },
+  {
+   "id": "m41",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "Lowercase nucleotides are no longer accepted as the same bases as their uppercase forms; only uppercase A is recognized as adenine.",
+   "observable_effect": "Any lowercase 'a' in an input sequence now hashes as an unknown character instead of as A, so mixed-case sequences can produce different syncmer results.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -28,7 +28,7 @@\n // Convert nucleotide base to 2-bit representation\n static inline uint8_t base_to_bits(char base) {\n     switch(base) {\n-        case 'A': case 'a': return 0;\n+        case 'A': return 0;\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n"
+  },
+  {
+   "id": "m42",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Characters outside the A/C/G/T alphabet are interpreted as cytosine instead of adenine.",
+   "observable_effect": "Sequences containing ambiguous or non-DNA symbols now contribute the C code to every downstream hash rather than the fallback A code.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -32,7 +32,7 @@\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n-        default: return 0; // Treat unknown as 'A'\n+        default: return 1; // Treat unknown as 'C'\n     }\n }\n \n"
+  },
+  {
+   "id": "m43",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "Uracil is accepted as if it were thymine, so RNA-like input is normalized to T rather than treated as unknown.",
+   "observable_effect": "Any sequence containing U or u now hashes the same way as one with T at that position, instead of falling back to the unknown-base code.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -31,6 +31,7 @@\n         case 'A': case 'a': return 0;\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n+        case 'U': case 'u': return 3;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n     }\n"
+  },
+  {
+   "id": "m44",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The ambiguous base N is mapped to guanine instead of the fallback A code.",
+   "observable_effect": "Inputs containing N now affect hashes as though they contained G, so ambiguous bases no longer collapse to the same default value.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -32,6 +32,7 @@\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n+        case 'N': case 'n': return 2;\n         default: return 0; // Treat unknown as 'A'\n     }\n }\n"
+  },
+  {
+   "id": "m45",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The ambiguity code R is treated as cytosine, so a purine symbol is normalized to the wrong concrete base.",
+   "observable_effect": "Any R or r in the input now contributes the C code to downstream hashes, producing different results from the unknown-base fallback.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -30,6 +30,7 @@\n     switch(base) {\n         case 'A': case 'a': return 0;\n         case 'C': case 'c': return 1;\n+        case 'R': case 'r': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n"
+  },
+  {
+   "id": "m46",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The ambiguity code Y is treated as guanine, so a pyrimidine symbol is normalized to the wrong concrete base.",
+   "observable_effect": "Any Y or y in the input now contributes the G code to every computed hash instead of the fallback A code.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -29,6 +29,7 @@\n static inline uint8_t base_to_bits(char base) {\n     switch(base) {\n         case 'A': case 'a': return 0;\n+        case 'Y': case 'y': return 2;\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n"
+  },
+  {
+   "id": "m47",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "arithmetic",
+   "semantic_change": "The complement table is rotated backward by one code instead of mapping each base to its Watson-Crick partner.",
+   "observable_effect": "Reverse-complement hashes become wrong for every base, with the difference visible on any sequence containing at least one nucleotide.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return (base + 3) & 3; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m48",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "condition",
+   "semantic_change": "A is treated as self-complementary while the other encoded bases still use the normal complement rule.",
+   "observable_effect": "Any reverse-complement hash containing A differs from the correct value, while sequences without A still hash the same.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return base ? (3 - base) : 0; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m49",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only the purine codes are complemented; pyrimidines are left unchanged.",
+   "observable_effect": "Reverse-complement hashes are wrong whenever the sequence contains C or T, because those bases no longer change strand.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return (base == 0 || base == 2) ? (base ^ 2) : base; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m50",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only the pyrimidine codes are complemented; purines are left unchanged.",
+   "observable_effect": "Reverse-complement hashes are wrong whenever the sequence contains A or G, because those bases are no longer paired with their strand complements.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,7 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    return (base == 1 || base == 3) ? (base ^ 2) : base; // Complement: A<->T, C<->G\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m51",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "boundary",
+   "semantic_change": "The stored k-mer start is converted to one-based coordinates instead of remaining zero-based.",
+   "observable_effect": "Every reported k-mer position is one greater than the actual start index, so callers see shifted coordinates whenever a syncmer is emitted.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -44,7 +44,7 @@\n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n     results[*size].minimizer_hash = minimizer_hash;\n-    results[*size].kmer_position = kmer_position;\n+    results[*size].kmer_position = kmer_position + 1;\n     results[*size].smer_position = smer_position;\n     (*size)++;\n }\n"
+  },
+  {
+   "id": "m52",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "boundary",
+   "semantic_change": "The stored s-mer start is converted to one-based coordinates instead of remaining zero-based.",
+   "observable_effect": "Every reported s-mer position is shifted one base to the right, so the selected minimizer no longer points at the true start offset.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -45,7 +45,7 @@\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n-    results[*size].smer_position = smer_position;\n+    results[*size].smer_position = smer_position + 1;\n     (*size)++;\n }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "type_width",
+   "semantic_change": "Only the low 64 bits of the hash are preserved when storing a result.",
+   "observable_effect": "Hashes that differ only above bit 63 collapse to the same reported value, so long s-mers can produce indistinguishable outputs.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -43,7 +43,7 @@\n \n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n-    results[*size].minimizer_hash = minimizer_hash;\n+    results[*size].minimizer_hash = (__uint128_t)(uint64_t)minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n     (*size)++;\n"
+  },
+  {
+   "id": "m54",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "type_width",
+   "semantic_change": "Only the high 64 bits of the hash are preserved when storing a result.",
+   "observable_effect": "For many inputs the reported hash becomes zero or otherwise unrelated to the canonical hash, because the lower half of the value is discarded.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -43,7 +43,7 @@\n \n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n-    results[*size].minimizer_hash = minimizer_hash;\n+    results[*size].minimizer_hash = minimizer_hash >> 64;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n     (*size)++;\n"
+  },
+  {
+   "id": "m55",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "alloc_size",
+   "semantic_change": "The s-mer hash array is allocated as if each entry were 64 bits wide instead of 128 bits wide.",
+   "observable_effect": "On longer inputs the precomputation writes past the end of the allocation, so the function can return corrupted results or fail unpredictably.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -57,7 +57,7 @@\n     }\n \n     size_t num_s_mers = len - S + 1;\n-    __uint128_t *s_mer_hashes = (__uint128_t *)malloc(num_s_mers * sizeof(__uint128_t));\n+    __uint128_t *s_mer_hashes = (__uint128_t *)malloc(num_s_mers * sizeof(uint64_t));\n \n     // Precompute all s-mer hashes\n     __uint128_t mask = (((__uint128_t)1) << (2 * S)) - 1;\n"
+  },
+  {
+   "id": "m56",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "alloc_size",
+   "semantic_change": "The monotonic-queue buffer is allocated with the size of a 32-bit integer instead of the size of a machine-sized index.",
+   "observable_effect": "With enough s-mers, pushing indices into the deque can overrun the buffer and corrupt the computed syncmers or crash the call.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -78,7 +78,7 @@\n \n     // Initialize deque\n     size_t window_size = K - S + 1;\n-    size_t *deque = (size_t *)malloc(num_s_mers * sizeof(size_t));\n+    size_t *deque = (size_t *)malloc(num_s_mers * sizeof(unsigned int));\n     size_t front = 0, back = 0;\n \n     // Use deque to find minimal s-mers in O(N)\n"
+  },
+  {
+   "id": "m57",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The sliding window is treated as one s-mer longer than the actual closed-syncmer window.",
+   "observable_effect": "Windows that should qualify are delayed by one position or missed entirely, because the minimum is judged over too many s-mers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -77,7 +77,7 @@\n     }\n \n     // Initialize deque\n-    size_t window_size = K - S + 1;\n+    size_t window_size = K - S + 2;\n     size_t *deque = (size_t *)malloc(num_s_mers * sizeof(size_t));\n     size_t front = 0, back = 0;\n \n"
+  },
+  {
+   "id": "m58",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The oldest s-mer is dropped from the sliding window one step too early, before it has actually left the window.",
+   "observable_effect": "Any k-mer whose minimum sits on the left edge can be missed because the deque forgets that candidate before the window moves past it.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -87,7 +87,7 @@\n             back--;\n         }\n         deque[back++] = i;\n-\t if(i >= window_size && deque[front] <= i - window_size) {\n+\t if(i >= window_size && deque[front] <= i - window_size + 1) {\n             front++;\n \t}\n \n"
+  },
+  {
+   "id": "m59",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "condition",
+   "semantic_change": "The monotonic queue is maintained in descending order, so it tracks the largest s-mer hash in the window instead of the smallest.",
+   "observable_effect": "The reported minimizer changes on any window with more than one distinct s-mer, because the wrong extreme is used as the representative.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -83,7 +83,7 @@\n \n     // Use deque to find minimal s-mers in O(N)\n     for(size_t i = 0; i < num_s_mers; i++) {\n-        while(back > front  && s_mer_hashes[deque[back-1]] > s_mer_hashes[i]) {\n+        while(back > front  && s_mer_hashes[deque[back-1]] < s_mer_hashes[i]) {\n             back--;\n         }\n         deque[back++] = i;\n"
+  },
+  {
+   "id": "m60",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "condition",
+   "semantic_change": "The closed-syncmer test accepts only the inner edge positions rather than the true first and last s-mer positions.",
+   "observable_effect": "Ordinary closed syncmers at either boundary are no longer reported, while windows whose minimum is one step in from an edge may now be reported instead.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -95,7 +95,7 @@\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n             size_t kmer_pos = i - window_size + 1;\n-            if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n+            if(min_pos == kmer_pos + 1 || min_pos == kmer_pos + K - S - 1) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n             }\n"
+  },
+  {
+   "id": "m61",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The reported k-mer start is taken from the current right edge of the window instead of from the left edge.",
+   "observable_effect": "Every emitted result is anchored at the end of the current window rather than at the actual k-mer start, so all k-mer coordinates are shifted.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -94,7 +94,7 @@\n         // Check for closed syncmer condition\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n-            size_t kmer_pos = i - window_size + 1;\n+            size_t kmer_pos = i;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n"
+  },
+  {
+   "id": "m62",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "return_value",
+   "semantic_change": "When a window qualifies, the hash recorded for the result comes from the newest s-mer in the window instead of from the minimum s-mer that satisfied the test.",
+   "observable_effect": "Qualifying windows report a non-minimal hash whenever the rightmost s-mer is not also the minimum, so the caller sees the wrong representative value.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -97,7 +97,7 @@\n             size_t kmer_pos = i - window_size + 1;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n-                add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n+                add_minimizer(results, num_results, s_mer_hashes[i], kmer_pos, min_pos);\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m63",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The naive scan skips the first k-mer entirely and begins at the second possible start position.",
+   "observable_effect": "Any closed syncmer that occurs only at the first k-mer disappears from the output, while later windows are still checked.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -13,7 +13,7 @@\n     __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n \n     // For each k-mer in the sequence\n-    for (size_t i = 0; i <= seq_len - K; i++) {\n+    for (size_t i = 1; i <= seq_len - K; i++) {\n         __uint128_t min_hash = ~((__uint128_t)0);\n         size_t min_pos_in_kmer = 0;\n \n"
+  },
+  {
+   "id": "m64",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The last s-mer inside each k-mer is never examined when searching for the minimum.",
+   "observable_effect": "Whenever the final s-mer is the true minimizer, the naive function reports the wrong position and hash or misses the closed syncmer condition.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -18,7 +18,7 @@\n         size_t min_pos_in_kmer = 0;\n \n         // For each s-mer within the k-mer, compute its hash\n-        for (size_t j = 0; j <= K - S; j++) {\n+        for (size_t j = 0; j < K - S; j++) {\n             size_t s_mer_pos = i + j;\n             __uint128_t hash_fwd = 0;\n \t    __uint128_t hash_rev = 0;\n"
+  },
+  {
+   "id": "m65",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "Canonicalization ignores the reverse-complement strand and uses only the forward-strand s-mer hash.",
+   "observable_effect": "Any non-palindromic s-mer can produce a different hash than the correct canonical form, so outputs change whenever the reverse strand would have won.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -40,7 +40,7 @@\n \t    hash_rev &= mask;\n \n             // Compute canonical hash of that s-mer\n-            __uint128_t canonical_hash = (hash_fwd < hash_rev) ? hash_fwd : hash_rev;\n+            __uint128_t canonical_hash = hash_fwd;\n             if (canonical_hash < min_hash) {\n                 min_hash = canonical_hash;\n                 min_pos_in_kmer = j;\n"
+  },
+  {
+   "id": "m66",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "spec_misread",
+   "semantic_change": "Canonicalization ignores the forward strand and uses only the reverse-complement s-mer hash.",
+   "observable_effect": "Any non-palindromic s-mer can produce a different hash than the correct canonical form, so outputs change whenever the forward strand would have won.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -40,7 +40,7 @@\n \t    hash_rev &= mask;\n \n             // Compute canonical hash of that s-mer\n-            __uint128_t canonical_hash = (hash_fwd < hash_rev) ? hash_fwd : hash_rev;\n+            __uint128_t canonical_hash = hash_rev;\n             if (canonical_hash < min_hash) {\n                 min_hash = canonical_hash;\n                 min_pos_in_kmer = j;\n"
+  },
+  {
+   "id": "m67",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "condition",
+   "semantic_change": "The naive matcher now requires the minimum s-mer to sit in the middle of the k-mer instead of at either boundary.",
+   "observable_effect": "Ordinary closed syncmers at the first or last s-mer position are no longer reported, while center-peaked windows may appear instead.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -48,7 +48,7 @@\n         }\n \n         // Check if the minimal s-mer is at the first or last position within the k-mer\n-        if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n+        if (min_pos_in_kmer == (K - S) / 2) {\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n"
+  },
+  {
+   "id": "m68",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The reported k-mer coordinate is the end of the k-mer instead of its start.",
+   "observable_effect": "Every reported result is shifted forward by the k-mer length minus one, so callers see end coordinates where they expected start coordinates.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -50,7 +50,7 @@\n         // Check if the minimal s-mer is at the first or last position within the k-mer\n         if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n             // Record the position and minimizer hash\n-            results[*num_results].kmer_position = i;\n+            results[*num_results].kmer_position = i + K - 1;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n             results[*num_results].minimizer_hash = min_hash;\n             (*num_results)++;\n"
+  },
+  {
+   "id": "m69",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The reported s-mer coordinate is the end of the selected s-mer instead of its start.",
+   "observable_effect": "Each result points to the last base of the minimizer rather than the first, so callers looking up the reported coordinate land at the wrong place.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -51,7 +51,7 @@\n         if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n-            results[*num_results].smer_position = i + min_pos_in_kmer;\n+            results[*num_results].smer_position = i + min_pos_in_kmer + S - 1;\n             results[*num_results].minimizer_hash = min_hash;\n             (*num_results)++;\n         }\n"
+  },
+  {
+   "id": "m70",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "type_width",
+   "semantic_change": "The hash mask keeps one two-bit symbol fewer than required, so the most significant bit of each s-mer hash is discarded.",
+   "observable_effect": "Different s-mers collapse to the same canonical hash once their top bit differs, which changes both the chosen minimizer and the reported hash values.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -10,7 +10,7 @@\n // Naive computation of closed syncmers\n void compute_closed_syncmers_naive(const char *sequence, size_t seq_len, int K, int S, MinimizerResult *results, int *num_results) {\n     *num_results = 0;\n-    __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n+    __uint128_t mask = (((__uint128_t)1) << (2*S - 1)) - 1;\n \n     // For each k-mer in the sequence\n     for (size_t i = 0; i <= seq_len - K; i++) {\n"
+  },
+  {
+   "id": "m72",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The encoder now swaps cytosine and guanine, so the middle two values of the 2-bit alphabet are reversed.",
+   "observable_effect": "Sequences containing C or G hash differently, which changes canonical s-mer values and the closed syncmers selected from mixed inputs.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -29,8 +29,8 @@\n static inline uint8_t base_to_bits(char base) {\n     switch(base) {\n         case 'A': case 'a': return 0;\n-        case 'C': case 'c': return 1;\n-        case 'G': case 'g': return 2;\n+        case 'C': case 'c': return 2;\n+        case 'G': case 'g': return 1;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n     }\n"
+  },
+  {
+   "id": "m73",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "spec_misread",
+   "semantic_change": "The encoder now treats adenine as the C code and cytosine as the A code, as if the alphabet started from the wrong base.",
+   "observable_effect": "Inputs with A or C produce different s-mer hashes, so the set of reported syncmers changes whenever those bases appear.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -28,8 +28,8 @@\n // Convert nucleotide base to 2-bit representation\n static inline uint8_t base_to_bits(char base) {\n     switch(base) {\n-        case 'A': case 'a': return 0;\n-        case 'C': case 'c': return 1;\n+        case 'A': case 'a': return 1;\n+        case 'C': case 'c': return 0;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n         default: return 0; // Treat unknown as 'A'\n"
+  },
+  {
+   "id": "m74",
+   "function": "base_to_bits",
+   "reachable_via": "base_to_bits",
+   "fault_class": "edge_case",
+   "semantic_change": "Unknown nucleotide symbols are now normalized to guanine instead of adenine.",
+   "observable_effect": "Any non-ACGT character changes the computed hashes, so ambiguous input strings can produce different syncmers than before.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -32,7 +32,7 @@\n         case 'C': case 'c': return 1;\n         case 'G': case 'g': return 2;\n         case 'T': case 't': return 3;\n-        default: return 0; // Treat unknown as 'A'\n+        default: return 2; // Treat unknown as 'G'\n     }\n }\n \n"
+  },
+  {
+   "id": "m75",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only A and T are complemented; C and G are left unchanged instead of being paired with each other.",
+   "observable_effect": "Reverse-complement hashes differ whenever a sequence contains C or G, so canonical s-mers and selected syncmers change on ordinary inputs.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,11 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    switch(base) {\n+        case 0: return 3;\n+        case 3: return 0;\n+        default: return base;\n+    }\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m76",
+   "function": "complement_base",
+   "reachable_via": "complement_base",
+   "fault_class": "spec_misread",
+   "semantic_change": "Only C and G are complemented; A and T are left unchanged instead of being paired with each other.",
+   "observable_effect": "Reverse-complement hashes are wrong for sequences containing A or T, which changes the canonical hashes and the reported syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -38,7 +38,11 @@\n \n // Get complement base in 2-bit encoding\n static inline uint8_t complement_base(uint8_t base) {\n-    return 3 - base; // Complement: A<->T, C<->G\n+    switch(base) {\n+        case 1: return 2;\n+        case 2: return 1;\n+        default: return base;\n+    }\n }\n \n // Dynamically resize array for minimizers\n"
+  },
+  {
+   "id": "m77",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "invariant",
+   "semantic_change": "The helper writes the s-mer location into the k-mer field and the k-mer start into the s-mer field, as if the two positions were passed in the opposite order.",
+   "observable_effect": "Every reported result has its position pair reversed, so callers see a k-mer start that no longer matches the actual minimizer position.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -44,8 +44,8 @@\n // Dynamically resize array for minimizers\n static void add_minimizer(MinimizerResult *results, int *size, __uint128_t minimizer_hash, size_t kmer_position, size_t smer_position) {\n     results[*size].minimizer_hash = minimizer_hash;\n-    results[*size].kmer_position = kmer_position;\n-    results[*size].smer_position = smer_position;\n+    results[*size].kmer_position = smer_position;\n+    results[*size].smer_position = kmer_position;\n     (*size)++;\n }\n \n"
+  },
+  {
+   "id": "m78",
+   "function": "add_minimizer",
+   "reachable_via": "add_minimizer",
+   "fault_class": "state_update",
+   "semantic_change": "The output count is never advanced after storing a result.",
+   "observable_effect": "Each new record overwrites the previous one, so callers only see the last matching syncmer instead of the full list of hits.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -46,7 +46,6 @@\n     results[*size].minimizer_hash = minimizer_hash;\n     results[*size].kmer_position = kmer_position;\n     results[*size].smer_position = smer_position;\n-    (*size)++;\n }\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n"
+  },
+  {
+   "id": "m79",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "stale_state",
+   "semantic_change": "The result counter is no longer cleared before rejecting a too-short sequence, so the error path leaves whatever count the caller had already stored.",
+   "observable_effect": "After a failing call, reusing the same counter can make the API appear to return stale results even though no syncmers were found.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -50,7 +50,6 @@\n }\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n-    *num_results = 0;\n     if(len < K) {\n         fprintf(stderr, \"Sequence length is less than K\\n\");\n         return;\n"
+  },
+  {
+   "id": "m80",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The length check now insists on a full k-mer plus one extra s-mer's worth of sequence before proceeding, instead of accepting any input that contains a valid k-mer.",
+   "observable_effect": "Borderline valid inputs, including sequences whose length is exactly K, are rejected and produce no syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -51,7 +51,7 @@\n \n void compute_closed_syncmers(const char *sequence_input, int len, int K, int S, MinimizerResult *results, int *num_results) {\n     *num_results = 0;\n-    if(len < K) {\n+    if(len < K + S - 1) {\n         fprintf(stderr, \"Sequence length is less than K\\n\");\n         return;\n     }\n"
+  },
+  {
+   "id": "m81",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "alloc_size",
+   "semantic_change": "The code reserves space for one more s-mer than the sequence actually contains.",
+   "observable_effect": "When the precomputation loop fills the last real s-mer slot, the next write goes past the allocated hash array and can corrupt the computation before any results are returned.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -56,7 +56,7 @@\n         return;\n     }\n \n-    size_t num_s_mers = len - S + 1;\n+    size_t num_s_mers = len - S + 2;\n     __uint128_t *s_mer_hashes = (__uint128_t *)malloc(num_s_mers * sizeof(__uint128_t));\n \n     // Precompute all s-mer hashes\n"
+  },
+  {
+   "id": "m82",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "memory_bound",
+   "semantic_change": "The rolling-hash loop processes one character past the end of the input sequence.",
+   "observable_effect": "On the last iteration the code reads a byte beyond the sequence buffer, so the computed hashes and resulting syncmers become undefined for otherwise valid inputs.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -64,7 +64,7 @@\n     __uint128_t hash_fwd = 0, hash_rev = 0;\n     __uint128_t rc_shift = 2 * (S - 1);\n \n-    for(size_t i = 0; i < len; i++) {\n+    for(size_t i = 0; i <= len; i++) {\n         uint8_t base = base_to_bits(sequence_input[i]);\n         hash_fwd = ((hash_fwd << 2) | base) & mask;\n         uint8_t comp_base = complement_base(base);\n"
+  },
+  {
+   "id": "m83",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "arithmetic",
+   "semantic_change": "The reverse-complement accumulator is shifted as if each s-mer were one base shorter than it really is.",
+   "observable_effect": "Every reverse-complement hash is assembled with the wrong alignment, so canonical hashes differ on ordinary non-palindromic s-mers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -62,7 +62,7 @@\n     // Precompute all s-mer hashes\n     __uint128_t mask = (((__uint128_t)1) << (2 * S)) - 1;\n     __uint128_t hash_fwd = 0, hash_rev = 0;\n-    __uint128_t rc_shift = 2 * (S - 1);\n+    __uint128_t rc_shift = 2 * (S - 2);\n \n     for(size_t i = 0; i < len; i++) {\n         uint8_t base = base_to_bits(sequence_input[i]);\n"
+  },
+  {
+   "id": "m84",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "alloc_size",
+   "semantic_change": "The monotonic queue is allocated one slot too small for the number of s-mers that may be enqueued.",
+   "observable_effect": "Once the scan reaches the final s-mers, the deque write can run past the allocation and corrupt the window minimum logic or crash the call.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -78,7 +78,7 @@\n \n     // Initialize deque\n     size_t window_size = K - S + 1;\n-    size_t *deque = (size_t *)malloc(num_s_mers * sizeof(size_t));\n+    size_t *deque = (size_t *)malloc((num_s_mers - 1) * sizeof(size_t));\n     size_t front = 0, back = 0;\n \n     // Use deque to find minimal s-mers in O(N)\n"
+  },
+  {
+   "id": "m85",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "state_update",
+   "semantic_change": "The deque indices start at one instead of zero, so the queue bookkeeping is treated as if the buffer were 1-based.",
+   "observable_effect": "The first deque slot is skipped and the window-minimum scan becomes off by one from its first update onward, changing which syncmers are reported.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -79,7 +79,7 @@\n     // Initialize deque\n     size_t window_size = K - S + 1;\n     size_t *deque = (size_t *)malloc(num_s_mers * sizeof(size_t));\n-    size_t front = 0, back = 0;\n+    size_t front = 1, back = 1;\n \n     // Use deque to find minimal s-mers in O(N)\n     for(size_t i = 0; i < num_s_mers; i++) {\n"
+  },
+  {
+   "id": "m86",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "ordering",
+   "semantic_change": "The head-expiration check now runs before the new s-mer is enqueued instead of after it.",
+   "observable_effect": "At window boundaries the deque is updated against the wrong state, so some minima are dropped or retained one step too early.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -86,10 +86,10 @@\n         while(back > front  && s_mer_hashes[deque[back-1]] > s_mer_hashes[i]) {\n             back--;\n         }\n-        deque[back++] = i;\n \t if(i >= window_size && deque[front] <= i - window_size) {\n             front++;\n \t}\n+        deque[back++] = i;\n \n         // Check for closed syncmer condition\n         if(i >= window_size - 1) {\n"
+  },
+  {
+   "id": "m87",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "control_flow",
+   "semantic_change": "Only every other fully formed k-mer window is checked for the closed-syncmer condition.",
+   "observable_effect": "Approximately half of the qualifying windows are skipped, so callers see a sparse subset of the syncmers the original code would report.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -92,7 +92,7 @@\n \t}\n \n         // Check for closed syncmer condition\n-        if(i >= window_size - 1) {\n+        if(i >= window_size - 1 && ((i - (window_size - 1)) % 2 == 0)) {\n             size_t min_pos = deque[front];\n             size_t kmer_pos = i - window_size + 1;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n"
+  },
+  {
+   "id": "m88",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "condition",
+   "semantic_change": "The closed-syncmer test now treats the second and penultimate s-mer positions as the qualifying boundaries instead of the true first and last positions.",
+   "observable_effect": "True boundary minima are missed and near-boundary windows can be reported instead, changing which k-mers count as closed syncmers.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -95,7 +95,7 @@\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n             size_t kmer_pos = i - window_size + 1;\n-            if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n+            if(min_pos == kmer_pos + 1 || min_pos == kmer_pos + K - S - 1) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n             }\n"
+  },
+  {
+   "id": "m89",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "ordering",
+   "semantic_change": "The result writer is called with the k-mer start and s-mer position arguments reversed.",
+   "observable_effect": "Every reported result has its two position fields swapped, so the stored k-mer coordinate no longer matches the actual window start.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -97,7 +97,7 @@\n             size_t kmer_pos = i - window_size + 1;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n-                add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n+                add_minimizer(results, num_results, s_mer_hashes[min_pos], min_pos, kmer_pos);\n             }\n         }\n     }\n"
+  },
+  {
+   "id": "m90",
+   "function": "compute_closed_syncmers",
+   "reachable_via": "compute_closed_syncmers",
+   "fault_class": "boundary",
+   "semantic_change": "The reported k-mer start is taken one position too far to the right.",
+   "observable_effect": "Every hit is reported with a k-mer coordinate that is shifted by one base, so the returned window no longer matches the actual sequence slice.",
+   "diff": "--- a/src/closed_syncmers.h\n+++ b/src/closed_syncmers.h\n@@ -94,7 +94,7 @@\n         // Check for closed syncmer condition\n         if(i >= window_size - 1) {\n             size_t min_pos = deque[front];\n-            size_t kmer_pos = i - window_size + 1;\n+            size_t kmer_pos = i - window_size + 2;\n             if(min_pos == kmer_pos || min_pos == kmer_pos + K - S) {\n             \t//printf(\"%.*s\\n\", K, &sequence_input[i]);\n                 add_minimizer(results, num_results, s_mer_hashes[min_pos], kmer_pos, min_pos);\n"
+  },
+  {
+   "id": "m91",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "stale_state",
+   "semantic_change": "The naive routine no longer clears the output count before scanning.",
+   "observable_effect": "If the caller reuses the same counter across calls, a previous result count can leak into a later call that should have started from zero.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -9,7 +9,6 @@\n \n // Naive computation of closed syncmers\n void compute_closed_syncmers_naive(const char *sequence, size_t seq_len, int K, int S, MinimizerResult *results, int *num_results) {\n-    *num_results = 0;\n     __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n \n     // For each k-mer in the sequence\n"
+  },
+  {
+   "id": "m92",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "memory_bound",
+   "semantic_change": "The naive scan runs one k-mer past the end of the valid range.",
+   "observable_effect": "The final iteration reads bases beyond the sequence and can produce garbage hashes or crash instead of stopping at the last real k-mer.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -13,7 +13,7 @@\n     __uint128_t mask = (((__uint128_t)1) << (2*S)) - 1;\n \n     // For each k-mer in the sequence\n-    for (size_t i = 0; i <= seq_len - K; i++) {\n+    for (size_t i = 0; i <= seq_len - K + 1; i++) {\n         __uint128_t min_hash = ~((__uint128_t)0);\n         size_t min_pos_in_kmer = 0;\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each k-mer now examines one s-mer more than it actually contains.",
+   "observable_effect": "The last inner iteration reads beyond the end of the current k-mer, so the chosen minimum hash can be corrupted or the call can fault on boundary cases.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -18,7 +18,7 @@\n         size_t min_pos_in_kmer = 0;\n \n         // For each s-mer within the k-mer, compute its hash\n-        for (size_t j = 0; j <= K - S; j++) {\n+        for (size_t j = 0; j <= K - S + 1; j++) {\n             size_t s_mer_pos = i + j;\n             __uint128_t hash_fwd = 0;\n \t    __uint128_t hash_rev = 0;\n"
+  },
+  {
+   "id": "m94",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "boundary",
+   "semantic_change": "The naive scan starts from the second s-mer inside each k-mer instead of the first.",
+   "observable_effect": "Any window whose minimum s-mer sits at the left edge is now missed, and the reported minimizer can shift to a later position.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -18,7 +18,7 @@\n         size_t min_pos_in_kmer = 0;\n \n         // For each s-mer within the k-mer, compute its hash\n-        for (size_t j = 0; j <= K - S; j++) {\n+        for (size_t j = 1; j <= K - S; j++) {\n             size_t s_mer_pos = i + j;\n             __uint128_t hash_fwd = 0;\n \t    __uint128_t hash_rev = 0;\n"
+  },
+  {
+   "id": "m95",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "memory_bound",
+   "semantic_change": "The forward-strand hash reads one base beyond the end of each s-mer.",
+   "observable_effect": "On the final symbol of any s-mer the loop touches a character that does not belong to the substring, so the hash and downstream syncmer choice become wrong on boundary inputs.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -24,7 +24,7 @@\n \t    __uint128_t hash_rev = 0;\n \n \t    // Compute forward hash\n-\t    for (size_t k = 0; k < S; k++) {\n+\t    for (size_t k = 0; k <= S; k++) {\n \t\t    uint8_t base = base_to_bits(sequence[s_mer_pos + k]);\n \t\t    hash_fwd = (hash_fwd << 2) | base;\n \t    }\n"
+  },
+  {
+   "id": "m96",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "memory_bound",
+   "semantic_change": "The reverse-complement hash also reads one symbol past the end of the s-mer.",
+   "observable_effect": "The canonical hash can be formed from a base that is not part of the current substring, which changes the reported syncmer whenever the scan reaches a boundary.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -31,7 +31,7 @@\n \t    hash_fwd &= mask;\n \n \t    // Compute reverse complement hash\n-\t    for (size_t k = 0; k < S; k++) {\n+\t    for (size_t k = 0; k <= S; k++) {\n \t\t    size_t pos = s_mer_pos + S - 1 - k;\n \t\t    uint8_t base = base_to_bits(sequence[pos]);\n \t\t    uint8_t comp_base = complement_base(base);\n"
+  },
+  {
+   "id": "m97",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "condition",
+   "semantic_change": "The naive matcher now treats the second and penultimate s-mer positions as the qualifying boundaries.",
+   "observable_effect": "True closed syncmers at the ends of the k-mer are missed, while near-edge windows can be reported instead.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -48,7 +48,7 @@\n         }\n \n         // Check if the minimal s-mer is at the first or last position within the k-mer\n-        if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n+        if (min_pos_in_kmer == 1 || min_pos_in_kmer == K - S - 1) {\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n"
+  },
+  {
+   "id": "m98",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "condition",
+   "semantic_change": "The naive implementation now reports only interior minima instead of syncmers whose minimum lies on either boundary of the k-mer.",
+   "observable_effect": "Windows that should count as closed syncmers disappear, and the function begins returning hits for the wrong class of k-mers.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -48,7 +48,7 @@\n         }\n \n         // Check if the minimal s-mer is at the first or last position within the k-mer\n-        if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n+        if (min_pos_in_kmer > 0 && min_pos_in_kmer < K - S) {\n             // Record the position and minimizer hash\n             results[*num_results].kmer_position = i;\n             results[*num_results].smer_position = i + min_pos_in_kmer;\n"
+  },
+  {
+   "id": "m99",
+   "function": "compute_closed_syncmers_naive",
+   "reachable_via": "compute_closed_syncmers_naive",
+   "fault_class": "ordering",
+   "semantic_change": "The two recorded position fields are written in the opposite order.",
+   "observable_effect": "Callers read back a minimizer position where the k-mer start should be and a k-mer start where the minimizer should be.",
+   "diff": "--- a/src/closed_syncmers_naive.h\n+++ b/src/closed_syncmers_naive.h\n@@ -50,8 +50,8 @@\n         // Check if the minimal s-mer is at the first or last position within the k-mer\n         if (min_pos_in_kmer == 0 || min_pos_in_kmer == K - S) {\n             // Record the position and minimizer hash\n-            results[*num_results].kmer_position = i;\n-            results[*num_results].smer_position = i + min_pos_in_kmer;\n+            results[*num_results].kmer_position = i + min_pos_in_kmer;\n+            results[*num_results].smer_position = i;\n             results[*num_results].minimizer_hash = min_hash;\n             (*num_results)++;\n         }\n"
+  }
+ ]
+}

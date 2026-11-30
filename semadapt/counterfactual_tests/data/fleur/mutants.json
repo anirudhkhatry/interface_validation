@@ -1,0 +1,1105 @@
+{
+ "project": "fleur",
+ "baseline": "fleur",
+ "cbench": "fleur",
+ "mutants": [
+  {
+   "id": "m01",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity guard in the insert operation now checks the *current* element count against the capacity instead of the count the insertion would produce. The declared capacity n is therefore treated as 'the highest count from which one may still insert' rather than 'the maximum number of elements'. As a result the filter accepts one insertion beyond its stated capacity: the count can reach n+1, and only an insertion attempted when the count is already n+1 is refused.",
+   "observable_effect": "After inserting n distinct elements into a filter of capacity n, one further distinct insertion succeeds (returning the 'new element' result) instead of returning the 'filter full' result; the filter's stored element count becomes n+1, which is one greater than its capacity, and a subsequent save/reload of that filter reports an incoherent header.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -130,7 +130,7 @@\n // return 0 when the value is likely already present in the filter\n // and -1 when the filter is full \n int fleur_add(BloomFilter * bf, char *buf, size_t buf_size) {\n-    if ((bf->h.N+1) <= bf->h.n){\n+    if (bf->h.N <= bf->h.n){\n         uint64_t k, l;\n         int newValue = 0; \n         uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m02",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "ordering",
+   "semantic_change": "In the fingerprint derivation, the running hash state is advanced by the multiplicative step *after* an index is emitted rather than before. The sequence of k indices is therefore shifted by one generation: the first emitted index is derived from the raw seed value (the base hash reduced modulo the generator modulus) instead of from the first advanced state, and the k-th advanced state is never used at all.",
+   "observable_effect": "For any input, the returned array of k index values differs from the specified one: every position holds the value that the correct implementation would have produced at the next position, and position 0 holds a value the correct implementation never emits. Set membership behaviour stays self-consistent, so only direct inspection of a fingerprint (or interoperability with a filter file produced by a correct implementation) reveals it.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -118,8 +118,8 @@\n     uint64_t h = fnv1(buf, buf_size);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n+        tmp[i] = (uint64_t)hn % bf->h.m;\n         hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m03",
+   "function": "fleur_check",
+   "reachable_via": "check",
+   "fault_class": "spec_misread",
+   "semantic_change": "The membership test is changed from 'all k fingerprint bits must be set' to 'at least one of the k fingerprint bits is set'. It now scans the fingerprint positions and reports possible membership as soon as any one of them is set, reporting definite absence only when every position is clear.",
+   "observable_effect": "Elements that were actually inserted are still reported present, but an element that shares only a single bit position with the union of the inserted elements is now also reported present. On a filter holding a handful of items, most never-inserted probes come back as 'may be present' instead of 'definitely not present'; only on a completely empty filter does the result still match the specification.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -168,13 +168,13 @@\n         k = fp[i] / 64;\n         l = fp[i] % 64;\n         uint64_t v = (uint64_t)1 << l;\n-        if ((bf->v[k] & v) == 0){\n+        if ((bf->v[k] & v) != 0){\n             free(fp);\n-            return 0;\n+            return 1;\n         }\n     }\n     free(fp);\n-    return 1;\n+    return 0;\n }\n \n // fleur_join adds item of filter src in filter dst\n"
+  },
+  {
+   "id": "m04",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "state_update",
+   "semantic_change": "The merge operation treats the two filters' element counts as overlapping rather than disjoint: instead of summing them, it keeps the larger of the two as the destination's new count, and the pre-merge fullness check likewise compares the larger of the two counts against the capacity rather than their sum. The destination's element count is therefore a lower bound on the number of merged items instead of the specified upper bound.",
+   "observable_effect": "After merging two non-empty filters, the destination reports max(N_dst, N_src) elements instead of N_dst + N_src. A merge whose combined counts exceed the destination capacity is accepted instead of being refused with the 'destination full' result, and the destination can subsequently accept many more insertions than its capacity should allow, degrading its false-positive rate below the configured p.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -206,14 +206,14 @@\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n-    if ((dst->h.N + src->h.N) > dst->h.n) {\n+    if ((dst->h.N > src->h.N ? dst->h.N : src->h.N) > dst->h.n) {\n         fprintf(stderr, \"[ERROR] Destination Filter is full.\\n\");\n         return -1;\n \t}\n     for (uint64_t i; i < dst->M; i++){\n         dst->v[i] |= src->v[i];\n     }\n-\tdst->h.N += src->h.N;\n+\tif (src->h.N > dst->h.N) { dst->h.N = src->h.N; }\n \n \treturn 1;\n }\n"
+  },
+  {
+   "id": "m05",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The number of hash functions k derived at construction time is truncated toward zero instead of rounded up. Whenever ln(2)*m/n is not an integer \u2014 which is the usual case \u2014 the constructed filter uses one hash function fewer than the specification requires, and for very small m/n ratios it can end up with k = 0.",
+   "observable_effect": "A filter created with a given capacity and false-positive probability reports a k one smaller than expected; fingerprints of that filter contain one fewer index; and because the header consistency check still recomputes k with rounding-up, writing such a filter to a file and reading it back is rejected as an incoherent filter instead of round-tripping. With k = 0 the membership test trivially reports every probe as possibly present.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -224,7 +224,7 @@\n     BloomFilter bf;\n \n     uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n-    uint64_t k = ceil(log(2) * m / n );\n+    uint64_t k = log(2) * m / n;\n \n \tbf.Data = (unsigned char*)buf; \n \n"
+  },
+  {
+   "id": "m06",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "When loading a filter, the number of 64-bit words in the bit array is computed by truncating m/64 instead of rounding up, i.e. the loader assumes the bit count m is always an exact multiple of 64. Whenever it is not, the loaded bit array is one word (64 bits) shorter than the one that was written, the trailing word of the bit array is consumed as if it were the start of the trailing metadata, and the computed metadata size is 8 bytes too large.",
+   "observable_effect": "For any filter whose bit count is not a multiple of 64 (the common case), a save/load round trip yields a filter whose attached data blob is prefixed with 8 bytes of bit-array content and whose bit array is missing its highest-numbered 64 bits. Membership queries whose fingerprint falls in that last word read past the end of the loaded array \u2014 an out-of-range access \u2014 and previously inserted items that map there are no longer reported present.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -60,7 +60,7 @@\n         return bf;\n     }\n \n-    bf.M = ceil(h.m / 64.0);\n+    bf.M = h.m / 64;\n \n     // Get data size\n     int err = fseek(f, 0, SEEK_END);\n"
+  },
+  {
+   "id": "m07",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "alloc_size",
+   "semantic_change": "The attach-metadata operation treats the supplied length as if it counted a trailing terminator byte, so it stores and records one byte fewer than it was given: the recorded metadata size becomes length-1 and only the first length-1 bytes of the caller's buffer are copied. The final byte of every payload is silently dropped, and a zero-length payload underflows the length into a huge value.",
+   "observable_effect": "After attaching an N-byte payload, the filter reports a metadata size of N-1 and, when serialized and reloaded (or displayed), yields only the first N-1 bytes; the last byte of the payload is lost. Attaching an empty payload requests an enormous allocation instead of producing an empty payload.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -37,8 +37,8 @@\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n     free(bf->Data);\n     bf->Data = calloc(buf_size, sizeof(unsigned char));\n-    bf->datasize = buf_size;\n-    memcpy(bf->Data, buf, buf_size);\n+    bf->datasize = buf_size - 1;\n+    memcpy(bf->Data, buf, buf_size - 1);\n }\n \n // fleur_bloom_filter_from_file returns a pointer to a BloomFilter from a \n"
+  },
+  {
+   "id": "m08",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "ordering",
+   "semantic_change": "The byte-mixing loop of the hash performs the XOR of the input byte before the multiplication by the prime instead of after it (the FNV-1a order rather than the FNV-1 order specified). The offset basis, prime and final value for an empty input are unchanged, so only inputs of one byte or more hash differently.",
+   "observable_effect": "The hash of any non-empty byte string differs from the specified value (e.g. single-byte inputs now differ from the documented FNV-1 digests); the hash of the empty input is still the offset basis. Every derived behaviour \u2014 fingerprints, which bits get set, and therefore which probes are reported present \u2014 shifts accordingly, and filters written by a correct implementation no longer answer queries the same way.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -5,8 +5,8 @@\n uint64_t fnv1(char *buf, size_t buf_size) {\n    uint64_t h = FNV_OFFSET;\n    for (size_t i = 0; i < buf_size; i++) {\n+      h ^= buf[i];\n       h *= FNV_PRIME;\n-      h ^= buf[i];\n    }\n    return h;\n }\n"
+  },
+  {
+   "id": "m09",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "spec_misread",
+   "semantic_change": "The binary rendering walks the value's bits from the least significant to the most significant instead of from most to least, while still writing characters left to right. The produced 64-character string is the exact reverse of the specified one.",
+   "observable_effect": "Rendering the value 1 yields a '1' followed by 63 zeros instead of 63 zeros followed by a '1'; any value that is not a bit-palindrome renders reversed. Values 0 and all-ones still render identically to the correct output.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -5,9 +5,9 @@\n {\n     // mind the nullbyte\n     static char str[65];\n-    uint64_t i = (uint64_t)1 << 63;\n+    uint64_t i = 1;\n     int j = 0;\n-    for (; i > 0; i = i / 2){\n+    for (; i > 0; i = i * 2){\n         if (n & i){\n             str[j] = '1';\n         }else{\n"
+  },
+  {
+   "id": "m10",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "return_value",
+   "semantic_change": "The serializer stamps the format version field with 2 instead of 1 before writing the header, so every file it produces claims a version the loader does not support. It also leaves the in-memory filter's version field set to 2.",
+   "observable_effect": "Writing a filter to a file still reports success, but reading that same file back fails with the 'filter version not supported' error instead of reconstructing the filter; the in-memory filter's version field also reads 2 after a save.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -14,7 +14,7 @@\n // fleur_bloom_filter_to_file serializes a bloom filter to a file\n // it receives a file descriptor, return 1 on success, 0 on error\n int fleur_bloom_filter_to_file(BloomFilter * bf, FILE* of){\n-    bf->version = (uint64_t) 1;\n+    bf->version = (uint64_t) 2;\n     uint64_t ret = 1;\n     ret = fwrite(&bf->version, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.n, sizeof(uint64_t), 1, of);\n"
+  },
+  {
+   "id": "m100",
+   "function": "getDigest",
+   "reachable_via": "getDigest",
+   "fault_class": "spec_misread",
+   "semantic_change": "The digest formatter drops zero padding, so bytes below 0x10 are rendered with a single hex digit instead of two.",
+   "observable_effect": "Some digests become shorter than 16 characters and their textual representation no longer matches the expected fixed-width hex format.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -13,7 +13,7 @@\n \n \n void getDigest(fnvhash * fh, char * str){\n-  sprintf(str, \"%.2x%.2x%.2x%.2x%.2x%.2x%.2x%.2x\",\n+  sprintf(str, \"%x%x%x%x%x%x%x%x\",\n         fh->hexrepr[7],\n         fh->hexrepr[6],\n         fh->hexrepr[5],\n"
+  },
+  {
+   "id": "m101",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "boundary",
+   "semantic_change": "The binary renderer stops before the least significant bit, so the returned string always omits bit 0.",
+   "observable_effect": "Values with a low bit of 1 print the same as the value with that bit cleared, and the output string no longer shows all 64 bits.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -7,7 +7,7 @@\n     static char str[65];\n     uint64_t i = (uint64_t)1 << 63;\n     int j = 0;\n-    for (; i > 0; i = i / 2){\n+    for (; i > 1; i = i / 2){\n         if (n & i){\n             str[j] = '1';\n         }else{\n"
+  },
+  {
+   "id": "m102",
+   "function": "fleur_print_header",
+   "reachable_via": "fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The human-readable header output swaps the capacity and bit-count fields, so the displayed n and m labels no longer match the actual values.",
+   "observable_effect": "Formatting a header shows the wrong numbers for n and m, which makes the textual representation disagree with the stored filter parameters.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -244,10 +244,10 @@\n void fleur_print_header(header * h){\n     printf(\"Header details:\\n version: %lu\\n n: %lu \\n p: %f\\n k: %lu \\n m: %lu \\n N: %lu \\n\",\n         h->version,\n-        h->n,\n+        h->m,\n         h->p,\n         h->k,\n-        h->m,\n+        h->n,\n         h->N);\n }\n \n"
+  },
+  {
+   "id": "m103",
+   "function": "fleur_print_filter",
+   "reachable_via": "fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The filter formatter prints the hash-function count where the bitmap-word count should appear, so the textual report misstates the storage layout.",
+   "observable_effect": "A formatted filter reports the wrong M value even though the rest of the header is unchanged, which can mislead callers comparing printed output with actual capacity.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -296,6 +296,6 @@\n     bf->h.k,\n     bf->h.m,\n     bf->h.N,\n-    bf->M,\n+    bf->h.k,\n     bf->Data);\n }"
+  },
+  {
+   "id": "m104",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "Metadata is serialized as if it were a NUL-terminated string instead of a byte array, so writing stops at the first zero byte rather than using the recorded length.",
+   "observable_effect": "Round-tripping metadata that contains an embedded zero byte loses everything after that byte, and the output file becomes shorter than expected.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -24,7 +24,7 @@\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n     ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n-    fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n+    fwrite(bf->Data, strlen((char*)bf->Data) * sizeof(unsigned char), 1, of);\n     if (ret == 0) {\n         fprintf(stderr, \"[ERROR] writing filter file.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m105",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "The file format version is written from the filter capacity instead of the fixed format version, so every ordinary filter produces an unsupported version tag.",
+   "observable_effect": "Files written by the serializer are rejected by the loader unless the capacity happens to be exactly the supported version number.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -14,7 +14,7 @@\n // fleur_bloom_filter_to_file serializes a bloom filter to a file\n // it receives a file descriptor, return 1 on success, 0 on error\n int fleur_bloom_filter_to_file(BloomFilter * bf, FILE* of){\n-    bf->version = (uint64_t) 1;\n+    bf->version = (uint64_t) bf->h.n;\n     uint64_t ret = 1;\n     ret = fwrite(&bf->version, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.n, sizeof(uint64_t), 1, of);\n"
+  },
+  {
+   "id": "m106",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "The metadata length written to disk includes an extra terminator byte, so the serialized payload is one byte longer than the stored metadata length.",
+   "observable_effect": "A file produced from the same in-memory filter gains a trailing zero byte in the metadata region, and a reader sees that extra byte as part of the payload.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -24,7 +24,7 @@\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n     ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n-    fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n+    fwrite(bf->Data, (bf->datasize + 1) * sizeof(unsigned char), 1, of);\n     if (ret == 0) {\n         fprintf(stderr, \"[ERROR] writing filter file.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m107",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loader interprets the bit count as though it were a byte count when sizing the backing bitmap, so it allocates far more 64-bit words than the format calls for.",
+   "observable_effect": "Valid files are parsed with the bitmap size inflated by roughly eight times, changing later membership results and making the loader expect the wrong layout.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -60,7 +60,7 @@\n         return bf;\n     }\n \n-    bf.M = ceil(h.m / 64.0);\n+    bf.M = ceil(h.m / 8.0);\n \n     // Get data size\n     int err = fseek(f, 0, SEEK_END);\n"
+  },
+  {
+   "id": "m108",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loader expects one more bitmap word than the header describes, so it consumes an extra word from the file stream when reconstructing the bit array.",
+   "observable_effect": "On a correctly written file, the last word of bitmap data is shifted into the metadata region or the loader sees a different bitmap than was written.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -77,8 +77,8 @@\n         bf.datasize = size - ceil((bf.M*64)/8) - 48;\n         \n         // Load bitarray\n-        bf.v = calloc(bf.M, sizeof(uint64_t));\n-        elements_read = fread(bf.v, sizeof(uint64_t), bf.M, f);\n+        bf.v = calloc(bf.M + 1, sizeof(uint64_t));\n+        elements_read = fread(bf.v, sizeof(uint64_t), bf.M + 1, f);\n         if(elements_read == 0){\n             fprintf(stderr, \"[ERROR] Cannot load bitarray.\\n\");\n             bf.error = 1;\n"
+  },
+  {
+   "id": "m109",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The remaining file length is computed by subtracting the number of bitmap words as if it were a byte count, so the metadata region is estimated far too large.",
+   "observable_effect": "Loaded filters report an incorrect metadata size and read the wrong tail of the file as metadata, which changes any later printed or reserialized payload.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -74,7 +74,7 @@\n \n     if (bf.M <= (size - 48)){\n \n-        bf.datasize = size - ceil((bf.M*64)/8) - 48;\n+        bf.datasize = size - bf.M - 48;\n         \n         // Load bitarray\n         bf.v = calloc(bf.M, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m11",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "boundary",
+   "semantic_change": "The header validation rejects a filter whose stored element count equals its capacity, treating a completely full but valid filter as incoherent; only counts strictly below capacity are accepted.",
+   "observable_effect": "Loading a saved filter that holds exactly its capacity of elements fails with the 'incoherent filter' error instead of succeeding; filters that are not yet full load normally.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -271,7 +271,7 @@\n         fprintf(stderr, \"[ERROR] p is more than one.\\n\");\n         return 0;\n     }\n-    if (h->N > h->n){\n+    if (h->N >= h->n){\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m110",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bit-array size is derived from the false-positive complement rather than from the false-positive probability itself, so the constructed filter size follows the wrong formula.",
+   "observable_effect": "For ordinary probabilities below one, the initialized filter reports a different bit-array size and behaves differently from a correctly parameterized filter.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -223,7 +223,7 @@\n struct BloomFilter fleur_initialize(uint64_t n, double p, char *buf){\n     BloomFilter bf;\n \n-    uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n+    uint64_t m = fabs(ceil((double)(n) * log(1.0 - p) / pow(log(2.0), 2.0)));\n     uint64_t k = ceil(log(2) * m / n );\n \n \tbf.Data = (unsigned char*)buf; \n"
+  },
+  {
+   "id": "m111",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash-function count is computed from the total filter size instead of from the capacity alone, so larger filters end up with too few hash functions.",
+   "observable_effect": "The initialized header reports a much smaller k value than expected, and add/check use a different fingerprint shape for the same parameters.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -224,7 +224,7 @@\n     BloomFilter bf;\n \n     uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n-    uint64_t k = ceil(log(2) * m / n );\n+    uint64_t k = ceil(log(2) * m / (n + m) );\n \n \tbf.Data = (unsigned char*)buf; \n \n"
+  },
+  {
+   "id": "m112",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "alloc_size",
+   "semantic_change": "The backing storage is sized as if each word held 32 bits rather than 64, so the created filter allocates roughly twice as many words as intended.",
+   "observable_effect": "A newly initialized filter reports a larger backing array size and serializes a larger bitmap than a correct implementation would.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -228,7 +228,7 @@\n \n \tbf.Data = (unsigned char*)buf; \n \n-    bf.M = ceil(m / 64.0);\n+    bf.M = ceil(m / 32.0);\n \n     bf.v = calloc(bf.M, sizeof(uint64_t));\n \n"
+  },
+  {
+   "id": "m113",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "condition",
+   "semantic_change": "The version check only rejects zero, so any positive version number is treated as supported even if the format does not understand it.",
+   "observable_effect": "A file stamped with an unsupported nonzero version passes validation and proceeds as though it were compatible.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -253,7 +253,7 @@\n \n // fleur_check_printer check a BloomFilter's header for inconsistencies\n int fleur_check_header(header * h){\n-    if (h->version != 1){\n+    if (h->version == 0){\n         fprintf(stderr, \"[ERROR] Current filter version not supported.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m114",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "boundary",
+   "semantic_change": "The probability lower bound is raised from 'almost zero' to one-half, so ordinary low false-positive configurations are rejected as invalid.",
+   "observable_effect": "Headers with a perfectly valid p such as 0.01 or 0.1 are now rejected even though the rest of the header is coherent.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -263,7 +263,7 @@\n         fprintf(stderr, \"[ERROR] value of k (number of hash functions) is too high.\\n\");\n         return 0;\n     }\n-    if (h->p <= __DBL_EPSILON__){\n+    if (h->p < 0.5){\n         fprintf(stderr, \"[ERROR] p is too small.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m115",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "arithmetic",
+   "semantic_change": "The coherence check recomputes the bit-array size from the wrong probability term, so a header that was constructed with the intended formula no longer validates.",
+   "observable_effect": "Filters produced by the normal initializer are rejected later by header validation because the derived m no longer matches the stored one.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -275,7 +275,7 @@\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n     }\n-    uint64_t tmp_m = fabs(ceil((double)(h->n) * log(h->p) / pow(log(2.0), 2.0)));\n+    uint64_t tmp_m = fabs(ceil((double)(h->n) * log(1.0 - h->p) / pow(log(2.0), 2.0)));\n     if (tmp_m != h->m){\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m116",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "invariant",
+   "semantic_change": "An insertion is counted as new only when every fingerprint position was previously clear, instead of when at least one new bit had to be set.",
+   "observable_effect": "Values that partially overlap existing entries no longer advance the element count, so the filter can look less full than it should after several inserts.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -132,15 +132,15 @@\n int fleur_add(BloomFilter * bf, char *buf, size_t buf_size) {\n     if ((bf->h.N+1) <= bf->h.n){\n         uint64_t k, l;\n-        int newValue = 0; \n+        int newValue = 1; \n         uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));\n         fleur_fingerprint(bf, buf, buf_size, &fp);\n         for (uint64_t i = 0; i < bf->h.k; i++) {\n             k = fp[i] / 64;\n             l = fp[i] % 64;\n             uint64_t v = (uint64_t)1 << l;\n-            if ((bf->v[k] & v) == 0) {\n-                newValue = 1;\n+            if ((bf->v[k] & v) != 0) {\n+                newValue = 0;\n             }\n             bf->v[k] |= v;\n         }\n"
+  },
+  {
+   "id": "m117",
+   "function": "fleur_check",
+   "reachable_via": "check",
+   "fault_class": "condition",
+   "semantic_change": "Membership is decided by checking only the first and last fingerprint positions, while all interior positions are ignored.",
+   "observable_effect": "A value can be reported present even when a middle fingerprint bit is clear, as long as the endpoints happen to be set.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -165,6 +165,9 @@\n     uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));\n     fleur_fingerprint(bf, buf, buf_size, &fp);\n     for (uint64_t i = 0; i < bf->h.k; i++){\n+        if (i != 0 && i + 1 != bf->h.k) {\n+            continue;\n+        }\n         k = fp[i] / 64;\n         l = fp[i] % 64;\n         uint64_t v = (uint64_t)1 << l;\n"
+  },
+  {
+   "id": "m118",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "ordering",
+   "semantic_change": "Every fingerprint slot is derived from the same initial hash value instead of advancing the recurrence, so the k positions collapse to one repeated index.",
+   "observable_effect": "The fingerprint array contains identical indices, which makes add and check use only a single bit position per value.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -118,8 +118,7 @@\n     uint64_t h = fnv1(buf, buf_size);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n-        hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n+        tmp[i] = (uint64_t)h % bf->h.m;\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m119",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "memory_bound",
+   "semantic_change": "The recurrence is wrapped in the filter capacity instead of the bit-array size, so the generated positions cycle through a much smaller domain.",
+   "observable_effect": "The fingerprint values cluster into a narrow range, changing which bits are set and checked for ordinary inputs.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -118,7 +118,7 @@\n     uint64_t h = fnv1(buf, buf_size);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n-        hn = (hn * g) % m;\n+        hn = (hn * g) % bf->h.n;\n         tmp[i] = (uint64_t)hn % bf->h.m;\n     }\n \n"
+  },
+  {
+   "id": "m12",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "memory_bound",
+   "semantic_change": "The fingerprint derivation reduces each generated index into the wrong domain: instead of folding the running hash into the range of bit positions (0 .. m-1, where m is the filter's bit count), it folds it into the range of backing-array words (0 .. M-1, where M is the number of 64-bit words that hold the bit array, i.e. ceil(m/64)). The author confused 'size of the storage array' with 'number of addressable bits'. Every index returned by the fingerprint operation is therefore at most M, roughly 64 times smaller than it should be, and consequently all set bits of the filter live inside the first few words (in practice within the first word, since the index is later split into word = index/64 and bit = index%64). The difference is visible for any filter whose bit count exceeds 64, i.e. essentially all filters.",
+   "observable_effect": "Calling the fingerprint operation on any input returns indices that are all strictly below the word count ceil(m/64) instead of being spread over 0..m-1; concrete values differ from the reference for practically every input. Downstream, insertions crowd all bits into the very beginning of the bit array, so membership queries report 'possibly present' for large numbers of values that were never inserted (false-positive rate far above the requested p), and a serialised filter's bit array is zero everywhere except its first bytes.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -119,7 +119,7 @@\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n+        tmp[i] = (uint64_t)hn % bf->M;\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m120",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "arithmetic",
+   "semantic_change": "Each emitted index is offset by the loop counter, so the k positions are no longer the hash-derived sequence but a shifted run of nearby values.",
+   "observable_effect": "Adding or checking the same input produces different bit positions from the intended fingerprint, especially when k is greater than one.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -119,7 +119,7 @@\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n+        tmp[i] = ((uint64_t)hn + i) % bf->h.m;\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m121",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "condition",
+   "semantic_change": "The probability compatibility check is reversed, so equal-probability filters are rejected while mismatched ones are allowed to merge.",
+   "observable_effect": "Joining two otherwise compatible filters fails when their probabilities match, and succeeds when they differ.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -190,7 +190,7 @@\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n-    if (src->h.p != dst->h.p) {\n+    if (src->h.p == dst->h.p) {\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m122",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "condition",
+   "semantic_change": "The storage-layout compatibility check is reversed, so equal-sized bitmaps are rejected and unequal-sized ones are merged positionally.",
+   "observable_effect": "Two filters with the same bitmap size cannot be joined, while filters with different storage layouts are allowed through the precondition.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -202,7 +202,7 @@\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n-    if (src->M != dst->M) {\n+    if (src->M == dst->M) {\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m124",
+   "function": "fleur_print_header",
+   "reachable_via": "fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The version and capacity fields are printed in each other's slots, so the human-readable header report no longer labels the values correctly.",
+   "observable_effect": "Formatting a header shows the version number where the capacity should be and the capacity where the version should be.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -243,8 +243,8 @@\n // fleur_print_header prints a BloomFilter's header\n void fleur_print_header(header * h){\n     printf(\"Header details:\\n version: %lu\\n n: %lu \\n p: %f\\n k: %lu \\n m: %lu \\n N: %lu \\n\",\n+        h->n,\n         h->version,\n-        h->n,\n         h->p,\n         h->k,\n         h->m,\n"
+  },
+  {
+   "id": "m125",
+   "function": "fleur_print_header",
+   "reachable_via": "fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The probability line prints the hash-function count as a floating-point value instead of the stored probability, so the report misstates p.",
+   "observable_effect": "The header text shows an obviously wrong probability whenever k differs from p, even though the underlying header is unchanged.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -245,7 +245,7 @@\n     printf(\"Header details:\\n version: %lu\\n n: %lu \\n p: %f\\n k: %lu \\n m: %lu \\n N: %lu \\n\",\n         h->version,\n         h->n,\n-        h->p,\n+        (double) h->k,\n         h->k,\n         h->m,\n         h->N);\n"
+  },
+  {
+   "id": "m126",
+   "function": "fleur_print_filter",
+   "reachable_via": "fmt",
+   "fault_class": "boundary",
+   "semantic_change": "The metadata string is printed starting from the second byte, so the first character is dropped from the textual report.",
+   "observable_effect": "Formatting a filter with nonempty metadata shows the payload missing its leading byte.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -297,5 +297,5 @@\n     bf->h.m,\n     bf->h.N,\n     bf->M,\n-    bf->Data);\n+    bf->Data + 1);\n }"
+  },
+  {
+   "id": "m127",
+   "function": "fleur_print_filter",
+   "reachable_via": "fmt",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bitmap-word count field is reported using the element capacity instead of the actual backing-word count.",
+   "observable_effect": "The textual filter summary claims a different storage size than the filter really uses.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -296,6 +296,6 @@\n     bf->h.k,\n     bf->h.m,\n     bf->h.N,\n-    bf->M,\n+    bf->h.n,\n     bf->Data);\n }"
+  },
+  {
+   "id": "m128",
+   "function": "getDigest",
+   "reachable_via": "getDigest",
+   "fault_class": "spec_misread",
+   "semantic_change": "The digest is rendered in uppercase hexadecimal instead of the lower-case presentation used by the API.",
+   "observable_effect": "Callers comparing digest strings see a different textual representation even though the underlying bytes are the same.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -13,7 +13,7 @@\n \n \n void getDigest(fnvhash * fh, char * str){\n-  sprintf(str, \"%.2x%.2x%.2x%.2x%.2x%.2x%.2x%.2x\",\n+  sprintf(str, \"%.2X%.2X%.2X%.2X%.2X%.2X%.2X%.2X\",\n         fh->hexrepr[7],\n         fh->hexrepr[6],\n         fh->hexrepr[5],\n"
+  },
+  {
+   "id": "m129",
+   "function": "getDigest",
+   "reachable_via": "getDigest",
+   "fault_class": "ordering",
+   "semantic_change": "The low four bytes are printed in forward order while the high four bytes stay in the original order, so the two halves of the digest are swapped relative to the expected presentation.",
+   "observable_effect": "The digest string differs from the standard one even when every byte is present, because the byte groups appear in the wrong half order.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -18,9 +18,9 @@\n         fh->hexrepr[6],\n         fh->hexrepr[5],\n         fh->hexrepr[4],\n-        fh->hexrepr[3],\n+        fh->hexrepr[0],\n+        fh->hexrepr[1],\n         fh->hexrepr[2],\n-        fh->hexrepr[1],\n-        fh->hexrepr[0]\n+        fh->hexrepr[3]\n         );\n }\n"
+  },
+  {
+   "id": "m13",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "When serialising a filter, the length of the bit-array payload is computed as a count of elements rather than a size in bytes: the writer emits only M bytes of the bit array (M being the number of 64-bit words) instead of the full M*8 bytes. Only the first eighth of the bit array reaches the file; the rest is silently dropped, and the write is still reported as successful. The trailing metadata block is appended immediately after this truncated payload, so the file layout no longer matches what the loader expects.",
+   "observable_effect": "A file produced by the serialiser is about seven eighths of a bit array shorter than the format requires, and the serialiser still reports success. Loading such a file back yields a filter whose bits past the first M bytes are all zero (and whose trailing-metadata length is mis-derived from the shortened file), so membership queries on the reloaded filter answer 'not present' for most values that were added before saving, and the recovered metadata string is wrong or empty. Byte-for-byte comparison of a written file against a reference file of the same filter differs in length and content.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -22,7 +22,7 @@\n     ret = fwrite(&bf->h.k, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n-    ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n+    ret = fwrite(bf->v, bf->M * sizeof(unsigned char), 1, of);\n     // Data can be empty\n     fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n     if (ret == 0) {\n"
+  },
+  {
+   "id": "m130",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash starts from a slightly different seed than the required offset basis, so every digest is shifted from the standard value.",
+   "observable_effect": "The hash of every nonempty buffer changes, and the empty buffer no longer yields the canonical FNV-1 result.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -3,7 +3,7 @@\n #include \"fnv.h\"\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n-   uint64_t h = FNV_OFFSET;\n+   uint64_t h = FNV_OFFSET + 1;\n    for (size_t i = 0; i < buf_size; i++) {\n       h *= FNV_PRIME;\n       h ^= buf[i];\n"
+  },
+  {
+   "id": "m131",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "boundary",
+   "semantic_change": "Each output character is based on the next lower bit instead of the current one, so the displayed binary string is shifted and loses the top bit.",
+   "observable_effect": "The returned 64-character string is wrong for any value with high bits set, and the least significant position is effectively duplicated.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -8,7 +8,7 @@\n     uint64_t i = (uint64_t)1 << 63;\n     int j = 0;\n     for (; i > 0; i = i / 2){\n-        if (n & i){\n+        if (n & (i / 2)){\n             str[j] = '1';\n         }else{\n             str[j] = '0';\n"
+  },
+  {
+   "id": "m132",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "stale_state",
+   "semantic_change": "Replacing metadata no longer always clears the old storage; when the new payload is shorter, the existing buffer is reused and bytes beyond the new length are left untouched.",
+   "observable_effect": "After shrinking metadata, formatting the filter can show stale trailing bytes from the previous payload instead of only the newly supplied data.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -35,8 +35,10 @@\n \n // fleur_set_data sets the data field of the bloom filter\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n-    free(bf->Data);\n-    bf->Data = calloc(buf_size, sizeof(unsigned char));\n+    if (buf_size > bf->datasize) {\n+        free(bf->Data);\n+        bf->Data = calloc(buf_size, sizeof(unsigned char));\n+    }\n     bf->datasize = buf_size;\n     memcpy(bf->Data, buf, buf_size);\n }\n"
+  },
+  {
+   "id": "m133",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "edge_case",
+   "semantic_change": "An empty metadata payload is treated as an error instead of a valid zero-length field.",
+   "observable_effect": "Perfectly valid filters that carry no metadata are rejected during loading even though all structural fields are coherent.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -98,8 +98,9 @@\n             bf.Data[bf.datasize] = '\\0';\n         }\n         if (bf.datasize == 0){\n-            bf.Data = calloc(1, sizeof(unsigned char));\n-            bf.Data[bf.datasize] = '\\0';\n+            fprintf(stderr, \"[ERROR] Cannot load bloom filter metadata.\\n\");\n+            bf.error = 1;\n+            return bf;\n         }\n     }\n \n"
+  },
+  {
+   "id": "m14",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash seed starts from zero instead of the fixed offset basis, so every digest shifts and the empty input no longer hashes to the standard seed value.",
+   "observable_effect": "A direct fnv1 call on an empty buffer returns 0, and every Bloom-filter fingerprint derived from this hash changes.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -3,7 +3,7 @@\n #include \"fnv.h\"\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n-   uint64_t h = FNV_OFFSET;\n+   uint64_t h = 0;\n    for (size_t i = 0; i < buf_size; i++) {\n       h *= FNV_PRIME;\n       h ^= buf[i];\n"
+  },
+  {
+   "id": "m15",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "boundary",
+   "semantic_change": "The byte-processing loop stops one byte early, so the last byte of the input is ignored.",
+   "observable_effect": "Two inputs that differ only in the final byte now produce the same fnv1 result.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -4,7 +4,7 @@\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n    uint64_t h = FNV_OFFSET;\n-   for (size_t i = 0; i < buf_size; i++) {\n+   for (size_t i = 0; i + 1 < buf_size; i++) {\n       h *= FNV_PRIME;\n       h ^= buf[i];\n    }\n"
+  },
+  {
+   "id": "m16",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "edge_case",
+   "semantic_change": "The hash loop advances by two bytes at a time, so every second byte is skipped.",
+   "observable_effect": "Direct fnv1 results differ for any input whose odd-positioned bytes matter.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -4,7 +4,7 @@\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n    uint64_t h = FNV_OFFSET;\n-   for (size_t i = 0; i < buf_size; i++) {\n+   for (size_t i = 0; i < buf_size; i += 2) {\n       h *= FNV_PRIME;\n       h ^= buf[i];\n    }\n"
+  },
+  {
+   "id": "m17",
+   "function": "getDigest",
+   "reachable_via": "getDigest",
+   "fault_class": "spec_misread",
+   "semantic_change": "The digest formatter emits the stored bytes in forward byte order instead of the expected big-endian presentation.",
+   "observable_effect": "getDigest returns the reverse of the usual textual digest for any non-palindromic hash.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -14,13 +14,13 @@\n \n void getDigest(fnvhash * fh, char * str){\n   sprintf(str, \"%.2x%.2x%.2x%.2x%.2x%.2x%.2x%.2x\",\n-        fh->hexrepr[7],\n+        fh->hexrepr[0],\n+        fh->hexrepr[1],\n+        fh->hexrepr[2],\n+        fh->hexrepr[3],\n+        fh->hexrepr[4],\n+        fh->hexrepr[5],\n         fh->hexrepr[6],\n-        fh->hexrepr[5],\n-        fh->hexrepr[4],\n-        fh->hexrepr[3],\n-        fh->hexrepr[2],\n-        fh->hexrepr[1],\n-        fh->hexrepr[0]\n+        fh->hexrepr[7]\n         );\n }\n"
+  },
+  {
+   "id": "m18",
+   "function": "getDigest",
+   "reachable_via": "getDigest",
+   "fault_class": "spec_misread",
+   "semantic_change": "The digest formatter only prints the high four bytes, shortening the digest from 16 hex characters to 8.",
+   "observable_effect": "getDigest produces truncated output, so distinct hashes can collapse to the same string.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -13,14 +13,10 @@\n \n \n void getDigest(fnvhash * fh, char * str){\n-  sprintf(str, \"%.2x%.2x%.2x%.2x%.2x%.2x%.2x%.2x\",\n+  sprintf(str, \"%.2x%.2x%.2x%.2x\",\n         fh->hexrepr[7],\n         fh->hexrepr[6],\n         fh->hexrepr[5],\n-        fh->hexrepr[4],\n-        fh->hexrepr[3],\n-        fh->hexrepr[2],\n-        fh->hexrepr[1],\n-        fh->hexrepr[0]\n+        fh->hexrepr[4]\n         );\n }\n"
+  },
+  {
+   "id": "m19",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "type_width",
+   "semantic_change": "The binary renderer starts at the second-highest bit, so the top bit is never displayed.",
+   "observable_effect": "print_bin misreports any value with bit 63 set and emits the wrong 64-character pattern.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -5,7 +5,7 @@\n {\n     // mind the nullbyte\n     static char str[65];\n-    uint64_t i = (uint64_t)1 << 63;\n+    uint64_t i = (uint64_t)1 << 62;\n     int j = 0;\n     for (; i > 0; i = i / 2){\n         if (n & i){\n"
+  },
+  {
+   "id": "m20",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bit printer writes 0 for set bits and 1 for clear bits, inverting the representation.",
+   "observable_effect": "Every print_bin result is the bitwise complement of the expected string.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -9,9 +9,9 @@\n     int j = 0;\n     for (; i > 0; i = i / 2){\n         if (n & i){\n+            str[j] = '0';\n+        }else{\n             str[j] = '1';\n-        }else{\n-            str[j] = '0';\n         }\n         j++;\n     }\n"
+  },
+  {
+   "id": "m21",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "stale_state",
+   "semantic_change": "The output cursor starts at position 1 instead of 0, leaving the first character stale from a previous call.",
+   "observable_effect": "print_bin returns a string whose first character is not updated by the current input.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -6,7 +6,7 @@\n     // mind the nullbyte\n     static char str[65];\n     uint64_t i = (uint64_t)1 << 63;\n-    int j = 0;\n+    int j = 1;\n     for (; i > 0; i = i / 2){\n         if (n & i){\n             str[j] = '1';\n"
+  },
+  {
+   "id": "m22",
+   "function": "initialize",
+   "reachable_via": "initialize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bit-array size is rounded down instead of up, so any partial 64-bit word is discarded.",
+   "observable_effect": "initialize produces filters that are too small whenever the required bit count is not a multiple of 64.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -223,7 +223,7 @@\n struct BloomFilter fleur_initialize(uint64_t n, double p, char *buf){\n     BloomFilter bf;\n \n-    uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n+    uint64_t m = fabs(floor((double)(n) * log(p) / pow(log(2.0), 2.0)));\n     uint64_t k = ceil(log(2) * m / n );\n \n \tbf.Data = (unsigned char*)buf; \n"
+  },
+  {
+   "id": "m23",
+   "function": "initialize",
+   "reachable_via": "initialize",
+   "fault_class": "state_update",
+   "semantic_change": "A freshly initialized filter is recorded as already containing one element.",
+   "observable_effect": "The serialized header from initialize reports a nonzero item count before anything has been added.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -232,7 +232,7 @@\n \n     bf.v = calloc(bf.M, sizeof(uint64_t));\n \n-    header h = {1, n, p, k, m, 0};\n+    header h = {1, n, p, k, m, 1};\n \n     bf.h = h;\n \n"
+  },
+  {
+   "id": "m24",
+   "function": "initialize",
+   "reachable_via": "initialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "The backing array size is also rounded down, so the last partial word is never allocated.",
+   "observable_effect": "For filters whose bit count spills into a partial final word, later inserts and checks can read or write beyond the allocated bitmap.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -228,7 +228,7 @@\n \n \tbf.Data = (unsigned char*)buf; \n \n-    bf.M = ceil(m / 64.0);\n+    bf.M = floor(m / 64.0);\n \n     bf.v = calloc(bf.M, sizeof(uint64_t));\n \n"
+  },
+  {
+   "id": "m25",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "The hash-function-count check compares the derived count against the bit-array size field instead of the stored hash count.",
+   "observable_effect": "from_file rejects otherwise valid headers because the derived count never matches the wrong field.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -281,7 +281,7 @@\n         return 0;\n     }\n     uint64_t tmp_k = ceil(log(2) * h->m / h->n );\n-    if (tmp_k != h->k){\n+    if (tmp_k != h->m){\n         fprintf(stderr, \"[ERROR] incoherent filter values.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m26",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "The bit-count check is compared with the element-capacity field instead of the stored bit count.",
+   "observable_effect": "from_file rejects valid files or accepts corrupted ones depending on the element capacity.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -276,7 +276,7 @@\n         return 0;\n     }\n     uint64_t tmp_m = fabs(ceil((double)(h->n) * log(h->p) / pow(log(2.0), 2.0)));\n-    if (tmp_m != h->m){\n+    if (tmp_m != h->n){\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m27",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "boundary",
+   "semantic_change": "The probability check treats p=1 as invalid instead of allowing it as a legitimate edge case.",
+   "observable_effect": "from_file rejects a header produced for a 100%-false-positive filter even though the rest of the parameters are coherent.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -267,7 +267,7 @@\n         fprintf(stderr, \"[ERROR] p is too small.\\n\");\n         return 0;\n     }\n-    if (h->p > 1){\n+    if (h->p >= 1){\n         fprintf(stderr, \"[ERROR] p is more than one.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m28",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "spec_misread",
+   "semantic_change": "Metadata length is derived with string termination semantics, so copying stops at the first NUL byte rather than using the caller-supplied byte count.",
+   "observable_effect": "set_data truncates embedded-NUL metadata and reports a shorter data size than was provided.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -36,9 +36,9 @@\n // fleur_set_data sets the data field of the bloom filter\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n     free(bf->Data);\n-    bf->Data = calloc(buf_size, sizeof(unsigned char));\n-    bf->datasize = buf_size;\n-    memcpy(bf->Data, buf, buf_size);\n+    bf->Data = calloc(strlen(buf), sizeof(unsigned char));\n+    bf->datasize = strlen(buf);\n+    memcpy(bf->Data, buf, strlen(buf));\n }\n \n // fleur_bloom_filter_from_file returns a pointer to a BloomFilter from a \n"
+  },
+  {
+   "id": "m29",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "alloc_size",
+   "semantic_change": "The recorded metadata length includes an extra implicit terminator byte, so one more byte is counted than the caller supplied.",
+   "observable_effect": "set_data makes the payload round-trip with an extra trailing NUL and a larger serialized data length.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -36,8 +36,8 @@\n // fleur_set_data sets the data field of the bloom filter\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n     free(bf->Data);\n-    bf->Data = calloc(buf_size, sizeof(unsigned char));\n-    bf->datasize = buf_size;\n+    bf->Data = calloc(buf_size + 1, sizeof(unsigned char));\n+    bf->datasize = buf_size + 1;\n     memcpy(bf->Data, buf, buf_size);\n }\n \n"
+  },
+  {
+   "id": "m30",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "ordering",
+   "semantic_change": "After reading the header, the loader seeks to the wrong file offset before reading the bitmap.",
+   "observable_effect": "from_file misinterprets part of the header as bitmap data, so a file written by to_file no longer round-trips.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -70,7 +70,7 @@\n         return bf;\n     }\n     long size = ftell(f);\n-    fseek(f, 48, SEEK_SET);\n+    fseek(f, 40, SEEK_SET);\n \n     if (bf.M <= (size - 48)){\n \n"
+  },
+  {
+   "id": "m31",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loader reads one bitmap word fewer than the header says it contains, leaving the final word at zero.",
+   "observable_effect": "from_file silently drops any bits stored in the last 64-bit block, so items that hash there disappear after reload.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -78,7 +78,7 @@\n         \n         // Load bitarray\n         bf.v = calloc(bf.M, sizeof(uint64_t));\n-        elements_read = fread(bf.v, sizeof(uint64_t), bf.M, f);\n+        elements_read = fread(bf.v, sizeof(uint64_t), bf.M ? bf.M - 1 : 0, f);\n         if(elements_read == 0){\n             fprintf(stderr, \"[ERROR] Cannot load bitarray.\\n\");\n             bf.error = 1;\n"
+  },
+  {
+   "id": "m32",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "edge_case",
+   "semantic_change": "The metadata length is computed as if the bitmap were eight bytes shorter than it really is, so the loader expects extra metadata bytes.",
+   "observable_effect": "from_file tries to read past the end of a file that has no trailing metadata and rejects it as an error.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -74,7 +74,7 @@\n \n     if (bf.M <= (size - 48)){\n \n-        bf.datasize = size - ceil((bf.M*64)/8) - 48;\n+        bf.datasize = size - ceil((bf.M*64)/8) - 40;\n         \n         // Load bitarray\n         bf.v = calloc(bf.M, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m33",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "spec_misread",
+   "semantic_change": "The initial hash reduction uses the item-capacity field as the modulus instead of the bit-array size.",
+   "observable_effect": "fingerprint returns different indices, all constrained by the wrong range, and direct calls produce values that do not match add/check.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -116,7 +116,7 @@\n void fleur_fingerprint(BloomFilter * bf, char *buf, size_t buf_size,  uint64_t **fingerprint) {\n     uint64_t* tmp = calloc(bf->h.k, sizeof(uint64_t));\n     uint64_t h = fnv1(buf, buf_size);\n-    uint64_t hn = h % m;\n+    uint64_t hn = h % bf->h.n;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n         tmp[i] = (uint64_t)hn % bf->h.m;\n"
+  },
+  {
+   "id": "m34",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "spec_misread",
+   "semantic_change": "Each derived index is reduced by the number of hash functions instead of by the number of bit positions.",
+   "observable_effect": "fingerprint collapses most outputs into a tiny range, so direct results are visibly different from the intended spread.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -119,7 +119,7 @@\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n+        tmp[i] = (uint64_t)hn % bf->h.k;\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m35",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "arithmetic",
+   "semantic_change": "The recurrence advances the running state with addition rather than multiplication.",
+   "observable_effect": "fingerprint produces a completely different sequence of indices for the same input, which is visible through the direct API.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -118,7 +118,7 @@\n     uint64_t h = fnv1(buf, buf_size);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n-        hn = (hn * g) % m;\n+        hn = (hn + g) % m;\n         tmp[i] = (uint64_t)hn % bf->h.m;\n     }\n \n"
+  },
+  {
+   "id": "m36",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The 'new element' test is inverted, so the count is advanced only when the inserted item did not introduce any new bits.",
+   "observable_effect": "After inserting a truly new item, the reported element count stays unchanged; reinserting an already-present item can increase it.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -144,7 +144,7 @@\n             }\n             bf->v[k] |= v;\n         }\n-        if (newValue == 1) {\n+        if (newValue == 0) {\n             bf->h.N++;\n             bf->modified = 1;\n             free(fp);\n"
+  },
+  {
+   "id": "m37",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "return_value",
+   "semantic_change": "The return code for a successful insertion is inverted, so a genuinely new element is reported as a duplicate and a duplicate is reported as a success.",
+   "observable_effect": "add returns the wrong status even when the bitmap updates correctly.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -148,10 +148,10 @@\n             bf->h.N++;\n             bf->modified = 1;\n             free(fp);\n-            return 1;\n+            return 0;\n         }else{\n             free(fp);\n-            return 0;\n+            return 1;\n         }\n     }else{\n         return -1;\n"
+  },
+  {
+   "id": "m38",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "error_path",
+   "semantic_change": "When the filter is full, the function reports ordinary failure instead of the special 'full' status.",
+   "observable_effect": "Callers that distinguish 'full' from 'duplicate' can no longer tell why insertion stopped.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -154,7 +154,7 @@\n             return 0;\n         }\n     }else{\n-        return -1;\n+        return 0;\n     }\n }\n \n"
+  },
+  {
+   "id": "m41",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "spec_misread",
+   "semantic_change": "The compatibility check compares the probability field against the destination's capacity field, so ordinary filters fail the precondition.",
+   "observable_effect": "join rejects filters that were created with the same settings because probability and capacity are not comparable.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -190,7 +190,7 @@\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n-    if (src->h.p != dst->h.p) {\n+    if (src->h.p != (double)dst->h.n) {\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m42",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "state_update",
+   "semantic_change": "After merging, the destination's element count is overwritten with the source's count instead of accumulating both counts.",
+   "observable_effect": "join under-reports the number of items whenever the destination already contained entries before the merge.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -213,7 +213,7 @@\n     for (uint64_t i; i < dst->M; i++){\n         dst->v[i] |= src->v[i];\n     }\n-\tdst->h.N += src->h.N;\n+\tdst->h.N = src->h.N;\n \n \treturn 1;\n }\n"
+  },
+  {
+   "id": "m43",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "ordering",
+   "semantic_change": "The serializer writes the metadata payload before the bitmap payload, so the on-disk layout no longer matches the loader's expectations.",
+   "observable_effect": "A file produced by to_file cannot be round-tripped by from_file and its payload bytes appear in the wrong section of the file.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -22,9 +22,9 @@\n     ret = fwrite(&bf->h.k, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n-    ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n     fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n+    ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     if (ret == 0) {\n         fprintf(stderr, \"[ERROR] writing filter file.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m44",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "state_update",
+   "semantic_change": "The serializer stores the filter's capacity where it should store the current element count.",
+   "observable_effect": "A partially filled filter round-trips as if it were full, so loading the file later reports too many elements.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -21,7 +21,7 @@\n     ret = fwrite(&bf->h.p, sizeof(double), 1, of);\n     ret = fwrite(&bf->h.k, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);\n-    ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n+    ret = fwrite(&bf->h.n, sizeof(uint64_t), 1, of);\n     ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n     fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n"
+  },
+  {
+   "id": "m45",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "boundary",
+   "semantic_change": "The metadata payload is written one byte shorter than the recorded length, so the last metadata byte is never serialized.",
+   "observable_effect": "A round-trip through a file loses the final metadata byte, and an empty-metadata filter now produces a write failure instead of a valid empty payload.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -24,7 +24,7 @@\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n     ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n-    fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n+    fwrite(bf->Data, (bf->datasize > 0 ? bf->datasize - 1 : 0) * sizeof(unsigned char), 1, of);\n     if (ret == 0) {\n         fprintf(stderr, \"[ERROR] writing filter file.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m46",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "edge_case",
+   "semantic_change": "Attaching new metadata discards the first byte of the caller's buffer and stores one byte fewer than it received.",
+   "observable_effect": "The metadata visible through formatting or serialization is shifted left, so the first byte is missing and the last byte is never preserved.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -36,9 +36,11 @@\n // fleur_set_data sets the data field of the bloom filter\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n     free(bf->Data);\n-    bf->Data = calloc(buf_size, sizeof(unsigned char));\n-    bf->datasize = buf_size;\n-    memcpy(bf->Data, buf, buf_size);\n+    bf->Data = calloc(buf_size > 0 ? buf_size - 1 : 0, sizeof(unsigned char));\n+    bf->datasize = buf_size > 0 ? buf_size - 1 : 0;\n+    if (bf->datasize > 0) {\n+        memcpy(bf->Data, buf + 1, bf->datasize);\n+    }\n }\n \n // fleur_bloom_filter_from_file returns a pointer to a BloomFilter from a \n"
+  },
+  {
+   "id": "m47",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "stale_state",
+   "semantic_change": "Replacing the metadata no longer resets its recorded length; each call adds the new size onto the previous one.",
+   "observable_effect": "After calling set_data more than once, later serialisation uses an inflated metadata length and reads past the new payload's end.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -37,7 +37,7 @@\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n     free(bf->Data);\n     bf->Data = calloc(buf_size, sizeof(unsigned char));\n-    bf->datasize = buf_size;\n+    bf->datasize += buf_size;\n     memcpy(bf->Data, buf, buf_size);\n }\n \n"
+  },
+  {
+   "id": "m48",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loader expects one extra metadata byte after the bitmap.",
+   "observable_effect": "A correctly written file is parsed with a spurious trailing byte in its metadata, and a tight round-trip file can be rejected or misread.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -74,7 +74,7 @@\n \n     if (bf.M <= (size - 48)){\n \n-        bf.datasize = size - ceil((bf.M*64)/8) - 48;\n+        bf.datasize = size - ceil((bf.M*64)/8) - 47;\n         \n         // Load bitarray\n         bf.v = calloc(bf.M, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m50",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "boundary",
+   "semantic_change": "The fingerprint seed hash ignores the final byte of the candidate value.",
+   "observable_effect": "Values that differ only in their last byte can produce identical fingerprints, and one-byte inputs behave as if they were empty.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -115,7 +115,7 @@\n // values.\n void fleur_fingerprint(BloomFilter * bf, char *buf, size_t buf_size,  uint64_t **fingerprint) {\n     uint64_t* tmp = calloc(bf->h.k, sizeof(uint64_t));\n-    uint64_t h = fnv1(buf, buf_size);\n+    uint64_t h = fnv1(buf, buf_size > 0 ? buf_size - 1 : 0);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n"
+  },
+  {
+   "id": "m51",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each derived position is reduced into a bit range that is one slot too small.",
+   "observable_effect": "The highest bit position is never generated, so fingerprints and downstream membership checks become biased and differ from the expected values.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -119,7 +119,7 @@\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n+        tmp[i] = (uint64_t)hn % (bf->h.m > 1 ? bf->h.m - 1 : 1);\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m52",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "arithmetic",
+   "semantic_change": "The recurrence advances the running state with the wrong multiplier.",
+   "observable_effect": "Every fingerprint after the first step changes, so the bit positions used for add/check no longer match the expected filter construction.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -118,7 +118,7 @@\n     uint64_t h = fnv1(buf, buf_size);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n-        hn = (hn * g) % m;\n+        hn = (hn * (g + 1)) % m;\n         tmp[i] = (uint64_t)hn % bf->h.m;\n     }\n \n"
+  },
+  {
+   "id": "m53",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "return_value",
+   "semantic_change": "A successful insertion reports the filter's new element count instead of the success code.",
+   "observable_effect": "Callers see different return values depending on how many items have already been inserted, even though the inserted element is handled the same way.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -148,7 +148,7 @@\n             bf->h.N++;\n             bf->modified = 1;\n             free(fp);\n-            return 1;\n+            return bf->h.N;\n         }else{\n             free(fp);\n             return 0;\n"
+  },
+  {
+   "id": "m54",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "The element counter advances on every insertion, even when the value was already represented.",
+   "observable_effect": "Repeated inserts of the same value consume capacity and can make the filter report full too early.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -144,9 +144,9 @@\n             }\n             bf->v[k] |= v;\n         }\n+        bf->h.N++;\n+        bf->modified = 1;\n         if (newValue == 1) {\n-            bf->h.N++;\n-            bf->modified = 1;\n             free(fp);\n             return 1;\n         }else{\n"
+  },
+  {
+   "id": "m55",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity guard leaves the last slot unusable.",
+   "observable_effect": "The insertion that should exactly fill the filter is rejected as if the filter were already full.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -130,7 +130,7 @@\n // return 0 when the value is likely already present in the filter\n // and -1 when the filter is full \n int fleur_add(BloomFilter * bf, char *buf, size_t buf_size) {\n-    if ((bf->h.N+1) <= bf->h.n){\n+    if ((bf->h.N+1) < bf->h.n){\n         uint64_t k, l;\n         int newValue = 0; \n         uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m59",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "condition",
+   "semantic_change": "Two filters are treated as compatible only if they have the same fill count.",
+   "observable_effect": "Filters built from the same parameters but containing different numbers of elements refuse to merge.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -186,7 +186,7 @@\n // 0 on error, 1 on success.\n int fleur_join(BloomFilter* src, BloomFilter* dst){\n     uint64_t i;\n-    if (src->h.n != dst->h.n) {\n+    if (src->h.N != dst->h.N) {\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m60",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "state_update",
+   "semantic_change": "The merge uses the source filter's capacity as if it were its element count.",
+   "observable_effect": "Joining a sparse source inflates the destination's reported population and can make it look full prematurely.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -206,7 +206,7 @@\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n-    if ((dst->h.N + src->h.N) > dst->h.n) {\n+    if ((dst->h.N + src->h.n) > dst->h.n) {\n         fprintf(stderr, \"[ERROR] Destination Filter is full.\\n\");\n         return -1;\n \t}\n"
+  },
+  {
+   "id": "m61",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "boundary",
+   "semantic_change": "The merge skips the first backing word entirely.",
+   "observable_effect": "Any bits stored in the first 64-bit word are lost from the combined filter, so some previously present values become missing.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -210,7 +210,7 @@\n         fprintf(stderr, \"[ERROR] Destination Filter is full.\\n\");\n         return -1;\n \t}\n-    for (uint64_t i; i < dst->M; i++){\n+    for (uint64_t i = 1; i < dst->M; i++){\n         dst->v[i] |= src->v[i];\n     }\n \tdst->h.N += src->h.N;\n"
+  },
+  {
+   "id": "m62",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The bitmap size is derived with a base-10 logarithm instead of the natural logarithm.",
+   "observable_effect": "The constructed filter advertises a different bit-array size and hash count for the same inputs.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -223,7 +223,7 @@\n struct BloomFilter fleur_initialize(uint64_t n, double p, char *buf){\n     BloomFilter bf;\n \n-    uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n+    uint64_t m = fabs(ceil((double)(n) * log10(p) / pow(log(2.0), 2.0)));\n     uint64_t k = ceil(log(2) * m / n );\n \n \tbf.Data = (unsigned char*)buf; \n"
+  },
+  {
+   "id": "m63",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "arithmetic",
+   "semantic_change": "The number of hash functions is computed from the inverse ratio of bitmap size to capacity.",
+   "observable_effect": "Ordinary filters are created with the wrong number of hashes, changing which bits add and check touch.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -224,7 +224,7 @@\n     BloomFilter bf;\n \n     uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n-    uint64_t k = ceil(log(2) * m / n );\n+    uint64_t k = ceil(log(2) * n / m );\n \n \tbf.Data = (unsigned char*)buf; \n \n"
+  },
+  {
+   "id": "m64",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "memory_bound",
+   "semantic_change": "The backing-word count is rounded as if one extra word were always needed.",
+   "observable_effect": "Filters whose bit count already fits in a whole word report one word too many and allocate more storage than the size calculation requires.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -228,7 +228,7 @@\n \n \tbf.Data = (unsigned char*)buf; \n \n-    bf.M = ceil(m / 64.0);\n+    bf.M = ceil((m + 63) / 64.0);\n \n     bf.v = calloc(bf.M, sizeof(uint64_t));\n \n"
+  },
+  {
+   "id": "m66",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "arithmetic",
+   "semantic_change": "The derived bit-count check uses the wrong algebraic form.",
+   "observable_effect": "Headers created by the normal constructor no longer validate, because the checker computes a different expected bit count.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -275,7 +275,7 @@\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n     }\n-    uint64_t tmp_m = fabs(ceil((double)(h->n) * log(h->p) / pow(log(2.0), 2.0)));\n+    uint64_t tmp_m = fabs(ceil((double)(h->n) * log(h->p) * pow(log(2.0), 2.0)));\n     if (tmp_m != h->m){\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m67",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "arithmetic",
+   "semantic_change": "The derived hash-function count is computed from the inverse ratio of size to capacity.",
+   "observable_effect": "Valid headers are flagged incoherent because the checker expects the wrong number of hash functions.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -280,7 +280,7 @@\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n     }\n-    uint64_t tmp_k = ceil(log(2) * h->m / h->n );\n+    uint64_t tmp_k = ceil(log(2) * h->n / h->m );\n     if (tmp_k != h->k){\n         fprintf(stderr, \"[ERROR] incoherent filter values.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m68",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "ordering",
+   "semantic_change": "Bytes are mixed from the end of the buffer toward the beginning.",
+   "observable_effect": "Digests depend on the reverse of the input sequence, so strings with the same letters in different orders hash differently from the intended function.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -4,9 +4,9 @@\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n    uint64_t h = FNV_OFFSET;\n-   for (size_t i = 0; i < buf_size; i++) {\n+   for (size_t i = buf_size; i > 0; i--) {\n       h *= FNV_PRIME;\n-      h ^= buf[i];\n+      h ^= buf[i - 1];\n    }\n    return h;\n }\n"
+  },
+  {
+   "id": "m69",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "boundary",
+   "semantic_change": "The first input byte is omitted from the hash.",
+   "observable_effect": "One-byte inputs hash like the empty string, and longer inputs lose their prefix contribution.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -4,7 +4,7 @@\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n    uint64_t h = FNV_OFFSET;\n-   for (size_t i = 0; i < buf_size; i++) {\n+   for (size_t i = 1; i < buf_size; i++) {\n       h *= FNV_PRIME;\n       h ^= buf[i];\n    }\n"
+  },
+  {
+   "id": "m70",
+   "function": "getDigest",
+   "reachable_via": "getDigest",
+   "fault_class": "ordering",
+   "semantic_change": "The digest formatter swaps each adjacent pair of bytes instead of writing them in the expected order.",
+   "observable_effect": "The formatted hex digest contains the right bytes but grouped into the wrong adjacent pairs.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -14,13 +14,13 @@\n \n void getDigest(fnvhash * fh, char * str){\n   sprintf(str, \"%.2x%.2x%.2x%.2x%.2x%.2x%.2x%.2x\",\n+        fh->hexrepr[6],\n         fh->hexrepr[7],\n-        fh->hexrepr[6],\n+        fh->hexrepr[4],\n         fh->hexrepr[5],\n-        fh->hexrepr[4],\n+        fh->hexrepr[2],\n         fh->hexrepr[3],\n-        fh->hexrepr[2],\n-        fh->hexrepr[1],\n-        fh->hexrepr[0]\n+        fh->hexrepr[0],\n+        fh->hexrepr[1]\n         );\n }\n"
+  },
+  {
+   "id": "m71",
+   "function": "print_bin",
+   "reachable_via": "print_bin",
+   "fault_class": "type_width",
+   "semantic_change": "The binary formatter only walks the low 32 bits of the value.",
+   "observable_effect": "The upper half of a 64-bit number is never shown, so large values print as if their high bits were zero.",
+   "diff": "--- a/myutils/myutils.c\n+++ b/myutils/myutils.c\n@@ -5,7 +5,7 @@\n {\n     // mind the nullbyte\n     static char str[65];\n-    uint64_t i = (uint64_t)1 << 63;\n+    uint64_t i = (uint64_t)1 << 31;\n     int j = 0;\n     for (; i > 0; i = i / 2){\n         if (n & i){\n"
+  },
+  {
+   "id": "m72",
+   "function": "fleur_print_header",
+   "reachable_via": "fmt",
+   "fault_class": "stale_state",
+   "semantic_change": "The header printer reports the element count in the slot where the bit-array size belongs.",
+   "observable_effect": "Formatted headers show a plausible but wrong bitmap size, so callers reading the display see stale summary data.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -247,8 +247,8 @@\n         h->n,\n         h->p,\n         h->k,\n-        h->m,\n-        h->N);\n+        h->N,\n+        h->m);\n }\n \n // fleur_check_printer check a BloomFilter's header for inconsistencies\n"
+  },
+  {
+   "id": "m73",
+   "function": "fleur_print_filter",
+   "reachable_via": "fmt",
+   "fault_class": "stale_state",
+   "semantic_change": "The filter printer reports the backing-word count where the element count should appear.",
+   "observable_effect": "The formatted summary gives the wrong fill level, so a caller inspecting the printed filter sees a stale count.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -295,7 +295,7 @@\n     bf->h.p,\n     bf->h.k,\n     bf->h.m,\n+    bf->M,\n     bf->h.N,\n-    bf->M,\n     bf->Data);\n }"
+  },
+  {
+   "id": "m74",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "spec_misread",
+   "semantic_change": "The serializer swaps the hash-function count and bit-count fields in the header, so files produced by the library no longer encode those two values in the positions the loader expects.",
+   "observable_effect": "A file written from a valid filter round-trips with k and m exchanged when read back, and header validation on the reloaded filter can fail or describe a different structure than the original.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -19,8 +19,8 @@\n     ret = fwrite(&bf->version, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.n, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.p, sizeof(double), 1, of);\n+    ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.k, sizeof(uint64_t), 1, of);\n-    ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n     ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n"
+  },
+  {
+   "id": "m75",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "The bitmap payload length is taken from the number of hash functions instead of the number of backing words, so only a tiny prefix of the bit array is written to disk.",
+   "observable_effect": "Serialised filters lose most of their set bits; reloading the file produces a filter whose membership answers differ from the one that was saved.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -22,7 +22,7 @@\n     ret = fwrite(&bf->h.k, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.m, sizeof(uint64_t), 1, of);\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n-    ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n+    ret = fwrite(bf->v, bf->h.k * sizeof(unsigned char), 1, of);\n     // Data can be empty\n     fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n     if (ret == 0) {\n"
+  },
+  {
+   "id": "m76",
+   "function": "fleur_bloom_filter_to_file",
+   "reachable_via": "to_file",
+   "fault_class": "alloc_size",
+   "semantic_change": "The metadata payload length is taken from the format version instead of the recorded metadata size, so the serializer only emits one byte of metadata.",
+   "observable_effect": "A filter with non-empty metadata is written with truncated metadata, and reading it back yields a different Data string than the original filter had.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -24,7 +24,7 @@\n     ret = fwrite(&bf->h.N, sizeof(uint64_t), 1, of);\n     ret = fwrite(bf->v, bf->M * sizeof(uint64_t), 1, of);\n     // Data can be empty\n-    fwrite(bf->Data, bf->datasize * sizeof(unsigned char), 1, of);\n+    fwrite(bf->Data, bf->version * sizeof(unsigned char), 1, of);\n     if (ret == 0) {\n         fprintf(stderr, \"[ERROR] writing filter file.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m77",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "boundary",
+   "semantic_change": "The loader now requires the file to be larger than the exact expected payload size, so a perfectly sized file is rejected as if it were too small.",
+   "observable_effect": "A filter written by to_file cannot be read back when its file length matches the header exactly; from_file reports an error instead of returning the filter.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -72,7 +72,7 @@\n     long size = ftell(f);\n     fseek(f, 48, SEEK_SET);\n \n-    if (bf.M <= (size - 48)){\n+    if (bf.M < (size - 48)){\n \n         bf.datasize = size - ceil((bf.M*64)/8) - 48;\n         \n"
+  },
+  {
+   "id": "m78",
+   "function": "fleur_bloom_filter_from_file",
+   "reachable_via": "from_file",
+   "fault_class": "memory_bound",
+   "semantic_change": "The loader treats the fixed header as eight bytes shorter than it really is, so it believes there are eight extra bytes of metadata after the bitmap.",
+   "observable_effect": "Loaded metadata is shifted by eight bytes: the beginning of the metadata string contains trailing bitmap bytes, and the recovered Data content differs from what was written.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -74,7 +74,7 @@\n \n     if (bf.M <= (size - 48)){\n \n-        bf.datasize = size - ceil((bf.M*64)/8) - 48;\n+        bf.datasize = size - ceil((bf.M*64)/8) - 40;\n         \n         // Load bitarray\n         bf.v = calloc(bf.M, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m80",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "spec_misread",
+   "semantic_change": "The first reduction step uses the number of hash functions instead of the bit-array size, collapsing the seed into a much smaller domain than intended.",
+   "observable_effect": "Fingerprint positions cluster in a tiny range, so add and check operate on the wrong bits and previously distinct values collide much more often.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -116,7 +116,7 @@\n void fleur_fingerprint(BloomFilter * bf, char *buf, size_t buf_size,  uint64_t **fingerprint) {\n     uint64_t* tmp = calloc(bf->h.k, sizeof(uint64_t));\n     uint64_t h = fnv1(buf, buf_size);\n-    uint64_t hn = h % m;\n+    uint64_t hn = h % bf->h.k;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n         tmp[i] = (uint64_t)hn % bf->h.m;\n"
+  },
+  {
+   "id": "m81",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "memory_bound",
+   "semantic_change": "Each derived fingerprint position is reduced into the capacity range instead of the bit-array range, so the positions never cover the full bitmap.",
+   "observable_effect": "Only low-numbered bit positions are ever produced; insertions and lookups disagree with the intended Bloom filter layout for many inputs.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -119,7 +119,7 @@\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n         hn = (hn * g) % m;\n-        tmp[i] = (uint64_t)hn % bf->h.m;\n+        tmp[i] = (uint64_t)hn % bf->h.n;\n     }\n \n     free(*fingerprint);\n"
+  },
+  {
+   "id": "m82",
+   "function": "fleur_fingerprint",
+   "reachable_via": "fingerprint",
+   "fault_class": "ordering",
+   "semantic_change": "The recurrence reuses the original seed on every iteration instead of the evolving state, so every fingerprint slot is derived from the same intermediate value.",
+   "observable_effect": "The returned fingerprint array contains repeated positions rather than a progression of k distinct hashes, which changes add/check behavior for many inputs.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -118,7 +118,7 @@\n     uint64_t h = fnv1(buf, buf_size);\n     uint64_t hn = h % m;\n     for (uint64_t i = 0; i < bf->h.k; i++){\n-        hn = (hn * g) % m;\n+        hn = (h * g) % m;\n         tmp[i] = (uint64_t)hn % bf->h.m;\n     }\n \n"
+  },
+  {
+   "id": "m83",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "The capacity guard uses the number of backing words instead of the number of stored elements, so acceptance or rejection depends on bitmap size rather than remaining item capacity.",
+   "observable_effect": "Some filters accept too many insertions while others reject inserts early, even though the element-count limit has not been reached.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -130,7 +130,7 @@\n // return 0 when the value is likely already present in the filter\n // and -1 when the filter is full \n int fleur_add(BloomFilter * bf, char *buf, size_t buf_size) {\n-    if ((bf->h.N+1) <= bf->h.n){\n+    if ((bf->M+1) <= bf->h.n){\n         uint64_t k, l;\n         int newValue = 0; \n         uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));\n"
+  },
+  {
+   "id": "m84",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "boundary",
+   "semantic_change": "Insertion skips the first fingerprint position, so one of the required bits is never set for any value.",
+   "observable_effect": "Values that should have been marked as present can later check as absent because the first hash location was never updated.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -135,7 +135,7 @@\n         int newValue = 0; \n         uint64_t* fp = calloc(bf->h.k, sizeof(uint64_t));\n         fleur_fingerprint(bf, buf, buf_size, &fp);\n-        for (uint64_t i = 0; i < bf->h.k; i++) {\n+        for (uint64_t i = 1; i < bf->h.k; i++) {\n             k = fp[i] / 64;\n             l = fp[i] % 64;\n             uint64_t v = (uint64_t)1 << l;\n"
+  },
+  {
+   "id": "m85",
+   "function": "fleur_add",
+   "reachable_via": "add",
+   "fault_class": "state_update",
+   "semantic_change": "A successful insertion increments the element count by the number of hash functions instead of by one, so each new item consumes several count slots.",
+   "observable_effect": "The filter reaches its declared capacity too early and its reported element count no longer matches the number of values that were actually inserted.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -145,7 +145,7 @@\n             bf->v[k] |= v;\n         }\n         if (newValue == 1) {\n-            bf->h.N++;\n+            bf->h.N += bf->h.k;\n             bf->modified = 1;\n             free(fp);\n             return 1;\n"
+  },
+  {
+   "id": "m86",
+   "function": "fleur_check",
+   "reachable_via": "check",
+   "fault_class": "condition",
+   "semantic_change": "A set bit is now treated as proof that the value is absent, so the membership test returns failure as soon as it sees a bit that should have confirmed presence.",
+   "observable_effect": "Previously inserted values can check as definitely absent, while some non-members may be treated as present depending on which bits happen to be set.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -168,7 +168,7 @@\n         k = fp[i] / 64;\n         l = fp[i] % 64;\n         uint64_t v = (uint64_t)1 << l;\n-        if ((bf->v[k] & v) == 0){\n+        if ((bf->v[k] & v) == v){\n             free(fp);\n             return 0;\n         }\n"
+  },
+  {
+   "id": "m89",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "spec_misread",
+   "semantic_change": "The merge now computes an intersection of bitmap words instead of a union, and it also skips the first backing word entirely.",
+   "observable_effect": "After joining, many bits that were set in only one input filter disappear, and values represented only in the first word are lost completely.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -210,8 +210,8 @@\n         fprintf(stderr, \"[ERROR] Destination Filter is full.\\n\");\n         return -1;\n \t}\n-    for (uint64_t i; i < dst->M; i++){\n-        dst->v[i] |= src->v[i];\n+    for (uint64_t i = 1; i < dst->M; i++){\n+        dst->v[i] &= src->v[i];\n     }\n \tdst->h.N += src->h.N;\n \n"
+  },
+  {
+   "id": "m90",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "state_update",
+   "semantic_change": "The destination bitmap is overwritten by the source bitmap instead of being merged, and the first backing word is still skipped.",
+   "observable_effect": "After joining, the destination no longer retains memberships that existed only in it, and items hashed into the first word remain unchanged.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -210,8 +210,8 @@\n         fprintf(stderr, \"[ERROR] Destination Filter is full.\\n\");\n         return -1;\n \t}\n-    for (uint64_t i; i < dst->M; i++){\n-        dst->v[i] |= src->v[i];\n+    for (uint64_t i = 1; i < dst->M; i++){\n+        dst->v[i] = src->v[i];\n     }\n \tdst->h.N += src->h.N;\n \n"
+  },
+  {
+   "id": "m91",
+   "function": "fleur_join",
+   "reachable_via": "join",
+   "fault_class": "spec_misread",
+   "semantic_change": "The fullness check uses the number of bitmap words instead of the number of stored elements, so merge capacity is judged from storage size rather than population.",
+   "observable_effect": "A join can be rejected while there is still element capacity left, or accepted when the element count would actually overflow the filter.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -206,7 +206,7 @@\n         fprintf(stderr, \"[ERROR] Filters characteristics mismatch - cannot join.\\n\");\n         return 0;\n     }\n-    if ((dst->h.N + src->h.N) > dst->h.n) {\n+    if ((dst->M + src->M) > dst->h.n) {\n         fprintf(stderr, \"[ERROR] Destination Filter is full.\\n\");\n         return -1;\n \t}\n"
+  },
+  {
+   "id": "m92",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "alloc_size",
+   "semantic_change": "Initialization sizes the backing array as if the bit count were a byte count, allocating far more 64-bit words than the Bloom filter actually needs.",
+   "observable_effect": "Fresh filters report an inflated backing-word count and produce larger serialized bitmaps than intended.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -228,7 +228,7 @@\n \n \tbf.Data = (unsigned char*)buf; \n \n-    bf.M = ceil(m / 64.0);\n+    bf.M = ceil(((double)m * 8) / 64.0);\n \n     bf.v = calloc(bf.M, sizeof(uint64_t));\n \n"
+  },
+  {
+   "id": "m93",
+   "function": "fleur_initialize",
+   "reachable_via": "initialize",
+   "fault_class": "boundary",
+   "semantic_change": "The hash-function formula is computed against a capacity that is one element too large, so the constructed filter often uses one hash function fewer than intended.",
+   "observable_effect": "The filter's header reports a different k from the spec-derived value, and add/check use that wrong count for every insertion and lookup.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -224,7 +224,7 @@\n     BloomFilter bf;\n \n     uint64_t m = fabs(ceil((double)(n) * log(p) / pow(log(2.0), 2.0)));\n-    uint64_t k = ceil(log(2) * m / n );\n+    uint64_t k = ceil(log(2) * m / (n + 1) );\n \n \tbf.Data = (unsigned char*)buf; \n \n"
+  },
+  {
+   "id": "m94",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "boundary",
+   "semantic_change": "Header validation now rejects probabilities below 0.001 instead of only rejecting values that are effectively zero, so valid very-low-false-positive filters are refused.",
+   "observable_effect": "A file with a tiny but legal probability parameter fails to load even though the header is otherwise coherent.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -263,7 +263,7 @@\n         fprintf(stderr, \"[ERROR] value of k (number of hash functions) is too high.\\n\");\n         return 0;\n     }\n-    if (h->p <= __DBL_EPSILON__){\n+    if (h->p <= 1e-3){\n         fprintf(stderr, \"[ERROR] p is too small.\\n\");\n         return 0;\n     }\n"
+  },
+  {
+   "id": "m95",
+   "function": "fleur_check_header",
+   "reachable_via": "from_file",
+   "fault_class": "arithmetic",
+   "semantic_change": "The coherence check rounds the derived bit count down instead of up, so headers that require rounding up are now treated as inconsistent.",
+   "observable_effect": "A header produced by the constructor can fail validation whenever the ideal bit count is not already an integer.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -275,7 +275,7 @@\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n     }\n-    uint64_t tmp_m = fabs(ceil((double)(h->n) * log(h->p) / pow(log(2.0), 2.0)));\n+    uint64_t tmp_m = fabs(floor((double)(h->n) * log(h->p) / pow(log(2.0), 2.0)));\n     if (tmp_m != h->m){\n         fprintf(stderr, \"[ERROR] incoherent filter.\\n\");\n         return 0;\n"
+  },
+  {
+   "id": "m96",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "state_update",
+   "semantic_change": "Setting metadata appends the new bytes to the old payload instead of replacing it, and the recorded size grows by the amount appended.",
+   "observable_effect": "Repeated calls to set_data accumulate stale metadata, so later serialization or formatting shows concatenated data instead of just the most recent buffer.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -35,10 +35,13 @@\n \n // fleur_set_data sets the data field of the bloom filter\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n-    free(bf->Data);\n-    bf->Data = calloc(buf_size, sizeof(unsigned char));\n-    bf->datasize = buf_size;\n-    memcpy(bf->Data, buf, buf_size);\n+    unsigned char *tmp = calloc(bf->datasize + buf_size, sizeof(unsigned char));\n+    if (bf->datasize > 0) {\n+        memcpy(tmp, bf->Data, bf->datasize);\n+    }\n+    memcpy(tmp + bf->datasize, buf, buf_size);\n+    bf->Data = tmp;\n+    bf->datasize += buf_size;\n }\n \n // fleur_bloom_filter_from_file returns a pointer to a BloomFilter from a \n"
+  },
+  {
+   "id": "m97",
+   "function": "fleur_set_data",
+   "reachable_via": "set_data",
+   "fault_class": "edge_case",
+   "semantic_change": "Supplying an empty buffer becomes a no-op, so callers cannot clear previously stored metadata by setting it to an empty value.",
+   "observable_effect": "After set_data is called with length zero, later formatting or serialization still shows the old metadata instead of an empty field.",
+   "diff": "--- a/fleur/fleur.c\n+++ b/fleur/fleur.c\n@@ -35,6 +35,9 @@\n \n // fleur_set_data sets the data field of the bloom filter\n void fleur_set_data(BloomFilter * bf, char* buf, size_t buf_size ){\n+    if (buf_size == 0) {\n+        return;\n+    }\n     free(bf->Data);\n     bf->Data = calloc(buf_size, sizeof(unsigned char));\n     bf->datasize = buf_size;\n"
+  },
+  {
+   "id": "m98",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "type_width",
+   "semantic_change": "The hash now treats each input byte as an unsigned value instead of preserving the signed-byte interpretation, so bytes with the high bit set are mixed differently.",
+   "observable_effect": "Inputs containing non-ASCII bytes produce different digests than before, while pure ASCII inputs stay the same on platforms where char is signed.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -6,7 +6,7 @@\n    uint64_t h = FNV_OFFSET;\n    for (size_t i = 0; i < buf_size; i++) {\n       h *= FNV_PRIME;\n-      h ^= buf[i];\n+      h ^= (unsigned char)buf[i];\n    }\n    return h;\n }\n"
+  },
+  {
+   "id": "m99",
+   "function": "fnv1",
+   "reachable_via": "fnv1",
+   "fault_class": "arithmetic",
+   "semantic_change": "The hash starts from the multiplier constant instead of the offset basis, so every digest shifts and the empty input no longer has the standard FNV-1 value.",
+   "observable_effect": "All digests change, including the digest of an empty buffer, which no longer matches the expected FNV-1 seed value.",
+   "diff": "--- a/fnv/fnv.c\n+++ b/fnv/fnv.c\n@@ -3,7 +3,7 @@\n #include \"fnv.h\"\n \n uint64_t fnv1(char *buf, size_t buf_size) {\n-   uint64_t h = FNV_OFFSET;\n+   uint64_t h = FNV_PRIME;\n    for (size_t i = 0; i < buf_size; i++) {\n       h *= FNV_PRIME;\n       h ^= buf[i];\n"
+  }
+ ]
+}
