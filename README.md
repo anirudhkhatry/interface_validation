@@ -41,13 +41,14 @@ finished run's proposals and writes each round's `check.json`.
 
 Counterfactual tests from the accepted interfaces: C mutants, LLM-written C drivers that kill them,
 boundary recording through the migration types, and transport of each recorded call into a Rust test.
-Everything stage 2 needs is in the folder: the library (`mutants.py`, `record.py`, `transport.py`,
+The folder holds the code: the library (`mutants.py`, `record.py`, `transport.py`,
 `crate.py`, `driver_llm.py`, `prompts/`), the C build and run (`cbuild.py`, from the mutation baseline's
-`rmt/cbench.py`), the driver (`run.py`), the funnel report (`report.py`) and `data/<project>/` for the 90
-projects the baseline has mutants for: `mutants.json` (every valid mutant: metadata and diff) and
-`tree.json` (the C tree the patches apply to and the build reads, at its CBench paths; the files come
-from `datasets/CRUST_bench/<project>/c` where identical and from `data/<project>/vendor/` otherwise). `make_data.py`
-rebuilt `data/` once from the baseline and CBench; nothing outside the repository is read afterwards.
+`rmt/cbench.py`), the driver (`run.py`) and the funnel report (`report.py`). Its data, for the 90 projects the baseline
+has mutants for, is under `datasets/`: `CRUST_bench_mutants/<project>/mutants.json` (every valid mutant:
+metadata and diff) and `CRUST_bench/<project>/cbench/tree.json` (the C tree the patches apply to and
+the build reads, at its CBench paths; the files come from the project's `c/` where identical and from
+`cbench/vendor/` otherwise). `make_data.py` built them once from the baseline and CBench; nothing
+outside the repository is read afterwards.
 
     PYTHONPATH=. python3 -m semadapt.counterfactual_tests.run --all --mutants 10 --attempts 3 \
         [--interfaces <run dir>] [--out <dir>] [--cache-dir <dir>] [--cache-only [--replay-normalized]]

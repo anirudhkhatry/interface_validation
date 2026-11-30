@@ -114,7 +114,7 @@ def test_values_outside_the_rust_type_are_not_transported():
 
 def test_data_every_project_tree_and_mutants_resolve():
     from semadapt.counterfactual_tests import cbuild, mutants as M
-    projects = sorted(d.name for d in cbuild.DATA.iterdir() if d.is_dir())
+    projects = sorted(d.name for d in cbuild.MUTANTS.iterdir() if d.is_dir())
     assert len(projects) == 90
     for p in projects:
         files = cbuild.tree(p)

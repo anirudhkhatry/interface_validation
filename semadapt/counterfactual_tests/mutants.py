@@ -1,9 +1,9 @@
 """The C mutants of the relational-mutation-testing baseline, for the projects with an interface.
 
-`data/<project>/mutants.json` (made by make_data.py from the baseline's
+`datasets/CRUST_bench_mutants/<project>/mutants.json` (made by make_data.py from the baseline's
 `results/add100/<project>/mutants.json` and `mutants/<id>/patch.diff`) holds every valid mutant with
 its metadata (`function`, `reachable_via`, `fault_class`, `semantic_change`, `observable_effect`) and
-its edit, a unified diff against the project's CBench tree (`data/<project>/tree.json`).
+its edit, a unified diff against the project's CBench tree (`datasets/CRUST_bench/<project>/cbench/tree.json`).
 `cbuild.Project.run(test_c, patch=...)` takes the edit as {relpath: new contents}; `patch_contents`
 produces that with `patch(1)` in a scratch directory.
 """
@@ -19,7 +19,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cbuild import DATA, tree
+from .cbuild import MUTANTS, tree
 
 
 @dataclass
@@ -40,7 +40,7 @@ class Mutant:
 
 
 def _data(project: str) -> dict | None:
-    p = DATA / project / "mutants.json"
+    p = MUTANTS / project / "mutants.json"
     return json.loads(p.read_text()) if p.exists() else None
 
 
@@ -91,7 +91,7 @@ def patch_contents(m: Mutant) -> dict:
         d = Path(d)
         for rel in m.files:
             if rel not in files:
-                raise FileNotFoundError(f"{m.project} {m.id}: {rel} not in data/{m.project}/tree.json")
+                raise FileNotFoundError(f"{m.project} {m.id}: {rel} not in the CBench tree of {m.project}")
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(files[rel], d / rel)
         r = subprocess.run(["patch", "-p1", "--silent", "--batch"], input=m.diff, text=True, cwd=d,

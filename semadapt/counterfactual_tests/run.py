@@ -12,7 +12,7 @@ eval/mtypes_types_null_rules_full. The older v4 run (eval/mtypes_llm_v4) has the
 there (as the original stage-2 run did), otherwise every accepted project.
 
 Per project: the recordable interface functions are instrumented in the source (record.py); K
-baseline mutants that an interface function reaches are sampled (mutants.py, data/<project>/); for
+baseline mutants that an interface function reaches are sampled (mutants.py, datasets/CRUST_bench_mutants/<project>/); for
 each, the LLM writes a C driver until one kills the mutant on execution (driver_llm.py, built and run
 by cbuild.py); every call recorded on the original becomes a Rust test through the migration types
 (transport.py); all tests of the project are compiled against the interface crate (crate.py).

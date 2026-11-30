@@ -1,19 +1,19 @@
-"""Build `data/` from the relational-mutation-testing baseline and the CBench trees (run once; the
-result is committed, so stage 2 needs neither afterwards).
+"""Build stage 2's data from the relational-mutation-testing baseline and the CBench trees (run once;
+the result is committed, so stage 2 needs neither afterwards).
 
     PYTHONPATH=. python3 -m semadapt.counterfactual_tests.make_data \
         --results <baseline>/results/add100 --cbench <CRUST-bench>/datasets/CBench
 
-Per project with baseline mutants, `data/<project>/`:
+Per project with baseline mutants:
 
-- `mutants.json`: the baseline's directory name, the CBench directory name, and every valid mutant
+- `datasets/CRUST_bench_mutants/<project>/mutants.json`: the baseline's directory name, the CBench directory name, and every valid mutant
   with a `patch.diff` (the ones `mutants.load` returns; none is sampled away), reduced to the fields
   stage 2 reads (id, function, reachable_via, fault_class, semantic_change, observable_effect) and
   the diff text.
-- `tree.json`: the CBench tree the patches apply to and the build (`cbuild.Project`) reads, as
+- `datasets/CRUST_bench/<project>/cbench/tree.json`: the CBench tree the patches apply to and the build (`cbuild.Project`) reads, as
   `{relpath in the CBench tree: source}`, where the source is `c/<path>` (the byte-identical file in
   `datasets/CRUST_bench/<project>/c`, reused) or `vendor/<relpath>` (a file `datasets/CRUST_bench/<project>/c` does not have,
-  copied into `data/<project>/vendor/`); and `dirs`, the directories the build's include path adds
+  copied into `cbench/vendor/`); and `dirs`, the directories the build's include path adds
   when they exist (`src`, `include`).
 
 Which files of the CBench tree are kept: every `.c` and `.h` outside `.git`, `build` and `target`
@@ -35,7 +35,7 @@ from pathlib import Path
 from .cbuild import INCLUDE_RE, MAIN_RE
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA = Path(__file__).resolve().parent / "data"
+MUTANTS = ROOT / "datasets" / "CRUST_bench_mutants"
 ALIASES = {"2DPartInt": "proj_2DPartInt", "42-Kocaeli-Printf": "proj_42_Kocaeli_Printf"}
 CBENCH_ALIASES = {"proj_2DPartInt": "2DPartInt", "proj_42_Kocaeli_Printf": "42-Kocaeli-Printf"}
 FIELDS = ("id", "function", "reachable_via", "fault_class", "semantic_change", "observable_effect")
@@ -129,10 +129,11 @@ def build_project(project: str, results: Path, cbench: Path, datasets: Path, out
     for f in sorted(ds.rglob("*")) if ds.is_dir() else []:
         if f.is_file():
             by_hash.setdefault(sha(f), []).append(f.relative_to(ds).as_posix())
-    d = out / project
+    d = datasets / project / "cbench"
     if d.exists():
         shutil.rmtree(d)
     d.mkdir(parents=True)
+    (out / project).mkdir(parents=True, exist_ok=True)
     files, vendored = {}, 0
     for r in tree_files(root):
         cands = by_hash.get(sha(root / r), [])
@@ -148,7 +149,7 @@ def build_project(project: str, results: Path, cbench: Path, datasets: Path, out
         for rel in re.findall(r"^\+\+\+ b/(\S+)", m["diff"], re.M):
             assert rel in files, (project, m["id"], rel)
     dirs = [x for x in ("src", "include") if (root / x).is_dir()]
-    (d / "mutants.json").write_text(json.dumps({"project": project, "baseline": name, "cbench": cb,
+    (out / project / "mutants.json").write_text(json.dumps({"project": project, "baseline": name, "cbench": cb,
                                                 "mutants": mutants}, indent=1) + "\n")
     (d / "tree.json").write_text(json.dumps({"cbench": cb, "dirs": dirs, "files": files}, indent=1) + "\n")
     return {"project": project, "mutants": len(mutants), "files": len(files),
@@ -161,7 +162,7 @@ def main(argv=None):
     ap.add_argument("--results", required=True, help="relational_mutation_testing_baseline/results/add100")
     ap.add_argument("--cbench", required=True, help="CRUST-bench/datasets/CBench")
     ap.add_argument("--datasets", default=str(ROOT / "datasets" / "CRUST_bench"))
-    ap.add_argument("--out", default=str(DATA))
+    ap.add_argument("--out", default=str(MUTANTS), help="where <project>/mutants.json go")
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
