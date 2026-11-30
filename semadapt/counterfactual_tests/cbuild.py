@@ -2,7 +2,7 @@
 testing baseline's `rmt/cbench.py`, only what stage 2 uses; the build is unchanged).
 
 The project's tree is `data/<project>/tree.json`: every file the build reads, at its CBench path,
-taken from `datasets/<project>/c` or `data/<project>/vendor` (make_data.py). `Project` materializes it
+taken from `datasets/CRUST_bench/<project>/c` or `data/<project>/vendor` (make_data.py). `Project` materializes it
 once in its scratch directory; `Project.run(test_c, patch=...)` copies it, applies `patch`
 ({relpath: new contents}), compiles the library sources plus the test main with gcc and runs it.
 
@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(__file__).resolve().parent / "data"
-DATASETS = ROOT / "datasets"
+DATASETS = ROOT / "datasets" / "CRUST_bench"
 
 MAIN_RE = re.compile(r"^[ \t]*(?:int|void)[ \t\n]+main[ \t]*\(", re.M)
 
@@ -203,7 +203,7 @@ class RunResult:
 
 
 class Project:
-    """A project of data/ prepared for repeated build-and-run cycles. `project`: the datasets/ name;
+    """A project of data/ prepared for repeated build-and-run cycles. `project`: the datasets/CRUST_bench/ name;
     `label`: the name in the scratch directory's prefix (the baseline's name, as rmt.cbench used)."""
 
     def __init__(self, project, label=None):

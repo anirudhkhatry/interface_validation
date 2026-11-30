@@ -24,7 +24,7 @@ from .cbuild import DATA, tree
 
 @dataclass
 class Mutant:
-    project: str            # our dataset name (datasets/<project>)
+    project: str            # our dataset name (datasets/CRUST_bench/<project>)
     baseline: str           # the baseline's directory name
     id: str
     function: str           # the function the edit is in

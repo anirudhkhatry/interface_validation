@@ -12,7 +12,7 @@ Per project with baseline mutants, `data/<project>/`:
   the diff text.
 - `tree.json`: the CBench tree the patches apply to and the build (`cbuild.Project`) reads, as
   `{relpath in the CBench tree: source}`, where the source is `c/<path>` (the byte-identical file in
-  `datasets/<project>/c`, reused) or `vendor/<relpath>` (a file `datasets/<project>/c` does not have,
+  `datasets/CRUST_bench/<project>/c`, reused) or `vendor/<relpath>` (a file `datasets/CRUST_bench/<project>/c` does not have,
   copied into `data/<project>/vendor/`); and `dirs`, the directories the build's include path adds
   when they exist (`src`, `include`).
 
@@ -160,7 +160,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", required=True, help="relational_mutation_testing_baseline/results/add100")
     ap.add_argument("--cbench", required=True, help="CRUST-bench/datasets/CBench")
-    ap.add_argument("--datasets", default=str(ROOT / "datasets"))
+    ap.add_argument("--datasets", default=str(ROOT / "datasets" / "CRUST_bench"))
     ap.add_argument("--out", default=str(DATA))
     a = ap.parse_args(argv)
     out = Path(a.out)

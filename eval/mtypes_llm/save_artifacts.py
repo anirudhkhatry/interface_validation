@@ -24,7 +24,7 @@ from semadapt.mtypes.report import lowered_text
 
 def one_project(job) -> str:
     run, p = job
-    src = load(f"datasets/{p}")
+    src = load(f"datasets/CRUST_bench/{p}")
     funcs = lower_source(src)
     (run / p / "lowered.txt").write_text(lowered_text(funcs) + "\n")
     rounds = sorted((int(m.group(1)), f) for f in (run / p).glob("round*.json")

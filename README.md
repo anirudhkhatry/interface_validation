@@ -46,7 +46,7 @@ Everything stage 2 needs is in the folder: the library (`mutants.py`, `record.py
 `rmt/cbench.py`), the driver (`run.py`), the funnel report (`report.py`) and `data/<project>/` for the 90
 projects the baseline has mutants for: `mutants.json` (every valid mutant: metadata and diff) and
 `tree.json` (the C tree the patches apply to and the build reads, at its CBench paths; the files come
-from `datasets/<project>/c` where identical and from `data/<project>/vendor/` otherwise). `make_data.py`
+from `datasets/CRUST_bench/<project>/c` where identical and from `data/<project>/vendor/` otherwise). `make_data.py`
 rebuilt `data/` once from the baseline and CBench; nothing outside the repository is read afterwards.
 
     PYTHONPATH=. python3 -m semadapt.counterfactual_tests.run --all --mutants 10 --attempts 3 \
@@ -61,5 +61,5 @@ in `/nas/secrets.env` (`openai-key`) or `OPENAI_API_KEY`.
 
 ## Data and tests
 
-`datasets/<project>/`: the CRUST-bench projects the loop reads (`datasets/README.md`). Tests:
+`datasets/CRUST_bench/<project>/`: the CRUST-bench projects the loop reads (`datasets/CRUST_bench/README.md`). Tests:
 `PYTHONPATH=. python3 -m pytest -q tests`.

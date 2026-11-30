@@ -34,6 +34,7 @@ from semadapt.mtypes.artifacts import check_record, checker_version
 from semadapt.mtypes.report import invalid_prompt, lowered_text, propose_prompt, repair_prompt
 
 ROOT = Path(__file__).resolve().parent
+DATASETS = "datasets/CRUST_bench"          # the projects, relative to the repository root
 PROJECTS = ["leftpad", "coroutine", "hydra", "LTRE", "fft", "libbase122", "ljmm", "libwecan",
             "kairoCompiler", "merkle-tree-c"]
 MODEL = "gpt-6.1-sol"
@@ -232,7 +233,7 @@ def full_context(p: str, src) -> str:
     context: the slice holds the functions in scope, these show how the rest of the program uses
     them (callers, struct uses, the bodies of functions only declared in the slice)."""
     seen = {f.resolve() for f in src.files}
-    extra = [f for f in sorted(Path(f"datasets/{p}/c").rglob("*"))
+    extra = [f for f in sorted(Path(f"{DATASETS}/{p}/c").rglob("*"))
              if f.suffix in (".c", ".h") and f.resolve() not in seen]
     if not extra:
         return ""
@@ -241,7 +242,7 @@ def full_context(p: str, src) -> str:
            "structs are used. Type only the slots listed under \"# Slots to type\"; the checker verifies",
            "your proposal against \"# C source\".", ""]
     for f in extra:
-        out += [f"// ---- {f.relative_to(f'datasets/{p}')}", f.read_text(errors="replace").rstrip(), ""]
+        out += [f"// ---- {f.relative_to(f'{DATASETS}/{p}')}", f.read_text(errors="replace").rstrip(), ""]
     return "\n".join(out) + "\n\n"
 
 
@@ -306,7 +307,7 @@ def _check_job(job):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=4, help="1 propose + (rounds - 1) repairs")
-    ap.add_argument("--all", action="store_true", help="every project under datasets/ (not just PROJECTS)")
+    ap.add_argument("--all", action="store_true", help="every project under datasets/CRUST_bench/ (not just PROJECTS)")
     ap.add_argument("--projects", help="comma-separated projects (instead of PROJECTS / --all)")
     ap.add_argument("--out", default=str(ROOT))
     ap.add_argument("--cache-dir", help="LLM response cache (default: llm_cache/ of the tree; a fresh "
@@ -325,10 +326,10 @@ def main(argv=None) -> int:
     sp = out / "state.json"
     st = json.loads(sp.read_text()) if sp.exists() else {"round": 0, "handle": None, "projects": {}, "spent": 0.0}
     funcs, sources, base = {}, {}, {}
-    projects = sorted(d.name for d in Path("datasets").iterdir() if d.is_dir() and not d.name.startswith("_")) \
+    projects = sorted(d.name for d in Path(DATASETS).iterdir() if d.is_dir() and not d.name.startswith("_")) \
         if a.all else a.projects.split(",") if a.projects else PROJECTS
     for p in projects:
-        sources[p] = load(f"datasets/{p}")
+        sources[p] = load(f"{DATASETS}/{p}")
         funcs[p] = lower_source(sources[p])
         base[p] = full_context(p, sources[p]) + propose_prompt(funcs[p], sources[p].text, sources[p].skipped)
         st["projects"].setdefault(p, {"status": "pending", "next": base[p], "history": []})

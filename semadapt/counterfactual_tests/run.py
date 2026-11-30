@@ -280,7 +280,7 @@ def run_project(client, interfaces: Path, p: str, out_root: Path, k: int, attemp
     if doc is None:
         return {"project": p, "skipped": "no accepted interface"}
     with setup_lock:
-        src = load(ROOT / "datasets" / p)
+        src = load(ROOT / "datasets" / "CRUST_bench" / p)
         funcs = lower_source(src)
         _, js, res, pr, _ = check_proposal(funcs, doc, source=src)
         shapes = record.Shapes(doc, funcs)

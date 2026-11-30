@@ -190,7 +190,7 @@ def test_libm17_rounds():
     """The worked libm17 session: round 1 types soft bits as f32 (rejected: f32 results flow back
     into u16), round 2 uses u16 and is accepted; `u32 op u16` mixes are lossless widenings (notes:
     `x as u32`), and the remaining soft violations are overflow risks."""
-    fs = lower_source(load_source(EX.parent.parent / "datasets" / "libm17"))
+    fs = lower_source(load_source(EX.parent.parent / "datasets" / "CRUST_bench" / "libm17"))
     r1 = json.loads((EX / "libm17" / "round1.json").read_text())
     _, js1, res1, _, _ = check_proposal(fs, r1)
     # u16 values into f32 parameters fit exactly (an `as` obligation); the f32 results going back
